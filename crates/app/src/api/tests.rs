@@ -53,6 +53,42 @@ fn the_editor_splits_parts_in_their_dialects() {
     assert_eq!(statement_spans(&st, ConnectorKind::Sqlite, &unknown).len(), split_statements(&unknown, ConnectorKind::Sqlite).len());
 }
 
+/// The editor's combined statements: each part's connection or why there
+/// is none, where its body and its own text are (UTF-16), and statements
+/// that hold a part but don't run as combined ones.
+#[test]
+fn combined_parts_for_the_editor() {
+    let (st, _sink, _dir) = state();
+    let mut c = ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::None);
+    c.host = Some("db.invalid".into());
+    c.read_only = true;
+    let my = save_profile(&st, "Sales MY", c, None);
+    let text = "select 'é';\nwith a as (@\"Sales MY\"  select 'é)' ), b as (@nope select 2) select * from a, b;\nselect 3;\nselect 'x as (@y'";
+    let v = combined_parts(&st, ConnectorKind::Sqlite, text);
+    assert_eq!(v.len(), 2, "{v:?}");
+    let s = &v[0];
+    let u = |s: &str| s.encode_utf16().count();
+    assert_eq!(
+        (s.start, s.end, s.error.is_none(), s.loose),
+        (12, 12 + u("with a as (@\"Sales MY\"  select 'é)' ), b as (@nope select 2) select * from a, b"), true, false)
+    );
+    let a = &s.parts[0];
+    let c = a.connection.as_ref().unwrap();
+    assert_eq!((a.name.as_str(), a.reference.as_str(), c.id.as_str(), c.kind, c.read_only), ("a", "Sales MY", my.id.as_str(), ConnectorKind::Mysql, true));
+    let slice = |from: usize, to: usize| String::from_utf16(&text.encode_utf16().collect::<Vec<_>>()[from..to]).unwrap();
+    assert_eq!(slice(a.body_start, a.body_end), "(@\"Sales MY\"  select 'é)' )");
+    assert_eq!(slice(a.inner_start, a.inner_end), "  select 'é)' ");
+    assert_eq!(a.sql, "select 'é)'");
+    let b = &s.parts[1];
+    assert!(b.connection.is_none() && b.unknown.as_deref().is_some_and(|m| m.contains("no connection named \"nope\"")), "{b:?}");
+    // A string holding `as (@` isn't combined: listed as loose (not sent to the AI).
+    assert!(v[1].loose && v[1].parts.is_empty());
+    // A part that isn't closed.
+    let e = combined_parts(&st, ConnectorKind::Sqlite, "with a as (@\"Sales MY\" select 1");
+    assert!(e[0].error.as_ref().is_some_and(|e| e.message.contains("closing parenthesis")), "{e:?}");
+    assert!(combined_parts(&st, ConnectorKind::Sqlite, "select @x; with a as (select 1) select 2").is_empty());
+}
+
 #[derive(Default)]
 pub(crate) struct TestUi(pub parking_lot::Mutex<Vec<(String, serde_json::Value)>>);
 impl crate::ai_api::UiBridge for TestUi {

@@ -109,6 +109,16 @@ pub async fn complete(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &Ghost
 
     let prefix = tail(&req.prefix, MAX_PREFIX);
     let suffix = head(&req.suffix, MAX_SUFFIX);
+    // A combined statement in the window names other connections: every
+    // part's must allow the AI and this provider (the editor clips the
+    // window to a part's body or leaves such statements out; this is the
+    // check of what arrives).
+    let window = format!("{prefix}{suffix}");
+    if window.contains('@')
+        && let Some(why) = crate::combined_text::refusal(&ws.list_connections()?, &window, profile.config.kind, Some(&rec.id))
+    {
+        return Err(AiError::Policy(format!("inline completion is off here: {why}")));
+    }
     // A few relevant tables (names and columns only as the policy allows);
     // none when a table rule would hide one of them.
     let question = format!("{} {}", tail(prefix, 1_500), head(suffix, 300));

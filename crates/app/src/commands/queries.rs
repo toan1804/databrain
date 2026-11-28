@@ -60,6 +60,12 @@ pub(crate) async fn statement_spans(state: State<'_, AppState>, kind: ConnectorK
     Ok(api::statement_spans(&state, kind, &text))
 }
 
+/// The combined statements of an editor text and their parts' connections.
+#[tauri::command]
+pub(crate) async fn combined_parts(state: State<'_, AppState>, kind: ConnectorKind, text: String) -> R<Vec<api::CombinedStatementView>> {
+    Ok(api::combined_parts(&state, kind, &text))
+}
+
 #[tauri::command]
 pub(crate) async fn run_query(state: State<'_, AppState>, req: RunRequest) -> R<RunResponse> {
     api::run_query(&state, req)

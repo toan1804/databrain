@@ -3,13 +3,15 @@
 
 import { inStringOrComment } from "./sqlText";
 
-const PREFIX_CHARS = 4000;
+export const PREFIX_CHARS = 4000;
 const SUFFIX_CHARS = 1500;
 const MAX_LINES = 6;
 
-/** The text sent around the cursor. */
-export function ghostWindow(doc: string, pos: number): { prefix: string; suffix: string } {
-  return { prefix: doc.slice(Math.max(0, pos - PREFIX_CHARS), pos), suffix: doc.slice(pos, pos + SUFFIX_CHARS) };
+/** The text sent around the cursor, within `bounds` when given (a combined query's part, or the text between such statements). */
+export function ghostWindow(doc: string, pos: number, bounds?: { from: number; to: number }): { prefix: string; suffix: string } {
+  const from = Math.max(bounds?.from ?? 0, pos - PREFIX_CHARS);
+  const to = Math.min(bounds?.to ?? doc.length, pos + SUFFIX_CHARS);
+  return { prefix: doc.slice(from, pos), suffix: doc.slice(pos, Math.max(pos, to)) };
 }
 
 /**

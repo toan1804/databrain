@@ -4,6 +4,7 @@
 
 import { create } from "zustand";
 import { api, isTauri, onAiEvent, onKnowledgeEvent, toError } from "./lib/api";
+import { aiAllows, textRefusal } from "./lib/combinedAi";
 import { isListRecord, readStored } from "./lib/storage";
 import type {
   IndexPlan,
@@ -307,6 +308,42 @@ export function lineOf(doc: string, offset: number): number {
 /** Tools whose approval is never given by Auto-approve: a job reaches other connections, and runs later without asking. */
 const NEVER_AUTO = new Set(["create_job", "update_job", "run_job"]);
 
+/** Editor texts that may go to the AI, of those named; `why` says what was left out. */
+type EditorTexts = { editor: string | null; selection: string | null; failed: string | null };
+
+/**
+ * `texts` with what may not go to `providerId` left out: a combined
+ * statement with a part on a connection that doesn't allow the AI (or that
+ * can't be read). `snap`: the editor they came from (the selection's place
+ * in it). Fails closed: a text that can't be checked is left out.
+ */
+export async function leaveOutClosedParts(
+  texts: EditorTexts,
+  snap: { sql: string; selection: string | null; range: { from: number; to: number } | null } | null,
+  connectionId: string | null,
+  providerId: string | null,
+): Promise<{ texts: EditorTexts; why: string[] }> {
+  if (![texts.editor, texts.selection, texts.failed, snap?.sql].some((t) => t?.includes("@"))) return { texts, why: [] };
+  const conns = () => useStore.getState().connections;
+  const kind = conns().find((c) => c.id === connectionId)?.config.kind ?? "duckdb";
+  const allows = (id: string) => aiAllows(conns().find((c) => c.id === id), providerId);
+  const partsOf = (t: string) => api.combinedParts(kind, t);
+  const out = { ...texts };
+  const why: string[] = [];
+  const labels = { editor: "the editor's SQL", selection: "the selected SQL", failed: "the failed statement" } as const;
+  for (const k of ["editor", "selection", "failed"] as const) {
+    const t = out[k];
+    if (!t) continue;
+    const inDoc = k === "selection" && snap?.range && t === snap.selection ? { doc: snap.sql, ...snap.range } : undefined;
+    const r = await textRefusal(t, partsOf, allows, inDoc).catch(() => "its combined statements couldn't be checked");
+    if (r) {
+      out[k] = null;
+      why.push(`${labels[k]} (${r})`);
+    }
+  }
+  return { texts: out, why };
+}
+
 /**
  * Whether Auto-approve may answer this request for the user: it was given
  * for the conversation's own connection. A call aimed at another connection
@@ -591,11 +628,21 @@ export const useAi = create<AiState>((set, get) => {
     if (r.type === "editor_request") {
       const snap = editorBridge.snapshot(key);
       const ctx = runContext(key);
-      void api.aiRespond(
-        r.request_id,
-        snap
-          ? { sql: snap.sql, selection: snap.selection, last_error: ctx.error, failed_sql: ctx.failed?.sql.trim() ?? null, result_id: ctx.resultId }
-          : { sql: null, note: "No editor is open" },
+      if (!snap) {
+        void api.aiRespond(r.request_id, { sql: null, note: "No editor is open" });
+        return;
+      }
+      const failed = ctx.failed?.sql.trim() ?? null;
+      void leaveOutClosedParts({ editor: snap.sql, selection: snap.selection, failed }, snap, connectionForKey(key) ?? c.connectionId, get().providerId).then(
+        ({ texts, why }) =>
+          api.aiRespond(r.request_id, {
+            sql: texts.editor,
+            selection: texts.selection,
+            last_error: ctx.error,
+            failed_sql: texts.failed,
+            result_id: ctx.resultId,
+            ...(why.length ? { note: `Left out: ${why.join("; ")}` } : {}),
+          }),
       );
       return;
     }
@@ -882,6 +929,20 @@ export const useAi = create<AiState>((set, get) => {
       }));
       set({ open: true, view: "chat" });
       localStorage.setItem("db.ai.open", "1");
+      // A combined statement whose parts' connections don't allow the AI is
+      // left out (the turn runs without it and says why). Checked once this
+      // conversation is marked running, so a second question queues.
+      const guarded = await leaveOutClosedParts(
+        { editor: ctx.editor_sql ?? null, selection: ctx.selection ?? null, failed: ctx.failed_sql ?? null },
+        snap,
+        conn,
+        get().providerId,
+      );
+      if (guarded.why.length) {
+        Object.assign(ctx, { editor_sql: guarded.texts.editor, selection: guarded.texts.selection, failed_sql: guarded.texts.failed });
+        ctx.left_out = [ctx.left_out, ...guarded.why].filter(Boolean).join("; ");
+        st.toast(`Left out of the question: ${guarded.why.join("; ")}`, "info");
+      }
       try {
         const runId = await api.aiSend({
           session_id: sessionId,

@@ -46,12 +46,12 @@ export const editorBridge = {
     const len = v.state.doc.length;
     v.dispatch({ selection: { anchor: Math.min(from, len), head: Math.min(to, len) }, scrollIntoView: true });
   },
-  /** Editor snapshot for the AI (`get_editor`). */
-  snapshot(key: string | null | undefined): { sql: string; selection: string | null } | null {
+  /** Editor snapshot for the AI (`get_editor`); `range` is where the selection is. */
+  snapshot(key: string | null | undefined): { sql: string; selection: string | null; range: { from: number; to: number } | null } | null {
     const v = this.get(key);
     if (!v) return null;
     const { from, to } = v.state.selection.main;
-    return { sql: v.state.doc.toString(), selection: to > from ? v.state.sliceDoc(from, to) : null };
+    return { sql: v.state.doc.toString(), selection: to > from ? v.state.sliceDoc(from, to) : null, range: to > from ? { from, to } : null };
   },
   /**
    * Apply an accepted AI proposal. Returns false if the editor is gone, or

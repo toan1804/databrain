@@ -94,6 +94,63 @@ pub fn looks_combined(text: &str) -> bool {
     word(text, i).is_some_and(|(w, _)| w.eq_ignore_ascii_case("with"))
 }
 
+/// Where `text` may hold a part's `@`: one after `AS (` or `MATERIALIZED (`,
+/// with spaces and comments between. Read loosely, for a check that must not
+/// miss one (what goes to the AI): strings aren't skipped and text after a
+/// `--` counts both as a comment and as code, so text cut anywhere (an
+/// editor window starting inside a statement or a string) shows every part
+/// it holds, and maybe some that are none.
+pub fn part_ref_positions(text: &str) -> Vec<usize> {
+    let b = text.as_bytes();
+    text.match_indices('@')
+        .filter(|&(at, _)| {
+            before(text, at)
+                .into_iter()
+                .any(|open| b[open] == b'(' && before(text, open).into_iter().any(|end| ["as", "materialized"].iter().any(|w| word_ends(text, end + 1, w))))
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The byte before `i` once spaces and comments are passed, read backwards:
+/// a `*/` goes back to the last `/*` before it, and on a line holding `--`
+/// the text from it is read as a comment and as code (each reading's byte).
+fn before(text: &str, i: usize) -> Vec<usize> {
+    let b = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = i;
+    loop {
+        // Past spaces and block comments.
+        let mut j = i;
+        loop {
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            match text[..j].strip_suffix("*/").and_then(|t| t.rfind("/*")) {
+                Some(open) => j = open,
+                None => break,
+            }
+        }
+        if j == 0 {
+            return found;
+        }
+        found.push(j - 1);
+        // The line it is on may end in a `--` comment: then read it from there too.
+        let line = text[..j].rfind('\n').map_or(0, |n| n + 1);
+        match text[line..j].find("--") {
+            Some(dash) if found.len() < 64 => i = line + dash,
+            _ => return found,
+        }
+    }
+}
+
+/// Whether the word `w` (any case) ends at byte `end`, as a whole word.
+fn word_ends(text: &str, end: usize, w: &str) -> bool {
+    let Some(start) = end.checked_sub(w.len()) else { return false };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.get(start..end).is_some_and(|s| s.eq_ignore_ascii_case(w)) && !text[..start].chars().next_back().is_some_and(is_word)
+}
+
 /// The parts of `text` when it is a combined query; `None` when it isn't
 /// (no CTE of its `WITH` list starts with `@`), which leaves the statement
 /// as it was. `resolve` gives each part's connection kind, or why there is
@@ -497,5 +554,26 @@ mod tests {
         let p = parts(q);
         assert_eq!(p[0].name, "ü");
         assert_eq!(&q[p[0].sql_span.clone()], "select 'ä)ö'");
+    }
+
+    #[test]
+    fn part_references_are_found_in_text_cut_anywhere() {
+        fn refs(t: &str) -> Vec<&str> {
+            part_ref_positions(t).into_iter().map(|i| &t[i..i + 3]).collect()
+        }
+        assert_eq!(refs("with a as (@pg select 1), b AS(\n @my select 2) select 1"), ["@pg", "@my"]);
+        // A window that starts after the WITH, or inside the part before it.
+        assert_eq!(refs("1), b as materialized (@my select 2) select 1"), ["@my"]);
+        assert_eq!(refs("b AS not materialized /* x */ ( -- y\n @pg select 2"), ["@pg"]);
+        // AS on a line that ends in a comment; several such lines.
+        assert_eq!(refs("b as -- a part\n  -- on pg\n(@pg select 1)"), ["@pg"]);
+        // Loose: in a string or a comment it counts too (refusing more is safe).
+        assert_eq!(refs("select 'x as (@pg'"), ["@pg"]);
+        assert_eq!(refs("select 1 -- as (@pg\n"), ["@pg"]);
+        // Not parts: SQL Server variables, a word that only ends in "as".
+        assert!(refs("select * from t where id in (@a, @b) and f(@c) = cast(@d as int)").is_empty());
+        assert!(refs("select alias(@x), bas (@y) from t").is_empty());
+        assert!(refs("ünas (@pg").is_empty() && refs("é as (@pg")[0] == "@pg");
+        assert!(refs("@pg").is_empty() && refs("(@pg").is_empty() && refs("as").is_empty());
     }
 }
