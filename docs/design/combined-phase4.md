@@ -1,7 +1,11 @@
 # Design: combined queries, phase 4 — the assistant, MCP, history
 
 Status: approved (2026-11-27): revision 2 after a review (§1 rejected as
-first written) and a debate, with their final points folded in. Parent: [cross-connection-queries.md](cross-connection-queries.md)
+first written) and a debate, with their final points folded in; revision 3
+(2026-11-29): corrections from a review against the code (§3's "MCP
+approval fix" was no bug and is dropped; the run's connection, Auto-approve,
+view definitions before the run, masks for every part, the bench group).
+Parent: [cross-connection-queries.md](cross-connection-queries.md)
 §6, §9, §11. Phase 3: [combined-phase3.md](combined-phase3.md).
 
 Phase 4 lets the assistant run combined queries under every part's
@@ -41,6 +45,12 @@ view.)
 - The assistant is shown the rewritten text as the SQL that ran (its error
   positions and spans count in it). `plan_from` gets the scope too (not only
   the origin), so the splitter reads only scoped parts in their dialects.
+- The run's `RunRequest.connection_id` is the Results connection: none of
+  the statement's text runs on the chat's connection (its rules apply only
+  to a part on it), and `plan_combined`'s open-transaction check then never
+  matches the assistant's own session. Without a `part_scope`, Ai and Mcp
+  origins stay refused as today, so a job step run under `Origin::Ai`
+  (phase 3 §6) is still refused.
 
 ### 2.2 The checks, per part and for the outer query
 
@@ -65,22 +75,38 @@ Then:
 - **Always one approval** (v1), whatever each connection's mode: an AutoRead
   assistant never could cause a warehouse-sized read before. One card lists
   each part (name, connection, environment, its SQL) and the outer query.
+  The app's Auto-approve must not answer it: `autoApprovable`
+  (`aiStore.ts:315`) approves any detail whose `connection_id` is the chat's,
+  so the detail carries `combined: true`, which `autoApprovable` refuses (not
+  `only_user`: that comes from `Confirm`, which `gate` refuses outright for
+  MCP, and §3 lets an MCP client approve).
 - **Edited in the card:** the whole statement is parsed, resolved and
-  reviewed again (its parts may have changed).
+  reviewed again (its parts may have changed); any refusal refuses the run
+  (today's re-review after an edit refuses only a `Deny`).
 - **No pushdown for the assistant** (v1): the reviewed SQL is what runs
   (pushdown builds the sent SQL later, from a describe, and can't push a
   masked column right); `pushdown = Some(false)`.
+- **Rows of the join:** capped at 1,000 as today's `run_query` (`row_limit`,
+  and `cap_rows`, whose `LIMIT` ends the outer query).
 - **A smaller part cap** for the assistant: 100,000 rows per part (setting
-  `ai_combined_part_rows`), past it the part fails as for the user.
+  `ai_combined_part_rows`, sent as `RunRequest.part_rows`), past it the part
+  fails as for the user, with its own message (today's "run again without
+  the limit" is something the assistant can't do: "a part is read whole, up
+  to 100,000 rows for the assistant: filter it in the part, or run it from a
+  tab").
 - **Masks:** `RunRequest.part_masks` (serde skip): a callback the engine calls
   when a part's output exists, returning that output's masked columns
   (`pii_mask` on the part's SQL and connection); the engine merges them with
-  the masks of any `results.*` the outer query names before running it. It
+  the masks of any `results.*` the outer query names before running it.
+  Every part's result id is listed, with an empty list when nothing is
+  masked: `OutputMasks::apply` refuses an output it isn't given. It
   fails closed: an error, a panic or no answer for a part's output stops the
   statement before the outer query runs (never "no masks"; tested). The view
-  definitions `pii_mask` traces (`read_view_definitions`, asynchronous) are
-  read for each part after the approval and before the run, so the callback
-  needs none; a view whose definition can't be read masks its part whole.
+  definitions `pii_mask` traces are read for each part after the approval
+  and before the run, so the callback needs none. Today's
+  `read_view_definitions(result_id)` looks up an existing output, which a
+  part doesn't have yet: it gets a variant taking the SQL and the connection.
+  A view whose definition can't be read masks its part whole.
 - **Rows to the model:** the join's rows are shared only when every part's
   connection shares result rows (or the user @-mentioned that part's output:
   `check_output_tables` checks `allowed_result` per part at depth > 0, so
@@ -88,7 +114,10 @@ Then:
   otherwise the summary gives the row count and columns
   only (not an error after the run). `max_rows_to_model` and sample values
   follow the strictest part's policy.
-- **Audit:** the entry lists every part's connection.
+- **Audit:** the entry lists every part's connection, and its
+  `connection_id` is the connection the query ran on. Today `audit()` records
+  `self.profile.id` (the chat's) even when `run_query` ran on another
+  `connection`: fixed first, for single-connection runs too (PR 0).
 
 ### 2.3 Tests (allowed and refused)
 
@@ -96,9 +125,11 @@ A part on an AI-disabled connection, an existing and a made-up name (same
 message, no "did you mean" outside the scope); a part on a DuckDB connection;
 a part reading a denied table; a part whose review would confirm; a part
 whose provider isn't allowed; an edited statement in the card adding a part;
-masked columns `***` in the join; rows not shared when one part doesn't share
+masked columns `***` in the join; a part with nothing masked next to one
+with masks (the join runs); rows not shared when one part doesn't share
 (count only); the outer query reading an output the assistant may not read;
-`part_scope` not settable from the UI (deserialized request ignores it).
+Auto-approve on and the card still waiting; `part_scope` not settable from
+the UI (deserialized request ignores it).
 
 ### 2.4 The prompt
 
@@ -111,12 +142,11 @@ The same branch. Approval: every part's connection whose decision is Ask must
 allow client approval (`mcp_client_approves`), else elicitation, else
 refused; any part needing the user's own confirmation refuses the call.
 
-**Before phase 4 (a fix of today's code):** `gate()` reads
-`mcp_client_approves` from the chat's connection (gate.rs:36), not from the
-connection `run_query`'s `connection` argument points at, so an MCP client
-may be approved on a connection that never allowed it. A small PR fixes it
-now (the decision is read from the connection the query runs on), with tests
-both ways; §3 extends it to every part.
+`gate()` already reads `mcp_client_approves` from the connection the call
+runs on: an MCP call names its connection (`mcp.rs:286-300` builds the
+call's context from that argument, and `schema_target` returns the same
+connection), so there is no chat connection to confuse it with. §3 only
+extends the check to every part.
 
 ## 4. History of a combined run
 
@@ -133,7 +163,8 @@ both ways; §3 extends it to every part.
   its entries is on that connection; "show AI" applies to the join.
 - "Run again" on a group runs the combined statement; a part's "Open in a new
   tab" opens it on its connection.
-- The `history/` bench group runs (AGENTS.md).
+- The `workspace/` bench group (history add, recent and search) runs
+  (AGENTS.md).
 
 ## 5. Deferred
 
@@ -149,15 +180,15 @@ both ways; §3 extends it to every part.
 
 | Area | Change |
 |---|---|
-| `crates/ai` | Run in tab button; combined branch of `run_query` (scope, per-part review, approval, masks callback, rows sharing, audit); MCP approval per part; the prompt |
+| `crates/ai` | Run in tab button; combined branch of `run_query` (scope, per-part review, approval, masks callback with every part listed, `read_view_definitions` by SQL and connection, rows sharing, the assistant's part-cap message); the audit entry's connection; MCP approval per part; the prompt |
 | `query-engine` | `RunRequest.part_scope`, `part_masks` (serde skip); Ai/Mcp origins in `plan_combined` for scoped `@id:` parts; masks merged before the outer query |
 | `workspace` | v28 `group_id`; history writes |
-| `ui` | Run in tab on chat SQL blocks; approval card with parts; History panel groups |
+| `ui` | Run in tab on chat SQL blocks; approval card with parts; `autoApprovable` refuses a combined run; History panel groups |
 | Docs | FEATURES, CHANGE_IMPACT (the AI policy, PII masks, history), TODO |
 
 ## 7. PRs
 
-0. The MCP approval fix (§3, today's code).
+0. The audit entry's connection (§2.2, today's code), with a test.
 1. Run in tab (chat SQL blocks).
 2. The assistant's combined run (§2), with a security review of the policy
    paths and hooks.
