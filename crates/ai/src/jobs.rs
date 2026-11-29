@@ -1007,7 +1007,7 @@ pub fn copy_confirms(engine: &databrain_query_engine::QueryEngine, job: &Job, n:
     let mut confirm = Vec::new();
     let Some(c) = n.target_connection_id.as_deref().filter(|c| !c.is_empty() && n.kind == JobNodeKind::Load) else { return confirm };
     let target = ws.get_connection(c).map(|p| p.name).unwrap_or_default();
-    for src in sources_of(job, &n.id).into_iter().filter(|s| s != c) {
+    for src in sources_of(ws, job, &n.id).into_iter().filter(|s| s != c) {
         let Ok(src) = ws.get_connection(&src) else { continue };
         let p = &src.ai_policy;
         if !p.pii_columns.is_empty() || !p.share_result_rows {
@@ -1054,7 +1054,9 @@ pub fn step_writes(engine: &databrain_query_engine::QueryEngine, n: &JobNode) ->
                 Some(c) => ws.get_connection(c).ok(),
                 None => engine.results_connection().ok(),
             };
-            let read = profile.as_ref().is_some_and(|p| crate::policy::review_sql(p, &n.sql).kind.is_read());
+            // A combined query only reads (each part is checked as a read on its connection when it runs).
+            let combined = step_parts(ws, n).is_ok_and(|p| !p.parts.is_empty() && p.plain.is_empty() && !p.loose);
+            let read = combined || profile.as_ref().is_some_and(|p| crate::policy::review_sql(p, &n.sql).kind.is_read());
             (!read).then(|| match profile {
                 Some(p) => format!("{} may change data on \"{}\"", n.name, p.name),
                 None => format!("{} may change data", n.name),
@@ -1093,6 +1095,14 @@ pub fn review_step(engine: &databrain_query_engine::QueryEngine, n: &JobNode) ->
             Err(step("SQL on DataBrain's outputs (the Results DuckDB) may only read; write into a connection with a load step".into()))
         }
     };
+    // The assistant can't run a query with parts on other connections yet
+    // (phase 4): a run it started, or its SQL, would fail there; said
+    // before the run starts. Text that may name a part counts.
+    if !databrain_connector_core::sql::part_ref_positions(&n.sql).is_empty() {
+        return Err(step(
+            "it reads other connections (`@connection` parts), which the assistant can't run, write or change yet: run and edit the job yourself".into(),
+        ));
+    }
     match n.kind {
         JobNodeKind::Query => match n.connection_id.as_deref().filter(|c| !c.is_empty()) {
             Some(c) => review(&conn(c)?, &n.sql)?,
@@ -1119,8 +1129,8 @@ pub fn review_step(engine: &databrain_query_engine::QueryEngine, n: &JobNode) ->
 }
 
 /// Connections whose rows reach step `id`: those of the query steps before
-/// it, following the job's links.
-fn sources_of(job: &Job, id: &str) -> Vec<String> {
+/// it (and their combined queries' parts), following the job's links.
+fn sources_of(ws: &databrain_workspace::Workspace, job: &Job, id: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut todo = vec![id];
@@ -1130,10 +1140,12 @@ fn sources_of(job: &Job, id: &str) -> Vec<String> {
                 continue;
             }
             if let Some(n) = job.nodes.iter().find(|n| n.id == e.from) {
-                if let Some(c) = n.connection_id.as_deref().filter(|c| !c.is_empty() && n.kind == JobNodeKind::Query)
-                    && !out.iter().any(|o| o == c)
-                {
-                    out.push(c.to_string());
+                if n.kind == JobNodeKind::Query {
+                    for c in n.connection_id.as_deref().filter(|c| !c.is_empty()).map(str::to_string).into_iter().chain(step_part_connections(ws, n)) {
+                        if !out.contains(&c) {
+                            out.push(c);
+                        }
+                    }
                 }
                 todo.push(e.from.as_str());
             }
@@ -1147,12 +1159,42 @@ fn sources_of(job: &Job, id: &str) -> Vec<String> {
 /// shared with MCP for an MCP client, and open to this conversation's
 /// provider.
 pub fn visible(ws: &databrain_workspace::Workspace, job: &Job, mcp: bool, provider: Option<&str>) -> bool {
-    job.nodes.iter().flat_map(|n| [n.connection_id.as_deref(), n.target_connection_id.as_deref()]).flatten().filter(|c| !c.is_empty()).all(|c| {
+    // A combined query's parts too: hidden when one's connection is, or
+    // when its parts can't be read (which connections it names is unknown).
+    // Every step's SQL (a load's or export's too, which its run refuses).
+    let mut ids: Vec<String> = Vec::new();
+    for n in &job.nodes {
+        ids.extend([n.connection_id.clone(), n.target_connection_id.clone()].into_iter().flatten());
+        match step_parts(ws, n) {
+            Ok(p) => ids.extend(p.parts.into_iter().map(|p| p.connection_id)),
+            Err(_) => return false,
+        }
+    }
+    ids.iter().filter(|c| !c.is_empty()).all(|c| {
         ws.get_connection(c).is_ok_and(|p| {
             let a = &p.ai_policy;
             a.ai_enabled && (!mcp || a.mcp_enabled) && crate::policy::provider_allowed(a, provider)
         })
     })
+}
+
+/// The connections step `n`'s parts read ([`databrain_workspace::part_connections`]:
+/// every one a part names when they can't be read).
+fn step_part_connections(ws: &databrain_workspace::Workspace, n: &JobNode) -> Vec<String> {
+    let all = ws.list_connections().unwrap_or_default();
+    let own = n.connection_id.as_deref().filter(|c| !c.is_empty() && n.kind == JobNodeKind::Query);
+    let kind = own.and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
+    databrain_workspace::part_connections(&all, &n.sql, kind)
+}
+
+/// Step `n`'s SQL as its run reads it ([`databrain_workspace::sql_pieces`]):
+/// a query step's in its connection's dialect (Results' when it has none),
+/// a load's or export's in Results'.
+fn step_parts(ws: &databrain_workspace::Workspace, n: &JobNode) -> std::result::Result<databrain_workspace::SqlPieces, String> {
+    let all = ws.list_connections().map_err(|e| e.to_string())?;
+    let own = n.connection_id.as_deref().filter(|c| !c.is_empty() && n.kind == JobNodeKind::Query);
+    let kind = own.and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
+    databrain_workspace::sql_pieces(&all, &n.sql, kind)
 }
 
 #[cfg(test)]
@@ -1654,7 +1696,7 @@ mod params_tests {
         let (mut old, _) =
             build_job(&serde_json::json!({"name": "j", "steps": [{"name": "a", "connection": "Results", "sql": "select :day"}]}), &refs, &Default::default())
                 .unwrap();
-        old.params.insert("day".into(), databrain_connector_core::sql::ParamValue { value: "2026-11-01".into(), raw: false });
+        old.params.insert("day".into(), databrain_connector_core::sql::ParamValue { value: "2026-11-01".into(), raw: false, typed: None });
         old.param_set = Some("set1".into());
         old.limits.retries = Some(2);
         old.nodes[0].limits.timeout_secs = Some(60);

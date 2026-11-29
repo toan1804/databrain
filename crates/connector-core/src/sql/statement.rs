@@ -131,11 +131,12 @@ mod tests {
         let c = Checked::new("select * from t where id = :id", pg);
         assert_eq!(c.kind(), StatementKind::Read);
         assert_eq!(c.statement().sql(), c.sql());
-        let bound = c.clone().bind(pg, &HashMap::from([("id".to_string(), ParamValue { value: "7".into(), raw: false })])).unwrap();
+        let bound = c.clone().bind(pg, &HashMap::from([("id".to_string(), ParamValue { value: "7".into(), raw: false, typed: None })])).unwrap();
         assert_eq!(bound.sql(), "select * from t where id = 7");
         assert_eq!(bound.kind(), StatementKind::Read);
         // A value that changes what runs is classified with it.
-        let w = Checked::new("select :x", pg).bind(pg, &HashMap::from([("x".to_string(), ParamValue { value: "1; drop table t".into(), raw: true })]));
+        let w =
+            Checked::new("select :x", pg).bind(pg, &HashMap::from([("x".to_string(), ParamValue { value: "1; drop table t".into(), raw: true, typed: None })]));
         assert_ne!(w.unwrap().kind(), StatementKind::Read);
         assert_eq!(c.bind(pg, &HashMap::new()).unwrap_err(), vec!["id".to_string()]);
         assert_eq!(Statement::internal("select 1").sql(), "select 1");

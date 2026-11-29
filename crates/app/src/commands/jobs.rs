@@ -16,6 +16,18 @@ pub(crate) async fn table_usage(state: State<'_, AppState>, connection_id: Strin
 }
 
 #[tauri::command]
+pub(crate) async fn connection_job_steps(state: State<'_, AppState>, id: String) -> R<Vec<api::ConnectionJobStep>> {
+    let ws = state.workspace.clone();
+    api::blocking(move || api::connection_job_steps(&ws, &id)).await
+}
+
+#[tauri::command]
+pub(crate) async fn rename_job_part_refs(state: State<'_, AppState>, id: String, old_name: String, apply: bool) -> R<Vec<api::ConnectionJobStep>> {
+    let ws = state.workspace.clone();
+    api::blocking(move || api::rename_job_part_refs(&ws, &id, &old_name, apply)).await
+}
+
+#[tauri::command]
 pub(crate) async fn get_job(state: State<'_, AppState>, id: String) -> R<databrain_workspace::Job> {
     api::get_job(&state, &id)
 }

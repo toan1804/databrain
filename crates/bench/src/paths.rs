@@ -155,7 +155,7 @@ fn sql_text(s: &mut Suite) {
     s.add("table_refs", "table access rules read which tables a query touches", 1, None, || tables::table_refs(QUERY, Postgres));
     let with_params = format!("{QUERY} offset :skip /* :not_one */ -- and 'x' = :label");
     let params: HashMap<String, ParamValue> =
-        [("skip", "20"), ("label", "o'brien")].into_iter().map(|(k, v)| (k.to_string(), ParamValue { value: v.into(), raw: false })).collect();
+        [("skip", "20"), ("label", "o'brien")].into_iter().map(|(k, v)| (k.to_string(), ParamValue { value: v.into(), raw: false, typed: None })).collect();
     s.add("bind_parameters", "`:name` parameters are filled in before a run", 1, None, {
         let (q, p) = (with_params.clone(), params);
         move || sql::substitute_parameters(&q, Postgres, &p)

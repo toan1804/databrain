@@ -21,17 +21,21 @@ pub(crate) fn prod_needs_confirmation(p: &PlannedStatement) -> bool {
 impl QueryEngine {
     // -------------------------------------------------------------- jobs
 
+    /// `sql` split and classified in `profile`'s dialect alone
+    /// ([`Self::plan_from`]), as a run that may not hold parts reads it (the
+    /// table explorer's sample check): how it splits never says which
+    /// connections exist.
     pub fn plan(&self, profile: &ConnectionProfile, sql: &str) -> Vec<PlannedStatement> {
-        self.plan_from(profile, sql, Origin::Job)
+        self.plan_from(profile, sql, Origin::Ai)
     }
 
-    /// [`Self::plan`], for a run from `origin`: the user's own (a tab, `dbr`)
-    /// reads a combined query's parts in their connections' dialects; others
+    /// [`Self::plan`], for a run from `origin`: the user's own (a tab, `dbr`,
+    /// a job) reads a combined query's parts in their connections' dialects; others
     /// in the tab's, so how a script splits never says which connections
     /// exist (the rule of `plan_combined`).
     pub(crate) fn plan_from(&self, profile: &ConnectionProfile, sql: &str, origin: Origin) -> Vec<PlannedStatement> {
         let kind = profile.config.kind;
-        let spans = if matches!(origin, Origin::User | Origin::Cli) && sql.contains('@') {
+        let spans = if matches!(origin, Origin::User | Origin::Cli | Origin::Job) && sql.contains('@') {
             let all = self.workspace.list_connections().unwrap_or_default();
             databrain_connector_core::sql::split_statements_with_parts(sql, kind, &mut |r| databrain_workspace::part_kind(&all, r))
         } else {
@@ -622,7 +626,10 @@ impl QueryEngine {
         // Steps loading at the same time share the job budget: this one's
         // share is worked out and reserved at once, and counts for the
         // others until its output is registered.
-        let (max_bytes, _reserved) = if job_step {
+        let (max_bytes, _reserved) = if let (true, Some(share)) = (job_step, part.and_then(|p| p.job_share)) {
+            // A part: its statement's share, reserved once for all its parts.
+            (share, None)
+        } else if job_step {
             let (b, r) = self.outputs.reserve_job_share(&result_id, &req.tab_id, |free| result_memory_cap(free, earlier));
             (b, Some(r))
         } else {

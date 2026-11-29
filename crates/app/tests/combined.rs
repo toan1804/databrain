@@ -156,7 +156,7 @@ async fn parameters_and_scripts() {
         "t2",
         "select count(*) from orders;\nwith o as (@\"Sales DB\" select * from orders where total > :min) select count(*) as n from o where total > :min",
     );
-    r.params = HashMap::from([("min".to_string(), ParamValue { value: "5".into(), raw: false })]);
+    r.params = HashMap::from([("min".to_string(), ParamValue { value: "5".into(), raw: false, typed: None })]);
     let out = s.run(r).await.unwrap();
     assert_eq!(s.rows(&out[0]), vec!["3"]);
     assert_eq!(s.rows(&out[1]), vec!["2"]);
@@ -270,9 +270,9 @@ async fn the_joins_output_reads_the_parts_outputs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn who_and_where_may_run_one() {
     let s = setup().await;
-    // Not the assistant, MCP or a job: refused before any connection is
+    // Not the assistant or MCP: refused before any connection is
     // looked up, so the refusal names none.
-    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp, databrain_workspace::Origin::Job] {
+    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp] {
         // A part that doesn't parse (an unclosed parenthesis) answers the
         // same, whether its name is a connection or not.
         for sql in [
@@ -435,7 +435,7 @@ async fn errors_point_where_they_are_written() {
     assert_eq!(e.statement.map(|a| a.index), Some(1), "{e:?}");
     assert_eq!(e.position, Some(unknown[10..].find("@nope").unwrap() as u32 + 1));
     // A value longer than its `:name` before the error: the position is the written one.
-    let long = HashMap::from([("v".to_string(), ParamValue { value: "a much longer value than the name".into(), raw: false })]);
+    let long = HashMap::from([("v".to_string(), ParamValue { value: "a much longer value than the name".into(), raw: false, typed: None })]);
     let plain = "select :v, nope from orders";
     let mut r = req(&s.sales, "t9", plain);
     r.params = long.clone();
@@ -660,7 +660,7 @@ async fn a_part_runs_alone_as_the_tabs_result() {
 }
 
 /// A part run alone is refused wherever its statement is: from the
-/// assistant, MCP or a job, in a notebook or a dashboard, past the tab's
+/// assistant or MCP, in a notebook or a dashboard, past the tab's
 /// open transaction, or beside a part that writes. Nothing of it runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_alone_is_refused_where_its_statement_is() {
@@ -671,7 +671,7 @@ async fn a_part_alone_is_refused_where_its_statement_is() {
         r
     };
     let ran = |tab: &str| s.st.engine.outputs().list().into_iter().filter(|o| o.tab_id == tab).count();
-    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp, databrain_workspace::Origin::Job] {
+    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp] {
         let mut r = alone("t-ref", JOIN, "c");
         r.origin = origin;
         assert_eq!(s.run(r).await.unwrap_err().kind, "unsupported", "{origin:?}");

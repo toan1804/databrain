@@ -114,6 +114,23 @@ pub struct ParamValue {
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub raw: bool,
+    /// A value of this type (a job's `:watermark`, `:run_date`): written as
+    /// its literal in the dialect it is bound in (`DATE '2026-11-16'`), so a
+    /// combined query's parts each get their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub typed: Option<super::MarkType>,
+}
+
+impl ParamValue {
+    /// A plain value (a string or number as typed).
+    pub fn text(value: impl Into<String>) -> Self {
+        ParamValue { value: value.into(), ..Default::default() }
+    }
+    /// A value of type `ty`, written as its literal where it is bound.
+    pub fn typed(value: impl Into<String>, ty: super::MarkType) -> Self {
+        ParamValue { value: value.into(), typed: Some(ty), ..Default::default() }
+    }
 }
 
 /// The SQL that replaces a parameter. Numbers (`2000`, `-1.5`, `1e3`),
@@ -123,6 +140,10 @@ pub struct ParamValue {
 /// (`007`, codes) are strings. `None` when the value is empty.
 pub fn render_param(v: &ParamValue, kind: ConnectorKind) -> Option<String> {
     let t = v.value.trim();
+    // A text mark may be empty (`''`): it is a value, not a missing one.
+    if let Some(ty) = v.typed.filter(|ty| !v.raw && (*ty == super::MarkType::Text || !t.is_empty())) {
+        return Some(ty.literal(&v.value, kind));
+    }
     if t.is_empty() {
         return None;
     }
@@ -259,7 +280,9 @@ fn substitute(
     let mut at = 0;
     for s in &spans {
         let lit = values.get(&s.name).and_then(|v| match s.textual {
-            // SQL*Plus: the text as typed.
+            // SQL*Plus: the text as typed; a typed value as its literal
+            // (`&run_date` is `DATE '2026-11-16'`, not `2026-11-16`).
+            true if v.typed.is_some() && !v.raw => render_param(v, kind),
             true => Some(v.value.clone()).filter(|t| !t.trim().is_empty()),
             false => render_param(v, kind),
         });
@@ -302,6 +325,30 @@ mod param_tests {
     use ConnectorKind as K;
     use std::collections::HashMap;
 
+    /// A typed value is its type's literal in the dialect it is bound in
+    /// (a combined query's parts each get their own); `raw` wins; plain
+    /// values are as before.
+    #[test]
+    fn typed_values_take_each_dialects_literal() {
+        let d = ParamValue::typed("2026-11-16", crate::sql::MarkType::Date);
+        assert_eq!(render_param(&d, K::Postgres).as_deref(), Some("DATE '2026-11-16'"));
+        assert_eq!(render_param(&d, K::Sqlite).as_deref(), Some("'2026-11-16'"));
+        assert_eq!(render_param(&d, K::Mssql).as_deref(), Some("CAST('2026-11-16' AS date)"));
+        let n = ParamValue::typed("12", crate::sql::MarkType::Text);
+        assert_eq!(render_param(&n, K::Postgres).as_deref(), Some("'12'"), "a text mark stays text");
+        let raw = ParamValue { raw: true, ..ParamValue::typed("current_date", crate::sql::MarkType::Date) };
+        assert_eq!(render_param(&raw, K::Postgres).as_deref(), Some("current_date"));
+        assert_eq!(render_param(&ParamValue::text("2026-11-16"), K::Postgres).as_deref(), Some("'2026-11-16'"));
+        assert_eq!(render_param(&ParamValue::typed(" ", crate::sql::MarkType::Date), K::Postgres), None);
+        assert_eq!(render_param(&ParamValue::typed("", crate::sql::MarkType::Text), K::Postgres).as_deref(), Some("''"), "an empty text mark is a value");
+        // Oracle's SQL*Plus `&name`: a typed value as its literal too.
+        let vals = HashMap::from([("run_date".to_string(), d.clone())]);
+        assert_eq!(substitute_parameters("select * from t where d = &run_date", K::Oracle, &vals).unwrap(), "select * from t where d = DATE '2026-11-16'");
+        // Over the wire it is a type name, absent when untyped.
+        assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"value":"2026-11-16","raw":false,"typed":"date"}"#);
+        assert_eq!(serde_json::to_string(&ParamValue::text("x")).unwrap(), r#"{"value":"x","raw":false}"#);
+    }
+
     /// A server's position in the bound text maps back to the written one:
     /// before, between and after values of other lengths, and inside one
     /// (its parameter's start); characters, not bytes.
@@ -309,8 +356,8 @@ mod param_tests {
     fn positions_map_back_through_values() {
         let written = "select :long, 'é', :x from t where oops";
         let mut v = HashMap::new();
-        v.insert("long".to_string(), ParamValue { value: "1".into(), raw: false });
-        v.insert("x".to_string(), ParamValue { value: "a much longer value".into(), raw: false });
+        v.insert("long".to_string(), ParamValue { value: "1".into(), raw: false, typed: None });
+        v.insert("x".to_string(), ParamValue { value: "a much longer value".into(), raw: false, typed: None });
         let (bound, map) = substitute_with_map(written, K::Postgres, &v).unwrap();
         assert_eq!(bound, "select 1, 'é', 'a much longer value' from t where oops");
         let pos_of = |s: &str, w: &str| s[..s.find(w).unwrap()].chars().count() as u32 + 1;
@@ -329,10 +376,10 @@ mod param_tests {
     /// A value next to a `-` or `/` doesn't make a comment marker.
     #[test]
     fn values_dont_join_into_comments() {
-        let v = |s: &str| HashMap::from([("p".to_string(), ParamValue { value: s.into(), raw: false })]);
+        let v = |s: &str| HashMap::from([("p".to_string(), ParamValue { value: s.into(), raw: false, typed: None })]);
         let out = substitute_parameters("delete from t where a = 1-:p and owner = 'me'", K::Postgres, &v("-1")).unwrap();
         assert_eq!(out, "delete from t where a = 1- -1 and owner = 'me'");
-        let raw = HashMap::from([("p".to_string(), ParamValue { value: "*x".into(), raw: true })]);
+        let raw = HashMap::from([("p".to_string(), ParamValue { value: "*x".into(), raw: true, typed: None })]);
         assert_eq!(substitute_parameters("select 4/:p", K::Postgres, &raw).unwrap(), "select 4/ *x");
         assert_eq!(substitute_parameters("select :p - 1", K::Postgres, &v("-1")).unwrap(), "select -1 - 1");
     }
@@ -364,7 +411,7 @@ mod param_tests {
         let hostile = ["x\\' or 1=1 --", "a\\", "it's", "\\\\'; drop table t; --", "'x\\' or 1=1 --'", "plain"];
         for kind in [K::Mysql, K::Clickhouse, K::Snowflake, K::Postgres, K::Mssql] {
             for v in hostile {
-                let lit = render_param(&ParamValue { value: v.into(), raw: false }, kind).unwrap();
+                let lit = render_param(&ParamValue { value: v.into(), raw: false, typed: None }, kind).unwrap();
                 // Engines that may read backslashes are checked both ways.
                 let both = !kind.traits().syntax.backslash_escapes || ends_at_last(&lit, true);
                 assert!(both && ends_at_last(&lit, false), "{kind:?}: {v} → {lit}");
@@ -373,20 +420,20 @@ mod param_tests {
         // BigQuery and Databricks always read backslashes (and don't accept '').
         for kind in [K::Bigquery, K::Databricks] {
             for v in hostile {
-                let lit = render_param(&ParamValue { value: v.into(), raw: false }, kind).unwrap();
+                let lit = render_param(&ParamValue { value: v.into(), raw: false, typed: None }, kind).unwrap();
                 assert!(ends_at_last(&lit, true) && !lit[1..lit.len() - 1].contains("''"), "{kind:?}: {v} → {lit}");
             }
             assert_eq!(quote_string("it's", kind), "'it\\'s'");
         }
         assert_eq!(quote_string("a\\b'c", K::Mysql), "'a\\\\b''c'");
         // A typed literal is kept unless its end depends on the backslash mode.
-        assert_eq!(render_param(&ParamValue { value: "'2026-09-09'".into(), raw: false }, K::Mysql).as_deref(), Some("'2026-09-09'"));
-        assert_ne!(render_param(&ParamValue { value: "'x\\' or 1=1 --'".into(), raw: false }, K::Mysql).as_deref(), Some("'x\\' or 1=1 --'"));
+        assert_eq!(render_param(&ParamValue { value: "'2026-09-09'".into(), raw: false, typed: None }, K::Mysql).as_deref(), Some("'2026-09-09'"));
+        assert_ne!(render_param(&ParamValue { value: "'x\\' or 1=1 --'".into(), raw: false, typed: None }, K::Mysql).as_deref(), Some("'x\\' or 1=1 --'"));
         // Unterminated literals are values to quote, not literals to keep:
         // kept as typed, they would swallow the SQL after the parameter.
         for v in ["'''", "'abc''", "'a'' or 1=1", "''''x"] {
             for k in [K::Postgres, K::Mssql, K::Oracle] {
-                let r = render_param(&ParamValue { value: v.into(), raw: false }, k).unwrap();
+                let r = render_param(&ParamValue { value: v.into(), raw: false, typed: None }, k).unwrap();
                 assert_ne!(r, v, "{k:?}: {v}");
                 assert!(r.starts_with('\'') && r.ends_with('\''), "{k:?}: {v} → {r}");
             }
@@ -395,14 +442,14 @@ mod param_tests {
         // on the escape, so it is quoted, not kept as typed.
         for k in [K::Postgres, K::Duckdb] {
             let v = "E'\\'' or 1=1 --'";
-            let r = render_param(&ParamValue { value: v.into(), raw: false }, k).unwrap();
+            let r = render_param(&ParamValue { value: v.into(), raw: false, typed: None }, k).unwrap();
             assert_ne!(r, v, "{k:?}");
             assert_eq!(crate::sql::classify(&format!("select * from t where name = {r}"), k).kind, crate::sql::StatementKind::Read);
         }
-        assert_eq!(render_param(&ParamValue { value: "E'tab'".into(), raw: false }, K::Postgres).as_deref(), Some("E'tab'"));
+        assert_eq!(render_param(&ParamValue { value: "E'tab'".into(), raw: false, typed: None }, K::Postgres).as_deref(), Some("E'tab'"));
         // Complete ones are kept.
-        assert_eq!(render_param(&ParamValue { value: "'it''s'".into(), raw: false }, K::Postgres).as_deref(), Some("'it''s'"));
-        assert_eq!(render_param(&ParamValue { value: "''".into(), raw: false }, K::Postgres).as_deref(), Some("''"));
+        assert_eq!(render_param(&ParamValue { value: "'it''s'".into(), raw: false, typed: None }, K::Postgres).as_deref(), Some("'it''s'"));
+        assert_eq!(render_param(&ParamValue { value: "''".into(), raw: false, typed: None }, K::Postgres).as_deref(), Some("''"));
     }
 
     fn names(sql: &str, k: K) -> Vec<String> {
@@ -434,11 +481,11 @@ mod param_tests {
         }
         assert_eq!(names("select a & b from t", K::Postgres), Vec::<String>::new(), "only Oracle");
         let mut vals = HashMap::new();
-        vals.insert("dept".to_string(), ParamValue { value: "10".into(), raw: false });
-        vals.insert("who".to_string(), ParamValue { value: "SMITH".into(), raw: false });
-        vals.insert("tbl".to_string(), ParamValue { value: "emp".into(), raw: false });
+        vals.insert("dept".to_string(), ParamValue { value: "10".into(), raw: false, typed: None });
+        vals.insert("who".to_string(), ParamValue { value: "SMITH".into(), raw: false, typed: None });
+        vals.insert("tbl".to_string(), ParamValue { value: "emp".into(), raw: false, typed: None });
         let sql = "select * from emp where deptno = &dept and ename = '&&who' and t = &tbl._x and n = :n and s = 'b&dept'";
-        vals.insert("n".to_string(), ParamValue { value: "O'Hara".into(), raw: false });
+        vals.insert("n".to_string(), ParamValue { value: "O'Hara".into(), raw: false, typed: None });
         assert_eq!(
             substitute_parameters(sql, K::Oracle, &vals).unwrap(),
             "select * from emp where deptno = 10 and ename = '&&who' and t = emp_x and n = 'O''Hara' and s = 'b&dept'",
@@ -448,7 +495,7 @@ mod param_tests {
 
     #[test]
     fn renders_values_by_type() {
-        let r = |v: &str, k: K| render_param(&ParamValue { value: v.into(), raw: false }, k);
+        let r = |v: &str, k: K| render_param(&ParamValue { value: v.into(), raw: false, typed: None }, k);
         assert_eq!(r("2026-09-09", K::Postgres).as_deref(), Some("'2026-09-09'"));
         assert_eq!(r("'2026-09-09'", K::Postgres).as_deref(), Some("'2026-09-09'"), "already a literal");
         assert_eq!(r(" 2000 ", K::Postgres).as_deref(), Some("2000"));
@@ -465,14 +512,14 @@ mod param_tests {
         assert_eq!(r("'a' or '1'='1'", K::Postgres).as_deref(), Some("'''a'' or ''1''=''1'''"), "not one literal: quoted whole");
         assert_eq!(r("N'x'", K::Mssql).as_deref(), Some("N'x'"));
         assert_eq!(r("   ", K::Postgres), None);
-        assert_eq!(render_param(&ParamValue { value: "current_date - 1".into(), raw: true }, K::Postgres).as_deref(), Some("current_date - 1"));
+        assert_eq!(render_param(&ParamValue { value: "current_date - 1".into(), raw: true, typed: None }, K::Postgres).as_deref(), Some("current_date - 1"));
     }
 
     #[test]
     fn substitutes_or_reports_missing() {
         let mut v = HashMap::new();
-        v.insert("d".to_string(), ParamValue { value: "2026-09-09".into(), raw: false });
-        v.insert("n".to_string(), ParamValue { value: "2000".into(), raw: false });
+        v.insert("d".to_string(), ParamValue { value: "2026-09-09".into(), raw: false, typed: None });
+        v.insert("n".to_string(), ParamValue { value: "2000".into(), raw: false, typed: None });
         assert_eq!(substitute_parameters("select :d, :n, ':d', :d", K::Postgres, &v).unwrap(), "select '2026-09-09', 2000, ':d', '2026-09-09'");
         assert_eq!(substitute_parameters("select :d, :x, :y, :x", K::Postgres, &v).unwrap_err(), vec!["x", "y"]);
         assert_eq!(substitute_parameters("select 1", K::Postgres, &HashMap::new()).unwrap(), "select 1");
@@ -487,12 +534,12 @@ mod known_tests {
     /// in place, and a value never joins the text around it into a comment.
     #[test]
     fn substitute_known_leaves_the_others_as_written() {
-        let v = std::collections::HashMap::from([("run_date".to_string(), ParamValue { value: "DATE '2026-11-18'".into(), raw: true })]);
+        let v = std::collections::HashMap::from([("run_date".to_string(), ParamValue { value: "DATE '2026-11-18'".into(), raw: true, typed: None })]);
         let k = ConnectorKind::Oracle;
         assert_eq!(substitute_known_parameters("select :run_date - 1, :other from dual", k, &v), "select DATE '2026-11-18' - 1, :other from dual");
         assert_eq!(substitute_known_parameters("select ':run_date', :x", k, &v), "select ':run_date', :x");
         assert_eq!(substitute_known_parameters("select 1", k, &v), "select 1");
-        let neg = std::collections::HashMap::from([("d".to_string(), ParamValue { value: "-1".into(), raw: false })]);
+        let neg = std::collections::HashMap::from([("d".to_string(), ParamValue { value: "-1".into(), raw: false, typed: None })]);
         assert_eq!(substitute_known_parameters("select 1-:d, :e", k, &neg), "select 1- -1, :e");
         // The full substitution still refuses what has no value.
         assert_eq!(substitute_parameters("select :run_date, :other", k, &v), Err(vec!["other".to_string()]));

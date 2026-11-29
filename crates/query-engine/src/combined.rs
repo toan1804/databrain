@@ -96,6 +96,10 @@ pub(crate) struct PartRun {
     /// Bytes all the statement's parts hold in memory: a part moves to disk
     /// when its rows and the others' pass the statement's cap.
     pub bytes: Arc<AtomicUsize>,
+    /// A job step's statement: the one share of the job budget its parts
+    /// share (reserved once, [`OutputRegistry::reserve_job_share`]), so
+    /// they don't each take one.
+    pub job_share: Option<usize>,
 }
 
 /// 1-based character position of byte `at` of `text` (an error's position).
@@ -127,8 +131,9 @@ impl QueryEngine {
         }
         // Who may run one is decided before any connection is looked up: a
         // refusal names none (the assistant sees no connection's name).
+        // A job's steps are its user's (who owns its connections), as `dbr`'s.
         let elsewhere = match origin {
-            Origin::User | Origin::Cli => {
+            Origin::User | Origin::Cli | Origin::Job => {
                 let notebook = matches!(SessionRole::parse(session_key), SessionRole::Notebook { .. });
                 (notebook || session_key.starts_with("dash:")).then_some(if notebook { "a notebook" } else { "a dashboard" })
             }
@@ -142,7 +147,7 @@ impl QueryEngine {
                 Ok(None) => Ok(None),
                 _ => Err(EngineError::new(
                     "unsupported",
-                    format!("A query with parts on other connections (@connection) runs from a query tab or `dbr` for now, not from {from}"),
+                    format!("A query with parts on other connections (@connection) runs from a query tab, a job or `dbr` for now, not from {from}"),
                 )),
             };
         }
@@ -403,7 +408,10 @@ impl QueryEngine {
         on.connection_id = p.connection_id.clone();
         on.session_key = Some(SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key());
         on.output_masks = None;
-        let run = PartRun { job_id: job_id.to_string(), index, part, rows: Arc::new(AtomicUsize::new(0)), bytes: Arc::new(AtomicUsize::new(0)) };
+        // One row: a small fixed share, never a reservation of the job's
+        // budget of its own (which frees idle job outputs to make room).
+        let job_share = Some(TYPES_QUERY_BYTES);
+        let run = PartRun { job_id: job_id.to_string(), index, part, rows: Arc::new(AtomicUsize::new(0)), bytes: Arc::new(AtomicUsize::new(0)), job_share };
         let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked, combined: false };
         let job = format!("{job_id}/{index}/{part}/types");
         let out = self.run_statement(&job, &on, &stmt, Some(1), cancel.child_token(), None, Some(&run)).await.ok()?;
@@ -628,6 +636,17 @@ impl QueryEngine {
         let stop = cancel.child_token();
         let rows = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicUsize::new(0));
+        // A job step: one share of the job budget for the statement, which
+        // its parts' memory counter (`bytes`) is held to; kept reserved
+        // until the parts are outputs.
+        let (job_share, _reserved) = if crate::outputs::is_job_tab(&req.tab_id) && self.results.spill_root().is_some() {
+            let earlier = self.results.bytes_before(job_id, stmt.index);
+            let (b, r) =
+                self.outputs.reserve_job_share(&format!("{job_id}/{}/parts", stmt.index), &req.tab_id, |free| crate::run::result_memory_cap(free, earlier));
+            (Some(b), Some(r))
+        } else {
+            (None, None)
+        };
         let mut outs: Vec<Option<OutputInfo>> = claimed.to_vec();
         let mut held: Vec<JobEvent> = Vec::new();
         let mut failure: Option<EngineError> = None;
@@ -666,7 +685,7 @@ impl QueryEngine {
             while next < plan.parts.len() && tasks.len() < PARALLEL_PARTS && failure.is_none() && !stop.is_cancelled() {
                 let (engine, part, i) = (self.clone(), plan.parts[next].clone(), next);
                 let (req, stop) = (req.clone(), stop.clone());
-                let run = PartRun { job_id: job_id.to_string(), index: stmt.index, part: i, rows: rows.clone(), bytes: bytes.clone() };
+                let run = PartRun { job_id: job_id.to_string(), index: stmt.index, part: i, rows: rows.clone(), bytes: bytes.clone(), job_share };
                 tasks.spawn(async move { (i, engine.run_part(&req, &part, run, cap, stop).await) });
                 next += 1;
                 while next < plan.parts.len() && claimed[next].is_some() {
@@ -853,6 +872,9 @@ impl QueryEngine {
         Ok(StatementOutcome { result: Some(r), rows_affected: None, notices, server_ms, ran_sql: Some(p.bound.sql().to_string()), part_of: Some(part_of) })
     }
 }
+
+/// The memory a part's types query (one row) may keep in a job step.
+const TYPES_QUERY_BYTES: usize = 1 << 20;
 
 /// The notice of a run done again because kept part types were old.
 const TYPES_CHANGED: &str = "A part's column types had changed since they were last read: its rows were read again";
@@ -1068,7 +1090,7 @@ mod tests {
     /// the wrapper itself there is none (the part's start is shown).
     #[test]
     fn part_positions_through_the_wrapper_and_parameters() {
-        let params = HashMap::from([("v".to_string(), databrain_connector_core::sql::ParamValue { value: "a long value".into(), raw: false })]);
+        let params = HashMap::from([("v".to_string(), databrain_connector_core::sql::ParamValue { value: "a long value".into(), raw: false, typed: None })]);
         let written = "select :v, nope from t";
         let bound = Checked::new(written, ConnectorKind::Postgres).bind(ConnectorKind::Postgres, &params).unwrap();
         let wrapper = format!("SELECT \"x\" FROM (\n{}\n) databrain_part WHERE \"x\" > 1", bound.sql());

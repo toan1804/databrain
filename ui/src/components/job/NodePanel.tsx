@@ -289,6 +289,7 @@ export function NodePanel({
             editorKey={EDITOR_KEY(job.id, node.id)}
             source={node.sql}
             connectionId={node.kind !== "query" ? (results?.id ?? null) : (node.connection_id ?? results?.id ?? null)}
+            parts={node.kind === "query"}
             height={240}
             onResize={() => {}}
             onChange={(sql) => onChange({ sql })}

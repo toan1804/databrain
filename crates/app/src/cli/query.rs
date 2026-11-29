@@ -273,7 +273,7 @@ pub fn parse(args: &[String], exists: impl Fn(&Path) -> bool) -> Result<Opts, St
             "-p" | "--param" => {
                 let v = value(&mut it, a)?;
                 let (k, val) = v.split_once('=').ok_or_else(|| format!("{a} takes name=value, not {v:?}"))?;
-                o.params.insert(k.trim().trim_start_matches(':').to_string(), ParamValue { value: val.to_string(), raw: false });
+                o.params.insert(k.trim().trim_start_matches(':').to_string(), ParamValue { value: val.to_string(), raw: false, typed: None });
             }
             // An option is one word: SQL starting with a `--` comment is SQL.
             f if f.starts_with('-') && f.len() > 1 && !f.contains(char::is_whitespace) => return Err(format!("unknown option {f:?}")),

@@ -296,6 +296,8 @@ describe("deleting a connection", () => {
   it("asks first and does nothing when cancelled", async () => {
     useStore.setState({ connections: [conn], tabs: [{ id: "t", title: "T", sql: "", connection_id: "c1" }] });
     const p = useStore.getState().deleteConnection("c1");
+    // Asked once the job steps using it are known.
+    await vi.waitFor(() => expect(useStore.getState().confirm).toBeTruthy());
     const ask = useStore.getState().confirm!;
     expect(ask.reasons.join(" ")).toMatch(/production/);
     expect(ask.reasons.join(" ")).toMatch(/1 open tab/);
@@ -313,6 +315,7 @@ describe("deleting a connection", () => {
       objects: { "c1|main": [], "c2|main": [] },
     });
     const p = useStore.getState().deleteConnection("c1");
+    await vi.waitFor(() => expect(useStore.getState().confirm).toBeTruthy());
     useStore.getState().confirm!.onConfirm();
     expect(await p).toBe(true);
     expect(deleted).toEqual(["c1"]);

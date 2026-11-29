@@ -382,7 +382,7 @@ async fn command(cmd: &str, args: &[String], state: &crate::api::AppState) -> Ex
                         Some((k, v)) => {
                             over.values.insert(
                                 k.trim().trim_start_matches(':').to_string(),
-                                databrain_connector_core::sql::ParamValue { value: v.to_string(), raw: false },
+                                databrain_connector_core::sql::ParamValue { value: v.to_string(), raw: false, typed: None },
                             );
                         }
                         None => {

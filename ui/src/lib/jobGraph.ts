@@ -234,11 +234,16 @@ export function scheduleText(s: Job["schedule"], jobName?: (id: string) => strin
 const INTERACTIVE_SIGN_IN = ["oauth_browser", "device_code", "external_browser"];
 
 /**
- * Names of the job's connections (its steps' and load targets') that sign
- * in through the browser: unattended runs fail once that sign-in ends.
+ * Names of the job's connections (its steps', load targets' and the
+ * `partConnections` its combined queries read) that sign in through the
+ * browser: unattended runs fail once that sign-in ends.
  */
-export function browserSignInConnections(job: Job, connections: { id: string; name: string; config: { auth: { method: string } } }[]): string[] {
-  const ids = new Set(job.nodes.flatMap((n) => [n.connection_id, n.target_connection_id]).filter((id): id is string => !!id));
+export function browserSignInConnections(
+  job: Job,
+  connections: { id: string; name: string; config: { auth: { method: string } } }[],
+  partConnections: readonly string[] = [],
+): string[] {
+  const ids = new Set([...job.nodes.flatMap((n) => [n.connection_id, n.target_connection_id]), ...partConnections].filter((id): id is string => !!id));
   return connections.filter((c) => ids.has(c.id) && INTERACTIVE_SIGN_IN.includes(c.config.auth.method)).map((c) => c.name);
 }
 

@@ -50,6 +50,8 @@ pub struct CombinedPart {
     /// The CTE's body, `(` to `)` inclusive: what the outer query reads
     /// instead ([`Combined::outer_sql`]).
     pub body_span: Range<usize>,
+    /// The reference as written, `@` included (`@"Sales PG"`, `@id:…`).
+    pub ref_span: Range<usize>,
 }
 
 /// A combined query's parts, in the order written.
@@ -301,7 +303,15 @@ fn part(
         return Err(err(format!("Part `{name}` has no SQL after @{connection}"), ref_end));
     }
     let start = ref_end + lead;
-    Ok(CombinedPart { name: name.to_string(), connection, kind, sql: sql.to_string(), sql_span: start..start + sql.len(), body_span: open..close + 1 })
+    Ok(CombinedPart {
+        name: name.to_string(),
+        connection,
+        kind,
+        sql: sql.to_string(),
+        sql_span: start..start + sql.len(),
+        body_span: open..close + 1,
+        ref_span: at..ref_end,
+    })
 }
 
 /// `name`, `"a ""quoted"" name"` or `id:<id>` at `i`, and where it ends.

@@ -100,8 +100,8 @@ async fn parameters_are_bound_before_running() {
     assert_eq!((e.kind.as_str(), e.code.as_deref()), ("invalid", Some("missing_parameters")));
     assert!(e.message.contains(":d") && e.message.contains(":n"), "{}", e.message);
     let mut r = req(&f, sql);
-    r.params.insert("d".into(), databrain_connector_core::sql::ParamValue { value: "2026-09-09".into(), raw: false });
-    r.params.insert("n".into(), databrain_connector_core::sql::ParamValue { value: "2000".into(), raw: false });
+    r.params.insert("d".into(), databrain_connector_core::sql::ParamValue { value: "2026-09-09".into(), raw: false, typed: None });
+    r.params.insert("n".into(), databrain_connector_core::sql::ParamValue { value: "2000".into(), raw: false, typed: None });
     let resp = f.engine.run(r).unwrap();
     let RunResponse::Started { job_id, statements } = resp else { panic!() };
     assert_eq!(statements[0].sql(), "select '2026-09-09' as d, 2000 as n, typeof(2000) as t, ':d' as lit");
@@ -1967,10 +1967,10 @@ fn only_the_users_runs_split_parts_by_their_connection() {
     let p = f.ws.get_connection(&f.conn_id).unwrap();
     let text = "with a as (@my select 'a\\'; select 3; x' y) select * from a; select 2";
     let n = |o: Origin| f.engine.plan_from(&p, text, o).len();
-    assert_eq!((n(Origin::User), n(Origin::Cli)), (2, 2));
+    assert_eq!((n(Origin::User), n(Origin::Cli), n(Origin::Job)), (2, 2, 2));
     let tab = f.engine.plan(&p, text).len();
     assert_ne!(tab, 2, "the tab's dialect alone splits it elsewhere");
-    for o in [Origin::Ai, Origin::Mcp, Origin::Job, Origin::Explorer] {
+    for o in [Origin::Ai, Origin::Mcp, Origin::Explorer] {
         assert_eq!(n(o), tab, "{o:?}");
     }
 }
