@@ -254,11 +254,26 @@ fn target_parts(target: &str) -> Vec<String> {
 /// so only its before/after SQL and target count.
 pub fn table_job_steps(ws: &databrain_workspace::Workspace, connection_id: &str, schema: &str, name: &str) -> Result<Vec<TableJobStep>> {
     let kind = ws.get_connection(connection_id)?.config.kind;
+    let all = ws.list_connections()?;
     let mut out = Vec::new();
     for summary in ws.list_jobs()? {
         let Ok(job) = ws.get_job(&summary.id) else { continue };
         for n in &job.nodes {
             let (mut reads, mut writes, mut sure) = (false, false, true);
+            // A step's SQL as its run reads it: its combined queries' parts
+            // on their own connections (this one's read here), the rest on
+            // the step's connection.
+            let pieces = if n.kind == databrain_workspace::JobNodeKind::Query {
+                let step_kind = n
+                    .connection_id
+                    .as_deref()
+                    .and_then(|c| all.iter().find(|p| p.id == c))
+                    .map(|p| p.config.kind)
+                    .unwrap_or(databrain_connector_core::ConnectorKind::Duckdb);
+                databrain_workspace::sql_pieces(&all, &n.sql, step_kind).ok()
+            } else {
+                None
+            };
             let mut scan = |sql: &str| {
                 let refs = databrain_connector_core::tables::table_refs(sql, kind);
                 for (list, flag) in [(&refs.reads, &mut reads), (&refs.writes, &mut writes)] {
@@ -270,8 +285,22 @@ pub fn table_job_steps(ws: &databrain_workspace::Workspace, connection_id: &str,
                     }
                 }
             };
-            if n.kind == databrain_workspace::JobNodeKind::Query && n.connection_id.as_deref() == Some(connection_id) {
-                scan(&n.sql);
+            if n.kind == databrain_workspace::JobNodeKind::Query {
+                match &pieces {
+                    Some(p) => {
+                        if n.connection_id.as_deref() == Some(connection_id) {
+                            for sql in &p.plain {
+                                scan(sql);
+                            }
+                        }
+                        for part in p.parts.iter().filter(|x| x.connection_id == connection_id) {
+                            scan(&part.sql);
+                        }
+                    }
+                    // Its parts can't be read: as written, on its connection.
+                    None if n.connection_id.as_deref() == Some(connection_id) => scan(&n.sql),
+                    None => {}
+                }
             }
             if n.kind == databrain_workspace::JobNodeKind::Load && n.target_connection_id.as_deref() == Some(connection_id) {
                 for sql in [&n.load_before_sql, &n.load_after_sql].into_iter().flatten() {
@@ -294,6 +323,87 @@ pub fn table_job_steps(ws: &databrain_workspace::Workspace, connection_id: &str,
                 });
             }
         }
+    }
+    Ok(out)
+}
+
+/// A job step that uses a connection: runs on it, loads into it, or has a
+/// combined query's part on it (deleting or renaming it, the step's SQL
+/// must change).
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct ConnectionJobStep {
+    pub job_id: String,
+    pub job_name: String,
+    pub step_id: String,
+    pub step_name: String,
+    /// Only through a part (`@name`), not as the step's own connection.
+    pub by_part: bool,
+}
+
+fn step_kind(all: &[databrain_workspace::ConnectionProfile], n: &databrain_workspace::JobNode) -> databrain_connector_core::ConnectorKind {
+    n.connection_id.as_deref().and_then(|c| all.iter().find(|p| p.id == c)).map_or(databrain_connector_core::ConnectorKind::Duckdb, |p| p.config.kind)
+}
+
+/// The job steps that use connection `id` (see [`ConnectionJobStep`]).
+pub fn connection_job_steps(ws: &databrain_workspace::Workspace, id: &str) -> Result<Vec<ConnectionJobStep>> {
+    let all = ws.list_connections()?;
+    let mut out = Vec::new();
+    for summary in ws.list_jobs()? {
+        let Ok(job) = ws.get_job(&summary.id) else { continue };
+        for n in &job.nodes {
+            let own = [&n.connection_id, &n.target_connection_id].into_iter().flatten().any(|c| c == id);
+            let by_part = n.kind == databrain_workspace::JobNodeKind::Query
+                && databrain_workspace::sql_pieces(&all, &n.sql, step_kind(&all, n)).is_ok_and(|p| p.parts.iter().any(|x| x.connection_id == id));
+            if own || by_part {
+                out.push(ConnectionJobStep {
+                    job_id: job.id.clone(),
+                    job_name: job.name.clone(),
+                    step_id: n.id.clone(),
+                    step_name: n.name.clone(),
+                    by_part: !own,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Connection `id` was renamed from `old_name`: the job steps whose parts
+/// still name it so (`@old_name`), and with `apply` their SQL naming it
+/// anew (each job saved over the version read: one changed meanwhile is
+/// left as it is). Returns the steps (changed, with `apply`).
+pub fn rename_job_part_refs(ws: &databrain_workspace::Workspace, id: &str, old_name: &str, apply: bool) -> Result<Vec<ConnectionJobStep>> {
+    let all = ws.list_connections()?;
+    let new_name = all.iter().find(|c| c.id == id).map(|c| c.name.clone()).ok_or_else(|| EngineError::new("not_found", "Connection not found"))?;
+    let mut out = Vec::new();
+    for summary in ws.list_jobs()? {
+        let Ok(mut job) = ws.get_job(&summary.id) else { continue };
+        let mut changed = Vec::new();
+        for n in job.nodes.iter_mut().filter(|n| n.kind == databrain_workspace::JobNodeKind::Query) {
+            let kind = step_kind(&all, n);
+            if let Some(sql) = databrain_workspace::rename_part_refs(&all, &n.sql, kind, id, old_name, &new_name) {
+                n.sql = sql;
+                changed.push(ConnectionJobStep {
+                    job_id: job.id.clone(),
+                    job_name: job.name.clone(),
+                    step_id: n.id.clone(),
+                    step_name: n.name.clone(),
+                    by_part: true,
+                });
+            }
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        if apply {
+            let base = Some(job.updated_at);
+            // The assistant's SQL stays its own: only a connection's name changed.
+            if ws.save_job_based_on(job, base).is_err() {
+                continue;
+            }
+        }
+        out.extend(changed);
     }
     Ok(out)
 }

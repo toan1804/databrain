@@ -1633,7 +1633,7 @@ async fn job_steps_get_parameter_values() {
         use databrain_app::jobs::RunParams;
         use databrain_connector_core::sql::ParamValue;
         let st = state();
-        let v = |s: &str| ParamValue { value: s.into(), raw: false };
+        let v = |s: &str| ParamValue { value: s.into(), raw: false, typed: None };
         let daily = st
             .workspace
             .save_param_set(databrain_workspace::ParamSet {
@@ -2127,7 +2127,7 @@ async fn runs_are_for_their_date() {
         let st = state();
         let duck = st.engine.results_connection().unwrap().id;
         let utc_day = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().format("%Y-%m-%d").to_string();
-        let for_date = |d: &str| RunParams { set: None, values: [("run_date".to_string(), ParamValue { value: d.into(), raw: false })].into() };
+        let for_date = |d: &str| RunParams { set: None, values: [("run_date".to_string(), ParamValue { value: d.into(), raw: false, typed: None })].into() };
         let mut job = plain_job(
             "Daily sales",
             vec![
@@ -3907,7 +3907,7 @@ async fn run_date_examples_give_what_they_say() {
         assert!(p.parts[0].text, "SQLite gets text");
         assert!(api::run_moment_preview(&st, job.clone(), "a", Some("01/02/2026")).unwrap_err().message.contains("must be a date like"));
         // No date asked: the job's own run_date, as a run gets it.
-        job.params.insert("run_date".into(), databrain_connector_core::sql::ParamValue { value: "2026-01-01".into(), raw: false });
+        job.params.insert("run_date".into(), databrain_connector_core::sql::ParamValue { value: "2026-01-01".into(), raw: false, typed: None });
         let p = api::run_moment_preview(&st, job.clone(), "a", None).unwrap();
         assert_eq!((p.date.as_str(), p.time.as_str(), p.parts[0].sql.as_str()), ("2026-01-01", "2026-01-01 00:00:00", "select '2026-01-01', :other"));
         assert_eq!(api::run_moment_preview(&st, job, "a", Some("2026-03-04")).unwrap().date, "2026-03-04", "the date asked for wins");
@@ -4183,6 +4183,108 @@ async fn table_job_steps_lists_steps_reading_or_loading_a_table() {
         st.workspace.record_table_use(&a, "main.orders", "fx", 1, databrain_workspace::Origin::User).unwrap();
         let learned = api::table_usage(&st.workspace, &a, "main", "orders").unwrap().learned.expect("learned");
         assert_eq!((learned.table.as_str(), learned.queries), ("main.orders", 1));
+    })
+    .await;
+}
+
+/// A query step may be a combined query (docs/design/combined-phase3.md §6):
+/// its parts run on their connections, each getting `:run_date` as a date
+/// literal of its own dialect (a text `'2026-11-16'` on SQLite, `DATE …` on
+/// DuckDB, where `- 1` is date arithmetic), and the join is the step's output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combined_query_step_runs_with_its_parameters_in_each_dialect() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let lite = sqlite(&st, "lite", &dir.path().join("l.db"), false);
+        let _duck = duckdb(&st, "duck", &dir.path().join("d.duckdb"));
+        let sql = "with a as (@lite select :run_date as d), b as (@duck select :run_date - 1 as d) select a.d as a, cast(b.d as varchar) as b from a, b";
+        let job = api::save_job(&st, plain_job("Combined", vec![node("a", "joined", JobNodeKind::Query, Some(&lite), sql)])).unwrap();
+        let v = |s: &str| databrain_connector_core::sql::ParamValue::text(s);
+        let over = databrain_app::jobs::RunParams { set: None, values: [("run_date".to_string(), v("2026-11-16"))].into() };
+        api::run_job_with(&st, &job.id, None, Some(over)).unwrap();
+        let run = finished(&st, &job.id).await;
+        assert_eq!(run.status, "success", "{:?}", step(&run, "joined").error);
+        let results = st.engine.results_connection().unwrap().id;
+        assert_eq!(rows(&st, &results, "select a, b from results.joined").await, vec![vec!["2026-11-16".to_string(), "2026-11-15".to_string()]]);
+        // Each part in its connection's history, as it ran there.
+        let hist = st.workspace.list_history(&Default::default()).unwrap();
+        assert!(hist.iter().any(|h| h.connection_id.as_deref() == Some(lite.as_str()) && h.sql.contains("'2026-11-16'")), "{hist:?}");
+        assert!(hist.iter().any(|h| h.sql.contains("DATE '2026-11-16' - 1")), "{hist:?}");
+    })
+    .await;
+}
+
+/// Under the AI rules (SQL the assistant wrote, a run it started) a
+/// combined step can't run yet: refused before it runs with a reason that
+/// says so, also in the review of a run the assistant would start; the
+/// user's own step runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combined_step_is_refused_under_the_ai_rules() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let lite = sqlite(&st, "lite", &dir.path().join("l.db"), false);
+        let sql = "with a as (@lite select 1 as x) select x from a";
+        let mut ai = node("a", "by_ai", JobNodeKind::Query, Some(&lite), sql);
+        ai.ai_sql = true;
+        let job = st.workspace.save_job(plain_job("AI combined", vec![ai, node("b", "mine", JobNodeKind::Query, Some(&lite), sql)])).unwrap();
+        let run = run_all(&st, &job).await;
+        let why = step(&run, "by_ai").error.unwrap_or_default();
+        assert!(why.contains("reads other connections") && why.contains("run the job yourself"), "{why}");
+        assert_eq!(step(&run, "mine").status, "success", "{:?}", step(&run, "mine").error);
+        let problems = databrain_ai::jobs::follower_problems(&st.engine, &job);
+        assert!(problems.iter().any(|p| p.contains("by_ai") && p.contains("can't run yet")), "{problems:?}");
+        assert!(databrain_ai::jobs::review(&st.engine, &job, &[]).is_err());
+    })
+    .await;
+}
+
+/// What reads a job's steps finds a combined step's parts on their own
+/// connections: the assistant sees the job only when every part's
+/// connection allows it, a table's Usage lists the step on the part's
+/// connection, and deleting or renaming a part's connection names the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combined_steps_parts_count_as_its_connections() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let lite = sqlite(&st, "lite", &dir.path().join("l.db"), false);
+        let crm = sqlite(&st, "crm", &dir.path().join("c.db"), false);
+        rows(&st, &crm, "create table customers (id int); select 1").await;
+        let sql = "with c as (@crm select id from main.customers) select * from c";
+        let job = api::save_job(&st, plain_job("Parts", vec![node("a", "custs", JobNodeKind::Query, Some(&lite), sql)])).unwrap();
+        assert!(databrain_ai::jobs::visible(&st.workspace, &job, false, None));
+        let mut p = st.workspace.get_connection(&crm).unwrap();
+        p.ai_policy.ai_enabled = false;
+        st.workspace.save_connection(p).unwrap();
+        assert!(!databrain_ai::jobs::visible(&st.workspace, &job, false, None), "a part's connection has the AI off");
+        // A part naming no connection: which it reads is unknown, so hidden.
+        let unknown =
+            api::save_job(&st, plain_job("Unknown", vec![node("a", "nope", JobNodeKind::Query, Some(&lite), "with c as (@gone select 1) select * from c")]))
+                .unwrap();
+        assert!(!databrain_ai::jobs::visible(&st.workspace, &unknown, false, None));
+        api::delete_job(&st, &unknown.id).unwrap();
+
+        // Usage of crm's table: the step, through its part; not on lite.
+        let on_crm = api::table_job_steps(&st.workspace, &crm, "main", "customers").unwrap();
+        assert_eq!(on_crm.iter().map(|s| (s.step_name.as_str(), s.reads, s.sure)).collect::<Vec<_>>(), [("custs", true, true)]);
+        assert!(api::table_job_steps(&st.workspace, &lite, "main", "customers").unwrap().is_empty());
+
+        // Deleting crm, or lite, names the step (by its part, or as its own).
+        let by = |id: &str| api::connection_job_steps(&st.workspace, id).unwrap().into_iter().map(|s| (s.step_name, s.by_part)).collect::<Vec<_>>();
+        assert_eq!(by(&crm), [("custs".to_string(), true)]);
+        assert_eq!(by(&lite), [("custs".to_string(), false)]);
+
+        // Renamed: listed, then updated on request; the job's SQL names it anew.
+        let mut p = st.workspace.get_connection(&crm).unwrap();
+        p.name = "CRM prod".into();
+        st.workspace.save_connection(p).unwrap();
+        assert_eq!(api::rename_job_part_refs(&st.workspace, &crm, "crm", false).unwrap().len(), 1);
+        assert_eq!(st.workspace.get_job(&job.id).unwrap().nodes[0].sql, sql, "only listed");
+        assert_eq!(api::rename_job_part_refs(&st.workspace, &crm, "crm", true).unwrap().len(), 1);
+        assert_eq!(st.workspace.get_job(&job.id).unwrap().nodes[0].sql, "with c as (@\"CRM prod\" select id from main.customers) select * from c");
+        assert!(api::rename_job_part_refs(&st.workspace, &crm, "crm", false).unwrap().is_empty(), "nothing names the old name now");
     })
     .await;
 }

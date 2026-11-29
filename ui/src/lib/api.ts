@@ -130,6 +130,7 @@ import type {
   TerminalSetting,
 } from "./types";
 import type { CombinedStatementView } from "./bindings/CombinedStatementView";
+import type { ConnectionJobStep } from "./bindings/ConnectionJobStep";
 import type { RowChange } from "./gridEdits";
 import type { PasswordChanged } from "./bindings/PasswordChanged";
 import type { PasswordUpdate } from "./bindings/PasswordUpdate";
@@ -402,6 +403,10 @@ export const api = {
   listJobs: () => call<{ jobs: JobSummary[]; running: string[]; elsewhere?: string[] }>("list_jobs"),
   /** The table explorer's Usage of a table: learned figures, history naming it, job steps (all local). */
   tableUsage: (connectionId: string, schema: string, name: string) => call<TableUsageView>("table_usage", { connectionId, schema, name }),
+  /** Job steps that use a connection: as theirs, as a load target, or through a part (`@name`). */
+  connectionJobSteps: (id: string) => call<ConnectionJobStep[]>("connection_job_steps", { id }),
+  /** After a rename from `oldName`: the job steps whose parts still name it so; with `apply`, their SQL updated. */
+  renameJobPartRefs: (id: string, oldName: string, apply: boolean) => call<ConnectionJobStep[]>("rename_job_part_refs", { id, oldName, apply }),
   getJob: (id: string) => call<Job>("get_job", { id }),
   saveJob: (job: Job) => call<Job>("save_job", { job }),
   deleteJob: (id: string) => call<void>("delete_job", { id }),

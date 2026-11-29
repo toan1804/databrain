@@ -3,12 +3,42 @@
 // jobs it runs after.
 import { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, CalendarClock, Info, Plus, X } from "lucide-react";
-import { api } from "../../lib/api";
+import { api, isTauri } from "../../lib/api";
 import type { Job, JobSchedule, MissedRuns, ScheduleMode } from "../../lib/types";
 import { useStore } from "../../store";
 import { useJobs } from "../../jobsStore";
 import { afterLoopJobs, browserSignInConnections, cronProblem, monthDayText, sameSchedule, scheduleTimes, timeZoneProblem, toggleMonthDay } from "../../lib/jobGraph";
 import { field, label, useCommitOnUnmount, type Patch } from "./shared";
+
+/**
+ * The connections the job's query steps read through combined queries'
+ * parts, as the run resolves them (asked of the backend a moment after the
+ * SQL stops changing).
+ */
+function useStepPartConnections(job: Job): string[] {
+  const connections = useStore((s) => s.connections);
+  const key = job.nodes
+    .filter((n) => n.kind === "query" && n.sql.includes("@"))
+    .map((n) => `${n.connection_id ?? ""}\u0000${n.sql}`)
+    .join("\u0001");
+  const [ids, setIds] = useState<string[]>([]);
+  useEffect(() => {
+    if (!isTauri() || !key) return setIds([]);
+    let live = true;
+    const t = setTimeout(() => {
+      const steps = job.nodes.filter((n) => n.kind === "query" && n.sql.includes("@"));
+      const kind = (id: string | null | undefined) => connections.find((c) => c.id === id)?.config.kind ?? "duckdb";
+      void Promise.all(steps.map((n) => api.combinedParts(kind(n.connection_id), n.sql).catch(() => [])))
+        .then((all) => live && setIds([...new Set(all.flat().flatMap((s) => s.parts.flatMap((p) => (p.connection ? [p.connection.id] : []))))]));
+    }, 300);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `key` holds what of the job matters (its query steps' SQL and connections).
+  }, [key, connections]);
+  return ids;
+}
 
 /** Most minutes between runs (a year): the backend's `MAX_MINUTES`, refused on save too. */
 export const MAX_MINUTES = 525_600;
@@ -75,7 +105,7 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
   const saved = jobs.find((j) => j.id === job.id)?.schedule;
   const zones = useTimeZones();
   const after = s.after_jobs ?? [];
-  const signIn = browserSignInConnections(job, connections);
+  const signIn = browserSignInConnections(job, connections, useStepPartConnections(job));
   const times = scheduleTimes(s);
   const setTimes = (next: string[]) => {
     const sorted = [...next].sort();

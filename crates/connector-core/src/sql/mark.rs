@@ -11,7 +11,9 @@ use crate::ConnectorKind;
 use super::params::{is_number, quote_string};
 
 /// The type a mark is written back as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, rename_all = "lowercase")]
 pub enum MarkType {
     Text,
     Integer,

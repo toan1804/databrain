@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand";
 import { api, toError } from "../lib/api";
 import type { ConnectionView, ConnectorInfo } from "../lib/types";
 import type { SignInState, State } from "./types";
+import { jobStepsUsing } from "./connectionJobs";
 
 export interface ConnectionsSlice {
   signIn: SignInState | null;
@@ -35,8 +36,9 @@ export const createConnectionsSlice: StateCreator<State, [], [], ConnectionsSlic
   openConnectionDialog: (profile, folderId) => set({ connectionDialog: { open: true, profile, folderId: folderId ?? null } }),
   closeConnectionDialog: () => set({ connectionDialog: { open: false } }),
 
-  deleteConnection: (connId) =>
-    new Promise<boolean>((resolve) => {
+  deleteConnection: async (connId) => {
+    const jobs = await jobStepsUsing(connId);
+    return new Promise<boolean>((resolve) => {
       const conn = get().connections.find((c) => c.id === connId);
       if (!conn) return resolve(false);
       const tabs = get().tabs.filter((t) => t.connection_id === connId).length;
@@ -46,6 +48,7 @@ export const createConnectionsSlice: StateCreator<State, [], [], ConnectionsSlic
           "Removes the connection, its saved password/SSH/OAuth credentials and its AI knowledge (indexed schema and notes).",
           "Saved queries, history and notebooks are kept, without a connection.",
           ...(tabs ? [`${tabs} open tab${tabs === 1 ? "" : "s"} will have no connection.`] : []),
+          ...(jobs ? [jobs] : []),
           ...(conn.env === "prod" ? ["This is a production connection."] : []),
         ],
         confirmLabel: "Delete",
@@ -73,7 +76,8 @@ export const createConnectionsSlice: StateCreator<State, [], [], ConnectionsSlic
           resolve(true);
         },
       });
-    }),
+    });
+  },
   disconnect: async (connId) => {
     await api.disconnect(connId);
     set((s) => {

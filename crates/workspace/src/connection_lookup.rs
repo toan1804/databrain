@@ -105,3 +105,212 @@ mod tests {
         assert_eq!(edit_distance("saels", "sales"), 1);
     }
 }
+
+/// One part of a combined query in some SQL (a job step's), resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlPart {
+    /// The part's name (the CTE's).
+    pub name: String,
+    pub connection_id: String,
+    pub kind: databrain_connector_core::ConnectorKind,
+    /// Its SQL as written, in its connection's dialect.
+    pub sql: String,
+}
+
+/// SQL (a job step's) read as it runs: its statements that run on its own
+/// connection, and its combined queries' parts (each on its connection)
+/// and outer queries (on DuckDB, each part read as `results.r0`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlPieces {
+    pub plain: Vec<String>,
+    pub parts: Vec<SqlPart>,
+    pub outers: Vec<String>,
+    /// Text that may name a part (`AS (@…`) outside a combined query (in a
+    /// string, a comment, a statement that isn't one): it runs on its own
+    /// connection, but a check that must not miss a part counts it.
+    pub loose: bool,
+}
+
+/// `sql` (on a `kind` connection) split as a job run splits it, each
+/// combined query's parts resolved against `all`. `Err` (the run's
+/// message) when a statement has a part it can't read or whose connection
+/// doesn't exist.
+pub fn sql_pieces(all: &[ConnectionProfile], sql: &str, kind: databrain_connector_core::ConnectorKind) -> Result<SqlPieces, String> {
+    use databrain_connector_core::sql::{ConnectionRef, looks_combined, parse_combined, part_ref_positions, split_statements, split_statements_with_parts};
+    let mut out = SqlPieces::default();
+    if !sql.contains('@') {
+        out.plain = split_statements(sql, kind).into_iter().map(|s| s.sql).collect();
+        return Ok(out);
+    }
+    let refs = part_ref_positions(sql);
+    let mut covered = 0;
+    for s in split_statements_with_parts(sql, kind, &mut |r| part_kind(all, r)) {
+        let mut ids: Vec<String> = Vec::new();
+        let parsed = parse_combined(&s.sql, &mut |r| {
+            let p = match r {
+                ConnectionRef::Id(id) => all.iter().find(|c| c.id == *id).ok_or_else(|| format!("no connection has the id {id:?}"))?,
+                ConnectionRef::Name(n) => find_connection(all, n, "")?,
+            };
+            ids.push(p.id.clone());
+            Ok(p.config.kind)
+        })
+        .map_err(|e| e.message)?;
+        match parsed {
+            Some(c) => {
+                covered += refs.iter().filter(|&&at| at >= s.start && at < s.end).count();
+                out.outers.push(c.outer_sql(&s.sql, |_| "(SELECT * FROM results.r0)".into()));
+                for (p, id) in c.parts.into_iter().zip(ids) {
+                    out.parts.push(SqlPart { name: p.name, connection_id: id, kind: p.kind, sql: p.sql });
+                }
+            }
+            None => out.plain.push(s.sql),
+        }
+    }
+    out.loose = covered < refs.len() || (out.parts.is_empty() && sql.split(';').any(looks_combined));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod pieces_tests {
+    use databrain_connector_core::ConnectorKind;
+
+    use super::*;
+
+    fn conn(id: &str, name: &str, kind: ConnectorKind) -> ConnectionProfile {
+        let mut c = databrain_connector_core::ConnectionConfig::new(kind, databrain_auth::AuthMethod::None);
+        c.host = Some("h".into());
+        ConnectionProfile {
+            id: id.into(),
+            name: name.into(),
+            config: c,
+            color: None,
+            env: Default::default(),
+            folder_id: None,
+            has_secret: false,
+            ai_policy: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// A step's parts resolve to their connections (by name in any case, or
+    /// id); its other statements run on its own; an unknown connection is
+    /// the run's refusal; text that may name a part elsewhere is loose.
+    #[test]
+    fn a_steps_sql_in_pieces() {
+        let all = [conn("pg1", "Sales PG", ConnectorKind::Postgres), conn("my1", "crm", ConnectorKind::Mysql)];
+        let p = sql_pieces(
+            &all,
+            "select 1;\nwith o as (@\"sales pg\" select * from orders), c as (@id:my1 select 'it\\'s') select * from o, c",
+            ConnectorKind::Sqlite,
+        )
+        .unwrap();
+        assert_eq!(p.plain, ["select 1"]);
+        assert_eq!(
+            p.parts.iter().map(|x| (x.name.as_str(), x.connection_id.as_str(), x.kind)).collect::<Vec<_>>(),
+            [("o", "pg1", ConnectorKind::Postgres), ("c", "my1", ConnectorKind::Mysql)]
+        );
+        assert_eq!(p.parts[1].sql, "select 'it\\'s'");
+        assert!(p.outers[0].contains("results.r0") && !p.outers[0].contains('@'), "{:?}", p.outers);
+        assert!(!p.loose);
+        let e = sql_pieces(&all, "with a as (@cmr select 1) select * from a", ConnectorKind::Sqlite).unwrap_err();
+        assert!(e.contains("no connection named \"cmr\"") && e.contains("crm"), "{e}");
+        assert!(sql_pieces(&all, "with a as (@crm select 1 select * from a", ConnectorKind::Sqlite).is_err());
+        let plain = sql_pieces(&all, "select '@x' as a", ConnectorKind::Sqlite).unwrap();
+        assert!(plain.parts.is_empty() && !plain.loose && plain.plain.len() == 1);
+        assert!(sql_pieces(&all, "select 'x as (@crm'", ConnectorKind::Sqlite).unwrap().loose);
+    }
+}
+
+/// `sql` (on a `kind` connection) with its combined queries' parts that
+/// name connection `old_name` (`@old`, any case; not `@id:…`, which
+/// survives a rename) naming `new_name` instead, for connection `id`
+/// renamed from `old_name`; `None` when no part names it. `all` is the
+/// connections as they are now: when another one is named `old_name`, the
+/// parts name that one and are left as they are.
+pub fn rename_part_refs(
+    all: &[ConnectionProfile],
+    sql: &str,
+    kind: databrain_connector_core::ConnectorKind,
+    id: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Option<String> {
+    use databrain_connector_core::sql::{ConnectionRef, parse_combined, split_statements_with_parts};
+    if !sql.contains('@') || find_connection(all, old_name, "").is_ok() {
+        return None;
+    }
+    let me = all.iter().find(|c| c.id == id)?;
+    let old = old_name.trim().to_lowercase();
+    let is_old = |r: &ConnectionRef| matches!(r, ConnectionRef::Name(n) if n.trim().to_lowercase() == old);
+    let mut resolve = |r: &ConnectionRef| if is_old(r) { Some(me.config.kind) } else { part_kind(all, r) };
+    // Byte ranges of the `@old` references, in `sql`.
+    let mut refs: Vec<std::ops::Range<usize>> = Vec::new();
+    for s in split_statements_with_parts(sql, kind, &mut resolve) {
+        let Ok(Some(c)) = parse_combined(&s.sql, &mut |r| resolve(r).ok_or_else(String::new)) else { continue };
+        for p in c.parts.iter().filter(|p| is_old(&p.connection)) {
+            let between = &s.sql[p.body_span.start + 1..p.sql_span.start];
+            let Some(at) = between.find('@') else { continue };
+            let from = s.start + p.body_span.start + 1 + at;
+            let len = between[at..].trim_end().len();
+            refs.push(from..from + len);
+        }
+    }
+    if refs.is_empty() {
+        return None;
+    }
+    let plain = !new_name.is_empty()
+        && new_name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+        && !new_name.to_ascii_lowercase().starts_with("id:");
+    let new_ref = if plain { format!("@{new_name}") } else { format!("@\"{}\"", new_name.replace('"', "\"\"")) };
+    let mut out = sql.to_string();
+    for r in refs.into_iter().rev() {
+        out.replace_range(r, &new_ref);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use databrain_connector_core::ConnectorKind;
+
+    use super::*;
+
+    fn conn(id: &str, name: &str) -> ConnectionProfile {
+        let mut c = databrain_connector_core::ConnectionConfig::new(ConnectorKind::Postgres, databrain_auth::AuthMethod::None);
+        c.host = Some("h".into());
+        ConnectionProfile {
+            id: id.into(),
+            name: name.into(),
+            config: c,
+            color: None,
+            env: Default::default(),
+            folder_id: None,
+            has_secret: false,
+            ai_policy: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// A renamed connection's `@old` parts name it anew (quoted when the new
+    /// name needs it); `@id:…`, other connections' parts, text outside a
+    /// part and a name another connection took are left as written.
+    #[test]
+    fn renamed_connections_parts() {
+        let all = [conn("a", "Sales PG"), conn("b", "crm")];
+        let sql = "with o as (@sales select 1 /* @sales */), p as (@\"SALES\"  select 2), q as (@id:a select 3), c as (@crm select '@sales') select * from o, p, q, c";
+        let out = rename_part_refs(&all, sql, ConnectorKind::Sqlite, "a", "sales", "Sales PG").unwrap();
+        assert_eq!(
+            out,
+            "with o as (@\"Sales PG\" select 1 /* @sales */), p as (@\"Sales PG\"  select 2), q as (@id:a select 3), c as (@crm select '@sales') select * from o, p, q, c"
+        );
+        assert_eq!(
+            rename_part_refs(&all, "with o as (@sales select 1) select * from o", ConnectorKind::Sqlite, "a", "sales", "sales_pg").unwrap(),
+            "with o as (@sales_pg select 1) select * from o"
+        );
+        // Nothing names it; or another connection is named so now.
+        assert_eq!(rename_part_refs(&all, "with c as (@crm select 1) select * from c", ConnectorKind::Sqlite, "a", "sales", "Sales PG"), None);
+        assert_eq!(rename_part_refs(&all, "with c as (@crm select 1) select * from c", ConnectorKind::Sqlite, "a", "crm", "Sales PG"), None);
+    }
+}

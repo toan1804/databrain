@@ -15,8 +15,8 @@ fn parameter_spans_are_utf16_and_previews_typed() {
     let p = sql_parameters(ConnectorKind::Postgres, text);
     assert_eq!((p[0].name.as_str(), p[0].from, p[0].to), ("day", 14, 18));
     let mut v = std::collections::HashMap::new();
-    v.insert("day".to_string(), databrain_connector_core::sql::ParamValue { value: "2026-09-09".into(), raw: false });
-    v.insert("n".to_string(), databrain_connector_core::sql::ParamValue { value: "2000".into(), raw: false });
+    v.insert("day".to_string(), databrain_connector_core::sql::ParamValue { value: "2026-09-09".into(), raw: false, typed: None });
+    v.insert("n".to_string(), databrain_connector_core::sql::ParamValue { value: "2000".into(), raw: false, typed: None });
     let out = preview_parameters(ConnectorKind::Postgres, v);
     assert_eq!(out["day"].as_deref(), Some("'2026-09-09'"));
     assert_eq!(out["n"].as_deref(), Some("2000"));
@@ -1223,7 +1223,7 @@ async fn lineage_describes_and_checks_sqlite() {
     // A raw parameter value that adds a statement: what would be sent isn't
     // a read, so it isn't checked (EXPLAIN never sees it); a plain value is.
     let raw = |v: &str| {
-        std::iter::once(("day".to_string(), databrain_connector_core::sql::ParamValue { value: v.into(), raw: true }))
+        std::iter::once(("day".to_string(), databrain_connector_core::sql::ParamValue { value: v.into(), raw: true, typed: None }))
             .collect::<std::collections::HashMap<_, _>>()
     };
     let v = lineage(&st, Some(&p.id), ConnectorKind::Sqlite, "select * from orders where id = :day", raw("1; drop table orders"), true).await.unwrap();
@@ -2186,7 +2186,7 @@ async fn cost_of_a_combined_query_is_per_part() {
     c.file_path = Some(dir.path().join("p.db").to_string_lossy().into());
     let p = save_profile(&st, "shop", c, None);
     exec(&st, &p.id, "create table t (id int)").await;
-    let params = std::collections::HashMap::from([("n".to_string(), databrain_connector_core::sql::ParamValue { value: "3".into(), raw: false })]);
+    let params = std::collections::HashMap::from([("n".to_string(), databrain_connector_core::sql::ParamValue { value: "3".into(), raw: false, typed: None })]);
     let e = estimate_cost(&st, &p.id, "tab", "with a as (@shop select id from t where id > :n), b as (@shop select 1 x) select * from a, b", &params, false)
         .await
         .unwrap();

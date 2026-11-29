@@ -459,18 +459,20 @@ impl Tracer {
         self.params.as_ref().clone().map_err(|e| EngineError::new("invalid", e))
     }
 
-    /// The run's `:name` values for SQL that runs on a `kind` connection,
-    /// with the step's `:watermark` as a literal of its column's type there.
-    fn params_for(&self, kind: ConnectorKind) -> Result<HashMap<String, ParamValue>> {
+    /// The run's `:name` values, with the step's `:watermark` and the
+    /// run's `:run_date` / `:run_time` typed ([`ParamValue::typed`]): each
+    /// is written as a literal of its type in the dialect it is bound in
+    /// (the step's connection, or each part of a combined query).
+    fn typed_params(&self) -> Result<HashMap<String, ParamValue>> {
         let mut p = self.params()?;
         if let Some((value, ty)) = self.watermark.as_ref() {
             let v = match ty {
-                Some(ty) => ParamValue { value: ty.literal(value, kind), raw: true },
-                None => ParamValue { value: value.clone(), raw: false },
+                Some(ty) => ParamValue::typed(value.clone(), *ty),
+                None => ParamValue::text(value.clone()),
             };
             p.insert(WATERMARK.to_string(), v);
         }
-        type_run_moment(&mut p, kind);
+        type_run_moment(&mut p);
         Ok(p)
     }
 
@@ -895,8 +897,14 @@ fn sign_in_warning(ctx: &JobCtx, job: &Job, trigger: &str, failed: impl Fn(&str)
         return None;
     }
     let mut names: Vec<String> = Vec::new();
+    let all = ctx.workspace.list_connections().unwrap_or_default();
     for n in job.nodes.iter().filter(|n| failed(&n.id)) {
-        for c in [&n.connection_id, &n.target_connection_id].into_iter().flatten() {
+        // A combined query's parts sign in on their own connections.
+        let parts: Vec<String> = match n.kind {
+            JobNodeKind::Query => step_part_connections(&all, n),
+            _ => Vec::new(),
+        };
+        for c in [n.connection_id.as_ref(), n.target_connection_id.as_ref()].into_iter().flatten().chain(parts.iter()) {
             if let Ok(p) = ctx.workspace.get_connection(c)
                 && p.config.auth.is_interactive()
                 && !names.contains(&p.name)
@@ -912,6 +920,19 @@ fn sign_in_warning(ctx: &JobCtx, job: &Job, trigger: &str, failed: impl Fn(&str)
             if names.len() == 1 { "s" } else { "" }
         )
     })
+}
+
+/// The connections a query step's combined queries read, as the run
+/// resolves them (none when its SQL has none, or when it can't be read).
+pub fn step_part_connections(all: &[databrain_workspace::ConnectionProfile], n: &JobNode) -> Vec<String> {
+    let kind = n.connection_id.as_deref().and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
+    let mut ids: Vec<String> = Vec::new();
+    for p in databrain_workspace::sql_pieces(all, &n.sql, kind).map(|p| p.parts).unwrap_or_default() {
+        if !ids.contains(&p.connection_id) {
+            ids.push(p.connection_id);
+        }
+    }
+    ids
 }
 
 /// Runs started with nobody at the computer (schedule, background runner, after another job).
@@ -1456,14 +1477,15 @@ fn retry_refused(ctx: &JobCtx, node: &JobNode, t: &Tracer) -> Option<String> {
     // An incremental step's SQL reads `:watermark` too (a value, never SQL):
     // any value classifies it the same (an empty one counts as missing).
     if incremental_column(node).is_some() {
-        params.entry(WATERMARK.to_string()).or_insert(ParamValue { value: "0".into(), raw: false });
+        params.entry(WATERMARK.to_string()).or_insert(ParamValue { value: "0".into(), raw: false, typed: None });
     }
     let reads = |sql: &str, connection: Option<&str>| {
         let kind = match connection.filter(|c| !c.is_empty()) {
             Some(c) => ctx.workspace.get_connection(c).ok().map(|p| p.config.kind),
             None => Some(databrain_connector_core::ConnectorKind::Duckdb),
         };
-        kind.is_some_and(|k| reads_only(sql, k, &params))
+        let all = ctx.workspace.list_connections().unwrap_or_default();
+        kind.is_some_and(|k| reads_only_on(&all, sql, k, &params))
     };
     let may_write = "its SQL may write (only steps that read are tried again)";
     match node.kind {
@@ -1488,13 +1510,30 @@ fn load_retry_refused(load: LoadState) -> Option<&'static str> {
 /// reads: classified as a read, calling no function that isn't a known
 /// built-in. Unsure is not a read.
 pub fn reads_only(sql: &str, kind: databrain_connector_core::ConnectorKind, params: &HashMap<String, ParamValue>) -> bool {
-    use databrain_connector_core::sql::{Checked, split_statements, unknown_functions};
-    let spans = split_statements(sql, kind);
-    !spans.is_empty()
-        && spans.iter().all(|s| match Checked::new(s.sql.clone(), kind).bind(kind, params) {
-            Ok(c) => c.kind().is_read() && unknown_functions(c.sql(), kind).is_empty(),
-            Err(_) => false,
-        })
+    reads_only_on(&[], sql, kind, params)
+}
+
+/// [`reads_only`], a combined query's parts each read in their own
+/// connection's dialect (from `all`) and its outer query in DuckDB's. A
+/// part that can't be read, or text that may name one outside a combined
+/// query, isn't a read.
+pub fn reads_only_on(
+    all: &[databrain_workspace::ConnectionProfile],
+    sql: &str,
+    kind: databrain_connector_core::ConnectorKind,
+    params: &HashMap<String, ParamValue>,
+) -> bool {
+    use databrain_connector_core::sql::{Checked, unknown_functions};
+    let read = |sql: &str, kind| match Checked::new(sql, kind).bind(kind, params) {
+        Ok(c) => c.kind().is_read() && unknown_functions(c.sql(), kind).is_empty(),
+        Err(_) => false,
+    };
+    let Ok(p) = databrain_workspace::sql_pieces(all, sql, kind) else { return false };
+    let any = !p.plain.is_empty() || !p.parts.is_empty();
+    any && !p.loose
+        && p.plain.iter().all(|s| read(s, kind))
+        && p.parts.iter().all(|x| read(&x.sql, x.kind))
+        && p.outers.iter().all(|o| read(o, ConnectorKind::Duckdb))
 }
 
 /// SQL a load step runs when it has none: its upstream's output.
@@ -1625,7 +1664,7 @@ async fn run_sql(
 ) -> Result<Vec<databrain_query_engine::StatementOutcomeView>> {
     let conn = ctx.workspace.get_connection(&connection_id).map(|p| p.name).unwrap_or_else(|_| connection_id.clone());
     // The run's `:name` values (job parameters); a missing one fails the step.
-    let params = t.params_for(connection_kind(ctx, &connection_id))?;
+    let params = t.typed_params()?;
     t.log("info", format!("Running SQL on {conn}"), None, None, None);
     // Rows read so far: a large table isn't just "running".
     let reading = |done: u64, elapsed_ms: u64| t.progress(StepProgress { phase: "Reading rows".into(), done, total: 0, elapsed_ms });
@@ -1752,7 +1791,9 @@ async fn run_node(ctx: &JobCtx, job_id: &str, job_name: &str, node: &JobNode, up
     // connection reads `results.*` (Results, a DuckDB file, MotherDuck), so
     // a query step on any of them is followed; the step's own output then is
     // the AI's as well, so this follows the rows down the job.
-    let on_results = node.kind != JobNodeKind::Query || reads_outputs(ctx, &connection_id)?;
+    // A combined query's outer query runs on DuckDB too (it may read `results.*`).
+    let on_results =
+        node.kind != JobNodeKind::Query || reads_outputs(ctx, &connection_id)? || !databrain_connector_core::sql::part_ref_positions(&sql).is_empty();
     let ai_rows: Vec<String> = if on_results {
         ctx.engine.outputs().referenced(&sql).into_iter().filter(|o| o.origin == Origin::Ai).map(|o| o.name.unwrap_or(o.handle)).collect()
     } else {
@@ -1777,6 +1818,13 @@ async fn run_node(ctx: &JobCtx, job_id: &str, job_name: &str, node: &JobNode, up
     // connection may have become production or read-only, or lost "AI may
     // write" or a table.
     if origin == Origin::Ai {
+        // A combined query can't run under the AI rules yet (phase 4).
+        if node.kind == JobNodeKind::Query && !databrain_connector_core::sql::part_ref_positions(&sql).is_empty() {
+            return Err(EngineError::new(
+                "unsupported",
+                "Not run: this step reads other connections (`@connection` parts), which can't run under the AI rules yet (SQL the assistant wrote, a run it started, or rows it chose): run the job yourself",
+            ));
+        }
         ai_rules_now(ctx, job_id, node, &sql, &connection_id, t).await?;
     }
     // Checked before the query runs, so a missing folder fails fast.
@@ -1921,7 +1969,7 @@ fn load_spec_now(ctx: &JobCtx, node: &JobNode, target: &str, origin: Origin, t: 
     // a DuckDB target), as the step's own SQL.
     spec.origin = origin;
     let kind = ctx.workspace.get_connection(target)?.config.kind;
-    let params = t.params_for(kind)?;
+    let params = t.typed_params()?;
     for sql in [&mut spec.before_sql, &mut spec.after_sql].into_iter().flatten() {
         *sql = databrain_connector_core::sql::substitute_parameters(sql, kind, &params).map_err(|missing| {
             EngineError::new(
@@ -1953,7 +2001,10 @@ pub const RUN_TIME: &str = "run_time";
 /// `:run_date` and `:run_time` of a run for the time `at_ms` (epoch ms).
 pub fn run_moment(job: &Job, at_ms: i64) -> BTreeMap<String, ParamValue> {
     let (date, time) = job.schedule.local_date_time(at_ms);
-    BTreeMap::from([(RUN_DATE.to_string(), ParamValue { value: date, raw: false }), (RUN_TIME.to_string(), ParamValue { value: time, raw: false })])
+    BTreeMap::from([
+        (RUN_DATE.to_string(), ParamValue { value: date, raw: false, typed: None }),
+        (RUN_TIME.to_string(), ParamValue { value: time, raw: false, typed: None }),
+    ])
 }
 
 /// Gives a run's values the `:run_date` / `:run_time` they lack (the run
@@ -1978,7 +2029,7 @@ fn fill_run_moment(job: &Job, values: &mut BTreeMap<String, ParamValue>, now: i6
     match values.get(RUN_TIME) {
         None => {
             if let Some(d) = date {
-                values.insert(RUN_TIME.to_string(), ParamValue { value: format!("{d} 00:00:00"), raw: false });
+                values.insert(RUN_TIME.to_string(), ParamValue::text(format!("{d} 00:00:00")));
             }
         }
         Some(v) if v.raw => {}
@@ -1986,19 +2037,20 @@ fn fill_run_moment(job: &Job, values: &mut BTreeMap<String, ParamValue>, now: i6
             let t = v.value.trim();
             let parsed = NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").or_else(|_| NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M"));
             let t = parsed.map_err(|_| format!(":{RUN_TIME} must be a date and time like 2026-11-16 06:30:00, not \"{t}\""))?;
-            values.insert(RUN_TIME.to_string(), ParamValue { value: t.format("%Y-%m-%d %H:%M:%S").to_string(), raw: false });
+            values.insert(RUN_TIME.to_string(), ParamValue { value: t.format("%Y-%m-%d %H:%M:%S").to_string(), raw: false, typed: None });
         }
     }
     Ok(())
 }
 
-/// `:run_date` / `:run_time` as date and timestamp literals of a `kind`
-/// connection (`DATE '2026-11-16'`), so `:run_date - 1` is date arithmetic
-/// there, not text.
-fn type_run_moment(params: &mut HashMap<String, ParamValue>, kind: ConnectorKind) {
+/// `:run_date` / `:run_time` as a date and a timestamp, written as
+/// literals of the dialect they are bound in (`DATE '2026-11-16'`), so
+/// `:run_date - 1` is date arithmetic there, not text. A value typed as an
+/// expression (`raw`) stays as it is.
+fn type_run_moment(params: &mut HashMap<String, ParamValue>) {
     for (name, ty) in [(RUN_DATE, MarkType::Date), (RUN_TIME, MarkType::Timestamp)] {
         if let Some(v) = params.get_mut(name).filter(|v| !v.raw) {
-            *v = ParamValue { value: ty.literal(&v.value, kind), raw: true };
+            v.typed = Some(ty);
         }
     }
 }
@@ -2120,7 +2172,7 @@ pub fn run_moment_preview(ctx: &JobCtx, job: &Job, node_id: &str, date: Option<&
     let (all, _) = effective_params(&ctx.workspace, job, None).unwrap_or_default();
     let mut values: BTreeMap<String, ParamValue> = all.into_iter().filter(|(k, _)| k == RUN_DATE || k == RUN_TIME).collect();
     if let Some(d) = date.map(str::trim).filter(|d| !d.is_empty()) {
-        values.insert(RUN_DATE.to_string(), ParamValue { value: d.to_string(), raw: false });
+        values.insert(RUN_DATE.to_string(), ParamValue { value: d.to_string(), raw: false, typed: None });
         values.remove(RUN_TIME);
     }
     fill_run_moment(job, &mut values, now_ms()).map_err(|e| EngineError::new("invalid", e))?;
@@ -2144,8 +2196,8 @@ pub fn run_moment_preview(ctx: &JobCtx, job: &Job, node_id: &str, date: Option<&
         .filter(|(_, _, sql)| !sql.trim().is_empty())
         .map(|(what, kind, sql)| {
             let mut typed: HashMap<String, ParamValue> = values.clone().into_iter().collect();
-            type_run_moment(&mut typed, kind);
-            let literal = |k: &str| typed.get(k).map(|v| v.value.clone()).unwrap_or_default();
+            type_run_moment(&mut typed);
+            let literal = |k: &str| typed.get(k).and_then(|v| databrain_connector_core::sql::render_param(v, kind)).unwrap_or_default();
             RunMomentPart {
                 what: what.into(),
                 kind,
@@ -2448,7 +2500,7 @@ async fn ai_rules_now(ctx: &JobCtx, job_id: &str, node: &JobNode, sql: &str, con
     }
     let filled = |sql: &str, connection: Option<&str>| -> String {
         let kind = connection.and_then(|c| ctx.workspace.get_connection(c).ok()).map(|p| p.config.kind);
-        kind.and_then(|k| databrain_connector_core::sql::substitute_parameters(sql, k, &t.params_for(k).unwrap_or_default()).ok())
+        kind.and_then(|k| databrain_connector_core::sql::substitute_parameters(sql, k, &t.typed_params().unwrap_or_default()).ok())
             .unwrap_or_else(|| sql.to_string())
     };
     let mut checked = node.clone();
@@ -2505,14 +2557,14 @@ fn dry_run_params(ctx: &JobCtx, job: &Job, node: &JobNode) -> HashMap<String, Pa
     // For today, as a run started now; the rows are selected on DuckDB.
     let _ = fill_run_moment(job, &mut params, now_ms());
     let mut params: HashMap<String, ParamValue> = params.into_iter().collect();
-    type_run_moment(&mut params, ConnectorKind::Duckdb);
+    type_run_moment(&mut params);
     if let Some(col) = incremental_column(node) {
         // The rows are selected on DuckDB: the mark as a DuckDB literal of its type.
         let mark = ctx.workspace.job_watermark(&job.id, &node.id, &col).ok().flatten().map(|w| match w.value_type.as_deref().and_then(MarkType::parse) {
-            Some(ty) => ParamValue { value: ty.literal(&w.value, ConnectorKind::Duckdb), raw: true },
-            None => ParamValue { value: w.value, raw: false },
+            Some(ty) => ParamValue::typed(w.value, ty),
+            None => ParamValue::text(w.value),
         });
-        let start = || node.incremental_start.clone().filter(|s| !s.trim().is_empty()).map(|v| ParamValue { value: v, raw: false });
+        let start = || node.incremental_start.clone().filter(|s| !s.trim().is_empty()).map(|v| ParamValue { value: v, raw: false, typed: None });
         if let Some(v) = mark.or_else(start) {
             params.insert(WATERMARK.to_string(), v);
         }
@@ -2848,7 +2900,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let v = |s: &str| ParamValue { value: s.into(), raw: false };
+        let v = |s: &str| ParamValue { value: s.into(), raw: false, typed: None };
         let get = |p: &BTreeMap<String, ParamValue>| (p[RUN_DATE].value.clone(), p[RUN_TIME].value.clone());
         // 2026-11-16 20:00 UTC is the 17th, 03:00, in Ho Chi Minh City.
         let at = chrono::DateTime::parse_from_rfc3339("2026-11-16T20:00:00Z").unwrap().timestamp_millis();
@@ -2867,22 +2919,23 @@ mod tests {
         }
         let mut p = BTreeMap::from([(RUN_DATE.to_string(), v("2026-11-01")), (RUN_TIME.to_string(), v("6:30"))]);
         assert!(fill_run_moment(&job, &mut p, at).is_err_and(|e| e.contains(":run_time")));
-        let expr = ParamValue { value: "current_date - 1".into(), raw: true };
+        let expr = ParamValue { value: "current_date - 1".into(), raw: true, typed: None };
         let mut p = BTreeMap::from([(RUN_DATE.to_string(), expr.clone())]);
         fill_run_moment(&job, &mut p, at).unwrap();
         assert_eq!(p[RUN_DATE], expr);
 
         let typed = |kind| {
             let mut p: HashMap<String, ParamValue> = [(RUN_DATE.to_string(), v("2026-11-16")), (RUN_TIME.to_string(), v("2026-11-16 06:30:00"))].into();
-            type_run_moment(&mut p, kind);
-            (p[RUN_DATE].value.clone(), p[RUN_TIME].value.clone(), p[RUN_DATE].raw)
+            type_run_moment(&mut p);
+            let lit = |k: &str| databrain_connector_core::sql::render_param(&p[k], kind).unwrap();
+            (lit(RUN_DATE), lit(RUN_TIME), p[RUN_DATE].typed)
         };
-        assert_eq!(typed(Postgres), ("DATE '2026-11-16'".into(), "TIMESTAMP '2026-11-16 06:30:00'".into(), true));
+        assert_eq!(typed(Postgres), ("DATE '2026-11-16'".into(), "TIMESTAMP '2026-11-16 06:30:00'".into(), Some(MarkType::Date)));
         assert_eq!(typed(ConnectorKind::Mssql).0, "CAST('2026-11-16' AS date)");
         assert_eq!(typed(ConnectorKind::Sqlite).0, "'2026-11-16'");
         // An expression stays as typed.
         let mut p: HashMap<String, ParamValue> = [(RUN_DATE.to_string(), expr.clone())].into();
-        type_run_moment(&mut p, Postgres);
+        type_run_moment(&mut p);
         assert_eq!(p[RUN_DATE], expr);
     }
 
@@ -2980,17 +3033,47 @@ mod tests {
             assert!(!reads_only(sql, kind, &none), "{sql}");
         }
         // With the run's values in place: a missing value is not a read.
-        let p = HashMap::from([("id".to_string(), ParamValue { value: "7".into(), raw: false })]);
+        let p = HashMap::from([("id".to_string(), ParamValue { value: "7".into(), raw: false, typed: None })]);
         assert!(reads_only("select * from t where id = :id", Postgres, &p));
         assert!(!reads_only("select * from t where id = :other", Postgres, &p));
         // An incremental step's `:watermark` (bound for the check as a stand-in value).
-        let w = HashMap::from([(WATERMARK.to_string(), ParamValue { value: "0".into(), raw: false })]);
+        let w = HashMap::from([(WATERMARK.to_string(), ParamValue { value: "0".into(), raw: false, typed: None })]);
         for kind in [databrain_connector_core::ConnectorKind::Sqlite, Postgres, Duckdb] {
             assert!(reads_only("select 42 as id where 42 > :watermark", kind, &w), "{kind:?}");
             assert!(!reads_only("delete from t where id < :watermark; select 1 as id", kind, &w), "{kind:?}");
         }
-        let raw = HashMap::from([("q".to_string(), ParamValue { value: "1; drop table t".into(), raw: true })]);
+        let raw = HashMap::from([("q".to_string(), ParamValue { value: "1; drop table t".into(), raw: true, typed: None })]);
         assert!(!reads_only("select :q", Postgres, &raw));
+
+        // A combined query: each part read in its own dialect, the query
+        // around them in DuckDB's; a part that writes or calls an unknown
+        // function, an unknown connection, or a part named outside a
+        // combined query isn't a read.
+        let conn = |id: &str, kind| {
+            let c = databrain_connector_core::ConnectionConfig::new(kind, databrain_auth::AuthMethod::None);
+            databrain_workspace::ConnectionProfile {
+                id: id.into(),
+                name: id.into(),
+                config: c,
+                color: None,
+                env: Default::default(),
+                folder_id: None,
+                has_secret: false,
+                ai_policy: Default::default(),
+                created_at: 0,
+                updated_at: 0,
+            }
+        };
+        let all = [conn("pg", Postgres), conn("my", Mysql)];
+        let on = |sql: &str| reads_only_on(&all, sql, Postgres, &none);
+        assert!(on("with a as (@pg select 1 as x), b as (@my select 'it\\'s' as y) select * from a, b"));
+        assert!(on("select 1; with a as (@my select 1 as x) select x from a"));
+        assert!(!on("with a as (@pg select archive_old_rows()) select * from a"));
+        assert!(!on("with a as (@pg delete from t returning id) select * from a"));
+        assert!(!on("with a as (@nowhere select 1) select * from a"));
+        assert!(!on("select 'x as (@pg'"));
+        // Without the connections, the part isn't read as one: as written, it isn't a read.
+        assert!(!reads_only("with a as (@pg select 1 as x) select * from a", Postgres, &none));
     }
 
     #[test]

@@ -86,7 +86,7 @@ async fn sqlite_and_duckdb_plans() {
         "tab",
         "select * from a join b on b.a_id = a.id where a.v = :v",
         false,
-        &[("v".to_string(), databrain_connector_core::sql::ParamValue { value: "x".into(), raw: false })].into(),
+        &[("v".to_string(), databrain_connector_core::sql::ParamValue { value: "x".into(), raw: false, typed: None })].into(),
     )
     .await
     .unwrap();

@@ -218,6 +218,8 @@ describe("schedule editor", () => {
       { id: "other", name: "Unused", config: { auth: { method: "device_code" } } },
     ];
     expect(browserSignInConnections(k, conns)).toEqual(["Snowflake SSO", "Warehouse"]);
+    // A combined query's part on a browser sign-in connection counts too.
+    expect(browserSignInConnections(k, conns, ["other"])).toEqual(["Snowflake SSO", "Warehouse", "Unused"]);
   });
   it("run triggers", () => {
     expect(triggerText("schedule")).toBe("scheduled");

@@ -383,6 +383,8 @@ pub fn run() {
             commands::library::list_notebooks,
             commands::jobs::list_jobs,
             commands::jobs::table_usage,
+            commands::jobs::connection_job_steps,
+            commands::jobs::rename_job_part_refs,
             commands::jobs::get_job,
             commands::jobs::save_job,
             commands::jobs::delete_job,

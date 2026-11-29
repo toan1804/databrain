@@ -223,6 +223,13 @@ Moved up: "schedulable" is why combined queries exist.
   would reserve a share of its own (a quarter of the job budget each, four
   at once) while the counter compares all of them against one share.
 - The step panel shows the parts' chips (§2).
+- As built: the save-time check was left out. The job tab saves as you
+  type, so refusing a save while `@name` is half typed would lose the edit
+  when the tab closes; the step editor underlines an unknown connection and
+  the run refuses it (TODO.md). `QueryEngine::plan` (the assistant's)
+  moved from `Origin::Job` to `Origin::Ai` so it keeps the tab's dialect.
+  One reader of a step's parts, `databrain_workspace::sql_pieces`, serves
+  every check above; `rename_part_refs` rewrites the references.
 
 ## 7. Notebooks
 

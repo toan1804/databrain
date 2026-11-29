@@ -1,5 +1,6 @@
 // State of the connection form (type, address, sign-in, SSH, AI settings)
 // and its actions: test, save, sign in and out, delete, pick files.
+import { offerPartRename } from "../../store/connectionJobs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, toError } from "../../lib/api";
@@ -256,6 +257,8 @@ export function useConnectionForm(initial: ConnectionProfile | null, folderId: s
       // Saved for another server, user or encryption setting without a new one: the backend dropped it.
       if (initial?.has_secret && !saved.has_secret && !secret && !clearSecret)
         toast("The server, user or encryption settings changed, so the saved password was removed: type it again to connect.", "info");
+      // Renamed: job steps whose parts name it the old way are offered the new name.
+      if (initial && initial.name !== saved.name) void offerPartRename(saved.id, initial.name);
       return saved;
     } catch (e) {
       toast(toError(e).message, "error");
