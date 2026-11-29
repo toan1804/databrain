@@ -9,7 +9,7 @@ use databrain_auth::{AuthMethod, MemoryStore};
 use databrain_connector_core::sql::ParamValue;
 use databrain_connector_core::{ConnectionConfig, ConnectorKind};
 use databrain_query_engine::{EngineError, EventSink, JobEvent, RunRequest, StatementOutcomeView};
-use databrain_workspace::{ConnectionProfile, EnvTag, Workspace};
+use databrain_workspace::{ConnectionProfile, EnvTag, SessionRole, Workspace};
 
 /// Keeps every event.
 #[derive(Default)]
@@ -291,11 +291,13 @@ async fn who_and_where_may_run_one() {
     // Two parts of one name.
     let e = s.run(req(&s.sales, "t9", "with a as (@crm select 1), A as (@crm select 2) select * from a")).await.unwrap_err();
     assert!(e.message.contains("Two parts are named `A`"), "{}", e.message);
-    // Not in a notebook or a dashboard yet.
-    for key in ["nb:n1:c1", "dash:d1:c1"] {
-        let e = s.run(req(&s.sales, key, JOIN)).await.unwrap_err();
-        assert_eq!(e.kind, "unsupported", "{key}");
-    }
+    // Not in a dashboard (a chart pins one connection); in a notebook cell, yes.
+    let e = s.run(req(&s.sales, "dash:d1:c1", JOIN)).await.unwrap_err();
+    assert_eq!(e.kind, "unsupported");
+    assert!(e.message.contains("not from a dashboard"), "{}", e.message);
+    let mut cell = req(&s.sales, "nb:n1:c1", JOIN);
+    cell.session_key = Some("nb:n1".into());
+    assert_eq!(s.rows(&s.run(cell).await.unwrap()[0]), vec!["Ann|10.0", "Bo|7.0"]);
     // The assistant's ordinary WITH query with `@` in it is no part of this.
     let mut r = req(&s.st.engine.results_connection().unwrap().id, "t9", "with a as (select 1 as x) select x from a where '@pg' <> ''");
     r.origin = databrain_workspace::Origin::Ai;
@@ -660,8 +662,8 @@ async fn a_part_runs_alone_as_the_tabs_result() {
 }
 
 /// A part run alone is refused wherever its statement is: from the
-/// assistant or MCP, in a notebook or a dashboard, past the tab's
-/// open transaction, or beside a part that writes. Nothing of it runs.
+/// assistant or MCP, in a dashboard, past the tab's open transaction, or
+/// beside a part that writes. Nothing of it runs. In a notebook cell it runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_alone_is_refused_where_its_statement_is() {
     let s = setup().await;
@@ -676,10 +678,12 @@ async fn a_part_alone_is_refused_where_its_statement_is() {
         r.origin = origin;
         assert_eq!(s.run(r).await.unwrap_err().kind, "unsupported", "{origin:?}");
     }
-    for key in ["nb:n1:c1", "dash:d1:c1"] {
-        assert_eq!(s.run(alone(key, JOIN, "c")).await.unwrap_err().kind, "unsupported", "{key}");
-        assert_eq!(ran(key), 0, "{key}");
-    }
+    assert_eq!(s.run(alone("dash:d1:c1", JOIN, "c")).await.unwrap_err().kind, "unsupported");
+    assert_eq!(ran("dash:d1:c1"), 0);
+    let mut cell = alone("nb:n1:c1", JOIN, "c");
+    cell.session_key = Some("nb:n1".into());
+    let out = s.run(cell).await.unwrap();
+    assert_eq!(s.rows(&out[0]), vec!["10|Ann", "20|Bo", "30|Cy"]);
     // The tab's transaction: refused for the part on its connection, and for
     // the other part too (the statement is checked as a whole).
     s.run(req(&s.sales, "t-ref", "begin")).await.unwrap();
@@ -899,4 +903,71 @@ async fn writes_mark_the_database_and_reads_dont() {
     assert!(at(&s.sales).0 > before);
     assert!(!at(&s.sales).1);
     assert_eq!(at(&s.crm), crm, "another database");
+}
+
+/// Notebook cells (docs/design/combined-phase3.md §7): a cell may be a
+/// combined query. Its parts run on sessions of the cell's run key (two
+/// cells' parts of one name never share one), released when the cell
+/// closes, never on the notebook's shared session. A transaction another
+/// cell began on a part's connection refuses the part (it wouldn't see it),
+/// as one a query tab began on a connection it then switched from does.
+#[tokio::test(flavor = "multi_thread")]
+async fn notebook_cells_run_combined_queries() {
+    let s = setup().await;
+    let cell = |conn: &str, c: &str, sql: &str| {
+        let mut r = req(conn, &format!("nb:n1:{c}"), sql);
+        r.session_key = Some("nb:n1".into());
+        r
+    };
+    // The part sessions on a connection: (owner, part name).
+    let parts_on = |conn: &str| -> Vec<(String, String)> {
+        s.st.engine
+            .session_keys(conn)
+            .iter()
+            .filter_map(|k| match SessionRole::parse(k) {
+                SessionRole::Part { tab, name } => Some((tab, name)),
+                _ => None,
+            })
+            .collect()
+    };
+    for c in ["c1", "c2"] {
+        let out = s.run(cell(&s.sales, c, JOIN)).await.unwrap();
+        assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0"], "{c}");
+    }
+    assert_eq!(parts_on(&s.crm), vec![("nb:n1:c1".to_string(), "c".to_string()), ("nb:n1:c2".to_string(), "c".to_string())]);
+    // The parts are the cell's outputs, read on the notebook's session later.
+    let outs: Vec<_> = s.st.engine.outputs().list().into_iter().filter(|o| o.tab_id == "nb:n1:c1" && o.part.is_some()).collect();
+    assert_eq!(outs.len(), 2, "{outs:?}");
+    assert!(outs.iter().all(|o| o.session() == "nb:n1"), "{outs:?}");
+    // Closing a cell releases its parts' sessions, not another cell's.
+    s.st.engine.close_tab("nb:n1:c1");
+    assert_eq!(parts_on(&s.crm), vec![("nb:n1:c2".to_string(), "c".to_string())]);
+    // Closing the notebook's shared session leaves the cells' (the UI closes each cell).
+    s.st.engine.close_tab("nb:n1");
+    assert_eq!(parts_on(&s.crm), vec![("nb:n1:c2".to_string(), "c".to_string())]);
+    s.st.engine.close_tab("nb:n1:c2");
+    assert!(parts_on(&s.crm).is_empty() && parts_on(&s.sales).is_empty());
+
+    // Cell c3 begins a transaction on Sales DB (the notebook's session there):
+    // cell c4 on crm, whose part `o` is on Sales DB, is refused; nothing runs.
+    s.run(cell(&s.sales, "c3", "begin")).await.unwrap();
+    let e = s.run(cell(&s.crm, "c4", JOIN)).await.unwrap_err();
+    assert!(e.message.contains("Part `o`") && e.message.contains("wouldn't see this notebook's open transaction"), "{}", e.message);
+    assert!(!s.st.engine.outputs().list().iter().any(|o| o.tab_id == "nb:n1:c4"));
+    // Another notebook, or a query tab, has no transaction there: it runs.
+    let mut other = req(&s.crm, "nb:n2:c1", JOIN);
+    other.session_key = Some("nb:n2".into());
+    assert!(s.run(other).await.unwrap()[0].error.is_none());
+    assert!(s.run(req(&s.crm, "t-nb", JOIN)).await.unwrap()[0].error.is_none());
+    // Once it is rolled back, the cell runs.
+    s.run(cell(&s.sales, "c3", "rollback")).await.unwrap();
+    assert_eq!(s.rows(&s.run(cell(&s.crm, "c4", JOIN)).await.unwrap()[0]), vec!["Ann|10.0", "Bo|7.0"]);
+
+    // A query tab that began a transaction on Sales DB and switched to crm:
+    // its part on Sales DB is refused too, not only one on the tab's connection.
+    s.run(req(&s.sales, "t-switch", "begin")).await.unwrap();
+    let e = s.run(req(&s.crm, "t-switch", JOIN)).await.unwrap_err();
+    assert!(e.message.contains("Part `o`") && e.message.contains("wouldn't see this tab's open transaction"), "{}", e.message);
+    s.run(req(&s.sales, "t-switch", "rollback")).await.unwrap();
+    assert!(s.run(req(&s.crm, "t-switch", JOIN)).await.unwrap()[0].error.is_none());
 }

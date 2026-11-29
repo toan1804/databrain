@@ -31,9 +31,9 @@ import { paramNames, textualNames } from "../paramsExt";
 import { ConnDot, EnvBadge } from "../ui";
 import { OutputQueryTarget } from "../OutputChip";
 import { resultsConnection } from "../../outputs";
-import { cellDeps, referencedOutputs, type CellDeps } from "../../lib/dataflow";
+import { cellDeps, type CellDeps } from "../../lib/dataflow";
 import { Cell } from "./Cell";
-import { cellKey, waitForRun } from "./shared";
+import { cellKey, readsOutputsOutsideParts, waitForRun } from "./shared";
 
 const SAVE_DELAY = 700;
 
@@ -225,11 +225,12 @@ export function NotebookView({
         c.source;
       if (!sql.trim()) return true;
       // Cells that read results.<name> run on the local Results connection
-      // unless their connection is DuckDB already.
+      // unless their connection is DuckDB already. A combined statement is
+      // sent as is: it reads its parts and outputs in DuckDB wherever it runs.
       let target = cid;
       const kind = useStore.getState().connections.find((x) => x.id === cid)
         ?.config.kind;
-      if (referencedOutputs(sql).length > 0 && kind !== "duckdb") {
+      if (kind !== "duckdb" && (await readsOutputsOutsideParts(sql, kind ?? "postgres"))) {
         try {
           target = await resultsConnection();
         } catch (e) {

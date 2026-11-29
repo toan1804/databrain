@@ -77,7 +77,7 @@ impl QueryEngine {
     fn mark_combined(&self, req: &RunRequest, plan: &mut [PlannedStatement]) -> Result<()> {
         for p in plan.iter_mut() {
             let text = &req.sql[p.start..p.end];
-            let planned = self.plan_combined(text, &req.params, req.origin, &req.connection_id, req.session_key()).map_err(|e| {
+            let planned = self.plan_combined(text, &req.params, req.origin, req.session_key()).map_err(|e| {
                 // Positions are in the statement, which the editor marks.
                 EngineError {
                     message: if plan_len_hint(req, p) { format!("Statement {}: {}", p.index + 1, e.message) } else { e.message },

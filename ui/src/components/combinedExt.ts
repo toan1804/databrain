@@ -8,7 +8,7 @@
 // edits.
 import { RangeSet, StateEffect, StateField, type EditorState, type Extension, type Range } from "@codemirror/state";
 import { Decoration, EditorView, GutterMarker, WidgetType, gutter, showPanel, type DecorationSet, type Panel } from "@codemirror/view";
-import { useEffect, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { api, isTauri } from "../lib/api";
 import type { CombinedPartView } from "../lib/bindings/CombinedPartView";
 import type { CombinedStatementView } from "../lib/bindings/CombinedStatementView";
@@ -314,10 +314,21 @@ export function combinedParts(o: { gutter: boolean; summary: boolean; onRunJoin?
   ];
 }
 
-/** Ask the backend for the parts of `sql` a moment after it stops changing (only text with `WITH` and `@`). */
-export function useCombinedParts(view: RefObject<EditorView | null>, sql: string, kind: ConnectorKind | undefined) {
+/**
+ * Ask the backend for the parts of `sql` a moment after it stops changing
+ * (only text with `WITH` and `@`). `onStatements` hears each answer (a
+ * notebook cell's label).
+ */
+export function useCombinedParts(
+  view: RefObject<EditorView | null>,
+  sql: string,
+  kind: ConnectorKind | undefined,
+  onStatements?: (stmts: CombinedStatementView[]) => void,
+) {
   // A connection renamed, added or deleted changes what a part names.
   const connections = useStore((s) => s.connections);
+  const heard = useRef(onStatements);
+  heard.current = onStatements;
   useEffect(() => {
     if (!isTauri()) return;
     const t = setTimeout(() => {
@@ -330,6 +341,7 @@ export function useCombinedParts(view: RefObject<EditorView | null>, sql: string
           // Typed meanwhile: the next run of this effect catches up.
           if (!v || v.state.doc.toString() !== sql) return;
           v.dispatch({ effects: setCombined.of(stmts) });
+          heard.current?.(stmts);
         })
         .catch(() => {});
     }, 200);

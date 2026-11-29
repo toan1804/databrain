@@ -287,6 +287,14 @@ impl QueryEngine {
         v
     }
 
+    /// The keys of the sessions open on `connection_id`, sorted (what a
+    /// test checks of which sessions a run opened and a close released).
+    pub fn session_keys(&self, connection_id: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.sessions.lock().keys().filter(|(c, _)| c == connection_id).map(|(_, t)| t.clone()).collect();
+        v.sort();
+        v
+    }
+
     /// Release the session and results that belong to a closed tab.
     pub fn close_tab(&self, tab_id: &str) {
         {
