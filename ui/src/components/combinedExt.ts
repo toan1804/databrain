@@ -334,7 +334,9 @@ export function useCombinedParts(
     const t = setTimeout(() => {
       const may = sql.includes("@") && /\bwith\b/i.test(sql);
       const v = view.current;
-      if (!may && !v?.state.field(combinedField, false)?.stmts.length) return;
+      // Nothing to ask, nothing marked: still none (a label kept from an
+      // earlier text, as a cell turned to text and back, goes).
+      if (!may && !v?.state.field(combinedField, false)?.stmts.length) return heard.current?.([]);
       (may ? api.combinedParts(kind ?? "postgres", sql) : Promise.resolve([]))
         .then((stmts) => {
           const v = view.current;
@@ -343,7 +345,7 @@ export function useCombinedParts(
           v.dispatch({ effects: setCombined.of(stmts) });
           heard.current?.(stmts);
         })
-        .catch(() => {});
+        .catch(() => heard.current?.([]));
     }, 200);
     return () => clearTimeout(t);
   }, [view, sql, kind, connections]);

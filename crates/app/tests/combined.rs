@@ -948,6 +948,20 @@ async fn notebook_cells_run_combined_queries() {
     s.st.engine.close_tab("nb:n1:c2");
     assert!(parts_on(&s.crm).is_empty() && parts_on(&s.sales).is_empty());
 
+    // What a tab refuses, a cell refuses: the assistant and MCP, before any
+    // connection is named, and a part that writes.
+    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp] {
+        let mut r = cell(&s.sales, "c9", JOIN);
+        r.origin = origin;
+        let e = s.run(r).await.unwrap_err();
+        assert_eq!(e.kind, "unsupported", "{origin:?}");
+        assert!(!e.message.contains("crm") && !e.message.contains("Sales"), "{}", e.message);
+    }
+    let e = s.run(cell(&s.sales, "c9", "with w as (@crm delete from customers returning id) select * from w")).await.unwrap_err();
+    assert!(e.message.contains("must be a query that only reads"), "{}", e.message);
+    assert!(!s.st.engine.outputs().list().iter().any(|o| o.tab_id == "nb:n1:c9"));
+    assert_eq!(s.rows(&s.ok(&s.crm, "select count(*) from customers").await[0]), vec!["3"]);
+
     // Cell c3 begins a transaction on Sales DB (the notebook's session there):
     // cell c4 on crm, whose part `o` is on Sales DB, is refused; nothing runs.
     s.run(cell(&s.sales, "c3", "begin")).await.unwrap();

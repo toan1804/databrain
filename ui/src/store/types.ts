@@ -152,6 +152,10 @@ export interface TabRun {
   refreshOf?: number;
   /** The run is one part of a combined query ("Run this part"): its name. */
   onlyPart?: string;
+  /** The session it ran on, when not its run key's (a notebook cell's `nb:{id}`). */
+  sessionKey?: string;
+  /** The name it gave its output (a notebook cell's). */
+  outputName?: string;
 }
 
 export interface Toast {

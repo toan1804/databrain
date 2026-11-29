@@ -63,9 +63,10 @@ pub enum SessionRole {
     TestData(String),
     /// Tests that set up data.
     Tests,
-    /// A part of a combined query run from session `tab` (a tab's key):
-    /// `name` is the part's (its CTE's) name. Its own session, so a part
-    /// never runs in the tab's transaction; closed with the tab.
+    /// A part of a combined query run from `tab` (a tab's key, or a
+    /// notebook cell's run key `nb:{id}:{cell}`): `name` is the part's (its
+    /// CTE's) name. Its own session, so a part never runs in the tab's
+    /// transaction; closed with the tab or the cell.
     Part { tab: String, name: String },
 }
 
