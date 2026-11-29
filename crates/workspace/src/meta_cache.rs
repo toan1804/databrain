@@ -134,6 +134,19 @@ fn identity(cfg: &ConnectionConfig) -> String {
 /// shown online.
 pub const UNLISTED_COLUMNS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// A write begun ([`Workspace::begin_write`]) and not ended after this long
+/// was left by a process that stopped in it: it no longer counts as going on.
+pub const OPEN_WRITE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// Move each connection's write count on ([`Workspace::mark_written`]).
+fn bump_writes(tx: &rusqlite::Transaction<'_>, connection_ids: &[String]) -> Result<()> {
+    let mut st = tx.prepare_cached("INSERT INTO conn_writes (connection_id, seq) VALUES (?1, 1) ON CONFLICT (connection_id) DO UPDATE SET seq = seq + 1")?;
+    for id in connection_ids {
+        st.execute(params![id])?;
+    }
+    Ok(())
+}
+
 /// SQL: `m` (a `meta_columns` row) may be out of date.
 /// `?4` is the cut-off: `now_ms() - UNLISTED_COLUMNS_TTL_MS`.
 /// Also stale: read no later than DataBrain last ran something that may
@@ -838,27 +851,68 @@ impl Workspace {
         Ok(())
     }
 
-    /// Something run at `at` (ms) may have written on these connections'
-    /// databases (DML, DDL, a load, saved grid edits, anything not a read):
-    /// rows read from them no later than that may be out of date.
-    pub fn mark_written(&self, connection_ids: &[String], at: i64) -> Result<()> {
-        let c = self.conn.lock();
-        let mut st = c.prepare_cached(
-            "INSERT INTO conn_writes (connection_id, written_at) VALUES (?1, ?2) \
-             ON CONFLICT (connection_id) DO UPDATE SET written_at = max(written_at, excluded.written_at)",
-        )?;
-        for id in connection_ids {
-            st.execute(params![id, at])?;
-        }
+    /// Something run may have written on these connections' databases (DML,
+    /// DDL, a load, saved grid edits, anything not a read): their write
+    /// count moves on, so rows read from them before now aren't reused.
+    pub fn mark_written(&self, connection_ids: &[String]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        bump_writes(&tx, connection_ids)?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// When DataBrain (this process or another one on the workspace) last
-    /// ran something that may have written on the connection's database
-    /// ([`Self::mark_written`]); `None` when nothing has.
-    pub fn last_written(&self, connection_id: &str) -> Result<Option<i64>> {
+    /// A write starts on these connections' databases at `at` (ms): their
+    /// count moves on, and until [`Self::end_write`] a read from them is
+    /// never reused (it may see part of the write, as a load committing
+    /// batch by batch). Returns the write's rows, for `end_write`. Rows
+    /// older than [`OPEN_WRITE_TTL_MS`] (a process that ended in a write)
+    /// are dropped.
+    pub fn begin_write(&self, connection_ids: &[String], at: i64) -> Result<Vec<i64>> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM conn_writes_open WHERE since < ?1", params![at - OPEN_WRITE_TTL_MS])?;
+        bump_writes(&tx, connection_ids)?;
+        let mut open = Vec::with_capacity(connection_ids.len());
+        {
+            let mut st = tx.prepare_cached("INSERT INTO conn_writes_open (connection_id, since) VALUES (?1, ?2)")?;
+            for id in connection_ids {
+                st.execute(params![id, at])?;
+                open.push(tx.last_insert_rowid());
+            }
+        }
+        tx.commit()?;
+        Ok(open)
+    }
+
+    /// The write of [`Self::begin_write`] is done (however it ended): the
+    /// count moves on again (a read during it counts as before it).
+    pub fn end_write(&self, connection_ids: &[String], open: &[i64]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        bump_writes(&tx, connection_ids)?;
+        {
+            let mut st = tx.prepare_cached("DELETE FROM conn_writes_open WHERE id = ?1")?;
+            for id in open {
+                st.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The connection's write count (0: nothing DataBrain ran wrote there)
+    /// and whether a write is going on there now (`now`, ms; this process
+    /// or another one on the workspace).
+    pub fn write_state(&self, connection_id: &str, now: i64) -> Result<(i64, bool)> {
         let c = self.conn.lock();
-        Ok(c.query_row("SELECT written_at FROM conn_writes WHERE connection_id = ?1", params![connection_id], |r| r.get(0)).optional()?)
+        let seq = c.query_row("SELECT seq FROM conn_writes WHERE connection_id = ?1", params![connection_id], |r| r.get(0)).optional()?.unwrap_or(0);
+        let writing: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM conn_writes_open WHERE connection_id = ?1 AND since >= ?2)",
+            params![connection_id, now - OPEN_WRITE_TTL_MS],
+            |r| r.get(0),
+        )?;
+        Ok((seq, writing))
     }
 
     /// The table's object row as a describe gave it (its comment and row

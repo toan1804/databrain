@@ -158,8 +158,21 @@ this comes early.
   Transaction statements (`run.rs` `changes_tables`), not DML. Like v27's
   `meta_tables_changed` it is kept in the workspace database, so writes the
   background jobs runner (a process of its own, the same engine code) makes
-  count too. Claimed outputs are active again, never dropped by a retried
-  attempt (`drop_attempt` leaves them), and write no history row. Parts not
+  count too. As built (after review): the mark is a **count** per connection
+  (`conn_writes.seq`, not a time, so a clock set back can't hide a write),
+  kept with each part's output when it is read (`OutputInfo.write_seq`, never
+  saved, so an output restored after a restart isn't reused), and compared
+  when it would be reused. A run that may write (anything not a read, or a
+  read calling a function that isn't a built-in) holds a write open from its
+  first such statement to its end (`conn_writes_open`, also loads and grid
+  edits); a part read while one is open on its server isn't reused, as a
+  load committing batch by batch may be half done. A write marks every
+  connection to the same server (file, host, BigQuery project, Snowflake
+  account), saving a connection's new settings marks it, and DuckDB parts
+  and parts calling `now()`, `random()` and the like are never reused.
+  Claimed outputs are active again, never dropped by a retried
+  attempt (`drop_attempt` leaves them; one a later attempt didn't claim
+  again is let go), and write no history row. Parts not
   claimed run. The notice and the part tabs say which parts are reused and
   how old they are (changes made outside DataBrain can't be told: the age is
   the warning; both in the notice and TODO.md).

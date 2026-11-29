@@ -144,28 +144,49 @@ impl QueryEngine {
         if let Err(e) = self.workspace.meta_tables_may_have_changed(&ids, now) {
             tracing::warn!(error = %e, "could not mark cached tables stale");
         }
-        if let Err(e) = self.workspace.mark_written(&ids, now) {
-            tracing::warn!(error = %e, "could not mark the connection written");
-        }
-    }
-
-    /// Something run on the connection may have written there (DML, a
-    /// load, saved grid edits; DDL through [`Self::tables_may_have_changed`]):
-    /// rows read from its database before now (a combined query's parts)
-    /// aren't reused. The same for the other connections to that database.
-    pub fn may_have_written(&self, connection_id: &str) {
-        let ids = self.same_database(connection_id);
-        if let Err(e) = self.workspace.mark_written(&ids, databrain_workspace::now_ms()) {
-            tracing::warn!(error = %e, "could not mark the connection written");
-        }
-    }
-
-    /// [`Self::may_have_written`] now and again when the returned mark is
-    /// dropped (when the write is done, however it ends): a read that ran
-    /// while it wrote counts as before it.
-    pub(crate) fn write_mark(&self, connection_id: &str) -> WriteMark<'_> {
         self.may_have_written(connection_id);
-        WriteMark { engine: self, connection_id: connection_id.to_string() }
+    }
+
+    /// Something run on the connection may have written there (DML, DDL,
+    /// a COMMIT, a connection's settings changed): a combined query's part
+    /// read from its server before now isn't reused. The same for the
+    /// other connections to that server ([`Self::same_server`]).
+    pub fn may_have_written(&self, connection_id: &str) {
+        let ids = self.same_server(connection_id);
+        if let Err(e) = crate::blocking(|| self.workspace.mark_written(&ids)) {
+            tracing::warn!(error = %e, "could not mark the connection written");
+            self.unmarked.lock().extend(ids);
+        }
+    }
+
+    /// A write goes on on the connection's server until the returned mark
+    /// is dropped (however it ends): a part read from there before it, or
+    /// while it goes on (a load committing batch by batch), isn't reused.
+    pub(crate) fn write_mark(&self, connection_id: &str) -> WriteMark<'_> {
+        let ids = self.same_server(connection_id);
+        let open = match crate::blocking(|| self.workspace.begin_write(&ids, databrain_workspace::now_ms())) {
+            Ok(open) => open,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not mark the connection written");
+                self.unmarked.lock().extend(ids.iter().cloned());
+                Vec::new()
+            }
+        };
+        WriteMark { engine: self, ids, open }
+    }
+
+    /// The connection's write count, kept with rows read from it now and
+    /// compared when they would be reused ("Run the join only"): `None`
+    /// while a write goes on there, when it can't be read, or when a mark
+    /// couldn't be saved for it: such rows are never reused.
+    pub(crate) fn write_seq(&self, connection_id: &str) -> Option<i64> {
+        if self.unmarked.lock().contains(connection_id) {
+            return None;
+        }
+        match crate::blocking(|| self.workspace.write_state(connection_id, databrain_workspace::now_ms())) {
+            Ok((seq, false)) => Some(seq),
+            _ => None,
+        }
     }
 
     /// The connection and the others that point at the same database: the
@@ -178,17 +199,91 @@ impl QueryEngine {
         let known = mine.1.is_some() || mine.4.is_some();
         all.iter().filter(|p| p.id == connection_id || (known && target(&p.config) == mine)).map(|p| p.id.clone()).collect()
     }
+
+    /// The connection and the others whose data a statement on it may
+    /// write ([`server_of`]): a statement can name another database of
+    /// its server (MySQL `crm.t`, SQL Server's three-part names).
+    fn same_server(&self, connection_id: &str) -> Vec<String> {
+        let all = self.workspace.list_connections().unwrap_or_default();
+        let mine = all.iter().find(|p| p.id == connection_id).and_then(|p| server_of(&p.config));
+        let mut ids: Vec<String> = all.iter().filter(|p| mine.is_some() && server_of(&p.config) == mine).map(|p| p.id.clone()).collect();
+        if !ids.iter().any(|id| id == connection_id) {
+            ids.push(connection_id.to_string());
+        }
+        ids
+    }
 }
 
-/// A write in progress on a connection ([`QueryEngine::write_mark`]): marks
-/// it written again when dropped.
+/// Where a connection's data is, for write marks: its file, its server's
+/// host (any port, database or user), or its BigQuery project or Snowflake
+/// account; `None` when not known (only the connection itself counts).
+/// Two connections that may share data must answer the same; ones that
+/// don't may too (fewer parts reused, never a stale one).
+fn server_of(c: &databrain_connector_core::ConnectionConfig) -> Option<String> {
+    let given = |v: Option<&String>| v.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+    if let Some(f) = c.file_path.as_ref().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+        return Some(format!("file:{f}"));
+    }
+    if let Some(h) = given(c.host.as_ref()) {
+        return Some(format!("host:{h}"));
+    }
+    ["project", "account"].iter().find_map(|k| given(c.options.get(*k)).map(|v| format!("{k}:{v}")))
+}
+
+/// A write going on on a connection's server ([`QueryEngine::write_mark`]):
+/// ended when dropped.
 pub(crate) struct WriteMark<'e> {
     engine: &'e QueryEngine,
-    connection_id: String,
+    ids: Vec<String>,
+    open: Vec<i64>,
 }
 
 impl Drop for WriteMark<'_> {
     fn drop(&mut self) {
-        self.engine.may_have_written(&self.connection_id);
+        if let Err(e) = crate::blocking(|| self.engine.workspace.end_write(&self.ids, &self.open)) {
+            tracing::warn!(error = %e, "could not mark the connection written");
+            self.engine.unmarked.lock().extend(self.ids.iter().cloned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databrain_auth::AuthMethod;
+    use databrain_connector_core::{ConnectionConfig, ConnectorKind};
+
+    use super::server_of;
+
+    fn cfg(kind: ConnectorKind, f: impl FnOnce(&mut ConnectionConfig)) -> ConnectionConfig {
+        let mut c = ConnectionConfig::new(kind, AuthMethod::None);
+        f(&mut c);
+        c
+    }
+
+    /// Connections that may share data are one server for write marks:
+    /// another database or port of a host, two BigQuery connections to a
+    /// project, a Snowflake account. Unknown ones are only themselves.
+    #[test]
+    fn writes_count_for_every_connection_to_the_server() {
+        let pg = |db: &str, port: u16| {
+            cfg(ConnectorKind::Postgres, |c| (c.host, c.port, c.database) = (Some("DB.example.com ".into()), Some(port), Some(db.into())))
+        };
+        assert_eq!(server_of(&pg("sales", 5432)), server_of(&pg("crm", 5433)));
+        assert_ne!(server_of(&pg("sales", 5432)), server_of(&cfg(ConnectorKind::Postgres, |c| c.host = Some("other".into()))));
+        let bq = |project: &str, dataset: &str| {
+            cfg(ConnectorKind::Bigquery, |c| {
+                c.options.insert("project".into(), project.into());
+                c.options.insert("dataset".into(), dataset.into());
+            })
+        };
+        assert_eq!(server_of(&bq("acme", "a")), server_of(&bq("ACME", "b")));
+        assert!(server_of(&bq("acme", "a")).is_some());
+        assert_ne!(server_of(&bq("acme", "a")), server_of(&bq("other", "a")));
+        let sf = cfg(ConnectorKind::Snowflake, |c| _ = c.options.insert("account".into(), "xy123".into()));
+        assert_eq!(server_of(&sf).as_deref(), Some("account:xy123"));
+        let file = |p: &str| cfg(ConnectorKind::Sqlite, |c| c.file_path = Some(p.into()));
+        assert_eq!(server_of(&file("/d/a.db")), server_of(&file("/d/a.db")));
+        assert_ne!(server_of(&file("/d/a.db")), server_of(&file("/d/b.db")));
+        assert_eq!(server_of(&cfg(ConnectorKind::Duckdb, |_| {})), None);
     }
 }

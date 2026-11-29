@@ -201,6 +201,13 @@ pub struct OutputInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub part_of: Option<String>,
+    /// A part's write count when it was read ([`QueryEngine::write_seq`](crate::QueryEngine)):
+    /// "Run the join only" reuses it while the count is the same. `None`:
+    /// never reused (read while a write went on). Not saved: an output
+    /// restored after a restart doesn't know what was written meanwhile.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub write_seq: Option<i64>,
 }
 
 impl OutputInfo {
@@ -249,6 +256,8 @@ pub struct NewOutput {
     pub part_of: Option<String>,
     /// When its statement started (ms); `None`: now.
     pub started_at: Option<i64>,
+    /// A part's write count when it was read: see [`OutputInfo::write_seq`].
+    pub write_seq: Option<i64>,
 }
 
 #[derive(Default)]
@@ -726,6 +735,24 @@ impl OutputRegistry {
         self.begin_run(tab);
     }
 
+    /// A part output an attempt of a combined statement claimed
+    /// ([`Self::claim_part_output`]), and that the attempt run again in
+    /// its place didn't: one of the tab's results no more (unless the user
+    /// keeps it), as after a new run.
+    pub fn unclaim(&self, tab: &str, handle: &str) {
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        let Some(o) = g.by_handle.get_mut(handle) else { return };
+        if o.tab_id != tab || o.kept {
+            return;
+        }
+        o.active = false;
+        if let Some(list) = g.active.get_mut(tab) {
+            list.retain(|h| h != handle);
+        }
+        g.active.retain(|_, v| !v.is_empty());
+    }
+
     /// Keep an output in its tab's results across runs, or let go of it.
     /// A kept output is active: never freed for the memory budget, and
     /// saved with the tab's results on quit.
@@ -789,6 +816,7 @@ impl OutputRegistry {
                 session_key: if n.session_key == n.tab_id { String::new() } else { n.session_key },
                 part: n.part,
                 part_of: n.part_of,
+                write_seq: n.write_seq,
             };
             let mut info = info;
             // "Keep" of a statement's result goes to its next result, not to a part.
@@ -811,11 +839,11 @@ impl OutputRegistry {
     /// join's part, or the part run alone) that holds what the part would
     /// read now: on `connection`, read with one of `sqls` (the part as
     /// bound, or exactly what this run would send), whole (not cut), its
-    /// rows in memory or on disk, and read after `written` (the last time
-    /// its database may have been written, ms). Claimed under the registry's
-    /// lock: it is one of the tab's results again (active, so not freed),
-    /// and nothing else can free it in between.
-    pub fn claim_part_output(&self, tab: &str, name: &str, connection: &str, sqls: &[&str], written: Option<i64>) -> Option<OutputInfo> {
+    /// rows in memory or on disk, and read when the connection's write
+    /// count was `seq`, as it is now (nothing written there since). Claimed
+    /// under the registry's lock: it is one of the tab's results again
+    /// (active, so not freed), and nothing else can free it in between.
+    pub fn claim_part_output(&self, tab: &str, name: &str, connection: &str, sqls: &[&str], seq: i64) -> Option<OutputInfo> {
         let now = now_ms();
         let mut g = self.inner.lock();
         let g = &mut *g;
@@ -829,7 +857,7 @@ impl OutputRegistry {
                     && sqls.contains(&o.sql.as_str())
                     && !o.truncated
                     && o.state == OutputState::Live
-                    && written.is_none_or(|w| o.started_at > w)
+                    && o.write_seq == Some(seq)
             })
             .max_by_key(|o| (o.created_at, handle_num(&o.handle)))
             .map(|o| o.handle.clone())?;
@@ -1329,16 +1357,18 @@ pub(crate) mod tests {
             part: None,
             part_of: None,
             started_at: None,
+            write_seq: None,
         })
     }
 
     /// "Run the join only" claims this tab's newest whole output of the part
-    /// on its connection, read with the SQL asked and after the last write;
-    /// claimed, it is one of the tab's results again (not freed).
+    /// on its connection, read with the SQL asked and when the write count
+    /// was what it is now; claimed, it is one of the tab's results again
+    /// (not freed). One read while a write went on (no count) never is.
     #[test]
     fn a_part_output_is_claimed_only_when_it_holds_what_the_part_reads_now() {
         let r = reg();
-        let part = |tab: &str, name: &str, sql: &str, truncated: bool, started_at: i64| {
+        let part = |tab: &str, name: &str, sql: &str, truncated: bool, seq: Option<i64>| {
             let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))]).unwrap();
             let rs = r.results.insert_complete(uuid::Uuid::new_v4().to_string(), schema, vec![batch], truncated);
@@ -1356,29 +1386,35 @@ pub(crate) mod tests {
                 session_key: String::new(),
                 part: Some(name.into()),
                 part_of: None,
-                started_at: Some(started_at),
+                started_at: None,
+                write_seq: seq,
             })
         };
-        let old = part("t", "o", "select 1", false, 100);
-        let new = part("t", "o", "select 1", false, 200);
-        part("t", "o", "select 2", false, 300);
-        part("t", "o", "select 1", true, 400);
-        part("u", "o", "select 1", false, 500);
+        let old = part("t", "o", "select 1", false, Some(3));
+        let new = part("t", "o", "select 1", false, Some(3));
+        part("t", "o", "select 2", false, Some(3));
+        part("t", "o", "select 1", true, Some(3));
+        part("u", "o", "select 1", false, Some(3));
+        let during = part("t", "o", "select 1", false, None);
         r.begin_run("t");
         assert!(!r.get(&new.handle).unwrap().active);
-        let claim = |sqls: &[&str], written: Option<i64>| r.claim_part_output("t", "O", "pg", sqls, written).map(|o| o.handle);
-        // The newest one with this SQL that isn't cut, of this tab.
-        assert_eq!(claim(&["select 1"], None), Some(new.handle.clone()));
+        let claim = |sqls: &[&str], seq: i64| r.claim_part_output("t", "O", "pg", sqls, seq).map(|o| o.handle);
+        // The newest one with this SQL that isn't cut, of this tab, read
+        // at this count: not the newer one read during a write.
+        assert_eq!(claim(&["select 1"], 3), Some(new.handle.clone()));
         assert!(r.get(&new.handle).unwrap().active && r.for_tab("t").iter().any(|o| o.handle == new.handle));
-        assert_eq!(claim(&["select 1"], Some(150)), Some(new.handle.clone()));
-        // Read no later than the last write: not reused.
-        assert_eq!(claim(&["select 1"], Some(200)), None);
-        assert_eq!(claim(&["select 9"], None), None);
-        assert_eq!(r.claim_part_output("t", "o", "other", &["select 1"], None), None);
-        assert_eq!(r.claim_part_output("t", "x", "pg", &["select 1"], None), None);
+        assert!(!r.get(&during.handle).unwrap().active);
+        // Written since (the count moved): not reused.
+        assert_eq!(claim(&["select 1"], 4), None);
+        assert_eq!(claim(&["select 9"], 3), None);
+        assert_eq!(r.claim_part_output("t", "o", "other", &["select 1"], 3), None);
+        assert_eq!(r.claim_part_output("t", "x", "pg", &["select 1"], 3), None);
         // A freed one isn't.
         r.remove(&new.handle).unwrap();
-        assert_eq!(claim(&["select 1"], None), Some(old.handle));
+        assert_eq!(claim(&["select 1"], 3), Some(old.handle.clone()));
+        // An attempt run again without it (written meanwhile): not the tab's any more.
+        r.unclaim("t", &old.handle);
+        assert!(!r.get(&old.handle).unwrap().active && !r.for_tab("t").iter().any(|o| o.handle == old.handle));
     }
 
     /// The job steps' active bytes leave out the step being run again (its

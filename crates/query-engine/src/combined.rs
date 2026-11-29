@@ -426,15 +426,21 @@ impl QueryEngine {
     /// ([`OutputRegistry::claim_part_output`](crate::OutputRegistry::claim_part_output)):
     /// read as bound (its rows are a superset: the outer query applies every
     /// term again) or with exactly what this run sends (unless a limit is
-    /// pushed with filters, which is checked after the run), after the last
-    /// write on its database.
+    /// pushed with filters, which is checked after the run), when the
+    /// connection's write count was what it is now. Never a DuckDB part
+    /// (it may read files, or results here that ran again, which no write
+    /// marks; and it is local, so cheap to read again), nor one whose rows
+    /// change with the time (`now()`, `random()`).
     fn claim_part(&self, req: &RunRequest, p: &PartPlan) -> Option<OutputInfo> {
-        let written = self.workspace.last_written(&p.connection_id).ok().flatten();
+        if p.kind == ConnectorKind::Duckdb || volatile(p.bound.sql()) {
+            return None;
+        }
+        let seq = self.write_seq(&p.connection_id)?;
         let mut sqls = vec![p.bound.sql()];
         if p.checked_limit.is_none() && p.sent.sql() != p.bound.sql() {
             sqls.push(p.sent.sql());
         }
-        self.outputs.claim_part_output(&req.tab_id, &p.name, &p.connection_id, &sqls, written)
+        self.outputs.claim_part_output(&req.tab_id, &p.name, &p.connection_id, &sqls, seq)
     }
 
     /// The rows a part may have: the run's own (`part_rows`, 0 = no
@@ -470,6 +476,7 @@ impl QueryEngine {
         let tapped = self.taps.lock().contains_key(&req.tab_id);
         let (mut fresh, mut limit_with_where) = (tapped, !tapped);
         let mut notices: Vec<String> = Vec::new();
+        let mut earlier_claims: Vec<String> = Vec::new();
         for attempt in 0..3 {
             // The last attempt can't be checked again: nothing it would check.
             if attempt == 2 {
@@ -486,6 +493,12 @@ impl QueryEngine {
             // "Run the join only": the parts this tab read already, and that
             // nothing DataBrain ran has written since, aren't read again.
             let claimed: Vec<Option<OutputInfo>> = plan.parts.iter().map(|p| if req.reuse_parts { self.claim_part(req, p) } else { None }).collect();
+            // What an earlier attempt reused and this one doesn't (written
+            // meanwhile) is no longer one of the tab's results.
+            for h in earlier_claims.iter().filter(|h| !claimed.iter().flatten().any(|c| &c.handle == *h)) {
+                self.outputs.unclaim(&req.tab_id, h);
+            }
+            earlier_claims = claimed.iter().flatten().map(|c| c.handle.clone()).collect();
             // A run that may be done again shows its parts only once it is final.
             let hold = attempt < 2 && (cached || plan.parts.iter().any(|p| p.checked_limit.is_some()));
             let (parts, held) = self.run_parts(job_id, req, stmt, &plan, &claimed, cap, &cancel, waiter, text, hold).await;
@@ -705,6 +718,8 @@ impl QueryEngine {
         // run's statements, nor another statement's part of the same name.
         let part_job = format!("{}/{}/{}", run.job_id, run.index, run.part);
         let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked: p.sent.clone(), combined: false };
+        // Before the read: a write that starts after this moves the count.
+        let write_seq = self.write_seq(&p.connection_id);
         let started_at = now_ms();
         let t0 = Instant::now();
         let outcome = self.run_statement(&part_job, &on, &stmt, cap, cancel, None, Some(&run)).await;
@@ -730,6 +745,7 @@ impl QueryEngine {
                 part: Some(p.name.clone()),
                 part_of: None,
                 started_at: Some(started_at),
+                write_seq,
             })
         });
         let (status, rows, error) = match &outcome {
@@ -806,7 +822,14 @@ impl QueryEngine {
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| EngineError::new("invalid", format!("This statement has no part named `{name}`")))?;
-        let part_of = crate::PartOf { name: p.name.clone(), connection_id: p.connection_id.clone(), connection_name: p.connection_name.clone(), kind: p.kind };
+        let part_of = crate::PartOf {
+            name: p.name.clone(),
+            connection_id: p.connection_id.clone(),
+            connection_name: p.connection_name.clone(),
+            kind: p.kind,
+            // Before the read, as a join's part ([`Self::run_part`]).
+            write_seq: self.write_seq(&p.connection_id),
+        };
         // Known before it runs: a failed run is the part's connection's too (its history).
         *resolved = Some((part_of.clone(), p.bound.sql().to_string()));
         let cap = self.part_rows(req);
@@ -833,6 +856,49 @@ impl QueryEngine {
 
 /// The notice of a run done again because kept part types were old.
 const TYPES_CHANGED: &str = "A part's column types had changed since they were last read: its rows were read again";
+
+/// Words of functions whose value changes from one read to the next (the
+/// time, random numbers, new ids), in the dialects DataBrain runs.
+const VOLATILE: &[&str] = &[
+    "now",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "current_datetime",
+    "localtime",
+    "localtimestamp",
+    "clock_timestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "timeofday",
+    "sysdate",
+    "systimestamp",
+    "sysdatetime",
+    "sysdatetimeoffset",
+    "sysutcdatetime",
+    "getdate",
+    "getutcdate",
+    "curdate",
+    "curtime",
+    "utc_timestamp",
+    "utc_date",
+    "unix_timestamp",
+    "today",
+    "random",
+    "rand",
+    "uuid",
+    "gen_random_uuid",
+    "newid",
+    "sys_guid",
+    "generate_uuid",
+];
+
+/// `sql` may name a function from [`VOLATILE`]: read again, its rows may
+/// differ though nothing was written. Any word counts (in a string or a
+/// comment too): refusing a reuse too often is safe.
+fn volatile(sql: &str) -> bool {
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| VOLATILE.iter().any(|v| w.eq_ignore_ascii_case(v)))
+}
 
 /// The outputs a held attempt's part events carry.
 fn outputs_of(held: &[JobEvent]) -> Vec<OutputInfo> {
@@ -917,6 +983,25 @@ fn group_digits(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parts whose rows change with the time (or are random) aren't
+    /// reused; a word that only contains one is no such function.
+    #[test]
+    fn parts_that_change_with_the_time_are_volatile() {
+        for sql in [
+            "select now()",
+            "select * from t where d > CURRENT_DATE - 1",
+            "select getdate()",
+            "select x, random() from t",
+            "select sysdate from dual",
+            "select newid()",
+        ] {
+            assert!(volatile(sql), "{sql}");
+        }
+        for sql in ["select nowhere, randomized from t", "select * from orders where created_at > '2026-01-01'", "select uuid_col from t"] {
+            assert!(!volatile(sql), "{sql}");
+        }
+    }
 
     /// A server's position in what a part sent maps to the part as
     /// written: through pushdown's wrapper and the part's parameters; in

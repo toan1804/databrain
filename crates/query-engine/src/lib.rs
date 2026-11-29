@@ -268,6 +268,10 @@ pub struct QueryEngine {
     manual_commit: Mutex<std::collections::HashSet<String>>,
     /// Table descriptions in progress or recent ([`describe_cache`]).
     describes: describe_cache::DescribeCache,
+    /// Connections a write mark couldn't be saved for (the workspace
+    /// file busy or failing): none of their parts is reused while the
+    /// engine lives ([`QueryEngine::write_seq`]).
+    unmarked: Mutex<std::collections::HashSet<String>>,
 }
 
 impl QueryEngine {
@@ -295,6 +299,7 @@ impl QueryEngine {
             outputs: OutputRegistry::new(results.clone(), workspace.clone()),
             manual_commit: Mutex::new(Default::default()),
             describes: Default::default(),
+            unmarked: Mutex::new(Default::default()),
             results,
         })
     }
@@ -377,6 +382,8 @@ struct PartOf {
     connection_id: String,
     connection_name: String,
     kind: databrain_connector_core::ConnectorKind,
+    /// The connection's write count before it read ([`OutputInfo::write_seq`]).
+    write_seq: Option<i64>,
 }
 
 #[cfg(test)]

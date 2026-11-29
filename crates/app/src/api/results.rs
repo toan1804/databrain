@@ -441,6 +441,7 @@ pub(crate) fn store_test_data(
         part: None,
         part_of: None,
         started_at: None,
+        write_seq: None,
     });
     state.engine.outputs_changed();
     Ok(TestDataOutput { output, seed: data.seed, notes: data.notes, table: data.table })

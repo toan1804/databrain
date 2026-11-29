@@ -547,12 +547,16 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE meta_columns ADD COLUMN described INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE meta_tables_changed (connection_id TEXT PRIMARY KEY, changed_at INTEGER NOT NULL);
     "#,
-    // v28: when DataBrain last ran something on a connection that may have
-    // written there (DML too, unlike `meta_tables_changed`): a combined
-    // query's part read before it isn't reused ("Run the join only"). In the
-    // workspace, so the background jobs runner's writes count too.
+    // v28: a count of what DataBrain ran on a connection that may have
+    // written there (DML too, unlike `meta_tables_changed`), and the writes
+    // going on: a combined query's part read before the count last moved,
+    // or while a write went on, isn't reused ("Run the join only"). In the
+    // workspace, so the background jobs runner's writes count too. A count,
+    // not a time: a clock set back can't make a write look older than a read.
     r#"
-    CREATE TABLE conn_writes (connection_id TEXT PRIMARY KEY, written_at INTEGER NOT NULL);
+    CREATE TABLE conn_writes (connection_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+    CREATE TABLE conn_writes_open (id INTEGER PRIMARY KEY AUTOINCREMENT, connection_id TEXT NOT NULL, since INTEGER NOT NULL);
+    CREATE INDEX conn_writes_open_conn ON conn_writes_open (connection_id);
     "#,
 ];
 

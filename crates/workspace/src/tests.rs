@@ -363,7 +363,7 @@ fn schema_version_guard_and_backup() {
         let c = Connection::open(&path).unwrap();
         c.pragma_update(None, "user_version", 19i64).unwrap();
         // Undo v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
-        c.execute_batch("DROP TABLE conn_writes; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
+        c.execute_batch("DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
         // Undo v20, as an older version left it: schema `s`
         // indexed in full (index scope `*`), `hr.teams` indexed on its own,
         // and `hr.salaries` only seen in the explorer.
@@ -746,7 +746,7 @@ fn an_earlier_draft_of_v22_is_repaired() {
         // At v22, which then held v23's tables too: v23 runs over them.
         // Later migrations are taken back too, so they can run again.
         c.pragma_update(None, "user_version", 22i64).unwrap();
-        c.execute_batch("DROP TABLE conn_writes; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
+        c.execute_batch("DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
         c.execute_batch(
             "DROP TABLE job_after_pending; \
              CREATE TABLE job_after_pending (job_id TEXT PRIMARY KEY, after TEXT NOT NULL, added_at INTEGER NOT NULL); \
@@ -775,4 +775,39 @@ fn an_earlier_draft_of_v22_is_repaired() {
     let ws = Workspace::open(&path).unwrap();
     let n: i64 = ws.conn.lock().query_row("SELECT count(*) FROM job_after_pending", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 2);
+}
+
+/// Write counts ("Run the join only"): a write marked through one handle
+/// on the workspace file (the jobs runner's) is seen through another (the
+/// app's), so is a write going on; one left open by a process that stopped
+/// in it stops counting after `OPEN_WRITE_TTL_MS`.
+#[test]
+fn write_counts_are_shared_through_the_workspace_file() {
+    let dir = std::env::temp_dir().join(format!("databrain-ws-writes-{}", crate::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ws.db");
+    let app = Workspace::open(&path).unwrap();
+    let runner = Workspace::open(&path).unwrap();
+    let ids = ["a".to_string(), "b".to_string()];
+    assert_eq!(app.write_state("a", 1_000).unwrap(), (0, false), "nothing written");
+    runner.mark_written(&ids[..1]).unwrap();
+    assert_eq!(app.write_state("a", 1_000).unwrap(), (1, false));
+    assert_eq!(app.write_state("b", 1_000).unwrap(), (0, false));
+    // A write going on: seen, and the count moves when it starts and ends.
+    let open = runner.begin_write(&ids, 1_000).unwrap();
+    assert_eq!(app.write_state("a", 1_000).unwrap(), (2, true));
+    assert_eq!(app.write_state("b", 1_000).unwrap(), (1, true));
+    runner.end_write(&ids, &open).unwrap();
+    assert_eq!(app.write_state("a", 2_000).unwrap(), (3, false));
+    // Left open (its process stopped): going on until the TTL, then not.
+    runner.begin_write(&ids[..1], 1_000).unwrap();
+    assert!(app.write_state("a", 1_000 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap().1);
+    assert!(!app.write_state("a", 1_001 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap().1);
+    // The next write drops it.
+    let open = app.begin_write(&ids[..1], 2_000 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap();
+    let left: i64 = app.conn.lock().query_row("SELECT count(*) FROM conn_writes_open", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 1);
+    app.end_write(&ids[..1], &open).unwrap();
+    drop((app, runner));
+    let _ = std::fs::remove_dir_all(&dir);
 }

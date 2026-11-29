@@ -765,6 +765,8 @@ impl QueryEngine {
         match p.tx.as_ref().filter(|_| !p.may_commit) {
             Some(tx) => {
                 report.method = "transaction".into();
+                // Rolled back, but some databases commit DDL on their own.
+                let _written = self.write_mark(connection_id);
                 match exec(&p.session, Statement::internal(tx.begin), &cancel).await {
                     Ok(_) => {
                         let _ = run_plan(&p, data, None, None, &cancel, Some(&mut checks), &NoLoadObserver).await;

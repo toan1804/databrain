@@ -342,6 +342,10 @@ impl QueryEngine {
             .map(|p| (p.name, p.config.kind))
             .unwrap_or_else(|_| (req.connection_id.clone(), databrain_connector_core::ConnectorKind::Sqlite));
         let mut last_output: Option<String> = None;
+        // From the first statement that may write to the end of the run, a
+        // write goes on on the connection's server: a part read from it
+        // meanwhile isn't reused, nor one read before ("Run the join only").
+        let mut writing: Option<crate::describe_cache::WriteMark<'_>> = None;
 
         for stmt in &plan {
             if cancel.is_cancelled() {
@@ -349,7 +353,12 @@ impl QueryEngine {
                 break;
             }
             self.events.emit(JobEvent::StatementStarted { job_id: job_id.clone(), tab_id: req.tab_id.clone(), index: stmt.index, sql: stmt.sql().to_string() });
-            self.mark_changes(&req.connection_id, stmt);
+            if changes_tables(stmt.classification().kind) {
+                self.tables_may_have_changed(&req.connection_id);
+            }
+            if writing.is_none() && may_write(stmt, conn_kind) {
+                writing = Some(self.write_mark(&req.connection_id));
+            }
             let started_at = now_ms();
             let t0 = Instant::now();
             // The part a "Run this part" ran (or failed) on, and what it sent.
@@ -369,9 +378,11 @@ impl QueryEngine {
             // What may have changed a table (DDL; a call or block we can't
             // tell; a COMMIT of DDL run in a transaction): its kept
             // descriptions go, even after an error (part of a script may
-            // have run). Also before it (below), so one made while it ran
+            // have run). Also before it (above), so one made while it ran
             // isn't kept.
-            self.mark_changes(&req.connection_id, stmt);
+            if changes_tables(stmt.classification().kind) {
+                self.tables_may_have_changed(&req.connection_id);
+            }
 
             // A combined query's result is the outer query's, on Results (DuckDB);
             // a part run alone is its connection's, failed or not.
@@ -399,6 +410,7 @@ impl QueryEngine {
                     part: None,
                     part_of: part_of.map(|p| p.name.clone()),
                     started_at: Some(started_at),
+                    write_seq: part_of.and_then(|p| p.write_seq),
                 }))),
                 _ => None,
             };
@@ -467,6 +479,9 @@ impl QueryEngine {
         if let (Some(name), Some(h)) = (req.output_name.as_deref().filter(|n| !n.is_empty()), &last_output) {
             let _ = self.outputs.set_name(h, Some(name));
         }
+        // The write is over before anyone hears the run ended (a "Run the
+        // join only" started then must see it).
+        drop(writing);
         // Removed under the jobs lock `close_tab` marks it under: a tab
         // closed before this point is seen here, one closed after it has
         // every output of this run to free.
@@ -996,18 +1011,10 @@ fn changes_tables(kind: StatementKind) -> bool {
     matches!(kind, StatementKind::Ddl | StatementKind::Other | StatementKind::Unknown | StatementKind::Transaction)
 }
 
-impl QueryEngine {
-    /// Before and after statement `stmt` runs on `connection_id`: what may
-    /// have changed its tables forgets their descriptions
-    /// ([`Self::tables_may_have_changed`]), and anything but a read marks
-    /// the database written ([`Self::may_have_written`]: parts read before
-    /// aren't reused). A combined statement reads (its parts run elsewhere).
-    fn mark_changes(&self, connection_id: &str, stmt: &PlannedStatement) {
-        let kind = stmt.classification().kind;
-        if changes_tables(kind) {
-            self.tables_may_have_changed(connection_id);
-        } else if !stmt.combined && !kind.is_read() {
-            self.may_have_written(connection_id);
-        }
-    }
+/// Statement `stmt` (on a `kind` connection) may write: anything but a
+/// read, or a read that calls functions that aren't known built-ins (a
+/// user function can write, as `SELECT archive_orders()`). A combined
+/// statement reads (its parts run elsewhere and only read).
+fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorKind) -> bool {
+    !stmt.combined && (!stmt.classification().kind.is_read() || !databrain_connector_core::sql::unknown_functions(stmt.sql(), kind).is_empty())
 }

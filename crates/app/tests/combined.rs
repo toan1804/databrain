@@ -725,19 +725,6 @@ async fn a_failed_part_alone_is_its_connections_history() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_join_runs_again_on_the_parts_it_read() {
     let s = setup().await;
-    // The setup's writes are older than what follows.
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let parts_run = |s: &Setup, tab: &str| -> Vec<(String, bool)> {
-        s.events
-            .0
-            .lock()
-            .iter()
-            .filter_map(|e| match e {
-                JobEvent::PartFinished { tab_id, part, reused, .. } if tab_id == tab => Some((part.clone(), *reused)),
-                _ => None,
-            })
-            .collect()
-    };
     let history = |s: &Setup| s.st.workspace.list_history(&Default::default()).unwrap().len();
     let first = s.run(req(&s.sales, "t-reuse", JOIN)).await.unwrap();
     assert_eq!(s.rows(&first[0]), vec!["Ann|10.0", "Bo|7.0"]);
@@ -745,9 +732,7 @@ async fn the_join_runs_again_on_the_parts_it_read() {
 
     // Nothing written since: both parts reused, no history row for them.
     let before = history(&s);
-    let mut r = req(&s.sales, "t-reuse", JOIN);
-    r.reuse_parts = true;
-    let out = s.run(r).await.unwrap();
+    let out = s.run(join_only(&s.sales, "t-reuse", JOIN)).await.unwrap();
     assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0"]);
     assert_eq!(parts_run(&s, "t-reuse"), vec![("o".to_string(), true), ("c".to_string(), true)]);
     assert!(out[0].notices.iter().any(|n| n.contains("Reused this tab's rows of `o` (read ") && n.contains("outside DataBrain")), "{:?}", out[0].notices);
@@ -758,12 +743,8 @@ async fn the_join_runs_again_on_the_parts_it_read() {
 
     // A write on Sales DB (another tab): its part is read again, crm's isn't.
     s.ok(&s.sales, "insert into orders values (4, 30, 1)").await;
-    assert!(s.st.workspace.last_written(&s.sales).unwrap().is_some());
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     s.events.0.lock().clear();
-    let mut r = req(&s.sales, "t-reuse", JOIN);
-    r.reuse_parts = true;
-    let out = s.run(r).await.unwrap();
+    let out = s.run(join_only(&s.sales, "t-reuse", JOIN)).await.unwrap();
     assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0", "Cy|1.0"]);
     assert_eq!(parts_run(&s, "t-reuse"), vec![("c".to_string(), true), ("o".to_string(), false)]);
 
@@ -771,11 +752,8 @@ async fn the_join_runs_again_on_the_parts_it_read() {
     let copy = s.st.workspace.get_connection(&s.sales).unwrap();
     let copy = s.st.workspace.save_connection(ConnectionProfile { id: String::new(), name: "Sales copy".into(), ..copy }).unwrap();
     s.ok(&copy.id, "update orders set total = 2 where id = 4").await;
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     s.events.0.lock().clear();
-    let mut r = req(&s.sales, "t-reuse", JOIN);
-    r.reuse_parts = true;
-    let out = s.run(r).await.unwrap();
+    let out = s.run(join_only(&s.sales, "t-reuse", JOIN)).await.unwrap();
     assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0", "Cy|2.0"]);
     assert!(parts_run(&s, "t-reuse").contains(&("o".to_string(), false)));
 
@@ -783,33 +761,138 @@ async fn the_join_runs_again_on_the_parts_it_read() {
     // changed, reads again.
     s.ok(&s.sales, "select count(*) from orders").await;
     s.events.0.lock().clear();
-    let mut r = req(&s.sales, "t-other", JOIN);
-    r.reuse_parts = true;
-    s.run(r).await.unwrap();
+    s.run(join_only(&s.sales, "t-other", JOIN)).await.unwrap();
     let mut other = parts_run(&s, "t-other");
     other.sort();
     assert_eq!(other, vec![("c".to_string(), false), ("o".to_string(), false)]);
-    let mut r = req(&s.sales, "t-reuse", &JOIN.replace("select id, name from customers", "select id, upper(name) as name from customers"));
-    r.reuse_parts = true;
     s.events.0.lock().clear();
-    let out = s.run(r).await.unwrap();
+    let out =
+        s.run(join_only(&s.sales, "t-reuse", &JOIN.replace("select id, name from customers", "select id, upper(name) as name from customers"))).await.unwrap();
     assert_eq!(s.rows(&out[0]), vec!["ANN|10.0", "BO|7.0", "CY|2.0"]);
     assert_eq!(parts_run(&s, "t-reuse").iter().filter(|(p, reused)| p == "c" && !reused).count(), 1);
 }
 
-/// What DataBrain runs that may write marks the database written: DML too
-/// (not only DDL), on every connection to it; reads don't.
+/// A "Run the join only" request.
+fn join_only(conn: &str, tab: &str, sql: &str) -> RunRequest {
+    let mut r = req(conn, tab, sql);
+    r.reuse_parts = true;
+    r
+}
+
+/// The parts of `tab`'s runs (since the events were last cleared), and
+/// whether each was reused.
+fn parts_run(s: &Setup, tab: &str) -> Vec<(String, bool)> {
+    s.events
+        .0
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            JobEvent::PartFinished { tab_id, part, reused, .. } if tab_id == tab => Some((part.clone(), *reused)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What is never reused: a part read while a write went on there (another
+/// process's, through the workspace file), one read before the
+/// connection's settings changed, one whose rows change with the time, a
+/// DuckDB part. A part run alone ("Run this part") is reused like a join's.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_join_doesnt_reuse() {
+    let s = setup().await;
+    let reused = |s: &Setup, tab: &str| parts_run(s, tab).into_iter().filter(|(_, r)| *r).map(|(p, _)| p).collect::<Vec<_>>();
+    // A write going on in another process: parts read meanwhile aren't
+    // reused, even once it ended; the ones read after are.
+    let now = databrain_workspace::now_ms();
+    let open = s.st.workspace.begin_write(std::slice::from_ref(&s.crm), now).unwrap();
+    s.run(req(&s.sales, "t-n1", JOIN)).await.unwrap();
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n1", JOIN)).await.unwrap();
+    assert_eq!(reused(&s, "t-n1"), ["o"], "crm's part was read during the write");
+    s.st.workspace.end_write(std::slice::from_ref(&s.crm), &open).unwrap();
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n1", JOIN)).await.unwrap();
+    assert_eq!(reused(&s, "t-n1"), ["o"], "nor after it ended");
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n1", JOIN)).await.unwrap();
+    assert_eq!(reused(&s, "t-n1"), ["o", "c"]);
+
+    // The connection's settings changed (another user or database): read again.
+    let p = s.st.workspace.get_connection(&s.crm).unwrap();
+    let mut changed = p.clone();
+    changed.config.options.insert("note".into(), "x".into());
+    databrain_app::api::save_connection(
+        &s.st,
+        databrain_app::api::SaveConnectionArgs { profile: changed, secret: None, clear_secret: false, extra_secrets: Default::default() },
+    )
+    .unwrap();
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n1", JOIN)).await.unwrap();
+    assert_eq!(reused(&s, "t-n1"), ["o"]);
+
+    // Rows that change with the time; a DuckDB part.
+    let timed = "with o as (@\"Sales DB\" select id, current_timestamp as at from orders), c as (@crm select id from customers) select count(*) from o, c";
+    let out = s.run(req(&s.sales, "t-n2", timed)).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n2", timed)).await.unwrap();
+    assert_eq!(reused(&s, "t-n2"), ["c"]);
+    let results = s.st.engine.results_connection().unwrap().name;
+    let duck = format!("with d as (@\"{results}\" select 1 as x), c as (@crm select id from customers) select count(*) from d, c");
+    let out = s.run(req(&s.sales, "t-n3", &duck)).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    assert!(parts_run(&s, "t-n3").contains(&("d".to_string(), false)), "the DuckDB part ran");
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n3", &duck)).await.unwrap();
+    assert_eq!(reused(&s, "t-n3"), ["c"]);
+
+    // A part run alone, then the join only: that part isn't read again.
+    let mut r = req(&s.sales, "t-n4", JOIN);
+    r.only_part = Some("c".into());
+    s.run(r).await.unwrap();
+    s.events.0.lock().clear();
+    s.run(join_only(&s.sales, "t-n4", JOIN)).await.unwrap();
+    assert_eq!(parts_run(&s, "t-n4"), vec![("c".to_string(), true), ("o".to_string(), false)]);
+}
+
+/// What DataBrain runs that may write moves the write count of every
+/// connection to that server, however it ends: DML, DDL, a failed write,
+/// a read calling a function that isn't a built-in, a Commit, saved grid
+/// edits. Reads don't, and nothing counts as going on once it ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_mark_the_database_and_reads_dont() {
     let s = setup().await;
-    let at = |id: &str| s.st.workspace.last_written(id).unwrap();
+    let at = |id: &str| s.st.workspace.write_state(id, databrain_workspace::now_ms()).unwrap();
     let crm = at(&s.crm);
     s.ok(&s.sales, "select * from orders").await;
     let sales = at(&s.sales);
     s.ok(&s.sales, "select * from orders").await;
     assert_eq!(at(&s.sales), sales, "a read is no write");
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    s.ok(&s.sales, "delete from orders where id = 99").await;
-    assert!(at(&s.sales) > sales);
+    for sql in ["delete from orders where id = 99", "create table t2 (x int)", "insert into nope values (1)", "select archive_orders()"] {
+        let before = at(&s.sales).0;
+        let _ = s.run(req(&s.sales, "t-w", sql)).await;
+        let (after, writing) = at(&s.sales);
+        assert!(after > before && !writing, "{sql}: {before} -> {after}");
+    }
+    // The Commit button.
+    s.run(req(&s.sales, "t-tx", "begin")).await.unwrap();
+    s.run(req(&s.sales, "t-tx", "insert into orders values (9, 9, 9)")).await.unwrap();
+    let before = at(&s.sales).0;
+    databrain_app::api::end_transaction(&s.st, &s.sales, "t-tx", true).await.unwrap();
+    assert!(at(&s.sales).0 > before);
+    // Saved grid edits.
+    let target = databrain_query_engine::edit::EditTarget {
+        connection_id: s.sales.clone(),
+        schema: "main".into(),
+        table: "orders".into(),
+        key_columns: vec![0],
+        columns: vec![Some("id".into()), Some("customer_id".into()), Some("total".into())],
+        apply: "transaction".into(),
+    };
+    let before = at(&s.sales).0;
+    let edit = [databrain_query_engine::edit::EditStatement { sql: "UPDATE orders SET total = 8 WHERE id = 9".into(), expect_rows: Some(1) }];
+    s.st.engine.apply_edits(&target, "t-e", &edit).await.unwrap();
+    assert!(at(&s.sales).0 > before);
+    assert!(!at(&s.sales).1);
     assert_eq!(at(&s.crm), crm, "another database");
 }

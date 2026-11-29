@@ -562,11 +562,12 @@ fn engine(s: &mut Suite) {
         let run = run.clone();
         move || run(&many)
     });
-    // Writes: each marks its database written before and after it runs
-    // (a combined query's parts read before aren't reused).
+    // Writes: the run marks its database written at its first write and
+    // when it ends (a combined query's parts read before or meanwhile
+    // aren't reused).
     run("create table w (id integer)");
     let writes = (0..200).map(|i| format!("insert into w values ({i})")).collect::<Vec<_>>().join(";\n");
-    s.add("run_writes_200", "a script of 200 inserts runs (each marks its database written)", 400, Some((200.0, "statements")), move || run(&writes));
+    s.add("run_writes_200", "a script of 200 inserts runs (one write mark for the run)", 400, Some((200.0, "statements")), move || run(&writes));
     for suffix in ["", "-wal", "-shm", "-journal"] {
         s.temp_files.push(std::path::PathBuf::from(format!("{}{suffix}", path.display())));
     }
