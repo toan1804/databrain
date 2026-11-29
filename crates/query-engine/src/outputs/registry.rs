@@ -159,6 +159,11 @@ pub struct OutputInfo {
     pub statement_index: usize,
     #[ts(as = "f64")]
     pub created_at: i64,
+    /// When the statement that read it started (ms; `created_at` when not
+    /// known): rows read before a write may not have it.
+    #[serde(default)]
+    #[ts(as = "f64")]
+    pub started_at: i64,
     pub rows: usize,
     pub columns: Vec<ColumnMeta>,
     /// Cut at the row limit: more rows exist at the source.
@@ -242,6 +247,8 @@ pub struct NewOutput {
     pub part: Option<String>,
     /// A part run alone (its name): see [`OutputInfo::part_of`].
     pub part_of: Option<String>,
+    /// When its statement started (ms); `None`: now.
+    pub started_at: Option<i64>,
 }
 
 #[derive(Default)]
@@ -766,6 +773,7 @@ impl OutputRegistry {
                 tab_id: n.tab_id.clone(),
                 statement_index: n.statement_index,
                 created_at: now,
+                started_at: n.started_at.unwrap_or(now),
                 rows: n.result.total_rows,
                 columns: n.result.columns.clone(),
                 truncated: n.result.truncated,
@@ -797,6 +805,42 @@ impl OutputRegistry {
         };
         self.enforce_budget();
         info
+    }
+
+    /// "Run the join only": the newest output of `tab` for part `name` (a
+    /// join's part, or the part run alone) that holds what the part would
+    /// read now: on `connection`, read with one of `sqls` (the part as
+    /// bound, or exactly what this run would send), whole (not cut), its
+    /// rows in memory or on disk, and read after `written` (the last time
+    /// its database may have been written, ms). Claimed under the registry's
+    /// lock: it is one of the tab's results again (active, so not freed),
+    /// and nothing else can free it in between.
+    pub fn claim_part_output(&self, tab: &str, name: &str, connection: &str, sqls: &[&str], written: Option<i64>) -> Option<OutputInfo> {
+        let now = now_ms();
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        let h = g
+            .by_handle
+            .values()
+            .filter(|o| {
+                o.tab_id == tab
+                    && o.part.as_deref().or(o.part_of.as_deref()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    && o.connection_id == connection
+                    && sqls.contains(&o.sql.as_str())
+                    && !o.truncated
+                    && o.state == OutputState::Live
+                    && written.is_none_or(|w| o.started_at > w)
+            })
+            .max_by_key(|o| (o.created_at, handle_num(&o.handle)))
+            .map(|o| o.handle.clone())?;
+        let o = g.by_handle.get_mut(&h)?;
+        o.active = true;
+        o.last_used = now;
+        let list = g.active.entry(tab.to_string()).or_default();
+        if !list.contains(&h) {
+            list.push(h.clone());
+        }
+        Some(o.clone())
     }
 
     /// Tab closed: free its unnamed, unpinned outputs.
@@ -1284,7 +1328,57 @@ pub(crate) mod tests {
             session_key: String::new(),
             part: None,
             part_of: None,
+            started_at: None,
         })
+    }
+
+    /// "Run the join only" claims this tab's newest whole output of the part
+    /// on its connection, read with the SQL asked and after the last write;
+    /// claimed, it is one of the tab's results again (not freed).
+    #[test]
+    fn a_part_output_is_claimed_only_when_it_holds_what_the_part_reads_now() {
+        let r = reg();
+        let part = |tab: &str, name: &str, sql: &str, truncated: bool, started_at: i64| {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))]).unwrap();
+            let rs = r.results.insert_complete(uuid::Uuid::new_v4().to_string(), schema, vec![batch], truncated);
+            let info = rs.lock().info();
+            r.add(NewOutput {
+                result: info,
+                connection_id: "pg".into(),
+                connection_name: "PG".into(),
+                kind: ConnectorKind::Postgres,
+                sql: sql.into(),
+                tab_id: tab.into(),
+                statement_index: 0,
+                row_limit: None,
+                origin: Origin::User,
+                session_key: String::new(),
+                part: Some(name.into()),
+                part_of: None,
+                started_at: Some(started_at),
+            })
+        };
+        let old = part("t", "o", "select 1", false, 100);
+        let new = part("t", "o", "select 1", false, 200);
+        part("t", "o", "select 2", false, 300);
+        part("t", "o", "select 1", true, 400);
+        part("u", "o", "select 1", false, 500);
+        r.begin_run("t");
+        assert!(!r.get(&new.handle).unwrap().active);
+        let claim = |sqls: &[&str], written: Option<i64>| r.claim_part_output("t", "O", "pg", sqls, written).map(|o| o.handle);
+        // The newest one with this SQL that isn't cut, of this tab.
+        assert_eq!(claim(&["select 1"], None), Some(new.handle.clone()));
+        assert!(r.get(&new.handle).unwrap().active && r.for_tab("t").iter().any(|o| o.handle == new.handle));
+        assert_eq!(claim(&["select 1"], Some(150)), Some(new.handle.clone()));
+        // Read no later than the last write: not reused.
+        assert_eq!(claim(&["select 1"], Some(200)), None);
+        assert_eq!(claim(&["select 9"], None), None);
+        assert_eq!(r.claim_part_output("t", "o", "other", &["select 1"], None), None);
+        assert_eq!(r.claim_part_output("t", "x", "pg", &["select 1"], None), None);
+        // A freed one isn't.
+        r.remove(&new.handle).unwrap();
+        assert_eq!(claim(&["select 1"], None), Some(old.handle));
     }
 
     /// The job steps' active bytes leave out the step being run again (its

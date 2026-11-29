@@ -84,6 +84,7 @@ async fn run(st: &AppState, conn: &str, sql: &str) {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     };
     let out = st.engine.run_and_wait(&st.hub, r, None).await.unwrap();
     if let Some(e) = out.iter().find_map(|o| o.error.as_ref()) {

@@ -86,6 +86,9 @@ pub enum JobEvent {
         /// empty: it ran as written.
         pushed: Vec<String>,
         output: Box<OutputInfo>,
+        /// Not read again: this tab's earlier output of the part ("Run the
+        /// join only"; its `started_at` says when it was read).
+        reused: bool,
     },
     /// Outputs were added, renamed, pinned or evicted (job/tab ids empty).
     OutputsChanged {

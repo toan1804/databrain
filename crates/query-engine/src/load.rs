@@ -638,6 +638,8 @@ impl QueryEngine {
     ) -> Result<LoadReport> {
         // Preparing only reads (the target, its columns); the before SQL runs in the plan.
         let p = self.prepare_load(connection_id, tab, spec, Some(rows), false).await.map_err(|e| before_writing(obs, e))?;
+        // Rows read from its database before the load ends may be out of date.
+        let _written = self.write_mark(connection_id);
         obs.event(LoadEvent::Info(format!(
             "Writing {} rows into {} on {} ({}, in batches of up to {} rows / {} KB): {}",
             match (&rest, expected) {

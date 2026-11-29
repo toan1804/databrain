@@ -140,9 +140,32 @@ impl QueryEngine {
         for id in &ids {
             self.forget_descriptions(id);
         }
-        if let Err(e) = self.workspace.meta_tables_may_have_changed(&ids, databrain_workspace::now_ms()) {
+        let now = databrain_workspace::now_ms();
+        if let Err(e) = self.workspace.meta_tables_may_have_changed(&ids, now) {
             tracing::warn!(error = %e, "could not mark cached tables stale");
         }
+        if let Err(e) = self.workspace.mark_written(&ids, now) {
+            tracing::warn!(error = %e, "could not mark the connection written");
+        }
+    }
+
+    /// Something run on the connection may have written there (DML, a
+    /// load, saved grid edits; DDL through [`Self::tables_may_have_changed`]):
+    /// rows read from its database before now (a combined query's parts)
+    /// aren't reused. The same for the other connections to that database.
+    pub fn may_have_written(&self, connection_id: &str) {
+        let ids = self.same_database(connection_id);
+        if let Err(e) = self.workspace.mark_written(&ids, databrain_workspace::now_ms()) {
+            tracing::warn!(error = %e, "could not mark the connection written");
+        }
+    }
+
+    /// [`Self::may_have_written`] now and again when the returned mark is
+    /// dropped (when the write is done, however it ends): a read that ran
+    /// while it wrote counts as before it.
+    pub(crate) fn write_mark(&self, connection_id: &str) -> WriteMark<'_> {
+        self.may_have_written(connection_id);
+        WriteMark { engine: self, connection_id: connection_id.to_string() }
     }
 
     /// The connection and the others that point at the same database: the
@@ -154,5 +177,18 @@ impl QueryEngine {
         let mine = target(&me.config);
         let known = mine.1.is_some() || mine.4.is_some();
         all.iter().filter(|p| p.id == connection_id || (known && target(&p.config) == mine)).map(|p| p.id.clone()).collect()
+    }
+}
+
+/// A write in progress on a connection ([`QueryEngine::write_mark`]): marks
+/// it written again when dropped.
+pub(crate) struct WriteMark<'e> {
+    engine: &'e QueryEngine,
+    connection_id: String,
+}
+
+impl Drop for WriteMark<'_> {
+    fn drop(&mut self) {
+        self.engine.may_have_written(&self.connection_id);
     }
 }

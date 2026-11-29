@@ -349,9 +349,7 @@ impl QueryEngine {
                 break;
             }
             self.events.emit(JobEvent::StatementStarted { job_id: job_id.clone(), tab_id: req.tab_id.clone(), index: stmt.index, sql: stmt.sql().to_string() });
-            if changes_tables(stmt.classification().kind) {
-                self.tables_may_have_changed(&req.connection_id);
-            }
+            self.mark_changes(&req.connection_id, stmt);
             let started_at = now_ms();
             let t0 = Instant::now();
             // The part a "Run this part" ran (or failed) on, and what it sent.
@@ -373,9 +371,7 @@ impl QueryEngine {
             // descriptions go, even after an error (part of a script may
             // have run). Also before it (below), so one made while it ran
             // isn't kept.
-            if changes_tables(stmt.classification().kind) {
-                self.tables_may_have_changed(&req.connection_id);
-            }
+            self.mark_changes(&req.connection_id, stmt);
 
             // A combined query's result is the outer query's, on Results (DuckDB);
             // a part run alone is its connection's, failed or not.
@@ -402,6 +398,7 @@ impl QueryEngine {
                     session_key: req.session_key().to_string(),
                     part: None,
                     part_of: part_of.map(|p| p.name.clone()),
+                    started_at: Some(started_at),
                 }))),
                 _ => None,
             };
@@ -997,4 +994,20 @@ impl Drop for RowTap {
 /// Statements after which a table's kept description may be wrong.
 fn changes_tables(kind: StatementKind) -> bool {
     matches!(kind, StatementKind::Ddl | StatementKind::Other | StatementKind::Unknown | StatementKind::Transaction)
+}
+
+impl QueryEngine {
+    /// Before and after statement `stmt` runs on `connection_id`: what may
+    /// have changed its tables forgets their descriptions
+    /// ([`Self::tables_may_have_changed`]), and anything but a read marks
+    /// the database written ([`Self::may_have_written`]: parts read before
+    /// aren't reused). A combined statement reads (its parts run elsewhere).
+    fn mark_changes(&self, connection_id: &str, stmt: &PlannedStatement) {
+        let kind = stmt.classification().kind;
+        if changes_tables(kind) {
+            self.tables_may_have_changed(connection_id);
+        } else if !stmt.combined && !kind.is_read() {
+            self.may_have_written(connection_id);
+        }
+    }
 }

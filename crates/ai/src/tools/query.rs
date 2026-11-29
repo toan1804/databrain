@@ -124,6 +124,7 @@ impl ToolContext {
                     part_rows: None,
                     pushdown: None,
                     only_part: None,
+                    reuse_parts: false,
                 },
                 Some(self.cancel.clone()),
             )
@@ -597,6 +598,7 @@ impl ToolContext {
                     part_rows: None,
                     pushdown: None,
                     only_part: None,
+                    reuse_parts: false,
                 },
                 Some(self.cancel.clone()),
             )
@@ -680,6 +682,7 @@ impl ToolContext {
                     part_rows: None,
                     pushdown: None,
                     only_part: None,
+                    reuse_parts: false,
                 },
                 Some(self.cancel.clone()),
             )

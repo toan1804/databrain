@@ -367,9 +367,9 @@ impl QueryEngine {
     }
 
     /// Drop what an attempt kept (its parts' outputs and the join's), when
-    /// the statement runs again.
-    fn drop_attempt(&self, outputs: &[OutputInfo], join_result: Option<&str>) {
-        for o in outputs {
+    /// the statement runs again; never an output it reused (`keep`).
+    fn drop_attempt(&self, outputs: &[OutputInfo], join_result: Option<&str>, keep: &[Option<OutputInfo>]) {
+        for o in outputs.iter().filter(|o| !keep.iter().flatten().any(|k| k.handle == o.handle)) {
             let _ = self.outputs.remove(&o.handle);
             self.results.remove(&o.result_id);
         }
@@ -422,6 +422,21 @@ impl QueryEngine {
         )
     }
 
+    /// This tab's earlier output of part `p` that may stand for it now
+    /// ([`OutputRegistry::claim_part_output`](crate::OutputRegistry::claim_part_output)):
+    /// read as bound (its rows are a superset: the outer query applies every
+    /// term again) or with exactly what this run sends (unless a limit is
+    /// pushed with filters, which is checked after the run), after the last
+    /// write on its database.
+    fn claim_part(&self, req: &RunRequest, p: &PartPlan) -> Option<OutputInfo> {
+        let written = self.workspace.last_written(&p.connection_id).ok().flatten();
+        let mut sqls = vec![p.bound.sql()];
+        if p.checked_limit.is_none() && p.sent.sql() != p.bound.sql() {
+            sqls.push(p.sent.sql());
+        }
+        self.outputs.claim_part_output(&req.tab_id, &p.name, &p.connection_id, &sqls, written)
+    }
+
     /// The rows a part may have: the run's own (`part_rows`, 0 = no
     /// limit), else the setting, else [`PART_ROWS_DEFAULT`].
     fn part_rows(&self, req: &RunRequest) -> Option<usize> {
@@ -468,9 +483,12 @@ impl QueryEngine {
                 from_cache = self.push_down(job_id, stmt.index, req, &mut plan, &cancel, fresh, limit_with_where).await;
             }
             let cached = from_cache.iter().any(|c| *c);
+            // "Run the join only": the parts this tab read already, and that
+            // nothing DataBrain ran has written since, aren't read again.
+            let claimed: Vec<Option<OutputInfo>> = plan.parts.iter().map(|p| if req.reuse_parts { self.claim_part(req, p) } else { None }).collect();
             // A run that may be done again shows its parts only once it is final.
             let hold = attempt < 2 && (cached || plan.parts.iter().any(|p| p.checked_limit.is_some()));
-            let (parts, held) = self.run_parts(job_id, req, stmt, &plan, cap, &cancel, waiter, text, hold).await;
+            let (parts, held) = self.run_parts(job_id, req, stmt, &plan, &claimed, cap, &cancel, waiter, text, hold).await;
             let emit = |held: Vec<JobEvent>| {
                 for ev in held {
                     if let Some(w) = waiter {
@@ -483,7 +501,7 @@ impl QueryEngine {
                 Ok(outs) => outs,
                 Err(e) => {
                     if hold && cached && e.kind != "cancelled" && self.types_changed(job_id, stmt.index, req, &plan, &from_cache, &cancel).await {
-                        self.drop_attempt(&outputs_of(&held), None);
+                        self.drop_attempt(&outputs_of(&held), None, &claimed);
                         fresh = true;
                         notices.push(TYPES_CHANGED.into());
                         continue;
@@ -503,7 +521,7 @@ impl QueryEngine {
                 })
             });
             if hold && stale && self.types_changed(job_id, stmt.index, req, &plan, &from_cache, &cancel).await {
-                self.drop_attempt(&outs, None);
+                self.drop_attempt(&outs, None, &claimed);
                 fresh = true;
                 notices.push(TYPES_CHANGED.into());
                 continue;
@@ -531,7 +549,7 @@ impl QueryEngine {
                         self.drop_session(&results.id, req.session_key());
                     }
                     if hold && cached && e.kind != "cancelled" && self.types_changed(job_id, stmt.index, req, &plan, &from_cache, &cancel).await {
-                        self.drop_attempt(&outs, None);
+                        self.drop_attempt(&outs, None, &claimed);
                         fresh = true;
                         notices.push(TYPES_CHANGED.into());
                         continue;
@@ -551,13 +569,21 @@ impl QueryEngine {
                 .zip(&outs)
                 .any(|(p, out)| p.checked_limit.is_some_and(|n| out.rows >= n && joined.is_some_and(|(rows, cut)| rows < n || cut)));
             if hold && short {
-                self.drop_attempt(&outs, o.result.as_ref().map(|r| r.id.as_str()));
+                self.drop_attempt(&outs, o.result.as_ref().map(|r| r.id.as_str()), &claimed);
                 limit_with_where = false;
                 notices.push("A part's pushed filter kept rows the query then dropped, so its limit wasn't enough: it was read again without the limit".into());
                 continue;
             }
             emit(held);
             let mut o = o;
+            let reused: Vec<String> =
+                plan.parts.iter().zip(&claimed).filter_map(|(p, c)| c.as_ref().map(|c| format!("`{}` ({})", p.name, ago(now_ms() - c.started_at)))).collect();
+            if !reused.is_empty() {
+                notices.push(format!(
+                    "Reused this tab's rows of {} (nothing DataBrain ran has written there since). Changes made outside DataBrain aren't seen: run the statement to read every part again",
+                    reused.join(", ")
+                ));
+            }
             o.notices.extend(notices);
             // What ran, reading each part as `results.<handle>`: the output's
             // SQL, so whatever reads the join later (the assistant's policy
@@ -567,7 +593,8 @@ impl QueryEngine {
         Err(EngineError::new("internal", "the combined query ran again too often"))
     }
 
-    /// Run the parts of `plan` (four at once), each an output of the tab.
+    /// Run the parts of `plan` (four at once), each an output of the tab;
+    /// a part `claimed` (reused) isn't run, its output stands for it.
     /// With `hold`, their `PartFinished` events are returned instead of sent
     /// (the statement may run again); else sent as each finishes. A part
     /// that fails stops the others.
@@ -578,6 +605,7 @@ impl QueryEngine {
         req: &RunRequest,
         stmt: &PlannedStatement,
         plan: &CombinedPlan,
+        claimed: &[Option<OutputInfo>],
         cap: Option<usize>,
         cancel: &CancellationToken,
         waiter: Option<&Waiter>,
@@ -587,41 +615,56 @@ impl QueryEngine {
         let stop = cancel.child_token();
         let rows = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicUsize::new(0));
-        let mut outs: Vec<Option<OutputInfo>> = vec![None; plan.parts.len()];
+        let mut outs: Vec<Option<OutputInfo>> = claimed.to_vec();
         let mut held: Vec<JobEvent> = Vec::new();
         let mut failure: Option<EngineError> = None;
         let mut tasks = tokio::task::JoinSet::new();
+        let finished = |i: usize, output: OutputInfo, reused: bool, held: &mut Vec<JobEvent>| {
+            let p = &plan.parts[i];
+            let ev = JobEvent::PartFinished {
+                job_id: job_id.to_string(),
+                tab_id: req.tab_id.clone(),
+                index: stmt.index,
+                part: p.name.clone(),
+                connection_name: p.connection_name.clone(),
+                pushed: if reused { Vec::new() } else { p.pushed.clone() },
+                output: Box::new(output),
+                reused,
+            };
+            if hold {
+                held.push(ev);
+            } else {
+                if let Some(w) = waiter {
+                    let _ = w.send(ev.clone());
+                }
+                self.events.emit(ev);
+            }
+        };
+        for (i, c) in claimed.iter().enumerate() {
+            if let Some(o) = c {
+                finished(i, o.clone(), true, &mut held);
+            }
+        }
         let mut next = 0;
         loop {
+            while next < plan.parts.len() && claimed[next].is_some() {
+                next += 1;
+            }
             while next < plan.parts.len() && tasks.len() < PARALLEL_PARTS && failure.is_none() && !stop.is_cancelled() {
                 let (engine, part, i) = (self.clone(), plan.parts[next].clone(), next);
                 let (req, stop) = (req.clone(), stop.clone());
                 let run = PartRun { job_id: job_id.to_string(), index: stmt.index, part: i, rows: rows.clone(), bytes: bytes.clone() };
                 tasks.spawn(async move { (i, engine.run_part(&req, &part, run, cap, stop).await) });
                 next += 1;
+                while next < plan.parts.len() && claimed[next].is_some() {
+                    next += 1;
+                }
             }
             let Some(done) = tasks.join_next().await else { break };
             match done {
                 Ok((i, Ok(output))) => {
-                    let p = &plan.parts[i];
                     outs[i] = Some(output.clone());
-                    let ev = JobEvent::PartFinished {
-                        job_id: job_id.to_string(),
-                        tab_id: req.tab_id.clone(),
-                        index: stmt.index,
-                        part: p.name.clone(),
-                        connection_name: p.connection_name.clone(),
-                        pushed: p.pushed.clone(),
-                        output: Box::new(output),
-                    };
-                    if hold {
-                        held.push(ev);
-                    } else {
-                        if let Some(w) = waiter {
-                            let _ = w.send(ev.clone());
-                        }
-                        self.events.emit(ev);
-                    }
+                    finished(i, output, false, &mut held);
                 }
                 Ok((i, Err(e))) => {
                     // The first real failure says why; a part stopped because
@@ -686,6 +729,7 @@ impl QueryEngine {
                 session_key: req.session_key().to_string(),
                 part: Some(p.name.clone()),
                 part_of: None,
+                started_at: Some(started_at),
             })
         });
         let (status, rows, error) = match &outcome {
@@ -843,6 +887,17 @@ fn kind_words(k: StatementKind) -> &'static str {
         StatementKind::Transaction => "transaction control",
         StatementKind::Other => "an admin statement",
         StatementKind::Unknown => "DataBrain can't tell that it only reads",
+    }
+}
+
+/// How long ago `ms` milliseconds is, in words: "read 40 s ago", "read 3 min ago".
+fn ago(ms: i64) -> String {
+    let s = (ms.max(0) / 1000) as u64;
+    match s {
+        0..60 => format!("read {s} s ago"),
+        60..3600 => format!("read {} min ago", s / 60),
+        3600..86_400 => format!("read {} h {} min ago", s / 3600, s % 3600 / 60),
+        _ => format!("read {} days ago", s / 86_400),
     }
 }
 

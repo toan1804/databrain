@@ -440,6 +440,7 @@ pub(crate) fn store_test_data(
         session_key: String::new(),
         part: None,
         part_of: None,
+        started_at: None,
     });
     state.engine.outputs_changed();
     Ok(TestDataOutput { output, seed: data.seed, notes: data.notes, table: data.table })

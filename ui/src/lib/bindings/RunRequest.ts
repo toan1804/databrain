@@ -52,4 +52,11 @@ pushdown?: boolean | null,
  * `sql`, alone on its connection ("Run this part"): its rows are the
  * statement's result, read whole up to the part cap, without pushdown.
  */
-only_part?: string | null, };
+only_part?: string | null, 
+/**
+ * "Run the join only": a part whose rows this tab already read, and
+ * that its database can't have changed since (as far as DataBrain
+ * knows), is reused instead of read again
+ * (`OutputRegistry::claim_part_output`); the others run.
+ */
+reuse_parts?: boolean, };

@@ -586,6 +586,7 @@ pub async fn explore_query(state: &AppState, connection_id: &str, key: &str, sql
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     };
     let outcomes = state.engine.run_and_wait(&state.hub, req, None).await?;
     let [o] = outcomes.as_slice() else {

@@ -68,6 +68,7 @@ fn req(f: &Fixture, sql: &str) -> RunRequest {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     }
 }
 
@@ -1668,6 +1669,7 @@ async fn a_table_is_described_once_for_callers_together() {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     };
     let hub = crate::EventHub::new(Arc::new(CollectingSink::default()));
     assert!(engine.run_and_wait(&hub, r("select 1"), None).await.unwrap().iter().all(|o| o.error.is_none()));

@@ -101,6 +101,8 @@ export interface SqlEditorSetup {
   gutters?: boolean;
   /** Editor-specific keys (run, save…), before the shared ones. */
   keys?: readonly KeyBinding[];
+  /** "Run the join only" of the combined statement at the cursor (query tabs). */
+  runJoin?: (view: EditorView) => void;
   onMenu: (at: { x: number; y: number }) => void;
   onDocChange: (text: string) => void;
   onFocus?: () => void;
@@ -117,7 +119,7 @@ export function sqlEditorExtensions(o: SqlEditorSetup): Extension[] {
     sqlFolding(),
     // Combined queries: each part marked in its connection's colour (query
     // tabs: a gutter bar and the row of the statement's connections too).
-    combinedParts({ gutter: !!o.gutters, summary: !!o.gutters }),
+    combinedParts({ gutter: !!o.gutters, summary: !!o.gutters, onRunJoin: o.runJoin }),
     history(),
     drawSelection(),
     indentOnInput(),

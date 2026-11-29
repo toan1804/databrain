@@ -71,6 +71,7 @@ fn req(conn: &str, tab: &str, sql: &str) -> RunRequest {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     }
 }
 
@@ -715,4 +716,100 @@ async fn a_failed_part_alone_is_its_connections_history() {
     assert_eq!(row.connection_id.as_deref(), Some(s.crm.as_str()));
     assert!(row.error.is_some());
     assert!(!hist.iter().any(|h| h.sql == sql), "the whole statement isn't the history of a part run alone");
+}
+
+/// "Run the join only" (docs/design/combined-phase3.md §5): a part this tab
+/// read already, and that nothing DataBrain ran has written since, isn't
+/// read again; one whose database was written (on this connection or
+/// another to the same file), whose SQL changed, or another tab's, is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_join_runs_again_on_the_parts_it_read() {
+    let s = setup().await;
+    // The setup's writes are older than what follows.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let parts_run = |s: &Setup, tab: &str| -> Vec<(String, bool)> {
+        s.events
+            .0
+            .lock()
+            .iter()
+            .filter_map(|e| match e {
+                JobEvent::PartFinished { tab_id, part, reused, .. } if tab_id == tab => Some((part.clone(), *reused)),
+                _ => None,
+            })
+            .collect()
+    };
+    let history = |s: &Setup| s.st.workspace.list_history(&Default::default()).unwrap().len();
+    let first = s.run(req(&s.sales, "t-reuse", JOIN)).await.unwrap();
+    assert_eq!(s.rows(&first[0]), vec!["Ann|10.0", "Bo|7.0"]);
+    s.events.0.lock().clear();
+
+    // Nothing written since: both parts reused, no history row for them.
+    let before = history(&s);
+    let mut r = req(&s.sales, "t-reuse", JOIN);
+    r.reuse_parts = true;
+    let out = s.run(r).await.unwrap();
+    assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0"]);
+    assert_eq!(parts_run(&s, "t-reuse"), vec![("o".to_string(), true), ("c".to_string(), true)]);
+    assert!(out[0].notices.iter().any(|n| n.contains("Reused this tab's rows of `o` (read ") && n.contains("outside DataBrain")), "{:?}", out[0].notices);
+    assert_eq!(history(&s), before + 1, "only the join's");
+    // Reused parts are the tab's results again (not freed as old ones).
+    let active: Vec<_> = s.st.engine.outputs().list().into_iter().filter(|o| o.tab_id == "t-reuse" && o.active).collect();
+    assert_eq!(active.iter().filter(|o| o.part.is_some()).count(), 2, "{active:?}");
+
+    // A write on Sales DB (another tab): its part is read again, crm's isn't.
+    s.ok(&s.sales, "insert into orders values (4, 30, 1)").await;
+    assert!(s.st.workspace.last_written(&s.sales).unwrap().is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    s.events.0.lock().clear();
+    let mut r = req(&s.sales, "t-reuse", JOIN);
+    r.reuse_parts = true;
+    let out = s.run(r).await.unwrap();
+    assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0", "Cy|1.0"]);
+    assert_eq!(parts_run(&s, "t-reuse"), vec![("c".to_string(), true), ("o".to_string(), false)]);
+
+    // Another connection to the same file writes: the same.
+    let copy = s.st.workspace.get_connection(&s.sales).unwrap();
+    let copy = s.st.workspace.save_connection(ConnectionProfile { id: String::new(), name: "Sales copy".into(), ..copy }).unwrap();
+    s.ok(&copy.id, "update orders set total = 2 where id = 4").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    s.events.0.lock().clear();
+    let mut r = req(&s.sales, "t-reuse", JOIN);
+    r.reuse_parts = true;
+    let out = s.run(r).await.unwrap();
+    assert_eq!(s.rows(&out[0]), vec!["Ann|10.0", "Bo|7.0", "Cy|2.0"]);
+    assert!(parts_run(&s, "t-reuse").contains(&("o".to_string(), false)));
+
+    // A read doesn't count as a write; another tab, or a part whose SQL
+    // changed, reads again.
+    s.ok(&s.sales, "select count(*) from orders").await;
+    s.events.0.lock().clear();
+    let mut r = req(&s.sales, "t-other", JOIN);
+    r.reuse_parts = true;
+    s.run(r).await.unwrap();
+    let mut other = parts_run(&s, "t-other");
+    other.sort();
+    assert_eq!(other, vec![("c".to_string(), false), ("o".to_string(), false)]);
+    let mut r = req(&s.sales, "t-reuse", &JOIN.replace("select id, name from customers", "select id, upper(name) as name from customers"));
+    r.reuse_parts = true;
+    s.events.0.lock().clear();
+    let out = s.run(r).await.unwrap();
+    assert_eq!(s.rows(&out[0]), vec!["ANN|10.0", "BO|7.0", "CY|2.0"]);
+    assert_eq!(parts_run(&s, "t-reuse").iter().filter(|(p, reused)| p == "c" && !reused).count(), 1);
+}
+
+/// What DataBrain runs that may write marks the database written: DML too
+/// (not only DDL), on every connection to it; reads don't.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_mark_the_database_and_reads_dont() {
+    let s = setup().await;
+    let at = |id: &str| s.st.workspace.last_written(id).unwrap();
+    let crm = at(&s.crm);
+    s.ok(&s.sales, "select * from orders").await;
+    let sales = at(&s.sales);
+    s.ok(&s.sales, "select * from orders").await;
+    assert_eq!(at(&s.sales), sales, "a read is no write");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    s.ok(&s.sales, "delete from orders where id = 99").await;
+    assert!(at(&s.sales) > sales);
+    assert_eq!(at(&s.crm), crm, "another database");
 }

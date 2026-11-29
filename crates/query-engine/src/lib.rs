@@ -106,6 +106,13 @@ pub struct RunRequest {
     /// statement's result, read whole up to the part cap, without pushdown.
     #[serde(default)]
     pub only_part: Option<String>,
+    /// "Run the join only": a part whose rows this tab already read, and
+    /// that its database can't have changed since (as far as DataBrain
+    /// knows), is reused instead of read again
+    /// (`OutputRegistry::claim_part_output`); the others run.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub reuse_parts: bool,
 }
 
 impl RunRequest {

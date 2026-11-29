@@ -42,10 +42,10 @@ afterEach(() => {
   views.splice(0).forEach((v) => v.destroy());
   document.body.innerHTML = "";
 });
-function editor(cursor = 0) {
-  const v = new EditorView({ parent: document.body, state: EditorState.create({ doc, selection: { anchor: cursor }, extensions: combinedParts({ gutter: true, summary: true }) }) });
+function editor(cursor = 0, onRunJoin?: (v: EditorView) => void, s: CombinedStatementView = stmt) {
+  const v = new EditorView({ parent: document.body, state: EditorState.create({ doc, selection: { anchor: cursor }, extensions: combinedParts({ gutter: true, summary: true, onRunJoin }) }) });
   views.push(v);
-  v.dispatch({ effects: setCombined.of([stmt]) });
+  v.dispatch({ effects: setCombined.of([s]) });
   return v;
 }
 
@@ -97,6 +97,20 @@ describe("combined query parts in the editor", () => {
     // No combined statement left: no row.
     v.dispatch({ effects: setCombined.of([]) });
     expect(v.dom.querySelector(".cm-parts-summary")).toBeNull();
+  });
+
+  it("offers Run the join only when every part's connection is known", () => {
+    const known = { ...stmt, parts: stmt.parts.slice(0, 2) };
+    let ran: number | null = null;
+    const v = editor(2, (view) => (ran = view.state.selection.main.head), known);
+    const button = v.dom.querySelector<HTMLButtonElement>(".cm-parts-run");
+    expect(button?.textContent).toBe("Run the join only");
+    // The cursor goes into the statement shown, so the run finds it.
+    button!.click();
+    expect(ran).toBe(known.start);
+    // An unknown connection, or no callback: not offered.
+    expect(editor(2, () => {}).dom.querySelector(".cm-parts-run")).toBeNull();
+    expect(editor(2, undefined, known).dom.querySelector(".cm-parts-run")).toBeNull();
   });
 
   it("groups a connection's parts in one chip", () => {

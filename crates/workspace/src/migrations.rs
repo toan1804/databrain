@@ -547,6 +547,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE meta_columns ADD COLUMN described INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE meta_tables_changed (connection_id TEXT PRIMARY KEY, changed_at INTEGER NOT NULL);
     "#,
+    // v28: when DataBrain last ran something on a connection that may have
+    // written there (DML too, unlike `meta_tables_changed`): a combined
+    // query's part read before it isn't reused ("Run the join only"). In the
+    // workspace, so the background jobs runner's writes count too.
+    r#"
+    CREATE TABLE conn_writes (connection_id TEXT PRIMARY KEY, written_at INTEGER NOT NULL);
+    "#,
 ];
 
 impl Workspace {

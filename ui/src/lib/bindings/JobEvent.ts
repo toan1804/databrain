@@ -27,4 +27,9 @@ in_transaction: boolean, } | { "type": "part_finished", job_id: string, tab_id: 
  * What pushdown added to it (the output's SQL is what was sent);
  * empty: it ran as written.
  */
-pushed: Array<string>, output: OutputInfo, } | { "type": "outputs_changed", job_id: string, tab_id: string, };
+pushed: Array<string>, output: OutputInfo, 
+/**
+ * Not read again: this tab's earlier output of the part ("Run the
+ * join only"; its `started_at` says when it was read).
+ */
+reused: boolean, } | { "type": "outputs_changed", job_id: string, tab_id: string, };

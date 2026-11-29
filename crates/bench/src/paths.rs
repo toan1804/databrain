@@ -535,6 +535,7 @@ fn engine(s: &mut Suite) {
                 part_rows: None,
                 pushdown: None,
                 only_part: None,
+                reuse_parts: false,
             };
             match engine.run(req).expect("run") {
                 RunResponse::Started { statements, .. } => {
@@ -557,7 +558,15 @@ fn engine(s: &mut Suite) {
         move || run("select * from big")
     });
     let many = (0..200).map(|i| format!("select {i} as n, 'x' as s")).collect::<Vec<_>>().join(";\n");
-    s.add("run_script_200", "a script of 200 small statements runs", 400, Some((200.0, "statements")), move || run(&many));
+    s.add("run_script_200", "a script of 200 small statements runs", 400, Some((200.0, "statements")), {
+        let run = run.clone();
+        move || run(&many)
+    });
+    // Writes: each marks its database written before and after it runs
+    // (a combined query's parts read before aren't reused).
+    run("create table w (id integer)");
+    let writes = (0..200).map(|i| format!("insert into w values ({i})")).collect::<Vec<_>>().join(";\n");
+    s.add("run_writes_200", "a script of 200 inserts runs (each marks its database written)", 400, Some((200.0, "statements")), move || run(&writes));
     for suffix in ["", "-wal", "-shm", "-journal"] {
         s.temp_files.push(std::path::PathBuf::from(format!("{}{suffix}", path.display())));
     }

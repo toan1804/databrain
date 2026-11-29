@@ -12,7 +12,12 @@ name: string | null,
 /**
  * For older versions: the name and how many versions back (`revenue`, 1).
  */
-version_of: [string, number] | null, result_id: string, connection_id: string, connection_name: string, kind: ConnectorKind, sql: string, tab_id: string, statement_index: number, created_at: number, rows: number, columns: Array<ColumnMeta>, 
+version_of: [string, number] | null, result_id: string, connection_id: string, connection_name: string, kind: ConnectorKind, sql: string, tab_id: string, statement_index: number, created_at: number, 
+/**
+ * When the statement that read it started (ms; `created_at` when not
+ * known): rows read before a write may not have it.
+ */
+started_at: number, rows: number, columns: Array<ColumnMeta>, 
 /**
  * Cut at the row limit: more rows exist at the source.
  */

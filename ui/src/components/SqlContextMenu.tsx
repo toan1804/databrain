@@ -77,6 +77,7 @@ export function SqlContextMenu({
   onClose,
   onLineage,
   onRunPart,
+  onRunJoin,
 }: {
   view: EditorView;
   kind: ConnectorKind | undefined;
@@ -86,6 +87,8 @@ export function SqlContextMenu({
   onLineage?: () => void;
   /** "Run this part": the cursor is in a part of a combined query. */
   onRunPart?: () => void;
+  /** "Run the join only": the cursor is in a combined query. */
+  onRunJoin?: () => void;
 }) {
   const [sel] = useState(() => view.state.selection.main);
   const hasSel = !sel.empty;
@@ -100,9 +103,10 @@ export function SqlContextMenu({
   return (
     <Popover x={at.x} y={at.y} onClose={onClose} className="w-60">
       <div role="menu" aria-label="Editor actions">
-        {onRunPart && (
+        {(onRunPart || onRunJoin) && (
           <>
-            <MenuItem icon={<Play size={13} />} label="Run this part" hint={kbd("⌥⌘↵")} onClick={run(onRunPart)} />
+            {onRunPart && <MenuItem icon={<Play size={13} />} label="Run this part" hint={kbd("⌥⌘↵")} onClick={run(onRunPart)} />}
+            {onRunJoin && <MenuItem icon={<Play size={13} />} label="Run the join only" hint="reuse parts" onClick={run(onRunJoin)} />}
             <MenuSeparator />
           </>
         )}

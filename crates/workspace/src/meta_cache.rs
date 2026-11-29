@@ -838,6 +838,29 @@ impl Workspace {
         Ok(())
     }
 
+    /// Something run at `at` (ms) may have written on these connections'
+    /// databases (DML, DDL, a load, saved grid edits, anything not a read):
+    /// rows read from them no later than that may be out of date.
+    pub fn mark_written(&self, connection_ids: &[String], at: i64) -> Result<()> {
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached(
+            "INSERT INTO conn_writes (connection_id, written_at) VALUES (?1, ?2) \
+             ON CONFLICT (connection_id) DO UPDATE SET written_at = max(written_at, excluded.written_at)",
+        )?;
+        for id in connection_ids {
+            st.execute(params![id, at])?;
+        }
+        Ok(())
+    }
+
+    /// When DataBrain (this process or another one on the workspace) last
+    /// ran something that may have written on the connection's database
+    /// ([`Self::mark_written`]); `None` when nothing has.
+    pub fn last_written(&self, connection_id: &str) -> Result<Option<i64>> {
+        let c = self.conn.lock();
+        Ok(c.query_row("SELECT written_at FROM conn_writes WHERE connection_id = ?1", params![connection_id], |r| r.get(0)).optional()?)
+    }
+
     /// The table's object row as a describe gave it (its comment and row
     /// estimate, which some listings lack, e.g. BigQuery's): what it
     /// doesn't say keeps what the listing said.
