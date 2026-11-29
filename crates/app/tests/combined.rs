@@ -641,7 +641,10 @@ async fn a_part_runs_alone_as_the_tabs_result() {
     // statement is checked (a part that writes refuses the others too).
     let mut r = req(&s.sales, "t-part", JOIN);
     r.only_part = Some("x".into());
-    assert!(s.run(r).await.unwrap()[0].error.as_ref().is_some_and(|e| e.message.contains("no part named `x`")));
+    let hist = s.st.workspace.list_history(&Default::default()).unwrap().len();
+    let e = s.run(r).await.unwrap_err();
+    assert!(e.message.contains("no part named `x`") && e.statement.is_some(), "{e:?}");
+    assert_eq!(s.st.workspace.list_history(&Default::default()).unwrap().len(), hist, "nothing ran, no history");
     let mut r = req(&s.sales, "t-part", &format!("select 1;\n{JOIN}"));
     r.only_part = Some("c".into());
     assert!(s.run(r).await.unwrap_err().message.contains("A part runs alone from its combined statement"));

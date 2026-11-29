@@ -82,6 +82,14 @@ impl QueryEngine {
                 }
             })?;
             if let Some(c) = planned {
+                // "Run this part" of a part it doesn't have: refused before
+                // anything runs (or is written to a history).
+                if let Some(name) = req.only_part.as_deref().filter(|n| !c.parts.iter().any(|x| x.name.eq_ignore_ascii_case(n))) {
+                    return Err(EngineError {
+                        statement: Some(crate::StatementAt { index: p.index, start: p.start, end: p.end }),
+                        ..EngineError::new("invalid", format!("This statement has no part named `{name}`"))
+                    });
+                }
                 p.checked = Checked::combined(text, c.parts.iter().map(|x| &x.sent)).ok_or_else(|| EngineError::new("internal", "a part isn't a read"))?;
                 p.combined = true;
             }
@@ -373,7 +381,7 @@ impl QueryEngine {
             // a part run alone is its connection's, failed or not.
             // (Asked for only then: asking makes it.)
             let part_of = outcome.as_ref().ok().and_then(|o| o.part_of.as_ref()).or(one_part.as_ref().map(|(p, _)| p));
-            let results = if stmt.combined && part_of.is_none() { self.results_connection().ok() } else { None };
+            let results = if stmt.combined && req.only_part.is_none() && part_of.is_none() { self.results_connection().ok() } else { None };
             let (out_id, out_name, out_kind) = match (part_of, results) {
                 (Some(p), _) => (p.connection_id.clone(), p.connection_name.clone(), p.kind),
                 (None, Some(r)) => (r.id, r.name, databrain_connector_core::ConnectorKind::Duckdb),

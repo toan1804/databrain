@@ -55,6 +55,25 @@ describe("lineage tab", () => {
     expect(useStore.getState().activeTabId).toBe(diagram.id);
   });
 
+  it("keeps a part's column tab apart from the diagram's, and moves a reused one to the new source", () => {
+    openLineage("q");
+    const diagram = useStore.getState().tabs.find((x) => x.lineage && !x.lineage.column)!;
+    const part = { ...diagram, id: "p", sql: "select total from orders", connection_id: "pg", lineage: { source: "q", base: 12, whole: false, part: "o" } };
+    useStore.setState({ tabs: [...useStore.getState().tabs, part] });
+    openColumnLineage(diagram, "Result", "total");
+    openColumnLineage(part, "Result", "total");
+    const cols = useStore.getState().tabs.filter((x) => x.lineage?.column);
+    expect(cols.map((t) => [t.connection_id, t.lineage?.base, t.lineage?.part ?? null])).toEqual([
+      ["c", 0, null],
+      ["pg", 12, "o"],
+    ]);
+    // The part moved in the editor (and its connection changed): the reused tab follows.
+    openColumnLineage({ ...part, connection_id: "pg2", lineage: { ...part.lineage, base: 30 } }, "Result", "total");
+    const moved = useStore.getState().tabs.filter((x) => x.lineage?.column && x.lineage.part === "o");
+    expect(moved).toHaveLength(1);
+    expect([moved[0].connection_id, moved[0].lineage?.base]).toEqual(["pg2", 30]);
+  });
+
   it("can't be run; nothing to trace in an empty editor", async () => {
     openLineage("q");
     const id = useStore.getState().activeTabId!;
