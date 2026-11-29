@@ -71,6 +71,7 @@ async fn run(st: &AppState, conn: &str, sql: &str, pushdown: Option<bool>) -> Ve
         output_masks: None,
         part_rows: None,
         pushdown,
+        only_part: None,
     };
     let out = st.engine.run_and_wait(&st.hub, r, None).await.unwrap();
     if let Some(e) = out.iter().find_map(|o| o.error.as_ref()) {

@@ -40,4 +40,10 @@ session_key?: string,
  * A part of a combined query (its name), read for statement
  * `statement_index`: never that statement's own result.
  */
-part?: string, };
+part?: string, 
+/**
+ * One part of a combined statement run alone ("Run this part", its
+ * name): the tab's result for that statement, read whole on the part's
+ * connection, unlike [`Self::part`] (shown under its join).
+ */
+part_of?: string, };

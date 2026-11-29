@@ -29,6 +29,10 @@ pub struct LineageView {
     pub checks: Vec<LineageCheck>,
     /// Tables whose columns were read from the server for this view.
     pub described: Vec<String>,
+    /// Combined statements (parts on other connections): not traced as a
+    /// whole yet, so left out of the graph; each part can be traced on its
+    /// own connection (UTF-16 offsets into the script).
+    pub combined: Vec<super::CombinedStatementView>,
 }
 
 /// Same-length stand-in for `:name` so the parser accepts the text and every
@@ -73,7 +77,18 @@ pub async fn lineage(
         return Err(invalid(format!("Lineage traces SQL; {} queries aren't supported", kind.traits().name)));
     }
     let ws = state.engine.workspace().clone();
-    let masked = mask_parameters(sql, kind);
+    let mut masked = mask_parameters(sql, kind);
+    // A combined statement's parts run on other connections, in their own
+    // dialects: read in the tab's, it would draw `@"Sales PG"` and the parts'
+    // tables as this connection's. It is left out (blanked, so every offset
+    // stays the editor's), and its parts are listed to be traced each on
+    // its own connection.
+    let combined: Vec<super::CombinedStatementView> = super::combined_parts(state, kind, sql).into_iter().filter(|s| !s.loose).collect();
+    for s in &combined {
+        let (from, to) = (super::utf16_to_byte(sql, s.start), super::utf16_to_byte(sql, s.end));
+        let blank: String = sql[from..to].bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }).collect();
+        masked.replace_range(from..to, &blank);
+    }
     // View definitions read from the server for this view (lower-case
     // `schema.name` → DDL; empty = asked, none to trace).
     let mut views: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -276,5 +291,5 @@ pub async fn lineage(
     for c in &mut checks {
         c.position = c.position.map(at);
     }
-    Ok(LineageView { graph, checks, described })
+    Ok(LineageView { graph, checks, described, combined })
 }

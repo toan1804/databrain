@@ -70,6 +70,7 @@ fn req(conn: &str, tab: &str, sql: &str) -> RunRequest {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     }
 }
 
@@ -591,4 +592,127 @@ async fn kept_types_in_another_order_are_read_again() {
     let mut off = req(&s.sales, "r1", q);
     off.pushdown = Some(false);
     assert_eq!(s.rows(&again[0]), s.rows(&s.run(off).await.unwrap()[0]), "{:?}", again[0].error);
+}
+
+/// "Run this part" (docs/design/combined-phase3.md §5): one part alone on
+/// its connection, as the tab's result, read whole up to the part cap; the
+/// other parts and the join don't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_runs_alone_as_the_tabs_result() {
+    let s = setup().await;
+    let mut r = req(&s.sales, "t-part", JOIN);
+    r.only_part = Some("C".into());
+    r.row_limit = Some(1);
+    let out = s.run(r).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    // Read whole, not cut at the tab's row limit.
+    assert_eq!(s.rows(&out[0]), vec!["10|Ann", "20|Bo", "30|Cy"]);
+    let of_tab: Vec<_> = s.st.engine.outputs().list().into_iter().filter(|o| o.tab_id == "t-part" && o.active).collect();
+    assert_eq!(of_tab.len(), 1, "only the part ran: {of_tab:?}");
+    let o = &of_tab[0];
+    assert_eq!(
+        (o.part_of.as_deref(), o.part.as_deref(), o.connection_id.as_str(), o.sql.as_str()),
+        (Some("c"), None, s.crm.as_str(), "select id, name from customers")
+    );
+    assert_eq!(o.row_limit, None);
+    assert!(!s.events.0.lock().iter().any(|e| matches!(e, JobEvent::PartFinished { tab_id, .. } if tab_id == "t-part")));
+    let hist = s.st.workspace.list_history(&Default::default()).unwrap();
+    assert!(hist.iter().any(|h| h.connection_id.as_deref() == Some(s.crm.as_str())
+        && h.sql == "select id, name from customers"
+        && h.output_handle.as_deref() == Some(o.handle.as_str())));
+
+    // Past the part cap it fails, as a part does.
+    let mut r = req(&s.sales, "t-part", JOIN);
+    r.only_part = Some("o".into());
+    r.part_rows = Some(2);
+    let e = s.run(r).await.unwrap()[0].error.clone().expect("too large");
+    assert_eq!(e.code.as_deref(), Some(databrain_query_engine::PART_TOO_LARGE));
+    assert!(e.message.starts_with("Part `o` (on \"Sales DB\"): it has more than 2 rows"), "{}", e.message);
+
+    // Its error is marked in the part.
+    let sql = "with a as (@crm select nope from customers), b as (@\"Sales DB\" select 1) select * from a, b";
+    let mut r = req(&s.sales, "t-part", sql);
+    r.only_part = Some("a".into());
+    let e = s.run(r).await.unwrap()[0].error.clone().expect("failed");
+    assert!(e.message.starts_with("Part `a` (on \"crm\"): "), "{}", e.message);
+    assert!(e.position.is_some_and(|p| p as usize > sql.find("select nope").unwrap()), "{e:?}");
+
+    // Refused: no such part, or not one combined statement; and the whole
+    // statement is checked (a part that writes refuses the others too).
+    let mut r = req(&s.sales, "t-part", JOIN);
+    r.only_part = Some("x".into());
+    let hist = s.st.workspace.list_history(&Default::default()).unwrap().len();
+    let e = s.run(r).await.unwrap_err();
+    assert!(e.message.contains("no part named `x`") && e.statement.is_some(), "{e:?}");
+    assert_eq!(s.st.workspace.list_history(&Default::default()).unwrap().len(), hist, "nothing ran, no history");
+    let mut r = req(&s.sales, "t-part", &format!("select 1;\n{JOIN}"));
+    r.only_part = Some("c".into());
+    assert!(s.run(r).await.unwrap_err().message.contains("A part runs alone from its combined statement"));
+    let mut r = req(&s.sales, "t-part", "select 1");
+    r.only_part = Some("c".into());
+    assert!(s.run(r).await.is_err());
+    let mut r = req(&s.sales, "t-part", "with a as (@\"Sales DB\" delete from orders returning id), c as (@crm select 1) select * from c");
+    r.only_part = Some("c".into());
+    assert!(s.run(r).await.unwrap_err().message.contains("must be a query that only reads"));
+    let out = s.ok(&s.sales, "select count(*) from orders").await;
+    assert_eq!(s.rows(&out[0]), vec!["3"]);
+}
+
+/// A part run alone is refused wherever its statement is: from the
+/// assistant, MCP or a job, in a notebook or a dashboard, past the tab's
+/// open transaction, or beside a part that writes. Nothing of it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_alone_is_refused_where_its_statement_is() {
+    let s = setup().await;
+    let alone = |tab: &str, sql: &str, part: &str| {
+        let mut r = req(&s.sales, tab, sql);
+        r.only_part = Some(part.into());
+        r
+    };
+    let ran = |tab: &str| s.st.engine.outputs().list().into_iter().filter(|o| o.tab_id == tab).count();
+    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp, databrain_workspace::Origin::Job] {
+        let mut r = alone("t-ref", JOIN, "c");
+        r.origin = origin;
+        assert_eq!(s.run(r).await.unwrap_err().kind, "unsupported", "{origin:?}");
+    }
+    for key in ["nb:n1:c1", "dash:d1:c1"] {
+        assert_eq!(s.run(alone(key, JOIN, "c")).await.unwrap_err().kind, "unsupported", "{key}");
+        assert_eq!(ran(key), 0, "{key}");
+    }
+    // The tab's transaction: refused for the part on its connection, and for
+    // the other part too (the statement is checked as a whole).
+    s.run(req(&s.sales, "t-ref", "begin")).await.unwrap();
+    for part in ["o", "c"] {
+        let e = s.run(alone("t-ref", JOIN, part)).await.unwrap_err();
+        assert!(e.message.contains("wouldn't see this tab's open transaction"), "{part}: {}", e.message);
+    }
+    s.run(req(&s.sales, "t-ref", "rollback")).await.unwrap();
+    // A part writing to the read-only connection refuses the part that reads.
+    let e = s
+        .run(alone("t-ref", "with w as (@crm delete from customers returning id), o as (@\"Sales DB\" select 1 as x) select * from o, w", "o"))
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("must be a query that only reads"), "{}", e.message);
+    assert_eq!(ran("t-ref"), 0);
+    let out = s.ok(&s.crm, "select count(*) from customers").await;
+    assert_eq!(s.rows(&out[0]), vec!["3"]);
+    // Allowed once out of the transaction, on the tab.
+    let out = s.run(alone("t-ref", JOIN, "c")).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+}
+
+/// A part that fails when run alone is in its connection's history with
+/// what it sent, as a part that succeeds is; not in the Results one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_part_alone_is_its_connections_history() {
+    let s = setup().await;
+    let sql = "with a as (@crm select nope from customers), b as (@\"Sales DB\" select 1 as x) select * from a, b";
+    let mut r = req(&s.sales, "t-hist", sql);
+    r.only_part = Some("a".into());
+    assert!(s.run(r).await.unwrap()[0].error.is_some());
+    let hist = s.st.workspace.list_history(&Default::default()).unwrap();
+    let row = hist.iter().find(|h| h.sql == "select nope from customers").expect("the part's history row");
+    assert_eq!(row.connection_id.as_deref(), Some(s.crm.as_str()));
+    assert!(row.error.is_some());
+    assert!(!hist.iter().any(|h| h.sql == sql), "the whole statement isn't the history of a part run alone");
 }

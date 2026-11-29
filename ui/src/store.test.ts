@@ -21,6 +21,8 @@ const reran: string[] = [];
 const pins: [string, boolean][] = [];
 /** loadOutput fails while set. */
 let loadFails = false;
+/** What run_query was asked. */
+const ran: RunRequest[] = [];
 
 vi.mock("./lib/api", () => ({
   isTauri: () => false,
@@ -29,7 +31,18 @@ vi.mock("./lib/api", () => ({
   onJobEvent: async () => () => {},
   onAuthEvent: async () => () => {},
   api: {
+    // One combined statement after `select 1;\n`: parts `a` (on pg) and `b`.
+    combinedParts: async (_kind: string, text: string) => {
+      const start = text.indexOf("with");
+      if (start < 0) return [];
+      const body = (s: string, name: string) => {
+        const b = text.indexOf(s);
+        return { name, reference: "pg", body_start: b, body_end: b + s.length, inner_start: b + 4, inner_end: b + s.length - 1, sql: s.slice(4, -1).trim(), connection: { id: "pg", name: "Sales PG" }, unknown: null };
+      };
+      return [{ start, end: text.length, parts: [body("(@pg select 1)", "a"), body("(@pg select 2)", "b")], error: null, loose: false }];
+    },
     runQuery: async (req: RunRequest) => {
+      ran.push(req);
       if (gate) await gate;
       // A refusal before the run, of the script's second statement (after "select 1;\n").
       if (req.sql.includes("delete")) {
@@ -186,6 +199,57 @@ describe("combined queries", () => {
     expect(shownStatement(useStore.getState().runs[key])?.part?.name).toBe("a");
     await useStore.getState().runSql(key, "conn", "select 1");
     expect(useStore.getState().runs[key].parts).toBeUndefined();
+  });
+
+  it("runs the part at the cursor alone, the statement checked as a whole", async () => {
+    emitBeforeResolve = false;
+    const doc = "select 1;\nwith a as (@pg select 1), b as (@pg select 2) select * from a, b";
+    useStore.setState({ tabs: [{ id: "tp", title: "T", sql: doc, connection_id: "conn" }], connections: [{ id: "conn", name: "c", config: { kind: "postgres" } }] as never });
+    await useStore.getState().runPart("tp", { doc, selFrom: 0, selTo: 0, cursor: doc.indexOf("select 2") + 3 });
+    const req = ran.at(-1)!;
+    expect([req.only_part, req.sql, req.base_offset, req.tab_id]).toEqual(["b", doc.slice(10), 10, "tp"]);
+    // Not in a part: nothing runs, the user is told.
+    const before = ran.length;
+    const toasts: string[] = [];
+    useStore.setState({ toast: (m: string) => void toasts.push(m) } as never);
+    await useStore.getState().runPart("tp", { doc, selFrom: 0, selTo: 0, cursor: doc.indexOf("from a, b") });
+    await useStore.getState().runPart("tp", { doc, selFrom: 0, selTo: 0, cursor: 3 });
+    expect(ran.length).toBe(before);
+    expect(toasts.every((t) => t.includes("Put the cursor in a part"))).toBe(true);
+  });
+
+  it("runs a part alone again without the limit, not the whole statement", async () => {
+    emitBeforeResolve = false;
+    const doc = "select 1;\nwith a as (@pg select 1), b as (@pg select 2) select * from a, b";
+    useStore.setState({ tabs: [{ id: "tl", title: "T", sql: doc, connection_id: "conn" }], connections: [{ id: "conn", name: "c", config: { kind: "postgres" } }] as never });
+    await useStore.getState().runPart("tl", { doc, selFrom: 0, selTo: 0, cursor: doc.indexOf("select 2") + 3 });
+    const job_id = useStore.getState().runs.tl.jobId!;
+    handler?.({ type: "job_finished", job_id, tab_id: "tl", status: "error", duration_ms: 1, in_transaction: false });
+    await useStore.getState().runWithoutPartLimit("tl", doc.slice(10), 10);
+    expect([ran.at(-1)!.only_part, ran.at(-1)!.part_rows]).toEqual(["b", 0]);
+    // A run of the whole statement isn't a part's: again, it is the whole statement.
+    await useStore.getState().runSql("tl", "conn", doc.slice(10), 10);
+    handler?.({ type: "job_finished", job_id: useStore.getState().runs.tl.jobId!, tab_id: "tl", status: "error", duration_ms: 1, in_transaction: false });
+    await useStore.getState().runWithoutPartLimit("tl", doc.slice(10), 10);
+    expect([ran.at(-1)!.only_part, ran.at(-1)!.part_rows]).toEqual([undefined, 0]);
+  });
+
+  it("says why when the statement's parts can't be read", async () => {
+    const doc = "with a as (@pg select 1";
+    useStore.setState({ tabs: [{ id: "te", title: "T", sql: doc, connection_id: "conn" }], connections: [{ id: "conn", name: "c", config: { kind: "postgres" } }] as never });
+    const api = (await import("./lib/api")).api as unknown as { combinedParts: (k: string, t: string) => Promise<unknown> };
+    const real = api.combinedParts;
+    api.combinedParts = async () => [{ start: 0, end: doc.length, parts: [], error: { message: "Part `a` isn't closed", position: 10 }, loose: false }];
+    const toasts: string[] = [];
+    useStore.setState({ toast: (m: string) => void toasts.push(m) } as never);
+    const before = ran.length;
+    try {
+      await useStore.getState().runPart("te", { doc, selFrom: 0, selTo: 0, cursor: 15 });
+    } finally {
+      api.combinedParts = real;
+    }
+    expect(ran.length).toBe(before);
+    expect(toasts).toEqual(["Part `a` isn't closed"]);
   });
 });
 

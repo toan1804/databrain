@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { EditorView } from "@codemirror/view";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { ClipboardCopy, ClipboardPaste, Network, Scissors, TextSelect, WandSparkles } from "lucide-react";
+import { ClipboardCopy, ClipboardPaste, Network, Play, Scissors, TextSelect, WandSparkles } from "lucide-react";
 import { api, isTauri, toError } from "../lib/api";
 import type { ConnectorKind } from "../lib/types";
 import { useStore } from "../store";
@@ -76,6 +76,7 @@ export function SqlContextMenu({
   at,
   onClose,
   onLineage,
+  onRunPart,
 }: {
   view: EditorView;
   kind: ConnectorKind | undefined;
@@ -83,6 +84,8 @@ export function SqlContextMenu({
   onClose: () => void;
   /** "Show lineage" (selection or whole script) in a new tab. */
   onLineage?: () => void;
+  /** "Run this part": the cursor is in a part of a combined query. */
+  onRunPart?: () => void;
 }) {
   const [sel] = useState(() => view.state.selection.main);
   const hasSel = !sel.empty;
@@ -97,6 +100,12 @@ export function SqlContextMenu({
   return (
     <Popover x={at.x} y={at.y} onClose={onClose} className="w-60">
       <div role="menu" aria-label="Editor actions">
+        {onRunPart && (
+          <>
+            <MenuItem icon={<Play size={13} />} label="Run this part" hint={kbd("⌥⌘↵")} onClick={run(onRunPart)} />
+            <MenuSeparator />
+          </>
+        )}
         <MenuItem
           icon={<WandSparkles size={13} />}
           label={hasSel ? "Format selection" : "Format SQL"}

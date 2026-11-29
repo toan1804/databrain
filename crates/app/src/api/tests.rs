@@ -89,6 +89,28 @@ fn combined_parts_for_the_editor() {
     assert!(combined_parts(&st, ConnectorKind::Sqlite, "select @x; with a as (select 1) select 2").is_empty());
 }
 
+/// Lineage leaves a combined statement out (read in the tab's dialect it
+/// would draw the parts' tables as the tab's) and lists its parts, each to
+/// be traced on its own connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn lineage_leaves_combined_statements_to_their_parts() {
+    let (st, _sink, _dir) = state();
+    let mut c = ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::None);
+    c.host = Some("db.invalid".into());
+    save_profile(&st, "Sales MY", c, None);
+    let sql = "select a from t;\nwith o as (@\"Sales MY\" select id from orders) select * from o;\nselect b from u";
+    let v = lineage(&st, None, ConnectorKind::Sqlite, sql, Default::default(), false).await.unwrap();
+    let names: Vec<&str> = v.graph.nodes.iter().filter(|n| n.kind == databrain_lineage::NodeKind::Table).map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"t") && names.contains(&"u") && !names.iter().any(|n| n.contains("orders")), "{names:?}");
+    assert_eq!(v.graph.statements.len(), 2);
+    // Offsets stay the editor's: the last statement is where it is written.
+    let last = v.graph.statements.last().unwrap();
+    assert_eq!(&sql[last.range.start..last.range.end], "select b from u");
+    assert_eq!(v.combined.len(), 1);
+    let p = &v.combined[0].parts[0];
+    assert_eq!((p.name.as_str(), p.sql.as_str(), p.connection.as_ref().map(|c| c.name.as_str())), ("o", "select id from orders", Some("Sales MY")));
+}
+
 #[derive(Default)]
 pub(crate) struct TestUi(pub parking_lot::Mutex<Vec<(String, serde_json::Value)>>);
 impl crate::ai_api::UiBridge for TestUi {
@@ -185,6 +207,7 @@ async fn end_to_end_sqlite() {
             output_masks: None,
             part_rows: None,
             pushdown: None,
+            only_part: None,
         },
     )
     .unwrap();
@@ -261,6 +284,7 @@ async fn end_to_end_sqlite() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     let RunResponse::Started { job_id, .. } = run_query(&st, again("select count(*) from people")).unwrap() else { panic!() };
     let latest = finished_results(&sink, &job_id).await[0].id.clone();
@@ -764,6 +788,7 @@ async fn table_tab_opens_from_the_cached_description() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     describe_with(&st, &twin.id, &main, "t", false).await.unwrap();
     flush_explorer_cache(&st).await;
@@ -1919,6 +1944,7 @@ async fn run_query_on_duckdb_checks_output_sources() {
                     output_masks: None,
                     part_rows: None,
                     pushdown: None,
+                    only_part: None,
                 },
                 None,
             )
@@ -2250,6 +2276,7 @@ async fn a_conversation_left_during_a_turn_lets_late_outputs_go() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     let active = || st.engine.outputs().list().into_iter().filter(|o| o.tab_id == key && o.active).count();
     st.engine.run_and_wait(&st.hub, run("select 1"), None).await.unwrap();
@@ -2498,6 +2525,7 @@ async fn live_password_change_updates_the_other_connections() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     let _ = st.engine.run_and_wait(&st.hub, run("drop role if exists kb_pw2"), None).await;
     let out = st.engine.run_and_wait(&st.hub, run("create role kb_pw2 login password 'Old_pw_1'"), None).await.unwrap();

@@ -37,7 +37,7 @@ pub fn statement_spans(state: &AppState, kind: ConnectorKind, text: &str) -> Vec
 }
 
 /// A combined statement of the editor and its parts (UTF-16 offsets).
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct CombinedStatementView {
     pub start: usize,
@@ -52,7 +52,7 @@ pub struct CombinedStatementView {
     pub loose: bool,
 }
 
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct CombinedPartView {
     /// The CTE's name.
@@ -71,7 +71,7 @@ pub struct CombinedPartView {
     pub unknown: Option<String>,
 }
 
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct PartConnectionView {
     pub id: String,
@@ -82,7 +82,7 @@ pub struct PartConnectionView {
     pub color: Option<String>,
 }
 
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct CombinedErrorView {
     pub message: String,

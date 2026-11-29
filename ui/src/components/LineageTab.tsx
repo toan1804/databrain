@@ -11,6 +11,7 @@ import { EXPORTS, exportText, kindLabel, toMermaid, toSvg, type DiagramColors, t
 import { useStore, type Tab } from "../store";
 import { editorBridge } from "../editorBridge";
 import { copyText } from "./CatalogMenus";
+import { openPartLineage } from "./openTabs";
 import { MenuItem, MenuSeparator, Popover } from "./ui";
 import { SplitHandle } from "./SplitHandle";
 
@@ -19,9 +20,18 @@ export function openColumnLineage(from: Tab, node: string, column?: string) {
   const st = useStore.getState();
   if (!from.lineage) return;
   const lineage = { ...from.lineage, column: { node, column } };
-  const same = st.tabs.find((t) => t.lineage?.column && t.lineage.source === from.lineage!.source && t.lineage.column.node === node && t.lineage.column.column === column);
+  // A part's column is not the same column of the main diagram or of another part.
+  const same = st.tabs.find(
+    (t) =>
+      t.lineage?.column &&
+      t.lineage.source === from.lineage!.source &&
+      (t.lineage.part ?? null) === (from.lineage!.part ?? null) &&
+      t.lineage.column.node === node &&
+      t.lineage.column.column === column,
+  );
   if (same) {
-    st.updateTab(same.id, { sql: from.sql });
+    // The source text, its offset and connection may have moved since.
+    st.updateTab(same.id, { sql: from.sql, lineage, connection_id: from.connection_id ?? null });
     return st.setActiveTab(same.id);
   }
   st.newTab({ title: `Lineage · ${column ?? node}`, sql: from.sql, connection_id: from.connection_id ?? null, lineage });
@@ -291,6 +301,7 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
   const formula = useMemo(() => (graph && focus && tab ? explainColumn(graph, tab.sql, focus.node, focus.column)?.formula : undefined), [graph, focus, tab]);
   if (!tab || !ref) return null;
   const checks = load.status === "ready" ? load.view.checks : [];
+  const combined = load.status === "ready" ? (load.view.combined ?? []) : [];
   const summary = checkSummary(checks, conn?.name);
   const warnings = graph?.warnings ?? [];
   const focusNode = focus && graph?.nodes.find((n) => n.id === focus.node);
@@ -474,8 +485,42 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
               {load.message}
             </div>
           )}
-          {shown && lay && shown.nodes.length === 0 && (
+          {shown && lay && shown.nodes.length === 0 && combined.length === 0 && (
             <div className="absolute inset-0 flex items-center justify-center text-[12.5px] text-muted">No tables or columns found in this SQL.</div>
+          )}
+          {combined.length > 0 && !columnTab && (
+            <div
+              className="absolute left-2 top-2 z-10 max-w-[min(30rem,calc(100%-1rem))] rounded-md border border-line bg-panel p-2.5 text-[12px] shadow"
+              role="note"
+              onMouseDown={(e) => e.stopPropagation()}
+              onMouseUp={(e) => e.stopPropagation()}
+            >
+              <div className="font-medium">{combined.length === 1 ? "A query over several connections isn't traced as a whole yet" : `${combined.length} queries over several connections aren't traced as a whole yet`}</div>
+              <div className="mt-0.5 text-muted">Its parts run on their own connections, so each is traced there:</div>
+              {combined
+                .filter((s) => s.error)
+                .map((s) => (
+                  // A statement whose parts can't be read (a part not closed …) has no buttons: say why.
+                  <div key={`e${s.start}`} className="mt-1 text-danger">
+                    {s.error!.message}
+                  </div>
+                ))}
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {combined.flatMap((s) =>
+                  s.parts.map((p) => (
+                    <button
+                      key={`${s.start}:${p.name}`}
+                      className="btn-ghost border border-line py-0.5 text-[11.5px]"
+                      disabled={!p.connection}
+                      title={p.connection ? `Lineage of part ${p.name} on ${p.connection.name}, in a new tab` : (p.unknown ?? `No connection named ${p.reference}`)}
+                      onClick={() => tab && openPartLineage(tab, p)}
+                    >
+                      <Network size={11} /> {p.name} · {p.connection?.name ?? `${p.reference}?`}
+                    </button>
+                  )),
+                )}
+              </div>
+            </div>
           )}
           {shown && lay && (
             <svg className="absolute inset-0 h-full w-full select-none" role="img" aria-label="Lineage diagram">

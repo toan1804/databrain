@@ -190,6 +190,12 @@ pub struct OutputInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub part: Option<String>,
+    /// One part of a combined statement run alone ("Run this part", its
+    /// name): the tab's result for that statement, read whole on the part's
+    /// connection, unlike [`Self::part`] (shown under its join).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub part_of: Option<String>,
 }
 
 impl OutputInfo {
@@ -234,6 +240,8 @@ pub struct NewOutput {
     /// A part of a combined query (its name): shown with the statement's
     /// result, not as one of the run's statements.
     pub part: Option<String>,
+    /// A part run alone (its name): see [`OutputInfo::part_of`].
+    pub part_of: Option<String>,
 }
 
 #[derive(Default)]
@@ -772,6 +780,7 @@ impl OutputRegistry {
                 active: true,
                 session_key: if n.session_key == n.tab_id { String::new() } else { n.session_key },
                 part: n.part,
+                part_of: n.part_of,
             };
             let mut info = info;
             // "Keep" of a statement's result goes to its next result, not to a part.
@@ -1274,6 +1283,7 @@ pub(crate) mod tests {
             origin: Origin::User,
             session_key: String::new(),
             part: None,
+            part_of: None,
         })
     }
 
