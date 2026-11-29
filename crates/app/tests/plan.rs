@@ -58,6 +58,7 @@ async fn run(st: &AppState, conn: &str, sql: &str) {
                 output_masks: None,
                 part_rows: None,
                 pushdown: None,
+                only_part: None,
             },
             None,
         )

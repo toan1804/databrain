@@ -140,12 +140,14 @@ export function ResultTabs({
               onClick={() => select(s.plan.index)}
               title={
                 s.part
-                  ? `Part ${s.part.name}, read on ${s.part.connection}${s.part.pushed.length ? ` (also asked there: ${s.part.pushed.join("; ")})` : ""}. Sent:\n${s.plan.sql}`
-                  : s.added && s.output
-                    ? `Added from ${s.output.connection_name} (read-only):\n${s.plan.sql}`
-                    : carried
-                      ? `Kept from an earlier run:\n${s.plan.sql}`
-                      : s.plan.sql
+                  ? `Part ${s.part.name}: read ${s.result ? `${formatCount(s.result.total_rows)} rows` : "its rows"} on ${s.part.connection}, ${s.part.pushed.length ? `asked there for less: ${s.part.pushed.join("; ")}` : "nothing pushed (asked as written)"}. Sent:\n${s.plan.sql}`
+                  : s.output?.part_of
+                    ? `Part ${s.output.part_of} run alone on ${s.output.connection_name} (read whole, as written):\n${s.output.sql}`
+                    : s.added && s.output
+                      ? `Added from ${s.output.connection_name} (read-only):\n${s.plan.sql}`
+                      : carried
+                        ? `Kept from an earlier run:\n${s.plan.sql}`
+                        : s.plan.sql
               }
               className={`flex h-7 max-w-[220px] shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] ${
                 isActive ? "bg-hover text-fg" : "text-muted hover:text-fg"
@@ -161,12 +163,15 @@ export function ResultTabs({
               <span className="truncate">
                 {s.part
                   ? `${s.part.name} · ${s.part.connection}`
-                  : s.added && s.output
-                    ? s.output.connection_name
-                    : carried
-                      ? sqlPreview(s.plan.sql, 28)
-                      : `${many ? `${s.plan.index + 1}. ` : ""}${statusLabel(s)}`}
+                  : s.output?.part_of
+                    ? `${many ? `${s.plan.index + 1}. ` : ""}${s.output.part_of} · ${s.output.connection_name}`
+                    : s.added && s.output
+                      ? s.output.connection_name
+                      : carried
+                        ? sqlPreview(s.plan.sql, 28)
+                        : `${many ? `${s.plan.index + 1}. ` : ""}${statusLabel(s)}`}
               </span>
+              {s.part && <span className="text-[10.5px] text-muted">{s.part.pushed.length ? "pushed" : "as written"}</span>}
               {s.result && <span className="text-[11px] text-muted">{formatCount(s.result.total_rows)}</span>}
               {s.output && <span className="font-mono text-[10.5px] text-muted">{outputLabel(s.output)}</span>}
             </button>

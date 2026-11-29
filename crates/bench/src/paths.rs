@@ -112,6 +112,20 @@ fn sql_text(s: &mut Suite) {
         })
         .collect();
     let ckb = combined.len() as f64 / 1024.0;
+    // What the editor's part marks ask for a moment after typing stops
+    // (`combined_parts`): the statements split, each one's parts read.
+    let marks = combined.clone();
+    s.add("parts_200_combined", "the editor's part marks for a script of combined queries", 15, Some((ckb, "KB")), move || {
+        let kind = |r: &sql::ConnectionRef| match r {
+            sql::ConnectionRef::Name(n) if n == "my" => Mysql,
+            _ => Postgres,
+        };
+        sql::split_statements_with_parts(&marks, Postgres, &mut |r| Some(kind(r)))
+            .into_iter()
+            .filter(|st| !sql::part_ref_positions(&st.sql).is_empty())
+            .map(|st| sql::parse_combined(&st.sql, &mut |r| Ok(kind(r))).ok().flatten().map_or(0, |c| c.parts.len()))
+            .sum::<usize>()
+    });
     s.add("split_200_combined", "the editor finds the statement at the cursor in a script of combined queries", 15, Some((ckb, "KB")), move || {
         sql::split_statements_with_parts(&combined, Postgres, &mut |r| match r {
             sql::ConnectionRef::Name(n) if n == "my" => Some(Mysql),
@@ -520,6 +534,7 @@ fn engine(s: &mut Suite) {
                 output_masks: None,
                 part_rows: None,
                 pushdown: None,
+                only_part: None,
             };
             match engine.run(req).expect("run") {
                 RunResponse::Started { statements, .. } => {

@@ -26,6 +26,7 @@ import { useEvent } from "../lib/hooks";
 import type { ConnectionView, ConnectorKind, ParamSpan } from "../lib/types";
 import { useStore } from "../store";
 import { editorBridge } from "../editorBridge";
+import { combinedParts } from "./combinedExt";
 import { ghostCompletion } from "./ghostExt";
 import { paramField, setParamSpans } from "./paramsExt";
 import { queryHints } from "./queryHintsExt";
@@ -114,6 +115,9 @@ export function sqlEditorExtensions(o: SqlEditorSetup): Extension[] {
   return [
     o.gutters ? [lineNumbers(), highlightActiveLineGutter()] : [],
     sqlFolding(),
+    // Combined queries: each part marked in its connection's colour (query
+    // tabs: a gutter bar and the row of the statement's connections too).
+    combinedParts({ gutter: !!o.gutters, summary: !!o.gutters }),
     history(),
     drawSelection(),
     indentOnInput(),

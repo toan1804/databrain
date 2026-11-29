@@ -30,7 +30,7 @@ results/sort_text_200k               13.71 ms        14.6 M rows/s  300.00 ms   
 
 | Group | What it times | Code |
 | --- | --- | --- |
-| `sql` | Splitting a script, classifying a statement (per dialect, and text the parser can't read), planning and parsing a 100-statement script, the read-only rule, the function check, table references, parameters | `crates/connector-core/src/sql`, `tables.rs` |
+| `sql` | Splitting a script (also one of combined queries, and reading their parts for the editor's marks), classifying a statement (per dialect, and text the parser can't read), planning and parsing a 100-statement script, the read-only rule, the function check, table references, parameters | `crates/connector-core/src/sql`, `tables.rs` |
 | `redact` | What is kept of a statement, a long script, text with URLs and `name=value` pairs, and three 100 KB texts built to make a rule read to the end each time | `crates/connector-core/src/sql/redact.rs` |
 | `ai` | The policy review of the assistant's SQL (a query, on a read-only connection, a 100-statement script); ghost text's window checked for a combined statement's parts | `crates/ai/src/policy.rs`, `combined_text.rs` |
 | `lineage` | Lineage of a query and of a script | `crates/lineage` |

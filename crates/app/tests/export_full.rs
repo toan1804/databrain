@@ -50,6 +50,7 @@ async fn run(st: &AppState, conn: &str, sql: &str, limit: Option<usize>) -> data
                 output_masks: None,
                 part_rows: None,
                 pushdown: None,
+                only_part: None,
             },
             None,
         )

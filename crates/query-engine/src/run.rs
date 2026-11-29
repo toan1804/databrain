@@ -134,6 +134,9 @@ impl QueryEngine {
             return Err(EngineError::new("invalid", "Nothing to run"));
         }
         self.mark_combined(&req, &mut plan)?;
+        if req.only_part.is_some() && !(plan.len() == 1 && plan[0].combined) {
+            return Err(EngineError::new("invalid", "A part runs alone from its combined statement: run one statement with parts (@connection)"));
+        }
         Self::bind_parameters(&mut plan, profile.config.kind, &req.params)?;
         // The table explorer's sample: one read, whatever its `where` box
         // held (a `;` in it would start another statement). Its Delta
@@ -344,7 +347,10 @@ impl QueryEngine {
             let started_at = now_ms();
             let t0 = Instant::now();
             let outcome = if stmt.combined {
-                self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref()).await
+                match req.only_part.as_deref() {
+                    Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref()).await,
+                    None => self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref()).await,
+                }
             } else {
                 match self.begin_if_manual(&req, conn_kind, stmt, &cancel).await {
                     Ok(()) => self.run_statement(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), None).await,
@@ -361,12 +367,15 @@ impl QueryEngine {
                 self.tables_may_have_changed(&req.connection_id);
             }
 
-            // A combined query's result is the outer query's, on Results (DuckDB).
+            // A combined query's result is the outer query's, on Results (DuckDB);
+            // a part run alone is its connection's.
             // (Asked for only then: asking makes it.)
-            let results = if stmt.combined { self.results_connection().ok() } else { None };
-            let (out_id, out_name, out_kind) = match results {
-                Some(r) => (r.id, r.name, databrain_connector_core::ConnectorKind::Duckdb),
-                None => (req.connection_id.clone(), conn_name.clone(), conn_kind),
+            let part_of = outcome.as_ref().ok().and_then(|o| o.part_of.as_ref());
+            let results = if stmt.combined && part_of.is_none() { self.results_connection().ok() } else { None };
+            let (out_id, out_name, out_kind) = match (part_of, results) {
+                (Some(p), _) => (p.connection_id.clone(), p.connection_name.clone(), p.kind),
+                (None, Some(r)) => (r.id, r.name, databrain_connector_core::ConnectorKind::Duckdb),
+                (None, None) => (req.connection_id.clone(), conn_name.clone(), conn_kind),
             };
             let output = match &outcome {
                 Ok(StatementOutcome { result: Some(r), .. }) => Some(Box::new(self.outputs.add(NewOutput {
@@ -377,10 +386,12 @@ impl QueryEngine {
                     sql: outcome.as_ref().ok().and_then(|o| o.ran_sql.clone()).unwrap_or_else(|| stmt.sql().to_string()),
                     tab_id: req.tab_id.clone(),
                     statement_index: stmt.index,
-                    row_limit: limit,
+                    // Read whole (up to the part cap), not cut at the tab's limit.
+                    row_limit: if part_of.is_some() { None } else { limit },
                     origin: req.origin,
                     session_key: req.session_key().to_string(),
                     part: None,
+                    part_of: part_of.map(|p| p.name.clone()),
                 }))),
                 _ => None,
             };
@@ -396,7 +407,8 @@ impl QueryEngine {
                 self.workspace.add_history(NewHistory {
                     origin: req.origin,
                     connection_id: Some(out_id.clone()),
-                    sql: stmt.sql().to_string(),
+                    // A part run alone: what its connection ran.
+                    sql: part_of.and_then(|_| outcome.as_ref().ok()?.ran_sql.clone()).unwrap_or_else(|| stmt.sql().to_string()),
                     started_at,
                     duration_ms: duration_ms as i64,
                     rows,
@@ -788,7 +800,7 @@ impl QueryEngine {
                         notices.push(format!("Showing the first {} rows: writing the last of the result to disk failed ({e}).", i.total_rows));
                     }
                     unfinished.armed = false;
-                    return Ok(StatementOutcome { result: info, rows_affected: summary.rows_affected, notices, server_ms, ran_sql: None });
+                    return Ok(StatementOutcome { result: info, rows_affected: summary.rows_affected, notices, server_ms, ran_sql: None, part_of: None });
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -835,7 +847,7 @@ impl QueryEngine {
         // Wait for the connector to finish cancelling before the session is
         // reused; otherwise a server-side cancel could hit the next statement.
         let _ = tokio::time::timeout(Duration::from_secs(15), async { while stream.next().await.is_some() {} }).await;
-        Ok(StatementOutcome { result: info, rows_affected: None, notices, server_ms, ran_sql: None })
+        Ok(StatementOutcome { result: info, rows_affected: None, notices, server_ms, ran_sql: None, part_of: None })
     }
 }
 

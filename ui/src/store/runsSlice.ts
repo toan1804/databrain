@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand";
 import { announcePasswordExpired, announceSshHostKey, api, isTauri, toError } from "../lib/api";
 import { computeRunTips, slowStatements } from "../queryTips";
 import type { JobEvent, Origin, OutputInfo, ParamValue } from "../lib/types";
+import type { CombinedStatementView } from "../lib/bindings/CombinedStatementView";
 import { errorRange } from "../lib/util";
 import { outputLabel } from "../lib/dataflow";
 import { ddlEffect } from "./explorerSlice";
@@ -79,6 +80,8 @@ export interface RunsSlice {
   setAutoCommit: (tabId: string, on: boolean) => void;
   historyVersion: number;
   runTab: (tabId: string, mode: "statement" | "all", input: RunInput) => Promise<void>;
+  /** Run the part of a combined query at the cursor alone, on its connection ("Run this part"). */
+  runPart: (tabId: string, input: RunInput) => Promise<void>;
   /** Run SQL under a run key (tab id or notebook cell key `nb:{id}:{cell}`). */
   runSql: (
     runKey: string,
@@ -97,6 +100,8 @@ export interface RunsSlice {
     origin?: Origin,
     /** Rows a part of a combined query may have (0: no limit; default: the setting). */
     partRows?: number,
+    /** Run only this part of the combined statement `sql`, alone on its connection. */
+    onlyPart?: string,
   ) => Promise<boolean>;
   /** Run a combined query again with no limit on its parts' rows ("Run again without the limit"). */
   runWithoutPartLimit: (tabId: string, sql: string, base: number) => Promise<void>;
@@ -340,6 +345,30 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     await get().runSql(tabId, conn.id, sql, base, undefined, undefined, values);
   },
 
+  runPart: async (tabId, input) => {
+    const s = get();
+    const tab = s.tabs.find((t) => t.id === tabId);
+    if (!isQueryTab(tab) || s.runs[tabId]?.running) return;
+    if (!s.backendAvailable) return s.toast("Queries can only run inside the DataBrain desktop app", "error");
+    const conn = s.connections.find((c) => c.id === tab.connection_id);
+    if (!conn) return s.toast("Choose a connection for this tab first", "error");
+    // Read again now: the marks may be a moment behind the text.
+    let stmts: CombinedStatementView[];
+    try {
+      stmts = await api.combinedParts(conn.config.kind, input.doc);
+    } catch (e) {
+      return s.toast(toError(e).message, "error");
+    }
+    const pos = input.cursor;
+    const stmt = stmts.find((x) => !x.loose && x.start <= pos && pos <= x.end);
+    const part = stmt?.parts.find((p) => p.body_start < pos && pos < p.body_end);
+    if (!stmt || !part) return s.toast("Put the cursor in a part of a combined query (name AS (@connection …)) to run it alone", "info");
+    const sql = input.doc.slice(stmt.start, stmt.end);
+    const values = await get().paramsFor(tabId, conn.config.kind, sql);
+    if (!values || !get().tabs.some((t) => t.id === tabId)) return;
+    await get().runSql(tabId, conn.id, sql, stmt.start, undefined, undefined, values, undefined, undefined, undefined, undefined, part.name);
+  },
+
   runWithoutPartLimit: async (tabId, sql, base) => {
     const s = get();
     const tab = s.tabs.find((t) => t.id === tabId);
@@ -351,7 +380,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     await get().runSql(tabId, conn.id, sql, base, undefined, undefined, values, undefined, undefined, undefined, 0);
   },
 
-  runSql: async (runKey, connectionId, sql, base = 0, sessionKey, outputName, params, rowLimit, replaces, origin, partRows) => {
+  runSql: async (runKey, connectionId, sql, base = 0, sessionKey, outputName, params, rowLimit, replaces, origin, partRows, onlyPart) => {
     const conn = get().connections.find((c) => c.id === connectionId);
     // Closed while the run was starting (connecting, a confirmation, a
     // sign-in): what started is stopped and nothing is shown for it.
@@ -381,6 +410,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
           params: params ?? {},
           ...(origin ? { origin } : {}),
           ...(partRows !== undefined ? { part_rows: partRows } : {}),
+          ...(onlyPart ? { only_part: onlyPart } : {}),
         };
         const resp = replaces ? await api.rerunOutput(req, replaces) : await api.runQuery(req);
         if (resp.status === "started" && closed()) {

@@ -3,7 +3,8 @@
 // can open them without loading the components up front.
 import { traitsOf } from "../lib/sourceTraits";
 import type { CompareSpec, ConnectionView, DbObject } from "../lib/types";
-import { useStore, type CompareRef, type DiffRef } from "../store";
+import type { CombinedPartView } from "../lib/bindings/CombinedPartView";
+import { useStore, type CompareRef, type DiffRef, type Tab } from "../store";
 import { editorBridge } from "../editorBridge";
 
 /**
@@ -24,13 +25,33 @@ export function openLineage(editorKey: string, connectionId?: string | null) {
   const kind = st.connections.find((c) => c.id === conn)?.config.kind;
   if (kind && traitsOf(kind).language !== "sql") return st.toast(`Lineage traces SQL; ${traitsOf(kind).name} queries aren't supported`, "info");
   const lineage = { source: editorKey, base: whole ? 0 : sel.from, whole };
-  const existing = st.tabs.find((t) => t.lineage?.source === editorKey && !t.lineage.column);
+  const existing = st.tabs.find((t) => t.lineage?.source === editorKey && !t.lineage.column && !t.lineage.part);
   if (existing) {
     st.updateTab(existing.id, { sql, lineage, connection_id: conn });
     return st.setActiveTab(existing.id);
   }
   const title = `Lineage · ${(srcTab ?? nbTab)?.title ?? "SQL"}`;
   st.newTab({ title, sql, connection_id: conn, lineage });
+}
+
+/**
+ * Trace one part of a combined query (in the lineage tab `from`) on its own
+ * connection, in a tab of its own: a combined statement isn't traced as a
+ * whole yet.
+ */
+export function openPartLineage(from: Tab, part: CombinedPartView) {
+  const st = useStore.getState();
+  const ref = from.lineage;
+  if (!ref || !part.connection) return;
+  // Where the part's SQL is in the source editor (Show in SQL goes there).
+  const at = from.sql.slice(part.inner_start, part.inner_end).indexOf(part.sql);
+  const lineage = { source: ref.source, base: ref.base + part.inner_start + Math.max(0, at), whole: false, part: part.name };
+  const same = st.tabs.find((t) => t.lineage?.source === ref.source && t.lineage.part === part.name && !t.lineage.column);
+  if (same) {
+    st.updateTab(same.id, { sql: part.sql, lineage, connection_id: part.connection.id });
+    return st.setActiveTab(same.id);
+  }
+  st.newTab({ title: `Lineage · ${part.name} (${part.connection.name})`, sql: part.sql, connection_id: part.connection.id, lineage });
 }
 
 type Side = NonNullable<CompareRef["source"]>;

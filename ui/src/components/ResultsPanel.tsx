@@ -116,10 +116,10 @@ export function ResultsPanel({ tabId, connectionId, title, compact, noEditor = f
             stmt={active}
             info={active.result}
             tabId={tabId}
-            // An added result (or a part) is another connection's maybe: its own.
-            connectionId={(active.added || active.part) && active.output ? active.output.connection_id : connectionId}
-            title={active.part ? active.part.name : active.added && active.output ? (active.output.name ?? active.output.handle) : title}
-            readOnly={!!active.added || !!active.part}
+            // An added result (or a part, also one run alone) is another connection's maybe: its own.
+            connectionId={(active.added || active.part || active.output?.part_of) && active.output ? active.output.connection_id : connectionId}
+            title={active.part ? active.part.name : active.output?.part_of ? active.output.part_of : active.added && active.output ? (active.output.name ?? active.output.handle) : title}
+            readOnly={!!active.added || !!active.part || !!active.output?.part_of}
           />
         ) : active?.error ? (
           <ErrorView stmt={active} tabId={tabId} connectionId={connectionId} count={run.statements.length} noEditor={noEditor} />

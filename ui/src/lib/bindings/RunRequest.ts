@@ -46,4 +46,10 @@ part_rows?: number | null,
  * Push the outer query's columns, filters and limit into the parts;
  * `None`: the setting ([`PUSHDOWN_SETTING`], on by default).
  */
-pushdown?: boolean | null, };
+pushdown?: boolean | null, 
+/**
+ * Run only this part (its CTE name) of the one combined statement in
+ * `sql`, alone on its connection ("Run this part"): its rows are the
+ * statement's result, read whole up to the part cap, without pushdown.
+ */
+only_part?: string | null, };

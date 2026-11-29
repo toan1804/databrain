@@ -101,6 +101,11 @@ pub struct RunRequest {
     /// `None`: the setting ([`PUSHDOWN_SETTING`], on by default).
     #[serde(default)]
     pub pushdown: Option<bool>,
+    /// Run only this part (its CTE name) of the one combined statement in
+    /// `sql`, alone on its connection ("Run this part"): its rows are the
+    /// statement's result, read whole up to the part cap, without pushdown.
+    #[serde(default)]
+    pub only_part: Option<String>,
 }
 
 impl RunRequest {
@@ -353,6 +358,17 @@ struct StatementOutcome {
     /// What ran when it isn't the statement's own text (a combined query:
     /// its outer query over the parts' outputs), for its output.
     ran_sql: Option<String>,
+    /// One part of a combined statement run alone ("Run this part"): its
+    /// output is that part's connection's.
+    part_of: Option<PartOf>,
+}
+
+/// Where a part run alone ran (see [`RunRequest::only_part`]).
+struct PartOf {
+    name: String,
+    connection_id: String,
+    connection_name: String,
+    kind: databrain_connector_core::ConnectorKind,
 }
 
 #[cfg(test)]

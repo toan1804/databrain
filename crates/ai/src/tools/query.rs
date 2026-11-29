@@ -123,6 +123,7 @@ impl ToolContext {
                     params: Default::default(),
                     part_rows: None,
                     pushdown: None,
+                    only_part: None,
                 },
                 Some(self.cancel.clone()),
             )
@@ -595,6 +596,7 @@ impl ToolContext {
                     params: Default::default(),
                     part_rows: None,
                     pushdown: None,
+                    only_part: None,
                 },
                 Some(self.cancel.clone()),
             )
@@ -677,6 +679,7 @@ impl ToolContext {
                     output_masks: None,
                     part_rows: None,
                     pushdown: None,
+                    only_part: None,
                 },
                 Some(self.cancel.clone()),
             )

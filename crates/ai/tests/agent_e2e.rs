@@ -287,6 +287,7 @@ async fn denied_approval_and_blocked_writes() {
                 output_masks: None,
                 part_rows: None,
                 pushdown: None,
+                only_part: None,
             },
             None,
         )
@@ -705,6 +706,7 @@ async fn ai_tools_use_output_handles_with_source_policies() {
                 output_masks: None,
                 part_rows: None,
                 pushdown: None,
+                only_part: None,
             };
             engine.run_and_wait(&hub, r, None).await.unwrap()
         }
@@ -838,6 +840,7 @@ async fn output_columns_stay_masked_in_duckdb() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     engine.run_and_wait(&f.hub, r, None).await.unwrap();
     let ctx = databrain_ai::ToolContext {
@@ -1038,6 +1041,7 @@ async fn table_access_rules() {
                 output_masks: None,
                 part_rows: None,
                 pushdown: None,
+                only_part: None,
             };
             let o = engine.run_and_wait(&hub, r, None).await.unwrap();
             assert!(o.iter().all(|x| x.error.is_none()), "{:?}", o[0].error);
@@ -1124,6 +1128,7 @@ async fn knowledge_index_plan_scope_and_cancel() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     engine.run_and_wait(&f.hub, r, None).await.unwrap();
     // The setup tab's session holds the file; Windows lets one session open it.
@@ -1209,6 +1214,7 @@ async fn knowledge_index_plan_scope_and_cancel() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     // Each DuckDB session opens the file on its own (one writer at a time).
     engine.disconnect(&conn);
@@ -2120,6 +2126,7 @@ async fn a_connections_rules_hold_wherever_it_is_reached_from() {
         output_masks: None,
         part_rows: None,
         pushdown: None,
+        only_part: None,
     };
     let rid = f.engine.run_and_wait(&f.hub, r, None).await.unwrap()[0].result.as_ref().unwrap().id.clone();
     let grid = ctx("cloud", Arc::new(Grid(rid.clone())));

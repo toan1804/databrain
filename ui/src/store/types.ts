@@ -79,6 +79,8 @@ export interface LineageRef {
   whole: boolean;
   /** A tab of one column's flow (node by name, as node ids follow the analysis). */
   column?: { node: string; column?: string } | null;
+  /** One part of a combined query, traced on its own connection (its name). */
+  part?: string | null;
 }
 
 /** The object a DDL tab shows (on the tab's connection). */

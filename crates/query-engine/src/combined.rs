@@ -665,29 +665,7 @@ impl QueryEngine {
         let started_at = now_ms();
         let t0 = Instant::now();
         let outcome = self.run_statement(&part_job, &on, &stmt, cap, cancel, None, Some(&run)).await;
-        let outcome = outcome.and_then(|o| {
-            let r = o.result.ok_or_else(|| EngineError::new("invalid", "it returned no rows (a part must be a query)"))?;
-            if r.truncated {
-                self.results.remove(&r.id);
-                let at_cap = cap.is_some_and(|c| r.total_rows >= c);
-                return Err(if at_cap {
-                    EngineError {
-                        code: Some(PART_TOO_LARGE.into()),
-                        ..EngineError::new(
-                            "invalid",
-                            format!(
-                                "it has more than {} rows, and a part is read whole: filter it in the part, or run again without the limit",
-                                group_digits(cap.unwrap_or_default())
-                            ),
-                        )
-                    }
-                } else {
-                    let why = o.notices.last().cloned().unwrap_or_default();
-                    EngineError::new("invalid", format!("it couldn't be read whole, so the join would be wrong. {why}"))
-                });
-            }
-            Ok(r)
-        });
+        let outcome = outcome.and_then(|o| self.read_whole(o, cap));
         if matches!(&outcome, Err(e) if e.kind == "connection" || e.code.as_deref() == Some(databrain_connector_core::SESSION_ENDED)) {
             self.drop_session(&p.connection_id, &key);
         }
@@ -707,6 +685,7 @@ impl QueryEngine {
                 // run of the tab may be using).
                 session_key: req.session_key().to_string(),
                 part: Some(p.name.clone()),
+                part_of: None,
             })
         });
         let (status, rows, error) = match &outcome {
@@ -729,6 +708,89 @@ impl QueryEngine {
             })
         });
         outcome.map(|_| output.expect("an output for a result"))
+    }
+
+    /// A part's rows, read whole: more than `cap` rows fail it, as does
+    /// anything else that kept fewer rows than the server has.
+    fn read_whole(&self, o: StatementOutcome, cap: Option<usize>) -> Result<ResultInfo> {
+        let r = o.result.ok_or_else(|| EngineError::new("invalid", "it returned no rows (a part must be a query)"))?;
+        if r.truncated {
+            self.results.remove(&r.id);
+            let at_cap = cap.is_some_and(|c| r.total_rows >= c);
+            return Err(if at_cap {
+                EngineError {
+                    code: Some(PART_TOO_LARGE.into()),
+                    ..EngineError::new(
+                        "invalid",
+                        format!(
+                            "it has more than {} rows, and a part is read whole: filter it in the part, or run again without the limit",
+                            group_digits(cap.unwrap_or_default())
+                        ),
+                    )
+                }
+            } else {
+                let why = o.notices.last().cloned().unwrap_or_default();
+                EngineError::new("invalid", format!("it couldn't be read whole, so the join would be wrong. {why}"))
+            });
+        }
+        Ok(r)
+    }
+
+    /// "Run this part": part `name` of combined statement `stmt` alone, on
+    /// its connection and its own session (as the join reads it, never the
+    /// tab's), as written with its parameters (no pushdown), read whole up to
+    /// the part cap. Its rows are the statement's result; nothing else of
+    /// the statement runs. The whole statement was checked
+    /// ([`Self::plan_combined`]): every part a read, the outer query too.
+    pub(crate) async fn run_one_part(
+        self: &Arc<Self>,
+        job_id: &str,
+        req: &RunRequest,
+        stmt: &PlannedStatement,
+        name: &str,
+        cancel: CancellationToken,
+        waiter: Option<&Waiter>,
+    ) -> Result<StatementOutcome> {
+        let text = &req.sql[stmt.start..stmt.end];
+        let plan = self
+            .plan_combined(text, &req.params, req.origin, &req.connection_id, req.session_key())?
+            .ok_or_else(|| EngineError::new("internal", "the statement is no longer a combined query"))?;
+        let p = plan
+            .parts
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| EngineError::new("invalid", format!("This statement has no part named `{name}`")))?;
+        let cap = self.part_rows(req);
+        let key = SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key();
+        let mut on = req.clone();
+        on.connection_id = p.connection_id.clone();
+        on.session_key = Some(key.clone());
+        on.output_masks = None;
+        let one = PlannedStatement { index: stmt.index, start: 0, end: 0, checked: p.bound.clone(), combined: false };
+        let outcome = self.run_statement(job_id, &on, &one, cap, cancel, waiter, None).await;
+        if matches!(&outcome, Err(e) if e.kind == "connection" || e.code.as_deref() == Some(databrain_connector_core::SESSION_ENDED)) {
+            self.drop_session(&p.connection_id, &key);
+        }
+        let (r, notices, server_ms) = match outcome {
+            Ok(o) => {
+                let (notices, server_ms) = (o.notices.clone(), o.server_ms);
+                (self.read_whole(o, cap).map_err(|e| part_error(text, p, e))?, notices, server_ms)
+            }
+            Err(e) => return Err(part_error(text, p, e)),
+        };
+        Ok(StatementOutcome {
+            result: Some(r),
+            rows_affected: None,
+            notices,
+            server_ms,
+            ran_sql: Some(p.bound.sql().to_string()),
+            part_of: Some(crate::PartOf {
+                name: p.name.clone(),
+                connection_id: p.connection_id.clone(),
+                connection_name: p.connection_name.clone(),
+                kind: p.kind,
+            }),
+        })
     }
 }
 
