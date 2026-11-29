@@ -122,6 +122,10 @@ pub struct UiContext {
     /// Outputs the user mentioned with @ (handles or names).
     #[ts(as = "Option<Vec<String>>", optional)]
     pub mentions: Vec<String>,
+    /// Editor text the UI left out of this context, and why (a combined
+    /// statement with a part whose connection doesn't allow the AI): the
+    /// model is told, so it can say so.
+    pub left_out: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ts_rs::TS)]
@@ -469,6 +473,24 @@ fn history_text(messages: &[Message]) -> String {
     parts.join("\n\n")
 }
 
+/// The editor text of `c` that may not go to `provider` left out (a combined
+/// statement with a part on a connection that doesn't allow it, or that
+/// can't be read), and why, in `left_out` for the model. The UI leaves it out
+/// already; this is the check of what arrives.
+fn leave_out_closed_parts(c: &mut UiContext, all: &[ConnectionProfile], kind: databrain_connector_core::ConnectorKind, provider: &str) {
+    let mut why = Vec::new();
+    for (label, field) in [("the editor's SQL", &mut c.editor_sql), ("the selected SQL", &mut c.selection), ("the failed statement", &mut c.failed_sql)] {
+        if let Some(r) = field.as_deref().and_then(|t| crate::combined_text::refusal(all, t, kind, Some(provider))) {
+            why.push(format!("{label} ({r})"));
+            *field = None;
+        }
+    }
+    if !why.is_empty() {
+        let ui = c.left_out.take().filter(|s| !s.trim().is_empty());
+        c.left_out = Some(ui.into_iter().chain(why).collect::<Vec<_>>().join("; "));
+    }
+}
+
 fn user_turn(req: &AgentRequest) -> String {
     let c = &req.context;
     let mut t = req.message.clone();
@@ -497,6 +519,9 @@ fn user_turn(req: &AgentRequest) -> String {
     }
     if let Some(e) = c.last_error.as_deref().filter(|e| !e.is_empty()) {
         t.push_str(&format!("\n\n[Last error]\n{e}"));
+    }
+    if let Some(why) = c.left_out.as_deref().filter(|s| !s.trim().is_empty()) {
+        t.push_str(&format!("\n\n[Left out of this context: {why}. Tell the user in a sentence that you couldn't see it and why.]"));
     }
     if let Some(r) = &c.result_id {
         t.push_str(&format!("\n\n[Current result_id: {r}]"));
@@ -533,6 +558,11 @@ impl Agent {
         };
         if !crate::policy::provider_allowed(&profile.ai_policy, Some(&rec.id)) {
             return Err(AiError::Policy(format!("provider \"{}\" is not allowed for this connection", rec.name)));
+        }
+        let mut req = req;
+        let c = &req.context;
+        if [&c.editor_sql, &c.selection, &c.failed_sql].iter().any(|t| t.as_deref().is_some_and(|t| t.contains('@'))) {
+            leave_out_closed_parts(&mut req.context, &ws.list_connections()?, profile.config.kind, &rec.id);
         }
         let (provider, cfg, _) = provider_for(&rec, self.secrets.clone())?;
         let model = req

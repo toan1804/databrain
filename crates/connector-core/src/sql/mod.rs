@@ -21,7 +21,7 @@ mod statement;
 
 pub(crate) use classify::keyword_kind;
 pub use classify::{Classification, StatementKind, classify, delta_describe};
-pub use combined::{Combined, CombinedError, CombinedPart, ConnectionRef, looks_combined, parse_combined, with_list_end};
+pub use combined::{Combined, CombinedError, CombinedPart, ConnectionRef, looks_combined, parse_combined, part_ref_positions, with_list_end};
 pub use mark::MarkType;
 pub use params::{
     ParamMap, ParamSpan, ParamValue, find_parameters, quote_string, render_param, substitute_known_parameters, substitute_parameters, substitute_with_map,

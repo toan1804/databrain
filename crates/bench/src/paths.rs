@@ -215,6 +215,19 @@ fn ai_and_lineage(s: &mut Suite) {
     s.add("review_script_100", "the assistant proposes a 100-statement script", 15, Some((100.0, "statements")), move || {
         databrain_ai::policy::review_sql(&p, &medium)
     });
+    // Ghost text's window (4,000 + 1,500 characters) holding a combined
+    // statement, checked part by part before it is sent.
+    let all = vec![
+        ConnectionProfile { id: "c1".into(), name: "Sales PG".into(), ..profile(ConnectorKind::Postgres, false) },
+        ConnectionProfile { id: "c2".into(), name: "crm".into(), ..profile(ConnectorKind::Postgres, false) },
+    ];
+    let mut window = script(30);
+    window.push_str(";\nwith o as (@\"Sales PG\" select id, total from orders where day >= :since), c as (@crm select id, name from customers)\n");
+    window.push_str("select c.name, sum(o.total) from o join c on c.id = o.id group by 1;\n");
+    window.push_str(&script(10));
+    s.add("ghost_window_combined", "ghost text's window with a combined statement is checked part by part", 1, None, move || {
+        databrain_ai::combined_text::refusal(&all, &window, ConnectorKind::Postgres, Some("p1"))
+    });
 
     s.group("lineage");
     s.add("query", "lineage of the statement in the editor", 2, None, || {

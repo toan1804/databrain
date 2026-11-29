@@ -32,7 +32,7 @@ results/sort_text_200k               13.71 ms        14.6 M rows/s  300.00 ms   
 | --- | --- | --- |
 | `sql` | Splitting a script, classifying a statement (per dialect, and text the parser can't read), planning and parsing a 100-statement script, the read-only rule, the function check, table references, parameters | `crates/connector-core/src/sql`, `tables.rs` |
 | `redact` | What is kept of a statement, a long script, text with URLs and `name=value` pairs, and three 100 KB texts built to make a rule read to the end each time | `crates/connector-core/src/sql/redact.rs` |
-| `ai` | The policy review of the assistant's SQL (a query, on a read-only connection, a 100-statement script) | `crates/ai/src/policy.rs` |
+| `ai` | The policy review of the assistant's SQL (a query, on a read-only connection, a 100-statement script); ghost text's window checked for a combined statement's parts | `crates/ai/src/policy.rs`, `combined_text.rs` |
 | `lineage` | Lineage of a query and of a script | `crates/lineage` |
 | `results` | The grid over 200,000 rows in memory: a page, sorts, a column filter, the quick filter, Find, column statistics | `crates/result-store` |
 | `export`, `load` | 100,000 rows to CSV, JSON, SQL, Markdown, Parquet and Excel; a load's INSERT statements | `crates/export` |

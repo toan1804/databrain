@@ -14,6 +14,35 @@ let manual = false;
 /** What ai_respond answers: delivered (true), nothing waits (false), or a failure. */
 let respond: boolean | Error = true;
 
+/** What `combined_parts` answers, read loosely: `name as (@conn sql)` parts in `;`-separated statements. */
+function fakeParts(text: string) {
+  const out: unknown[] = [];
+  let at = 0;
+  for (const seg of text.split(";")) {
+    const start = at + (seg.length - seg.trimStart().length);
+    const end = at + seg.trimEnd().length;
+    at += seg.length + 1;
+    if (!seg.includes("(@")) continue;
+    const parts = [...seg.matchAll(/(\w+) as \(@(\w+)( [^)]*)\)/gi)].map((m) => {
+      const body = at - seg.length - 1 + m.index + m[0].indexOf("(");
+      const known = ["shop", "payroll", "local"].includes(m[2].toLowerCase());
+      return {
+        name: m[1],
+        reference: m[2],
+        body_start: body,
+        body_end: body + m[0].length - m[0].indexOf("("),
+        inner_start: body + 2 + m[2].length,
+        inner_end: body + m[0].length - m[0].indexOf("(") - 1,
+        sql: m[3].trim(),
+        connection: known ? { id: m[2].toLowerCase(), name: m[2] } : null,
+        unknown: known ? null : `no connection named "${m[2]}"`,
+      };
+    });
+    out.push({ start, end, parts, error: null, loose: !/^\s*with\b/i.test(seg) });
+  }
+  return out;
+}
+
 vi.mock("./lib/api", () => ({
   isTauri: () => true,
   toError: (e: unknown) => ({ kind: "internal", message: String(e) }),
@@ -25,6 +54,7 @@ vi.mock("./lib/api", () => ({
   },
   onKnowledgeEvent: async () => () => {},
   api: {
+    combinedParts: async (_kind: string, text: string) => fakeParts(text),
     getSettings: async () => ({}),
     aiCancel: async (run_id: string) => {
       cancelled.push(run_id);
@@ -211,5 +241,60 @@ describe("approval answers", () => {
     respond = true;
     await useAi.getState().respondApproval(item("e2").id, true);
     expect(item("e2").state).toBe("approved");
+  });
+});
+
+// docs/design/combined-phase3.md §0: a combined statement's parts name other
+// connections; their SQL goes to the AI only when each allows it.
+describe("combined statements in the assistant's context", () => {
+  const closed = "with p as (@Payroll select salary from staff) select * from p";
+  const fine = "with a as (@Shop select id from orders) select count(*) from a";
+
+  async function setup() {
+    const { useStore } = await import("./store");
+    const conn = (id: string, ai: object) => ({ id, name: id, config: { kind: "postgres" }, ai_policy: { ai_enabled: true, allowed_providers: [], ...ai } });
+    useStore.setState({ backendAvailable: true, connections: [conn("shop", {}), conn("payroll", { ai_enabled: false }), conn("local", { allowed_providers: ["local-model"] })] as never });
+    return import("./aiStore");
+  }
+
+  it("leaves out editor text with a part whose connection doesn't allow the AI, and says why", async () => {
+    const { useAi } = await setup();
+    useAi.getState().newChat();
+    await useAi.getState().send({ message: "explain", connectionId: "shop", targetKey: null, context: { editor_sql: `${fine};\n${closed}`, selection: fine } });
+    const ctx = (sent.at(-1) as { context: Record<string, unknown> }).context;
+    expect(ctx.editor_sql).toBeNull();
+    expect(ctx.selection).toBe(fine);
+    expect(String(ctx.left_out)).toContain("the editor's SQL");
+    // Everything allowed: nothing is left out.
+    useAi.getState().newChat();
+    await useAi.getState().send({ message: "explain", connectionId: "shop", targetKey: null, context: { editor_sql: fine } });
+    const ok = (sent.at(-1) as { context: Record<string, unknown> }).context;
+    expect([ok.editor_sql, ok.left_out ?? null]).toEqual([fine, null]);
+  });
+
+  it("checks each text: another provider, an unknown connection, a statement cut after its WITH", async () => {
+    const { leaveOutClosedParts } = await setup();
+    const check = async (text: string, provider = "cloud") =>
+      (await leaveOutClosedParts({ editor: text, selection: null, failed: null }, null, "shop", provider)).texts.editor;
+    expect(await check(fine)).toBe(fine);
+    expect(await check("with l as (@Local select 1) select * from l")).toBeNull();
+    expect(await check("with l as (@Local select 1) select * from l", "local-model")).not.toBeNull();
+    expect(await check("with n as (@Nobody select 1) select * from n")).toBeNull();
+    expect(await check("1), p as (@Shop select 2) select * from p")).toBeNull();
+    expect(await check("select * from t where id in (1, 2)")).not.toBeNull();
+  });
+
+  it("a selection inside a part is that part's text", async () => {
+    const { leaveOutClosedParts } = await setup();
+    const doc = "with a as (@Shop select id from orders), p as (@Payroll select salary from staff) select * from a, p";
+    const select = async (inner: string) => {
+      const from = doc.indexOf(inner);
+      const snap = { sql: doc, selection: inner, range: { from, to: from + inner.length } };
+      return (await leaveOutClosedParts({ editor: null, selection: inner, failed: null }, snap, "shop", "cloud")).texts.selection;
+    };
+    // The closed part's own SQL has no `@` of its own: its place in the editor tells.
+    expect(await select("select salary from staff")).toBeNull();
+    expect(await select("select id from orders")).toBe("select id from orders");
+    expect(await select("select * from a, p")).toBeNull();
   });
 });

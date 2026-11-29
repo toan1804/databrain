@@ -304,6 +304,7 @@ pub fn run() {
             commands::explorer::table_layout,
             commands::queries::statement_at_cursor,
             commands::queries::statement_spans,
+            commands::queries::combined_parts,
             commands::results::summarize_selection,
             commands::results::load_result,
             commands::results::edit_target,

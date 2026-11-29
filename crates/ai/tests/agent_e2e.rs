@@ -2346,3 +2346,113 @@ async fn run_job_approval_covers_the_jobs_after_it() {
     let p = asked.last().unwrap()["preview"].as_str().unwrap();
     assert!(!p.contains("It only reads data.") && p.contains("own_delete may change data on"), "{p}");
 }
+
+/// A host whose editor holds `0` (what the UI answers to `get_editor`).
+struct EditorHost(Value);
+#[async_trait::async_trait]
+impl ToolHost for EditorHost {
+    async fn approve(&self, _tool: &str, _summary: &str, _detail: &Value) -> Option<Value> {
+        None
+    }
+    async fn editor_state(&self) -> Option<Value> {
+        Some(self.0.clone())
+    }
+}
+
+/// Docs/design/combined-phase3.md §0: a combined statement's parts name
+/// other connections, whose SQL goes to the AI only when each of them
+/// allows it and the provider: for ghost text, the chat's editor context
+/// and `get_editor`, allowed and refused.
+#[tokio::test]
+async fn combined_statements_reach_the_ai_only_when_every_part_allows_it() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |_| {
+        sse(&[
+            json!({"choices": [{"delta": {"content": "FROM a"}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}}),
+        ])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let profile = f.ws.get_connection(&f.conn).unwrap();
+    let other = |name: &str, policy: AiPolicy| {
+        f.ws.save_connection(ConnectionProfile { id: String::new(), name: name.into(), ai_policy: policy, ..profile.clone() }).unwrap()
+    };
+    other("Shop copy", AiPolicy::default());
+    other("Payroll", AiPolicy { ai_enabled: false, ..Default::default() });
+    other("Local only", AiPolicy { allowed_providers: vec!["local-model".into()], ..Default::default() });
+    let sent = || requests.lock().iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n");
+
+    // Ghost text.
+    let ghost = |prefix: &str| databrain_ai::ghost::GhostRequest {
+        connection_id: f.conn.clone(),
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        exact_model: false,
+        prefix: prefix.into(),
+        suffix: String::new(),
+    };
+    let complete = |r: databrain_ai::ghost::GhostRequest| {
+        let (ws, secrets) = (f.ws.clone(), f.secrets.clone());
+        async move { databrain_ai::ghost::complete(&ws, secrets, &r, &Default::default()).await }
+    };
+    let ok = complete(ghost("with a as (@\"Shop copy\" select id from orders) select * ")).await.unwrap();
+    assert_eq!(ok, "FROM a");
+    assert!(sent().contains("Shop copy"));
+    for (prefix, why) in [
+        ("with a as (@Shop select 1), p as (@Payroll select salary from staff) select * ", "the AI is off"),
+        ("with a as (@\"Local only\" select secret from t) select * ", "doesn't allow this AI provider"),
+        // A second combined statement in the window.
+        ("with p as (@Payroll select salary from staff) select * from p;\nwith a as (@Shop select 1) select * ", "the AI is off"),
+        // The window starts after the WITH.
+        ("1), p as (@Shop select salary from staff) select * from p ", "without the start of the statement"),
+        ("with a as (@Nobody select 1) select * ", "can't be read"),
+    ] {
+        let before = requests.lock().len();
+        let e = complete(ghost(prefix)).await.unwrap_err();
+        assert!(matches!(e, databrain_ai::AiError::Policy(_)) && e.to_string().contains(why), "{prefix}: {e}");
+        assert_eq!(requests.lock().len(), before, "nothing sent for {prefix}");
+    }
+    assert!(!sent().contains("salary") && !sent().contains("secret"));
+
+    // The chat's editor context: what doesn't pass is left out, and the model is told.
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 2 };
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: false });
+    let ask = |context: UiContext| AgentRequest { message: "what does this do?".into(), mode: Mode::Explain, context, ..req(&f) };
+    let closed = "with p as (@Payroll select salary from staff) select * from p";
+    let fine = "with a as (@\"Shop copy\" select id from orders) select count(*) from a";
+    requests.lock().clear();
+    let context = UiContext { editor_sql: Some(format!("{fine};\n{closed}")), selection: Some(fine.into()), ..Default::default() };
+    agent.run(ask(context), "r1".into(), host.clone(), Arc::new(Events::default()), Default::default()).await.unwrap();
+    let s = sent();
+    assert!(!s.contains("salary") && s.contains("select id from orders"), "{s}");
+    assert!(s.contains("Left out of this context: the editor's SQL") && !s.contains("the selected SQL ("), "{s}");
+    requests.lock().clear();
+    let context = UiContext { editor_sql: Some(fine.into()), ..Default::default() };
+    agent.run(ask(context), "r2".into(), host.clone(), Arc::new(Events::default()), Default::default()).await.unwrap();
+    let s = sent();
+    assert!(s.contains("select count(*) from a") && !s.contains("Left out"), "{s}");
+
+    // get_editor.
+    let ctx = |sql: &str, provider: &str| databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: profile.clone(),
+        session_id: Some("s".into()),
+        caller: databrain_ai::Caller::Agent,
+        host: Arc::new(EditorHost(json!({"sql": sql, "selection": null}))),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: Some(provider.into()),
+    };
+    let o = ctx(fine, "cloud").call("get_editor", &json!({})).await.content;
+    assert!(o.contains("select id from orders"), "{o}");
+    for (sql, provider) in
+        [(closed, "cloud"), ("with l as (@\"Local only\" select 1) select * from l", "cloud"), ("1), p as (@Shop select 1) select 2", "cloud")]
+    {
+        let o = ctx(sql, provider).call("get_editor", &json!({})).await.content;
+        assert!(o.starts_with("ERROR") && o.contains("the editor can't be read here") && !o.contains("select 1"), "{sql}: {o}");
+    }
+    let o = ctx("with l as (@\"Local only\" select 1) select * from l", "local-model").call("get_editor", &json!({})).await.content;
+    assert!(o.contains("select 1"), "{o}");
+}

@@ -161,7 +161,7 @@ impl ToolContext {
             "update_job" => self.update_job(args).await,
             "run_job" => self.run_job(args).await,
             "get_editor" => match self.host.editor_state().await {
-                Some(v) => Ok(out(v.to_string(), v)),
+                Some(v) => self.editor_allowed(&v).map(|()| out(v.to_string(), v)),
                 None => Err(AiError::Policy("no editor available".into())),
             },
             "write_editor" => self.write_editor(args).await,
@@ -174,6 +174,21 @@ impl ToolContext {
                 self.audit(name, args, decision, Some(&e.to_string()));
                 out(format!("ERROR: {e}"), json!({"error": e.to_string()}))
             }
+        }
+    }
+
+    /// `get_editor`'s answer may go to this conversation's provider: no
+    /// combined statement in its text has a part on a connection that
+    /// doesn't allow it (the UI leaves such text out; this checks what came).
+    fn editor_allowed(&self, v: &Value) -> Result<()> {
+        let texts: Vec<&str> = ["sql", "selection", "failed_sql"].iter().filter_map(|k| v.get(*k).and_then(Value::as_str)).collect();
+        if texts.iter().all(|t| !t.contains('@')) {
+            return Ok(());
+        }
+        let all = self.engine.workspace().list_connections()?;
+        match texts.iter().find_map(|t| crate::combined_text::refusal(&all, t, self.profile.config.kind, self.provider_id.as_deref())) {
+            Some(why) => Err(AiError::Policy(format!("the editor can't be read here: {why}"))),
+            None => Ok(()),
         }
     }
 

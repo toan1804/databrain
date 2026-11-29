@@ -4,6 +4,7 @@
 pub mod access;
 pub mod agent;
 pub mod catalog;
+pub mod combined_text;
 pub mod ghost;
 pub mod jobs;
 pub mod kiro;
