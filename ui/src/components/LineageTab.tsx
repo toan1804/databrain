@@ -20,9 +20,18 @@ export function openColumnLineage(from: Tab, node: string, column?: string) {
   const st = useStore.getState();
   if (!from.lineage) return;
   const lineage = { ...from.lineage, column: { node, column } };
-  const same = st.tabs.find((t) => t.lineage?.column && t.lineage.source === from.lineage!.source && t.lineage.column.node === node && t.lineage.column.column === column);
+  // A part's column is not the same column of the main diagram or of another part.
+  const same = st.tabs.find(
+    (t) =>
+      t.lineage?.column &&
+      t.lineage.source === from.lineage!.source &&
+      (t.lineage.part ?? null) === (from.lineage!.part ?? null) &&
+      t.lineage.column.node === node &&
+      t.lineage.column.column === column,
+  );
   if (same) {
-    st.updateTab(same.id, { sql: from.sql });
+    // The source text, its offset and connection may have moved since.
+    st.updateTab(same.id, { sql: from.sql, lineage, connection_id: from.connection_id ?? null });
     return st.setActiveTab(same.id);
   }
   st.newTab({ title: `Lineage · ${column ?? node}`, sql: from.sql, connection_id: from.connection_id ?? null, lineage });
@@ -488,6 +497,14 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
             >
               <div className="font-medium">{combined.length === 1 ? "A query over several connections isn't traced as a whole yet" : `${combined.length} queries over several connections aren't traced as a whole yet`}</div>
               <div className="mt-0.5 text-muted">Its parts run on their own connections, so each is traced there:</div>
+              {combined
+                .filter((s) => s.error)
+                .map((s) => (
+                  // A statement whose parts can't be read (a part not closed …) has no buttons: say why.
+                  <div key={`e${s.start}`} className="mt-1 text-danger">
+                    {s.error!.message}
+                  </div>
+                ))}
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {combined.flatMap((s) =>
                   s.parts.map((p) => (

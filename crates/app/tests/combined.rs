@@ -654,3 +654,62 @@ async fn a_part_runs_alone_as_the_tabs_result() {
     let out = s.ok(&s.sales, "select count(*) from orders").await;
     assert_eq!(s.rows(&out[0]), vec!["3"]);
 }
+
+/// A part run alone is refused wherever its statement is: from the
+/// assistant, MCP or a job, in a notebook or a dashboard, past the tab's
+/// open transaction, or beside a part that writes. Nothing of it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_alone_is_refused_where_its_statement_is() {
+    let s = setup().await;
+    let alone = |tab: &str, sql: &str, part: &str| {
+        let mut r = req(&s.sales, tab, sql);
+        r.only_part = Some(part.into());
+        r
+    };
+    let ran = |tab: &str| s.st.engine.outputs().list().into_iter().filter(|o| o.tab_id == tab).count();
+    for origin in [databrain_workspace::Origin::Ai, databrain_workspace::Origin::Mcp, databrain_workspace::Origin::Job] {
+        let mut r = alone("t-ref", JOIN, "c");
+        r.origin = origin;
+        assert_eq!(s.run(r).await.unwrap_err().kind, "unsupported", "{origin:?}");
+    }
+    for key in ["nb:n1:c1", "dash:d1:c1"] {
+        assert_eq!(s.run(alone(key, JOIN, "c")).await.unwrap_err().kind, "unsupported", "{key}");
+        assert_eq!(ran(key), 0, "{key}");
+    }
+    // The tab's transaction: refused for the part on its connection, and for
+    // the other part too (the statement is checked as a whole).
+    s.run(req(&s.sales, "t-ref", "begin")).await.unwrap();
+    for part in ["o", "c"] {
+        let e = s.run(alone("t-ref", JOIN, part)).await.unwrap_err();
+        assert!(e.message.contains("wouldn't see this tab's open transaction"), "{part}: {}", e.message);
+    }
+    s.run(req(&s.sales, "t-ref", "rollback")).await.unwrap();
+    // A part writing to the read-only connection refuses the part that reads.
+    let e = s
+        .run(alone("t-ref", "with w as (@crm delete from customers returning id), o as (@\"Sales DB\" select 1 as x) select * from o, w", "o"))
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("must be a query that only reads"), "{}", e.message);
+    assert_eq!(ran("t-ref"), 0);
+    let out = s.ok(&s.crm, "select count(*) from customers").await;
+    assert_eq!(s.rows(&out[0]), vec!["3"]);
+    // Allowed once out of the transaction, on the tab.
+    let out = s.run(alone("t-ref", JOIN, "c")).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+}
+
+/// A part that fails when run alone is in its connection's history with
+/// what it sent, as a part that succeeds is; not in the Results one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_part_alone_is_its_connections_history() {
+    let s = setup().await;
+    let sql = "with a as (@crm select nope from customers), b as (@\"Sales DB\" select 1 as x) select * from a, b";
+    let mut r = req(&s.sales, "t-hist", sql);
+    r.only_part = Some("a".into());
+    assert!(s.run(r).await.unwrap()[0].error.is_some());
+    let hist = s.st.workspace.list_history(&Default::default()).unwrap();
+    let row = hist.iter().find(|h| h.sql == "select nope from customers").expect("the part's history row");
+    assert_eq!(row.connection_id.as_deref(), Some(s.crm.as_str()));
+    assert!(row.error.is_some());
+    assert!(!hist.iter().any(|h| h.sql == sql), "the whole statement isn't the history of a part run alone");
+}

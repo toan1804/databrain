@@ -362,6 +362,8 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     const pos = input.cursor;
     const stmt = stmts.find((x) => !x.loose && x.start <= pos && pos <= x.end);
     const part = stmt?.parts.find((p) => p.body_start < pos && pos < p.body_end);
+    // Parts that can't be read (one not closed …): why, rather than where to put the cursor.
+    if (stmt && !part && stmt.error) return s.toast(stmt.error.message, "error");
     if (!stmt || !part) return s.toast("Put the cursor in a part of a combined query (name AS (@connection …)) to run it alone", "info");
     const sql = input.doc.slice(stmt.start, stmt.end);
     const values = await get().paramsFor(tabId, conn.config.kind, sql);
@@ -375,9 +377,11 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     if (!isQueryTab(tab) || s.runs[tabId]?.running) return;
     const conn = s.connections.find((c) => c.id === tab.connection_id);
     if (!conn) return;
+    // A part run alone runs alone again: not every part and the join.
+    const onlyPart = s.runs[tabId]?.onlyPart;
     const values = await get().paramsFor(tabId, conn.config.kind, sql);
     if (!values) return;
-    await get().runSql(tabId, conn.id, sql, base, undefined, undefined, values, undefined, undefined, undefined, 0);
+    await get().runSql(tabId, conn.id, sql, base, undefined, undefined, values, undefined, undefined, undefined, 0, onlyPart);
   },
 
   runSql: async (runKey, connectionId, sql, base = 0, sessionKey, outputName, params, rowLimit, replaces, origin, partRows, onlyPart) => {
@@ -472,6 +476,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
                 kept: carriedResults(st.runs[runKey]),
                 activeIndex: null,
                 connectionId,
+                ...(onlyPart ? { onlyPart } : {}),
               },
             },
           };

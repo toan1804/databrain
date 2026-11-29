@@ -49,9 +49,10 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
       });
       return true;
     };
-    // ⌥⌘↵ in a part of a combined query: that part alone, on its connection.
+    // ⌥⌘↵: the part of a combined query at the cursor alone, on its
+    // connection. Asked of the backend (the marks may not be there yet), which
+    // says why when the cursor isn't in a part.
     const runPart = (view: EditorView) => {
-      if (!partAt(view.state, view.state.selection.main.head)?.part) return false;
       runPartIn(tabId, view);
       return true;
     };

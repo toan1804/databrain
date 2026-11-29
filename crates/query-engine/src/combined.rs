@@ -742,6 +742,7 @@ impl QueryEngine {
     /// the part cap. Its rows are the statement's result; nothing else of
     /// the statement runs. The whole statement was checked
     /// ([`Self::plan_combined`]): every part a read, the outer query too.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_one_part(
         self: &Arc<Self>,
         job_id: &str,
@@ -750,6 +751,7 @@ impl QueryEngine {
         name: &str,
         cancel: CancellationToken,
         waiter: Option<&Waiter>,
+        resolved: &mut Option<(crate::PartOf, String)>,
     ) -> Result<StatementOutcome> {
         let text = &req.sql[stmt.start..stmt.end];
         let plan = self
@@ -760,6 +762,9 @@ impl QueryEngine {
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| EngineError::new("invalid", format!("This statement has no part named `{name}`")))?;
+        let part_of = crate::PartOf { name: p.name.clone(), connection_id: p.connection_id.clone(), connection_name: p.connection_name.clone(), kind: p.kind };
+        // Known before it runs: a failed run is the part's connection's too (its history).
+        *resolved = Some((part_of.clone(), p.bound.sql().to_string()));
         let cap = self.part_rows(req);
         let key = SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key();
         let mut on = req.clone();
@@ -778,19 +783,7 @@ impl QueryEngine {
             }
             Err(e) => return Err(part_error(text, p, e)),
         };
-        Ok(StatementOutcome {
-            result: Some(r),
-            rows_affected: None,
-            notices,
-            server_ms,
-            ran_sql: Some(p.bound.sql().to_string()),
-            part_of: Some(crate::PartOf {
-                name: p.name.clone(),
-                connection_id: p.connection_id.clone(),
-                connection_name: p.connection_name.clone(),
-                kind: p.kind,
-            }),
-        })
+        Ok(StatementOutcome { result: Some(r), rows_affected: None, notices, server_ms, ran_sql: Some(p.bound.sql().to_string()), part_of: Some(part_of) })
     }
 }
 

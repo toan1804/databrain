@@ -364,6 +364,7 @@ struct StatementOutcome {
 }
 
 /// Where a part run alone ran (see [`RunRequest::only_part`]).
+#[derive(Clone)]
 struct PartOf {
     name: String,
     connection_id: String,

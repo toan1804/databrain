@@ -149,6 +149,8 @@ export interface TabRun {
   connectionId?: string;
   /** This job refreshes one result of the run (its statement index); the others stay as they were. */
   refreshOf?: number;
+  /** The run is one part of a combined query ("Run this part"): its name. */
+  onlyPart?: string;
 }
 
 export interface Toast {

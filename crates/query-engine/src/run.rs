@@ -346,9 +346,11 @@ impl QueryEngine {
             }
             let started_at = now_ms();
             let t0 = Instant::now();
+            // The part a "Run this part" ran (or failed) on, and what it sent.
+            let mut one_part: Option<(crate::PartOf, String)> = None;
             let outcome = if stmt.combined {
                 match req.only_part.as_deref() {
-                    Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref()).await,
+                    Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref(), &mut one_part).await,
                     None => self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref()).await,
                 }
             } else {
@@ -368,9 +370,9 @@ impl QueryEngine {
             }
 
             // A combined query's result is the outer query's, on Results (DuckDB);
-            // a part run alone is its connection's.
+            // a part run alone is its connection's, failed or not.
             // (Asked for only then: asking makes it.)
-            let part_of = outcome.as_ref().ok().and_then(|o| o.part_of.as_ref());
+            let part_of = outcome.as_ref().ok().and_then(|o| o.part_of.as_ref()).or(one_part.as_ref().map(|(p, _)| p));
             let results = if stmt.combined && part_of.is_none() { self.results_connection().ok() } else { None };
             let (out_id, out_name, out_kind) = match (part_of, results) {
                 (Some(p), _) => (p.connection_id.clone(), p.connection_name.clone(), p.kind),
@@ -407,8 +409,8 @@ impl QueryEngine {
                 self.workspace.add_history(NewHistory {
                     origin: req.origin,
                     connection_id: Some(out_id.clone()),
-                    // A part run alone: what its connection ran.
-                    sql: part_of.and_then(|_| outcome.as_ref().ok()?.ran_sql.clone()).unwrap_or_else(|| stmt.sql().to_string()),
+                    // A part run alone: what its connection ran (or was sent).
+                    sql: one_part.as_ref().map(|(_, sql)| sql.clone()).unwrap_or_else(|| stmt.sql().to_string()),
                     started_at,
                     duration_ms: duration_ms as i64,
                     rows,
