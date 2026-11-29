@@ -1027,7 +1027,10 @@ fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorK
     }
     match stmt.classification().kind {
         StatementKind::Read => read_may_write(stmt.sql(), kind, read_only),
-        StatementKind::Session => !databrain_connector_core::sql::read_only_allows(stmt.sql(), stmt.classification()),
+        // `SET @x = (SELECT f())` (MySQL) calls a function as a read does.
+        StatementKind::Session => {
+            !databrain_connector_core::sql::read_only_allows(stmt.sql(), stmt.classification()) || read_may_write(stmt.sql(), kind, read_only)
+        }
         _ => true,
     }
 }
@@ -1035,7 +1038,9 @@ fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorK
 /// A read that may write through a function it calls: on PostgreSQL,
 /// MySQL and Oracle a user function called from a `SELECT` can write
 /// (`SELECT archive_orders()`), unless the session is read-only on a
-/// server that keeps it so. PostgreSQL's own `pg_*` functions don't.
+/// server that keeps it so. PostgreSQL's own catalog functions that only
+/// read (`pg_get_*`, sizes, `pg_is_*`, …) don't; other `pg_*` ones may
+/// (`pg_background_launch`).
 /// Elsewhere a function called from a query can't write.
 pub(crate) fn read_may_write(sql: &str, kind: databrain_connector_core::ConnectorKind, read_only: bool) -> bool {
     use databrain_connector_core::ConnectorKind::{Mysql, Oracle, Postgres};
@@ -1045,8 +1050,19 @@ pub(crate) fn read_may_write(sql: &str, kind: databrain_connector_core::Connecto
     databrain_connector_core::sql::unknown_functions(sql, kind).iter().any(|f| {
         let f = f.to_ascii_lowercase();
         let last = f.rsplit('.').next().unwrap_or(&f);
-        !(kind == Postgres && (last.starts_with("pg_") || f.starts_with("pg_catalog.")))
+        !(kind == Postgres && pg_reads_only(last))
     })
+}
+
+/// A PostgreSQL catalog function that only reads (the explorer's
+/// statistics and DDL reads call these).
+fn pg_reads_only(name: &str) -> bool {
+    name.starts_with("pg_get_")
+        || name.starts_with("pg_is_")
+        || name.starts_with("pg_has_")
+        || (name.starts_with("pg_") && name.ends_with("_size"))
+        || name.ends_with("_is_visible")
+        || matches!(name, "pg_size_pretty" | "pg_typeof" | "pg_backend_pid" | "pg_postmaster_start_time" | "pg_encoding_to_char" | "pg_column_size")
 }
 
 #[cfg(test)]
@@ -1073,6 +1089,8 @@ mod write_tests {
             ("select archive_orders()", Postgres, false),
             ("select app.archive(1) from dual", Oracle, false),
             ("select archive_orders()", Mysql, false),
+            ("set @n = (select archive_orders())", Mysql, false),
+            ("select pg_background_launch('delete from t')", Postgres, false),
             // Oracle's read-only session doesn't stop an autonomous transaction.
             ("select archive_orders() from dual", Oracle, true),
         ] {
@@ -1083,6 +1101,8 @@ mod write_tests {
             ("select lower(name), count(*) from t group by 1", Mysql, false),
             ("select pg_total_relation_size(c.oid), pg_catalog.pg_relation_size(c.oid) from pg_class c", Postgres, false),
             ("set search_path = sales", Postgres, false),
+            ("SET SESSION time_zone = '+00:00'", Mysql, false),
+            ("select pg_get_viewdef(c.oid), pg_size_pretty(1), pg_table_is_visible(c.oid) from pg_class c", Postgres, false),
             ("select archive_orders()", Postgres, true),
             ("select my_udf(x) from t", Snowflake, false),
             ("select my_udf(x) from t", Bigquery, false),

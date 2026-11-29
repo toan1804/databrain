@@ -915,13 +915,25 @@ const VOLATILE_CALLS: &[&str] = &[
     "seq2",
     "seq4",
     "seq8",
+    "rand32",
+    "randcanonical",
+    "generateuuidv7",
+    "normal",
 ];
+
+/// PostgreSQL's special date and time input: `'now'::timestamptz`,
+/// `'today'::date` read the clock.
+const VOLATILE_LITERALS: &[&str] = &["'now'", "'today'", "'tomorrow'", "'yesterday'"];
 
 /// `sql` may name a word of [`VOLATILE_WORDS`] or call a function of
 /// [`VOLATILE_CALLS`]: read again, its rows may differ though nothing was
 /// written. In a string or a comment too: refusing a reuse too often is
 /// safe.
 fn volatile(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    if VOLATILE_LITERALS.iter().any(|l| lower.contains(l)) {
+        return true;
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut rest = sql;
     while let Some(start) = rest.find(is_word) {
@@ -1038,6 +1050,9 @@ mod tests {
             "select dbms_random.value from dual",
             "select * from t tablesample system (10)",
             "select * from t sample 0.1",
+            "select * from t where d >= 'today'::date",
+            "select 'NOW'::timestamptz",
+            "select generateUUIDv7()",
         ] {
             assert!(volatile(sql), "{sql}");
         }

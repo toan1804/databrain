@@ -198,7 +198,7 @@ impl QueryEngine {
     /// The connection and the others that point at the same database: the
     /// same kind, server (host and port) and database, or the same file.
     fn same_database(&self, connection_id: &str) -> Vec<String> {
-        let all = self.workspace.list_connections().unwrap_or_default();
+        let all = crate::blocking(|| self.workspace.list_connections()).unwrap_or_default();
         let Some(me) = all.iter().find(|p| p.id == connection_id) else { return vec![connection_id.to_string()] };
         let target = |c: &databrain_connector_core::ConnectionConfig| (c.kind, c.host.clone(), c.port, c.database.clone(), c.file_path.clone());
         let mine = target(&me.config);
