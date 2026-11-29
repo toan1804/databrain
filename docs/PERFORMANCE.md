@@ -37,7 +37,7 @@ results/sort_text_200k               13.71 ms        14.6 M rows/s  300.00 ms   
 | `results` | The grid over 200,000 rows in memory: a page, sorts, a column filter, the quick filter, Find, column statistics | `crates/result-store` |
 | `export`, `load` | 100,000 rows to CSV, JSON, SQL, Markdown, Parquet and Excel; a load's INSERT statements | `crates/export` |
 | `workspace` | Saving and searching history (20,000 entries), writing and reading the explorer cache (5,000 objects) | `crates/workspace` |
-| `engine` | A run end to end on a SQLite file: `select 1` (what DataBrain adds to a statement), 100,000 rows into the result store, a 200-statement script | `crates/query-engine` |
+| `engine` | A run end to end on a SQLite file: `select 1` (what DataBrain adds to a statement), 100,000 rows into the result store, a 200-statement script, 200 inserts (each marks its database written) | `crates/query-engine` |
 
 The numbers of the last release are in `crates/bench/baseline.json` (the machine is named in the file).
 

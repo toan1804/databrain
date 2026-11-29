@@ -357,6 +357,7 @@ async fn rows_come_while_the_query_runs() {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     };
     let run = tokio::spawn(async move { engine.run_and_wait(&hub, req, None).await });
     let first = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();

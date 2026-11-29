@@ -111,6 +111,9 @@ pub(crate) fn store_connection(state: &AppState, mut args: SaveConnectionArgs) -
     if !same || new_secrets {
         state.engine.disconnect(&saved.id);
         state.engine.forget_credentials(&saved.id);
+        // Another database, user or server: parts read with the old
+        // settings aren't reused ("Run the join only").
+        state.engine.may_have_written(&saved.id);
     }
     Ok(saved)
 }

@@ -82,6 +82,8 @@ export interface RunsSlice {
   runTab: (tabId: string, mode: "statement" | "all", input: RunInput) => Promise<void>;
   /** Run the part of a combined query at the cursor alone, on its connection ("Run this part"). */
   runPart: (tabId: string, input: RunInput) => Promise<void>;
+  /** Run the combined query at the cursor again, reusing the parts this tab read and nothing wrote since ("Run the join only"). */
+  runJoin: (tabId: string, input: RunInput) => Promise<void>;
   /** Run SQL under a run key (tab id or notebook cell key `nb:{id}:{cell}`). */
   runSql: (
     runKey: string,
@@ -102,6 +104,8 @@ export interface RunsSlice {
     partRows?: number,
     /** Run only this part of the combined statement `sql`, alone on its connection. */
     onlyPart?: string,
+    /** Reuse the parts this tab read already, when nothing wrote there since ("Run the join only"). */
+    reuseParts?: boolean,
   ) => Promise<boolean>;
   /** Run a combined query again with no limit on its parts' rows ("Run again without the limit"). */
   runWithoutPartLimit: (tabId: string, sql: string, base: number) => Promise<void>;
@@ -122,6 +126,28 @@ export interface RunsSlice {
   handleJobEvent: (e: JobEvent) => void;
   /** Index / partition / cluster-key tips for the run's slow statements. */
   computeTips: (runKey: string, jobId: string) => Promise<void>;
+}
+
+/**
+ * The tab's connection and the combined statement at the cursor, read again
+ * now (the editor's marks may be a moment behind the text); `null` after a
+ * toast when there is none.
+ */
+async function combinedAtCursor(s: State, tabId: string, input: RunInput): Promise<{ conn: State["connections"][number]; stmt: CombinedStatementView } | null> {
+  const tab = s.tabs.find((t) => t.id === tabId);
+  if (!isQueryTab(tab) || s.runs[tabId]?.running) return null;
+  if (!s.backendAvailable) return (s.toast("Queries can only run inside the DataBrain desktop app", "error"), null);
+  const conn = s.connections.find((c) => c.id === tab.connection_id);
+  if (!conn) return (s.toast("Choose a connection for this tab first", "error"), null);
+  let stmts: CombinedStatementView[];
+  try {
+    stmts = await api.combinedParts(conn.config.kind, input.doc);
+  } catch (e) {
+    return (s.toast(toError(e).message, "error"), null);
+  }
+  const stmt = stmts.find((x) => !x.loose && x.start <= input.cursor && input.cursor <= x.end);
+  if (!stmt) return (s.toast("Put the cursor in a combined query (WITH name AS (@connection …) …)", "info"), null);
+  return { conn, stmt };
 }
 
 export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get) => ({
@@ -346,29 +372,30 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
   },
 
   runPart: async (tabId, input) => {
-    const s = get();
-    const tab = s.tabs.find((t) => t.id === tabId);
-    if (!isQueryTab(tab) || s.runs[tabId]?.running) return;
-    if (!s.backendAvailable) return s.toast("Queries can only run inside the DataBrain desktop app", "error");
-    const conn = s.connections.find((c) => c.id === tab.connection_id);
-    if (!conn) return s.toast("Choose a connection for this tab first", "error");
-    // Read again now: the marks may be a moment behind the text.
-    let stmts: CombinedStatementView[];
-    try {
-      stmts = await api.combinedParts(conn.config.kind, input.doc);
-    } catch (e) {
-      return s.toast(toError(e).message, "error");
-    }
+    const found = await combinedAtCursor(get(), tabId, input);
+    if (!found) return;
+    const { conn, stmt } = found;
     const pos = input.cursor;
-    const stmt = stmts.find((x) => !x.loose && x.start <= pos && pos <= x.end);
-    const part = stmt?.parts.find((p) => p.body_start < pos && pos < p.body_end);
-    // Parts that can't be read (one not closed …): why, rather than where to put the cursor.
-    if (stmt && !part && stmt.error) return s.toast(stmt.error.message, "error");
-    if (!stmt || !part) return s.toast("Put the cursor in a part of a combined query (name AS (@connection …)) to run it alone", "info");
+    const part = stmt.parts.find((p) => p.body_start < pos && pos < p.body_end);
+    if (!part) {
+      // Parts that can't be read (one not closed …): why, rather than where to put the cursor.
+      if (stmt.error) return get().toast(stmt.error.message, "error");
+      return get().toast("Put the cursor in a part of a combined query (name AS (@connection …)) to run it alone", "info");
+    }
     const sql = input.doc.slice(stmt.start, stmt.end);
     const values = await get().paramsFor(tabId, conn.config.kind, sql);
     if (!values || !get().tabs.some((t) => t.id === tabId)) return;
     await get().runSql(tabId, conn.id, sql, stmt.start, undefined, undefined, values, undefined, undefined, undefined, undefined, part.name);
+  },
+
+  runJoin: async (tabId, input) => {
+    const found = await combinedAtCursor(get(), tabId, input);
+    if (!found) return;
+    const { conn, stmt } = found;
+    const sql = input.doc.slice(stmt.start, stmt.end);
+    const values = await get().paramsFor(tabId, conn.config.kind, sql);
+    if (!values || !get().tabs.some((t) => t.id === tabId)) return;
+    await get().runSql(tabId, conn.id, sql, stmt.start, undefined, undefined, values, undefined, undefined, undefined, undefined, undefined, true);
   },
 
   runWithoutPartLimit: async (tabId, sql, base) => {
@@ -384,7 +411,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     await get().runSql(tabId, conn.id, sql, base, undefined, undefined, values, undefined, undefined, undefined, 0, onlyPart);
   },
 
-  runSql: async (runKey, connectionId, sql, base = 0, sessionKey, outputName, params, rowLimit, replaces, origin, partRows, onlyPart) => {
+  runSql: async (runKey, connectionId, sql, base = 0, sessionKey, outputName, params, rowLimit, replaces, origin, partRows, onlyPart, reuseParts) => {
     const conn = get().connections.find((c) => c.id === connectionId);
     // Closed while the run was starting (connecting, a confirmation, a
     // sign-in): what started is stopped and nothing is shown for it.
@@ -415,6 +442,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
           ...(origin ? { origin } : {}),
           ...(partRows !== undefined ? { part_rows: partRows } : {}),
           ...(onlyPart ? { only_part: onlyPart } : {}),
+          ...(reuseParts ? { reuse_parts: true } : {}),
         };
         const resp = replaces ? await api.rerunOutput(req, replaces) : await api.runQuery(req);
         if (resp.status === "started" && closed()) {
@@ -714,7 +742,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
           break;
         }
         case "part_finished":
-          next.parts = [...(run.parts ?? []), { ...outputRun(e.output, keptIndex()), part: { name: e.part, connection: e.connection_name, pushed: e.pushed } }];
+          next.parts = [...(run.parts ?? []), { ...outputRun(e.output, keptIndex()), part: { name: e.part, connection: e.connection_name, pushed: e.pushed, reused: e.reused } }];
           break;
         case "job_finished":
           next = {

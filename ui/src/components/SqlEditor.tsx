@@ -19,6 +19,12 @@ function runPartIn(tabId: string, view: EditorView) {
   void useStore.getState().runPart(tabId, { doc: view.state.doc.toString(), selFrom: sel.from, selTo: sel.to, cursor: sel.head });
 }
 
+/** Run the combined query at the cursor of `view` again, reusing the parts this tab read ("Run the join only"). */
+function runJoinIn(tabId: string, view: EditorView) {
+  const sel = view.state.selection.main;
+  void useStore.getState().runJoin(tabId, { doc: view.state.doc.toString(), selFrom: sel.from, selTo: sel.to, cursor: sel.head });
+}
+
 export interface EditorHandle {
   run: (mode: "statement" | "all") => void;
 }
@@ -86,6 +92,7 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
           placeholder: kbd("Write SQL…  ⌘↵ run statement · ⇧⌘↵ run all"),
           ariaLabel: "SQL editor",
           gutters: true,
+          runJoin: (v) => runJoinIn(tabId, v),
           keys: [
             { key: "Mod-Enter", run: run("statement"), preventDefault: true },
             { key: "Shift-Mod-Enter", run: run("all"), preventDefault: true },
@@ -181,6 +188,7 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
           onClose={() => setMenu(null)}
           onLineage={() => openLineage(tabId)}
           onRunPart={partAt(viewRef.current.state, viewRef.current.state.selection.main.head)?.part ? () => viewRef.current && runPartIn(tabId, viewRef.current) : undefined}
+          onRunJoin={partAt(viewRef.current.state, viewRef.current.state.selection.main.head) ? () => viewRef.current && runJoinIn(tabId, viewRef.current) : undefined}
         />
       )}
     </>

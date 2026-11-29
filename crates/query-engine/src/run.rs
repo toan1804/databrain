@@ -336,12 +336,16 @@ impl QueryEngine {
         let job_start = Instant::now();
         let mut status = RunStatus::Success;
         let limit = req.row_limit.filter(|l| *l > 0);
-        let (conn_name, conn_kind) = self
+        let (conn_name, conn_kind, read_only) = self
             .workspace
             .get_connection(&req.connection_id)
-            .map(|p| (p.name, p.config.kind))
-            .unwrap_or_else(|_| (req.connection_id.clone(), databrain_connector_core::ConnectorKind::Sqlite));
+            .map(|p| (p.name, p.config.kind, p.config.read_only))
+            .unwrap_or_else(|_| (req.connection_id.clone(), databrain_connector_core::ConnectorKind::Sqlite, false));
         let mut last_output: Option<String> = None;
+        // From the first statement that may write to the end of the run, a
+        // write goes on on the connection's server: a part read from it
+        // meanwhile isn't reused, nor one read before ("Run the join only").
+        let mut writing: Option<crate::describe_cache::WriteMark<'_>> = None;
 
         for stmt in &plan {
             if cancel.is_cancelled() {
@@ -349,8 +353,14 @@ impl QueryEngine {
                 break;
             }
             self.events.emit(JobEvent::StatementStarted { job_id: job_id.clone(), tab_id: req.tab_id.clone(), index: stmt.index, sql: stmt.sql().to_string() });
+            match &mut writing {
+                Some(w) => w.renew(),
+                None if may_write(stmt, conn_kind, read_only) => writing = Some(self.write_mark(&req.connection_id)),
+                None => {}
+            }
+            // (Every statement that changes tables may write: the mark above covers it.)
             if changes_tables(stmt.classification().kind) {
-                self.tables_may_have_changed(&req.connection_id);
+                self.forget_changed_tables(&req.connection_id);
             }
             let started_at = now_ms();
             let t0 = Instant::now();
@@ -371,10 +381,10 @@ impl QueryEngine {
             // What may have changed a table (DDL; a call or block we can't
             // tell; a COMMIT of DDL run in a transaction): its kept
             // descriptions go, even after an error (part of a script may
-            // have run). Also before it (below), so one made while it ran
+            // have run). Also before it (above), so one made while it ran
             // isn't kept.
             if changes_tables(stmt.classification().kind) {
-                self.tables_may_have_changed(&req.connection_id);
+                self.forget_changed_tables(&req.connection_id);
             }
 
             // A combined query's result is the outer query's, on Results (DuckDB);
@@ -402,6 +412,8 @@ impl QueryEngine {
                     session_key: req.session_key().to_string(),
                     part: None,
                     part_of: part_of.map(|p| p.name.clone()),
+                    started_at: Some(started_at),
+                    write_seq: part_of.and_then(|p| p.write_seq),
                 }))),
                 _ => None,
             };
@@ -470,6 +482,9 @@ impl QueryEngine {
         if let (Some(name), Some(h)) = (req.output_name.as_deref().filter(|n| !n.is_empty()), &last_output) {
             let _ = self.outputs.set_name(h, Some(name));
         }
+        // The write is over before anyone hears the run ended (a "Run the
+        // join only" started then must see it).
+        drop(writing);
         // Removed under the jobs lock `close_tab` marks it under: a tab
         // closed before this point is seen here, one closed after it has
         // every output of this run to free.
@@ -997,4 +1012,105 @@ impl Drop for RowTap {
 /// Statements after which a table's kept description may be wrong.
 fn changes_tables(kind: StatementKind) -> bool {
     matches!(kind, StatementKind::Ddl | StatementKind::Other | StatementKind::Unknown | StatementKind::Transaction)
+}
+
+/// Statement `stmt` (on a `kind` connection, `read_only` or not) may
+/// write: anything but a read or a session statement that only sets
+/// session state (`SET`, `USE`: as a read-only connection allows them,
+/// [`read_only_allows`](databrain_connector_core::sql::read_only_allows)),
+/// or a read that may write through a function it calls
+/// ([`read_may_write`]). A combined statement reads (its parts run
+/// elsewhere and only read).
+fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorKind, read_only: bool) -> bool {
+    if stmt.combined {
+        return false;
+    }
+    match stmt.classification().kind {
+        StatementKind::Read => read_may_write(stmt.sql(), kind, read_only),
+        // `SET @x = (SELECT f())` (MySQL) calls a function as a read does.
+        StatementKind::Session => {
+            !databrain_connector_core::sql::read_only_allows(stmt.sql(), stmt.classification()) || read_may_write(stmt.sql(), kind, read_only)
+        }
+        _ => true,
+    }
+}
+
+/// A read that may write through a function it calls: on PostgreSQL,
+/// MySQL and Oracle a user function called from a `SELECT` can write
+/// (`SELECT archive_orders()`), unless the session is read-only on a
+/// server that keeps it so. PostgreSQL's own catalog functions that only
+/// read (`pg_get_*`, sizes, `pg_is_*`, …) don't; other `pg_*` ones may
+/// (`pg_background_launch`).
+/// Elsewhere a function called from a query can't write.
+pub(crate) fn read_may_write(sql: &str, kind: databrain_connector_core::ConnectorKind, read_only: bool) -> bool {
+    use databrain_connector_core::ConnectorKind::{Mysql, Oracle, Postgres};
+    if !matches!(kind, Postgres | Mysql | Oracle) || (read_only && kind.server_read_only()) {
+        return false;
+    }
+    databrain_connector_core::sql::unknown_functions(sql, kind).iter().any(|f| {
+        let f = f.to_ascii_lowercase();
+        let last = f.rsplit('.').next().unwrap_or(&f);
+        !(kind == Postgres && pg_reads_only(last))
+    })
+}
+
+/// A PostgreSQL catalog function that only reads (the explorer's
+/// statistics and DDL reads call these).
+fn pg_reads_only(name: &str) -> bool {
+    name.starts_with("pg_get_")
+        || name.starts_with("pg_is_")
+        || name.starts_with("pg_has_")
+        || (name.starts_with("pg_") && name.ends_with("_size"))
+        || name.ends_with("_is_visible")
+        || matches!(name, "pg_size_pretty" | "pg_typeof" | "pg_backend_pid" | "pg_postmaster_start_time" | "pg_encoding_to_char" | "pg_column_size")
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use databrain_connector_core::ConnectorKind::{self, Bigquery, Mysql, Oracle, Postgres, Snowflake, Sqlite};
+
+    fn writes(sql: &str, kind: ConnectorKind, read_only: bool) -> bool {
+        let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked: Checked::new(sql, kind), combined: false };
+        may_write(&stmt, kind, read_only)
+    }
+
+    /// What marks its server written for "Run the join only": writes, and
+    /// reads calling a user function where one can write from a SELECT;
+    /// not reads of built-ins, session settings, or functions where they
+    /// can't write.
+    #[test]
+    fn what_may_write() {
+        for (sql, kind, read_only) in [
+            ("insert into t values (1)", Sqlite, false),
+            ("create table t (x int)", Postgres, false),
+            ("commit", Postgres, false),
+            ("call refresh_all()", Snowflake, false),
+            ("select archive_orders()", Postgres, false),
+            ("select app.archive(1) from dual", Oracle, false),
+            ("select archive_orders()", Mysql, false),
+            ("set @n = (select archive_orders())", Mysql, false),
+            ("select pg_background_launch('delete from t')", Postgres, false),
+            // Oracle's read-only session doesn't stop an autonomous transaction.
+            ("select archive_orders() from dual", Oracle, true),
+        ] {
+            assert!(writes(sql, kind, read_only), "{kind:?} {sql}");
+        }
+        for (sql, kind, read_only) in [
+            ("select 1", Postgres, false),
+            ("select lower(name), count(*) from t group by 1", Mysql, false),
+            ("select pg_total_relation_size(c.oid), pg_catalog.pg_relation_size(c.oid) from pg_class c", Postgres, false),
+            ("set search_path = sales", Postgres, false),
+            ("SET SESSION time_zone = '+00:00'", Mysql, false),
+            ("select pg_get_viewdef(c.oid), pg_size_pretty(1), pg_table_is_visible(c.oid) from pg_class c", Postgres, false),
+            ("select archive_orders()", Postgres, true),
+            ("select my_udf(x) from t", Snowflake, false),
+            ("select my_udf(x) from t", Bigquery, false),
+            ("select archive_orders()", Sqlite, false),
+        ] {
+            assert!(!writes(sql, kind, read_only), "{kind:?} {sql}");
+        }
+        let combined = PlannedStatement { index: 0, start: 0, end: 0, checked: Checked::new("select 1", Postgres), combined: true };
+        assert!(!may_write(&combined, Postgres, false));
+    }
 }

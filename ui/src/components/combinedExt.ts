@@ -157,7 +157,7 @@ function summaryStatement(state: EditorState): CombinedStatementView | null {
   return all.find((s) => s.start <= head && head <= s.end) ?? all.filter((s) => s.end < head).at(-1) ?? all[0] ?? null;
 }
 
-function summaryPanel(view: EditorView): Panel {
+const summaryPanelFor = (onRunJoin?: (view: EditorView) => void) => (view: EditorView): Panel => {
   const dom = document.createElement("div");
   dom.className = "cm-parts-summary";
   dom.setAttribute("role", "toolbar");
@@ -217,10 +217,26 @@ function summaryPanel(view: EditorView): Panel {
       e.title = stmt.error.message;
       dom.appendChild(e);
     }
+    if (onRunJoin && !stmt.error && stmt.parts.every((p) => p.connection)) {
+      const run = document.createElement("button");
+      run.type = "button";
+      run.className = "cm-parts-run";
+      run.textContent = "Run the join only";
+      run.title = "Run this statement again, reusing the parts this tab already read that nothing DataBrain ran has written to since (the others are read again)";
+      run.onmousedown = (e) => e.preventDefault();
+      run.onclick = () => {
+        // The cursor into the statement shown, so the run finds it.
+        const now = summaryStatement(view.state);
+        const head = view.state.selection.main.head;
+        if (now && !(now.start <= head && head <= now.end)) view.dispatch({ selection: { anchor: now.start } });
+        onRunJoin(view);
+      };
+      dom.appendChild(run);
+    }
   };
   render(view);
   return { dom, top: true, update: (u) => render(u.view) };
-}
+};
 
 const theme = EditorView.baseTheme({
   ".cm-part-badge": {
@@ -270,13 +286,26 @@ const theme = EditorView.baseTheme({
   ".cm-part-chip-dot": { width: "7px", height: "7px", borderRadius: "999px", flexShrink: "0" },
   ".cm-part-chip-tag": { fontSize: "9.5px", fontWeight: "600", textTransform: "uppercase", opacity: "0.8" },
   ".cm-parts-error": { color: "var(--danger)", marginLeft: "6px", overflow: "hidden", textOverflow: "ellipsis" },
+  ".cm-parts-run": {
+    marginLeft: "auto",
+    padding: "1px 8px",
+    border: "1px solid var(--border)",
+    borderRadius: "5px",
+    background: "transparent",
+    color: "var(--accent)",
+    cursor: "pointer",
+    font: "inherit",
+  },
+  ".cm-parts-run:hover": { background: "var(--hover)" },
 });
 
 /**
  * The parts of combined statements, marked. `gutter`: a bar per line of a
- * part in the gutter; `summary`: the row of the statement's connections.
+ * part in the gutter; `summary`: the row of the statement's connections,
+ * with "Run the join only" when `onRunJoin` is given.
  */
-export function combinedParts(o: { gutter: boolean; summary: boolean }): Extension {
+export function combinedParts(o: { gutter: boolean; summary: boolean; onRunJoin?: (view: EditorView) => void }): Extension {
+  const summaryPanel = summaryPanelFor(o.onRunJoin);
   return [
     combinedField,
     theme,

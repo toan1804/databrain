@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ChevronLeft, ChevronRight, List, Lock, Pin, X } from "lucide-react";
 import { outputLabel } from "../../outputs";
-import { formatCount, sqlPreview } from "../../lib/util";
+import { formatCount, relativeTime, sqlPreview } from "../../lib/util";
 import type { StatementRun } from "../../store";
 import { Popover } from "../ui";
 import { StatusIcon } from "./RunStatus";
@@ -140,7 +140,9 @@ export function ResultTabs({
               onClick={() => select(s.plan.index)}
               title={
                 s.part
-                  ? `Part ${s.part.name}: read ${s.result ? `${formatCount(s.result.total_rows)} rows` : "its rows"} on ${s.part.connection}, ${s.part.pushed.length ? `asked there for less: ${s.part.pushed.join("; ")}` : "nothing pushed (asked as written)"}. Sent:\n${s.plan.sql}`
+                  ? s.part.reused
+                    ? `Part ${s.part.name}: not read again, ${s.result ? `${formatCount(s.result.total_rows)} rows ` : ""}${s.output ? `read on ${s.part.connection} ${relativeTime(s.output.started_at || s.output.created_at)}` : `from ${s.part.connection}`} by this tab (nothing DataBrain ran has written there since; changes made outside DataBrain aren't seen). Read with:\n${s.plan.sql}`
+                    : `Part ${s.part.name}: read ${s.result ? `${formatCount(s.result.total_rows)} rows` : "its rows"} on ${s.part.connection}, ${s.part.pushed.length ? `asked there for less: ${s.part.pushed.join("; ")}` : "nothing pushed (asked as written)"}. Sent:\n${s.plan.sql}`
                   : s.output?.part_of
                     ? `Part ${s.output.part_of} run alone on ${s.output.connection_name} (read whole, as written):\n${s.output.sql}`
                     : s.added && s.output
@@ -171,7 +173,7 @@ export function ResultTabs({
                         ? sqlPreview(s.plan.sql, 28)
                         : `${many ? `${s.plan.index + 1}. ` : ""}${statusLabel(s)}`}
               </span>
-              {s.part && <span className="text-[10.5px] text-muted">{s.part.pushed.length ? "pushed" : "as written"}</span>}
+              {s.part && <span className="text-[10.5px] text-muted">{s.part.reused ? "reused" : s.part.pushed.length ? "pushed" : "as written"}</span>}
               {s.result && <span className="text-[11px] text-muted">{formatCount(s.result.total_rows)}</span>}
               {s.output && <span className="font-mono text-[10.5px] text-muted">{outputLabel(s.output)}</span>}
             </button>

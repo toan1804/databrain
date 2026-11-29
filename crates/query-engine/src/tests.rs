@@ -68,6 +68,7 @@ fn req(f: &Fixture, sql: &str) -> RunRequest {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     }
 }
 
@@ -756,6 +757,35 @@ async fn load_sql_that_controls_the_transaction_is_refused() {
         .unwrap();
     assert_eq!(r.rows, 3);
     assert_eq!(count().await, "3");
+}
+
+/// A load, and a load's dry run in a transaction, move the connection's
+/// write count ("Run the join only" then reads its parts again), and
+/// leave no write going on once they end; a refused load too.
+#[tokio::test]
+async fn loads_mark_their_connection_written() {
+    use databrain_connector_core::arrow::array::Int64Array;
+    use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+    let f = fixture(EnvTag::Dev);
+    let s = f.engine.session_for_tests(&f.conn_id).await.unwrap();
+    s.execute(databrain_connector_core::Statement::internal("create table t (id integer)"), Default::default()).await.unwrap().collect().await.unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    let batch = databrain_connector_core::arrow::record_batch::RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+    let rows = crate::load::LoadRows { schema, batches: vec![batch] };
+    let spec = crate::load::LoadSpec { table: "t".into(), ..Default::default() };
+    let state = || f.engine.workspace().write_state(&f.conn_id, databrain_workspace::now_ms()).unwrap();
+    let (before, _) = state();
+    f.engine.load_rows(&rows, &f.conn_id, "l", &spec, &Default::default(), &crate::load::NoLoadObserver).await.unwrap();
+    let (after_load, writing) = state();
+    assert!(after_load > before && !writing, "{before} -> {after_load}");
+    let dry = f.engine.dry_run_load(Some(&rows), None, &f.conn_id, "d", &spec).await;
+    assert!(dry.ok && dry.method == "transaction", "{dry:?}");
+    let (after_dry, writing) = state();
+    assert!(after_dry > after_load && !writing);
+    // Refused before writing: still marked (the mark is taken first), never left going on.
+    let bad = crate::load::LoadSpec { table: "t".into(), after_sql: Some("COMMIT".into()), ..Default::default() };
+    assert!(f.engine.load_rows(&rows, &f.conn_id, "l", &bad, &Default::default(), &crate::load::NoLoadObserver).await.is_err());
+    assert!(!state().1);
 }
 
 /// Every failed load says whether it kept nothing (what decides a job
@@ -1668,6 +1698,7 @@ async fn a_table_is_described_once_for_callers_together() {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     };
     let hub = crate::EventHub::new(Arc::new(CollectingSink::default()));
     assert!(engine.run_and_wait(&hub, r("select 1"), None).await.unwrap().iter().all(|o| o.error.is_none()));

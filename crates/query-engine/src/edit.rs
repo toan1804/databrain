@@ -506,6 +506,9 @@ impl QueryEngine {
             Hold::session(session_key, databrain_connector_core::CancellationToken::new(), "A query is running in this tab: wait for it to finish, then apply");
         // The connection as it is now (made read-only since the target was read: refused).
         let (profile, _claim) = self.guarded_or_refuse(&t.connection_id, Some(hold), Intent::Edit { confirmed })?;
+        // Rows read from its database before the edits are saved (or while
+        // they are) may be out of date.
+        let _written = self.write_mark(&t.connection_id);
         let kind = profile.config.kind;
         let session = self.session(&t.connection_id, session_key).await?;
         let run = |sql: String| {

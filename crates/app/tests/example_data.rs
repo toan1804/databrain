@@ -98,6 +98,7 @@ async fn query_view(st: &AppState, conn: &str, sql: &str, view: ViewSpec) -> (St
                 part_rows: None,
                 pushdown: None,
                 only_part: None,
+                reuse_parts: false,
             },
             None,
         )
@@ -224,6 +225,7 @@ async fn sqlite_explorer_and_queries() {
         part_rows: None,
         pushdown: None,
         only_part: None,
+        reuse_parts: false,
     });
     assert!(blocked.is_err(), "write on a read-only connection must be rejected");
 }
@@ -438,6 +440,7 @@ async fn run_named(
                 part_rows: None,
                 pushdown: None,
                 only_part: None,
+                reuse_parts: false,
             },
             None,
         )
@@ -714,6 +717,7 @@ async fn compare_reads_time_zone_values_in_utc() {
                 part_rows: None,
                 pushdown: None,
                 only_part: None,
+                reuse_parts: false,
             },
             None,
         )

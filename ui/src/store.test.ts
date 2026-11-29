@@ -215,7 +215,19 @@ describe("combined queries", () => {
     await useStore.getState().runPart("tp", { doc, selFrom: 0, selTo: 0, cursor: doc.indexOf("from a, b") });
     await useStore.getState().runPart("tp", { doc, selFrom: 0, selTo: 0, cursor: 3 });
     expect(ran.length).toBe(before);
-    expect(toasts.every((t) => t.includes("Put the cursor in a part"))).toBe(true);
+    expect(toasts.every((t) => t.includes("Put the cursor in"))).toBe(true);
+  });
+
+  it("runs the join again reusing the parts this tab read, and marks reused parts", async () => {
+    emitBeforeResolve = false;
+    const doc = "select 1;\nwith a as (@pg select 1), b as (@pg select 2) select * from a, b";
+    useStore.setState({ tabs: [{ id: "tj", title: "T", sql: doc, connection_id: "conn" }], connections: [{ id: "conn", name: "c", config: { kind: "postgres" } }] as never });
+    await useStore.getState().runJoin("tj", { doc, selFrom: 0, selTo: 0, cursor: doc.indexOf("from a, b") });
+    const req = ran.at(-1)!;
+    expect([req.reuse_parts, req.only_part, req.sql, req.base_offset]).toEqual([true, undefined, doc.slice(10), 10]);
+    const job_id = useStore.getState().runs.tj.jobId!;
+    handler?.({ type: "part_finished", job_id, tab_id: "tj", index: 0, part: "a", connection_name: "Sales PG", pushed: [], output: out("r9", "tj", 0), reused: true } as never);
+    expect(useStore.getState().runs.tj.parts?.[0].part).toEqual({ name: "a", connection: "Sales PG", pushed: [], reused: true });
   });
 
   it("runs a part alone again without the limit, not the whole statement", async () => {
