@@ -885,6 +885,17 @@ impl Workspace {
         Ok(open)
     }
 
+    /// The write of [`Self::begin_write`] (its rows `open`) still goes on
+    /// at `at`: it counts for another [`OPEN_WRITE_TTL_MS`].
+    pub fn renew_write(&self, open: &[i64], at: i64) -> Result<()> {
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached("UPDATE conn_writes_open SET since = ?2 WHERE id = ?1")?;
+        for id in open {
+            st.execute(params![id, at])?;
+        }
+        Ok(())
+    }
+
     /// The write of [`Self::begin_write`] is done (however it ended): the
     /// count moves on again (a read during it counts as before it).
     pub fn end_write(&self, connection_ids: &[String], open: &[i64]) -> Result<()> {

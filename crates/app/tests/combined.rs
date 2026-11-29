@@ -857,8 +857,9 @@ async fn what_the_join_doesnt_reuse() {
 
 /// What DataBrain runs that may write moves the write count of every
 /// connection to that server, however it ends: DML, DDL, a failed write,
-/// a read calling a function that isn't a built-in, a Commit, saved grid
-/// edits. Reads don't, and nothing counts as going on once it ended.
+/// a Commit, saved grid edits. Reads don't (on SQLite a function can't
+/// write; `what_may_write` in the engine covers the other dialects), and
+/// nothing counts as going on once it ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_mark_the_database_and_reads_dont() {
     let s = setup().await;
@@ -868,7 +869,10 @@ async fn writes_mark_the_database_and_reads_dont() {
     let sales = at(&s.sales);
     s.ok(&s.sales, "select * from orders").await;
     assert_eq!(at(&s.sales), sales, "a read is no write");
-    for sql in ["delete from orders where id = 99", "create table t2 (x int)", "insert into nope values (1)", "select archive_orders()"] {
+    // A function called from a SQLite query can't write: no mark.
+    let _ = s.run(req(&s.sales, "t-w", "select lower('x'), abs(-1)")).await;
+    assert_eq!(at(&s.sales), sales, "built-in functions in a read are no write");
+    for sql in ["delete from orders where id = 99", "create table t2 (x int)", "insert into nope values (1)"] {
         let before = at(&s.sales).0;
         let _ = s.run(req(&s.sales, "t-w", sql)).await;
         let (after, writing) = at(&s.sales);

@@ -88,7 +88,8 @@ impl QueryEngine {
     /// The plan of one statement on the session `session_key` (the tab's,
     /// so temporary tables and the open transaction are seen).
     pub async fn explain(&self, connection_id: &str, session_key: &str, sql: &str, analyze: bool) -> Result<QueryPlan> {
-        let kind = self.workspace().get_connection(connection_id)?.config.kind;
+        let config = self.workspace().get_connection(connection_id)?.config;
+        let kind = config.kind;
         let (plan, can_analyze) = plan_support(kind);
         if !plan {
             return Err(EngineError::new("unsupported", format!("{} has no query plan DataBrain can read", kind.traits().name)));
@@ -113,6 +114,8 @@ impl QueryEngine {
         let (_, _claim) = self.guarded_or_refuse(connection_id, Some(hold), Intent::Inspect)?;
         let session = self.session(connection_id, session_key).await?;
         let stuck = std::sync::atomic::AtomicBool::new(false);
+        // ANALYZE runs it: a function it calls may write (as in a run).
+        let _written = (analyze && crate::run::read_may_write(sql.sql(), kind, config.read_only)).then(|| self.write_mark(connection_id));
         let r = explain_on(&*session, kind, &sql, analyze, &stuck).await;
         if stuck.load(std::sync::atomic::Ordering::Relaxed) {
             // Still in plan-only mode: its next statements wouldn't run.

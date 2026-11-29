@@ -857,22 +857,35 @@ impl QueryEngine {
 /// The notice of a run done again because kept part types were old.
 const TYPES_CHANGED: &str = "A part's column types had changed since they were last read: its rows were read again";
 
-/// Words of functions whose value changes from one read to the next (the
-/// time, random numbers, new ids), in the dialects DataBrain runs.
-const VOLATILE: &[&str] = &[
-    "now",
+/// Words whose value changes from one read to the next (the time, a
+/// sample), in the dialects DataBrain runs, written with or without
+/// parentheses (`CURRENT_DATE`, `SAMPLE (10)`).
+const VOLATILE_WORDS: &[&str] = &[
     "current_date",
     "current_time",
     "current_timestamp",
     "current_datetime",
     "localtime",
     "localtimestamp",
+    "sysdate",
+    "systimestamp",
+    "dbms_random",
+    "tablesample",
+    "sample",
+];
+
+/// Functions whose value changes from one call to the next (the time,
+/// random numbers, new ids, sequences): counted only when called (`uuid(`,
+/// not a column named `uuid`).
+const VOLATILE_CALLS: &[&str] = &[
+    "now",
+    "now64",
+    "today",
+    "yesterday",
     "clock_timestamp",
     "statement_timestamp",
     "transaction_timestamp",
     "timeofday",
-    "sysdate",
-    "systimestamp",
     "sysdatetime",
     "sysdatetimeoffset",
     "sysutcdatetime",
@@ -882,22 +895,46 @@ const VOLATILE: &[&str] = &[
     "curtime",
     "utc_timestamp",
     "utc_date",
+    "utc_time",
     "unix_timestamp",
-    "today",
     "random",
     "rand",
+    "rand64",
+    "randomblob",
+    "uniform",
     "uuid",
+    "uuid_string",
+    "uuid_short",
     "gen_random_uuid",
-    "newid",
-    "sys_guid",
     "generate_uuid",
+    "generateuuidv4",
+    "newid",
+    "newsequentialid",
+    "sys_guid",
+    "seq1",
+    "seq2",
+    "seq4",
+    "seq8",
 ];
 
-/// `sql` may name a function from [`VOLATILE`]: read again, its rows may
-/// differ though nothing was written. Any word counts (in a string or a
-/// comment too): refusing a reuse too often is safe.
+/// `sql` may name a word of [`VOLATILE_WORDS`] or call a function of
+/// [`VOLATILE_CALLS`]: read again, its rows may differ though nothing was
+/// written. In a string or a comment too: refusing a reuse too often is
+/// safe.
 fn volatile(sql: &str) -> bool {
-    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| VOLATILE.iter().any(|v| w.eq_ignore_ascii_case(v)))
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut rest = sql;
+    while let Some(start) = rest.find(is_word) {
+        let tail = &rest[start..];
+        let end = tail.find(|c: char| !is_word(c)).unwrap_or(tail.len());
+        let (word, after) = tail.split_at(end);
+        let called = after.trim_start().starts_with('(');
+        if VOLATILE_WORDS.iter().any(|v| word.eq_ignore_ascii_case(v)) || (called && VOLATILE_CALLS.iter().any(|v| word.eq_ignore_ascii_case(v))) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// The outputs a held attempt's part events carry.
@@ -995,10 +1032,18 @@ mod tests {
             "select x, random() from t",
             "select sysdate from dual",
             "select newid()",
+            "select x, random () from t",
+            "select now64(3), yesterday()",
+            "select uuid_string()",
+            "select dbms_random.value from dual",
+            "select * from t tablesample system (10)",
+            "select * from t sample 0.1",
         ] {
             assert!(volatile(sql), "{sql}");
         }
-        for sql in ["select nowhere, randomized from t", "select * from orders where created_at > '2026-01-01'", "select uuid_col from t"] {
+        for sql in
+            ["select nowhere, randomized from t", "select * from orders where created_at > '2026-01-01'", "select uuid_col from t", "select uuid, now from t"]
+        {
             assert!(!volatile(sql), "{sql}");
         }
     }

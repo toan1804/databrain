@@ -136,6 +136,13 @@ impl QueryEngine {
     /// other connections to the same database (another user, a read-only
     /// one, the same file).
     pub fn tables_may_have_changed(&self, connection_id: &str) {
+        self.forget_changed_tables(connection_id);
+        self.may_have_written(connection_id);
+    }
+
+    /// [`Self::tables_may_have_changed`] without the write mark, for a
+    /// caller that holds one ([`Self::write_mark`]: a run's statements).
+    pub(crate) fn forget_changed_tables(&self, connection_id: &str) {
         let ids = self.same_database(connection_id);
         for id in &ids {
             self.forget_descriptions(id);
@@ -144,7 +151,6 @@ impl QueryEngine {
         if let Err(e) = self.workspace.meta_tables_may_have_changed(&ids, now) {
             tracing::warn!(error = %e, "could not mark cached tables stale");
         }
-        self.may_have_written(connection_id);
     }
 
     /// Something run on the connection may have written there (DML, DDL,
@@ -172,7 +178,7 @@ impl QueryEngine {
                 Vec::new()
             }
         };
-        WriteMark { engine: self, ids, open }
+        WriteMark { engine: self, ids, open, renewed: databrain_workspace::now_ms() }
     }
 
     /// The connection's write count, kept with rows read from it now and
@@ -180,7 +186,7 @@ impl QueryEngine {
     /// while a write goes on there, when it can't be read, or when a mark
     /// couldn't be saved for it: such rows are never reused.
     pub(crate) fn write_seq(&self, connection_id: &str) -> Option<i64> {
-        if self.unmarked.lock().contains(connection_id) {
+        if self.unmarked.lock().iter().any(|id| id == connection_id || id == UNMARKED_ALL) {
             return None;
         }
         match crate::blocking(|| self.workspace.write_state(connection_id, databrain_workspace::now_ms())) {
@@ -204,7 +210,15 @@ impl QueryEngine {
     /// write ([`server_of`]): a statement can name another database of
     /// its server (MySQL `crm.t`, SQL Server's three-part names).
     fn same_server(&self, connection_id: &str) -> Vec<String> {
-        let all = self.workspace.list_connections().unwrap_or_default();
+        let all = match crate::blocking(|| self.workspace.list_connections()) {
+            Ok(all) => all,
+            Err(e) => {
+                // Which others share its server can't be told: none is reused.
+                tracing::warn!(error = %e, "could not list the connections to mark written");
+                self.unmarked.lock().insert(UNMARKED_ALL.to_string());
+                return vec![connection_id.to_string()];
+            }
+        };
         let mine = all.iter().find(|p| p.id == connection_id).and_then(|p| server_of(&p.config));
         let mut ids: Vec<String> = all.iter().filter(|p| mine.is_some() && server_of(&p.config) == mine).map(|p| p.id.clone()).collect();
         if !ids.iter().any(|id| id == connection_id) {
@@ -214,20 +228,36 @@ impl QueryEngine {
     }
 }
 
+/// In [`QueryEngine::unmarked`](crate::QueryEngine): every connection
+/// (the connections couldn't be listed to mark a write).
+const UNMARKED_ALL: &str = "*";
+
 /// Where a connection's data is, for write marks: its file, its server's
-/// host (any port, database or user), or its BigQuery project or Snowflake
-/// account; `None` when not known (only the connection itself counts).
-/// Two connections that may share data must answer the same; ones that
-/// don't may too (fewer parts reused, never a stale one).
+/// host (any port, database or user), its Snowflake account; every
+/// BigQuery connection is one (a statement may write to any project it
+/// can reach, whatever the billing project); `None` when not known (only
+/// the connection itself counts). Two connections that may share data must
+/// answer the same; ones that don't may too (fewer parts reused, never a
+/// stale one). The port is left out on purpose: a pooler and the server
+/// it fronts (6432 and 5432) are one database.
 fn server_of(c: &databrain_connector_core::ConnectionConfig) -> Option<String> {
+    use databrain_connector_core::ConnectorKind;
     let given = |v: Option<&String>| v.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+    match c.kind {
+        ConnectorKind::Bigquery => return Some("bigquery".into()),
+        // As the connector reads it: the account, else the host, without
+        // the scheme and domain (`xy123`, `https://xy123.snowflakecomputing.com/`).
+        ConnectorKind::Snowflake => {
+            let account = given(c.options.get("account")).or_else(|| given(c.host.as_ref()))?;
+            let account = account.trim_start_matches("https://").trim_end_matches('/').trim_end_matches(".snowflakecomputing.com");
+            return Some(format!("snowflake:{account}"));
+        }
+        _ => {}
+    }
     if let Some(f) = c.file_path.as_ref().map(|f| f.trim()).filter(|f| !f.is_empty()) {
         return Some(format!("file:{f}"));
     }
-    if let Some(h) = given(c.host.as_ref()) {
-        return Some(format!("host:{h}"));
-    }
-    ["project", "account"].iter().find_map(|k| given(c.options.get(*k)).map(|v| format!("{k}:{v}")))
+    given(c.host.as_ref()).map(|h| format!("host:{h}"))
 }
 
 /// A write going on on a connection's server ([`QueryEngine::write_mark`]):
@@ -236,6 +266,28 @@ pub(crate) struct WriteMark<'e> {
     engine: &'e QueryEngine,
     ids: Vec<String>,
     open: Vec<i64>,
+    /// When it last said it still goes on (ms).
+    renewed: i64,
+}
+
+/// How often a long write says it still goes on ([`WriteMark::renew`]),
+/// well inside [`databrain_workspace::meta_cache::OPEN_WRITE_TTL_MS`].
+const RENEW_MS: i64 = 30 * 60 * 1000;
+
+impl WriteMark<'_> {
+    /// Still going on (a run's next statement): said again every
+    /// [`RENEW_MS`], so a write longer than the TTL still counts.
+    pub(crate) fn renew(&mut self) {
+        let now = databrain_workspace::now_ms();
+        if self.open.is_empty() || now - self.renewed < RENEW_MS {
+            return;
+        }
+        self.renewed = now;
+        if let Err(e) = crate::blocking(|| self.engine.workspace.renew_write(&self.open, now)) {
+            tracing::warn!(error = %e, "could not mark the connection written");
+            self.engine.unmarked.lock().extend(self.ids.iter().cloned());
+        }
+    }
 }
 
 impl Drop for WriteMark<'_> {
@@ -261,8 +313,8 @@ mod tests {
     }
 
     /// Connections that may share data are one server for write marks:
-    /// another database or port of a host, two BigQuery connections to a
-    /// project, a Snowflake account. Unknown ones are only themselves.
+    /// another database or port of a host, any two BigQuery connections, a
+    /// Snowflake account. Unknown ones are only themselves.
     #[test]
     fn writes_count_for_every_connection_to_the_server() {
         let pg = |db: &str, port: u16| {
@@ -270,17 +322,16 @@ mod tests {
         };
         assert_eq!(server_of(&pg("sales", 5432)), server_of(&pg("crm", 5433)));
         assert_ne!(server_of(&pg("sales", 5432)), server_of(&cfg(ConnectorKind::Postgres, |c| c.host = Some("other".into()))));
-        let bq = |project: &str, dataset: &str| {
-            cfg(ConnectorKind::Bigquery, |c| {
-                c.options.insert("project".into(), project.into());
-                c.options.insert("dataset".into(), dataset.into());
-            })
-        };
-        assert_eq!(server_of(&bq("acme", "a")), server_of(&bq("ACME", "b")));
-        assert!(server_of(&bq("acme", "a")).is_some());
-        assert_ne!(server_of(&bq("acme", "a")), server_of(&bq("other", "a")));
-        let sf = cfg(ConnectorKind::Snowflake, |c| _ = c.options.insert("account".into(), "xy123".into()));
-        assert_eq!(server_of(&sf).as_deref(), Some("account:xy123"));
+        // Every BigQuery connection: a statement may write to any project it reaches.
+        let bq = |project: &str| cfg(ConnectorKind::Bigquery, |c| _ = c.options.insert("project".into(), project.into()));
+        assert_eq!(server_of(&bq("acme")), server_of(&bq("other")));
+        assert!(server_of(&bq("acme")).is_some());
+        // A Snowflake account as written in either field or form.
+        let sf = |f: fn(&mut ConnectionConfig)| server_of(&cfg(ConnectorKind::Snowflake, f));
+        let by_account = sf(|c| _ = c.options.insert("account".into(), "XY123".into()));
+        assert_eq!(by_account.as_deref(), Some("snowflake:xy123"));
+        assert_eq!(sf(|c| c.host = Some("https://xy123.snowflakecomputing.com/".into())), by_account);
+        assert_ne!(sf(|c| _ = c.options.insert("account".into(), "other".into())), by_account);
         let file = |p: &str| cfg(ConnectorKind::Sqlite, |c| c.file_path = Some(p.into()));
         assert_eq!(server_of(&file("/d/a.db")), server_of(&file("/d/a.db")));
         assert_ne!(server_of(&file("/d/a.db")), server_of(&file("/d/b.db")));

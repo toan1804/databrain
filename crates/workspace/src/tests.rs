@@ -800,9 +800,14 @@ fn write_counts_are_shared_through_the_workspace_file() {
     runner.end_write(&ids, &open).unwrap();
     assert_eq!(app.write_state("a", 2_000).unwrap(), (3, false));
     // Left open (its process stopped): going on until the TTL, then not.
-    runner.begin_write(&ids[..1], 1_000).unwrap();
+    let left = runner.begin_write(&ids[..1], 1_000).unwrap();
     assert!(app.write_state("a", 1_000 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap().1);
     assert!(!app.write_state("a", 1_001 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap().1);
+    // Renewed (a long run's next statement): going on again for a TTL.
+    runner.renew_write(&left, 1_500 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap();
+    assert!(app.write_state("a", 1_500 + 2 * crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap().1);
+    runner.end_write(&ids[..1], &left).unwrap();
+    runner.begin_write(&ids[..1], 1_000).unwrap();
     // The next write drops it.
     let open = app.begin_write(&ids[..1], 2_000 + crate::meta_cache::OPEN_WRITE_TTL_MS).unwrap();
     let left: i64 = app.conn.lock().query_row("SELECT count(*) FROM conn_writes_open", [], |r| r.get(0)).unwrap();
