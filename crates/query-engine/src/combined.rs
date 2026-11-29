@@ -408,8 +408,10 @@ impl QueryEngine {
         on.connection_id = p.connection_id.clone();
         on.session_key = Some(SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key());
         on.output_masks = None;
-        let run =
-            PartRun { job_id: job_id.to_string(), index, part, rows: Arc::new(AtomicUsize::new(0)), bytes: Arc::new(AtomicUsize::new(0)), job_share: None };
+        // One row: a small fixed share, never a reservation of the job's
+        // budget of its own (which frees idle job outputs to make room).
+        let job_share = Some(TYPES_QUERY_BYTES);
+        let run = PartRun { job_id: job_id.to_string(), index, part, rows: Arc::new(AtomicUsize::new(0)), bytes: Arc::new(AtomicUsize::new(0)), job_share };
         let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked, combined: false };
         let job = format!("{job_id}/{index}/{part}/types");
         let out = self.run_statement(&job, &on, &stmt, Some(1), cancel.child_token(), None, Some(&run)).await.ok()?;
@@ -870,6 +872,9 @@ impl QueryEngine {
         Ok(StatementOutcome { result: Some(r), rows_affected: None, notices, server_ms, ran_sql: Some(p.bound.sql().to_string()), part_of: Some(part_of) })
     }
 }
+
+/// The memory a part's types query (one row) may keep in a job step.
+const TYPES_QUERY_BYTES: usize = 1 << 20;
 
 /// The notice of a run done again because kept part types were old.
 const TYPES_CHANGED: &str = "A part's column types had changed since they were last read: its rows were read again";

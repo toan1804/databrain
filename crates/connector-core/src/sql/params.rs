@@ -140,11 +140,12 @@ impl ParamValue {
 /// (`007`, codes) are strings. `None` when the value is empty.
 pub fn render_param(v: &ParamValue, kind: ConnectorKind) -> Option<String> {
     let t = v.value.trim();
+    // A text mark may be empty (`''`): it is a value, not a missing one.
+    if let Some(ty) = v.typed.filter(|ty| !v.raw && (*ty == super::MarkType::Text || !t.is_empty())) {
+        return Some(ty.literal(&v.value, kind));
+    }
     if t.is_empty() {
         return None;
-    }
-    if let Some(ty) = v.typed.filter(|_| !v.raw) {
-        return Some(ty.literal(&v.value, kind));
     }
     if v.raw || is_number(t) || ["null", "true", "false"].iter().any(|k| t.eq_ignore_ascii_case(k)) || is_string_literal(t, kind) {
         return Some(t.to_string());
@@ -279,7 +280,9 @@ fn substitute(
     let mut at = 0;
     for s in &spans {
         let lit = values.get(&s.name).and_then(|v| match s.textual {
-            // SQL*Plus: the text as typed.
+            // SQL*Plus: the text as typed; a typed value as its literal
+            // (`&run_date` is `DATE '2026-11-16'`, not `2026-11-16`).
+            true if v.typed.is_some() && !v.raw => render_param(v, kind),
             true => Some(v.value.clone()).filter(|t| !t.trim().is_empty()),
             false => render_param(v, kind),
         });
@@ -337,6 +340,10 @@ mod param_tests {
         assert_eq!(render_param(&raw, K::Postgres).as_deref(), Some("current_date"));
         assert_eq!(render_param(&ParamValue::text("2026-11-16"), K::Postgres).as_deref(), Some("'2026-11-16'"));
         assert_eq!(render_param(&ParamValue::typed(" ", crate::sql::MarkType::Date), K::Postgres), None);
+        assert_eq!(render_param(&ParamValue::typed("", crate::sql::MarkType::Text), K::Postgres).as_deref(), Some("''"), "an empty text mark is a value");
+        // Oracle's SQL*Plus `&name`: a typed value as its literal too.
+        let vals = HashMap::from([("run_date".to_string(), d.clone())]);
+        assert_eq!(substitute_parameters("select * from t where d = &run_date", K::Oracle, &vals).unwrap(), "select * from t where d = DATE '2026-11-16'");
         // Over the wire it is a type name, absent when untyped.
         assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"value":"2026-11-16","raw":false,"typed":"date"}"#);
         assert_eq!(serde_json::to_string(&ParamValue::text("x")).unwrap(), r#"{"value":"x","raw":false}"#);

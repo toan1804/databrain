@@ -1098,8 +1098,10 @@ pub fn review_step(engine: &databrain_query_engine::QueryEngine, n: &JobNode) ->
     // The assistant can't run a query with parts on other connections yet
     // (phase 4): a run it started, or its SQL, would fail there; said
     // before the run starts. Text that may name a part counts.
-    if n.kind == JobNodeKind::Query && !databrain_connector_core::sql::part_ref_positions(&n.sql).is_empty() {
-        return Err(step("it reads other connections (`@connection` parts), which runs the assistant starts can't run yet: run the job yourself".into()));
+    if !databrain_connector_core::sql::part_ref_positions(&n.sql).is_empty() {
+        return Err(step(
+            "it reads other connections (`@connection` parts), which the assistant can't run, write or change yet: run and edit the job yourself".into(),
+        ));
     }
     match n.kind {
         JobNodeKind::Query => match n.connection_id.as_deref().filter(|c| !c.is_empty()) {
@@ -1139,10 +1141,7 @@ fn sources_of(ws: &databrain_workspace::Workspace, job: &Job, id: &str) -> Vec<S
             }
             if let Some(n) = job.nodes.iter().find(|n| n.id == e.from) {
                 if n.kind == JobNodeKind::Query {
-                    let parts = step_parts(ws, n).map(|p| p.parts).unwrap_or_default();
-                    for c in
-                        n.connection_id.as_deref().filter(|c| !c.is_empty()).map(str::to_string).into_iter().chain(parts.into_iter().map(|p| p.connection_id))
-                    {
+                    for c in n.connection_id.as_deref().filter(|c| !c.is_empty()).map(str::to_string).into_iter().chain(step_part_connections(ws, n)) {
                         if !out.contains(&c) {
                             out.push(c);
                         }
@@ -1162,14 +1161,13 @@ fn sources_of(ws: &databrain_workspace::Workspace, job: &Job, id: &str) -> Vec<S
 pub fn visible(ws: &databrain_workspace::Workspace, job: &Job, mcp: bool, provider: Option<&str>) -> bool {
     // A combined query's parts too: hidden when one's connection is, or
     // when its parts can't be read (which connections it names is unknown).
+    // Every step's SQL (a load's or export's too, which its run refuses).
     let mut ids: Vec<String> = Vec::new();
     for n in &job.nodes {
         ids.extend([n.connection_id.clone(), n.target_connection_id.clone()].into_iter().flatten());
-        if n.kind == JobNodeKind::Query {
-            match step_parts(ws, n) {
-                Ok(p) => ids.extend(p.parts.into_iter().map(|p| p.connection_id)),
-                Err(_) => return false,
-            }
+        match step_parts(ws, n) {
+            Ok(p) => ids.extend(p.parts.into_iter().map(|p| p.connection_id)),
+            Err(_) => return false,
         }
     }
     ids.iter().filter(|c| !c.is_empty()).all(|c| {
@@ -1180,12 +1178,22 @@ pub fn visible(ws: &databrain_workspace::Workspace, job: &Job, mcp: bool, provid
     })
 }
 
-/// Query step `n`'s SQL as its run reads it ([`databrain_workspace::sql_pieces`]):
-/// on its connection's dialect (Results' when it has none).
+/// The connections step `n`'s parts read ([`databrain_workspace::part_connections`]:
+/// every one a part names when they can't be read).
+fn step_part_connections(ws: &databrain_workspace::Workspace, n: &JobNode) -> Vec<String> {
+    let all = ws.list_connections().unwrap_or_default();
+    let own = n.connection_id.as_deref().filter(|c| !c.is_empty() && n.kind == JobNodeKind::Query);
+    let kind = own.and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
+    databrain_workspace::part_connections(&all, &n.sql, kind)
+}
+
+/// Step `n`'s SQL as its run reads it ([`databrain_workspace::sql_pieces`]):
+/// a query step's in its connection's dialect (Results' when it has none),
+/// a load's or export's in Results'.
 fn step_parts(ws: &databrain_workspace::Workspace, n: &JobNode) -> std::result::Result<databrain_workspace::SqlPieces, String> {
     let all = ws.list_connections().map_err(|e| e.to_string())?;
-    let kind =
-        n.connection_id.as_deref().filter(|c| !c.is_empty()).and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
+    let own = n.connection_id.as_deref().filter(|c| !c.is_empty() && n.kind == JobNodeKind::Query);
+    let kind = own.and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
     databrain_workspace::sql_pieces(&all, &n.sql, kind)
 }
 

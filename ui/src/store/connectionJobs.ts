@@ -1,6 +1,7 @@
 import { api, isTauri, toError } from "../lib/api";
 import type { ConnectionJobStep } from "../lib/bindings/ConnectionJobStep";
 import { useStore } from "../store";
+import { useJobs } from "../jobsStore";
 
 /** At most this many steps are named in a confirmation; the rest are counted. */
 const NAMED = 5;
@@ -40,7 +41,14 @@ export async function offerPartRename(id: string, oldName: string): Promise<void
     onConfirm: async () => {
       try {
         const done = await api.renameJobPartRefs(id, oldName, true);
-        useStore.getState().toast(`Updated ${done.length} job step${done.length === 1 ? "" : "s"}`, "success");
+        // Open job tabs show the saved version (or ask, with edits of their own).
+        for (const job of new Set(done.map((s) => s.job_id))) window.dispatchEvent(new CustomEvent("db:job-changed", { detail: { id: job } }));
+        void useJobs.getState().refresh().catch(() => {});
+        const left = steps.length - done.length;
+        const st = useStore.getState();
+        if (left > 0)
+          st.toast(`Updated ${done.length} of ${steps.length} job steps: ${left} changed meanwhile and still name @${oldName}. Save them, then rename again.`, "error");
+        else st.toast(`Updated ${done.length} job step${done.length === 1 ? "" : "s"}`, "success");
       } catch (e) {
         useStore.getState().toast(toError(e).message, "error");
       }

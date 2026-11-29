@@ -21,9 +21,10 @@ pub(crate) fn prod_needs_confirmation(p: &PlannedStatement) -> bool {
 impl QueryEngine {
     // -------------------------------------------------------------- jobs
 
-    /// `sql` split and classified in `profile`'s dialect alone, as the
-    /// assistant's runs read it ([`Self::plan_from`]): how it splits never
-    /// says which connections exist.
+    /// `sql` split and classified in `profile`'s dialect alone
+    /// ([`Self::plan_from`]), as a run that may not hold parts reads it (the
+    /// table explorer's sample check): how it splits never says which
+    /// connections exist.
     pub fn plan(&self, profile: &ConnectionProfile, sql: &str) -> Vec<PlannedStatement> {
         self.plan_from(profile, sql, Origin::Ai)
     }

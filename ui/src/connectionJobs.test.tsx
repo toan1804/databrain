@@ -48,7 +48,12 @@ describe("connections used by job steps", () => {
     expect(ask.reasons.join(" ")).toContain('name it "Sales PG"');
     // Nothing changes until confirmed.
     expect(calls.map((c) => c[2])).toEqual([false, false]);
+    const changed: string[] = [];
+    const on = (e: Event) => changed.push((e as CustomEvent<{ id: string }>).detail.id);
+    window.addEventListener("db:job-changed", on);
     ask.onConfirm();
     await vi.waitFor(() => expect(calls.at(-1)).toEqual(["c1", "sales", true]));
+    await vi.waitFor(() => expect(changed).toEqual(["Daily"]));
+    window.removeEventListener("db:job-changed", on);
   });
 });

@@ -354,7 +354,7 @@ pub fn connection_job_steps(ws: &databrain_workspace::Workspace, id: &str) -> Re
         for n in &job.nodes {
             let own = [&n.connection_id, &n.target_connection_id].into_iter().flatten().any(|c| c == id);
             let by_part = n.kind == databrain_workspace::JobNodeKind::Query
-                && databrain_workspace::sql_pieces(&all, &n.sql, step_kind(&all, n)).is_ok_and(|p| p.parts.iter().any(|x| x.connection_id == id));
+                && databrain_workspace::part_connections(&all, &n.sql, step_kind(&all, n)).iter().any(|c| c == id);
             if own || by_part {
                 out.push(ConnectionJobStep {
                     job_id: job.id.clone(),

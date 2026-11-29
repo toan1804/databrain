@@ -4234,7 +4234,7 @@ async fn a_combined_step_is_refused_under_the_ai_rules() {
         assert!(why.contains("reads other connections") && why.contains("run the job yourself"), "{why}");
         assert_eq!(step(&run, "mine").status, "success", "{:?}", step(&run, "mine").error);
         let problems = databrain_ai::jobs::follower_problems(&st.engine, &job);
-        assert!(problems.iter().any(|p| p.contains("by_ai") && p.contains("can't run yet")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("by_ai") && p.contains("can't run, write or change yet")), "{problems:?}");
         assert!(databrain_ai::jobs::review(&st.engine, &job, &[]).is_err());
     })
     .await;
@@ -4285,6 +4285,77 @@ async fn a_combined_steps_parts_count_as_its_connections() {
         assert_eq!(api::rename_job_part_refs(&st.workspace, &crm, "crm", true).unwrap().len(), 1);
         assert_eq!(st.workspace.get_job(&job.id).unwrap().nodes[0].sql, "with c as (@\"CRM prod\" select id from main.customers) select * from c");
         assert!(api::rename_job_part_refs(&st.workspace, &crm, "crm", false).unwrap().is_empty(), "nothing names the old name now");
+    })
+    .await;
+}
+
+/// A combined query's parts in a load's or export's own SQL (which runs on
+/// Results) are refused: put them in a query step before it. Its rows then
+/// come from the parts' connections, which a load's copy confirmation
+/// names; and the assistant sees the job only when MCP may use every part's
+/// connection, for an MCP client.
+#[tokio::test(flavor = "multi_thread")]
+async fn combined_parts_outside_a_query_step_and_where_rows_come_from() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let lite = sqlite(&st, "lite", &dir.path().join("l.db"), false);
+        let crm = sqlite(&st, "crm", &dir.path().join("c.db"), false);
+        let dst = sqlite(&st, "dst", &dir.path().join("d.db"), false);
+        let parts = "with c as (@crm select 1 as id) select * from c";
+
+        // Refused: parts in a load's own SQL, and in an export's.
+        let mut load = node("b", "loaded_parts", JobNodeKind::Load, None, parts);
+        load.target_connection_id = Some(dst.clone());
+        load.target_table = Some("t".into());
+        let mut export = node("c", "exported_parts", JobNodeKind::Export, None, parts);
+        export.export_folder = Some(dir.path().to_string_lossy().into_owned());
+        let job = api::save_job(&st, plain_job("Load parts", vec![load, export])).unwrap();
+        let run = run_all(&st, &job).await;
+        for name in ["loaded_parts", "exported_parts"] {
+            let why = step(&run, name).error.unwrap_or_default();
+            assert!(why.contains("put the query over several connections"), "{name}: {why}");
+        }
+        assert!(api::dry_run_job_step(&st, job.clone(), "b").await.is_err());
+        api::delete_job(&st, &job.id).unwrap();
+
+        // Allowed: the parts in a query step; the load after it copies rows
+        // that came from crm, so crm's row-sharing setting decides whether
+        // it asks; a combined step only reads.
+        let mut src = node("a", "from_parts", JobNodeKind::Query, Some(&lite), parts);
+        src.x = 1.0;
+        let mut load = node("b", "loaded", JobNodeKind::Load, None, "");
+        load.target_connection_id = Some(dst.clone());
+        load.target_table = Some("t".into());
+        let mut job = plain_job("Parts then load", vec![src, load]);
+        job.edges = vec![JobEdge { from: "a".into(), to: "b".into() }];
+        let job = api::save_job(&st, job).unwrap();
+        assert_eq!(run_all(&st, &job).await.status, "success");
+        assert_eq!(rows(&st, &dst, "select id from t").await, vec![vec!["1".to_string()]]);
+        // crm doesn't share result rows (the default): the copy out of it asks.
+        let asks = databrain_ai::jobs::copy_confirms(&st.engine, &job, &job.nodes[1]);
+        assert!(asks.iter().any(|a| a.contains("copies rows from \"crm\"")), "{asks:?}");
+        // Shared and unmasked: crm no longer asks.
+        let mut p = st.workspace.get_connection(&crm).unwrap();
+        p.ai_policy.share_result_rows = true;
+        st.workspace.save_connection(p).unwrap();
+        let asks = databrain_ai::jobs::copy_confirms(&st.engine, &job, &job.nodes[1]);
+        assert!(!asks.iter().any(|a| a.contains("\"crm\"")), "{asks:?}");
+        assert_eq!(databrain_ai::jobs::step_writes(&st.engine, &job.nodes[0]), None, "a combined query reads");
+
+        // MCP: shared with MCP everywhere, it sees the job; hidden once a
+        // part's connection isn't.
+        for id in [&lite, &crm, &dst] {
+            let mut p = st.workspace.get_connection(id).unwrap();
+            p.ai_policy.mcp_enabled = true;
+            st.workspace.save_connection(p).unwrap();
+        }
+        assert!(databrain_ai::jobs::visible(&st.workspace, &job, true, None));
+        let mut p = st.workspace.get_connection(&crm).unwrap();
+        p.ai_policy.mcp_enabled = false;
+        st.workspace.save_connection(p).unwrap();
+        assert!(!databrain_ai::jobs::visible(&st.workspace, &job, true, None));
+        assert!(databrain_ai::jobs::visible(&st.workspace, &job, false, None), "the app's assistant may still");
     })
     .await;
 }

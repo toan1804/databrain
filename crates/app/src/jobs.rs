@@ -926,13 +926,7 @@ fn sign_in_warning(ctx: &JobCtx, job: &Job, trigger: &str, failed: impl Fn(&str)
 /// resolves them (none when its SQL has none, or when it can't be read).
 pub fn step_part_connections(all: &[databrain_workspace::ConnectionProfile], n: &JobNode) -> Vec<String> {
     let kind = n.connection_id.as_deref().and_then(|c| all.iter().find(|p| p.id == c)).map_or(ConnectorKind::Duckdb, |p| p.config.kind);
-    let mut ids: Vec<String> = Vec::new();
-    for p in databrain_workspace::sql_pieces(all, &n.sql, kind).map(|p| p.parts).unwrap_or_default() {
-        if !ids.contains(&p.connection_id) {
-            ids.push(p.connection_id);
-        }
-    }
-    ids
+    databrain_workspace::part_connections(all, &n.sql, kind)
 }
 
 /// Runs started with nobody at the computer (schedule, background runner, after another job).
@@ -1772,6 +1766,9 @@ async fn run_node(ctx: &JobCtx, job_id: &str, job_name: &str, node: &JobNode, up
     if sql.trim().is_empty() {
         return Err(EngineError::new("invalid", "This step has no SQL"));
     }
+    if node.kind != JobNodeKind::Query {
+        refuse_parts_outside_query(&sql)?;
+    }
     // Incremental: the step's SQL (and a load's before/after SQL) gets its
     // mark as `:watermark`.
     let incremental = incremental_column(node);
@@ -2541,6 +2538,20 @@ async fn ai_rules_now(ctx: &JobCtx, job_id: &str, node: &JobNode, sql: &str, con
     Ok(())
 }
 
+/// A load's or export's own SQL reads DataBrain's outputs (Results): a
+/// query over several connections there isn't read for what the assistant
+/// may see, the job's sources or retries, so it is refused (put it in a
+/// query step before it).
+fn refuse_parts_outside_query(sql: &str) -> Result<()> {
+    if databrain_connector_core::sql::part_ref_positions(sql).is_empty() {
+        return Ok(());
+    }
+    Err(EngineError::new(
+        "invalid",
+        "A load or save-to-file step's SQL reads DataBrain's outputs: put the query over several connections (`@connection` parts) in a query step before it",
+    ))
+}
+
 /// Whose SQL a step's is outside a run (dry runs, loads): the AI's when it
 /// wrote it, else the job's.
 fn sql_origin(node: &JobNode) -> Origin {
@@ -2586,6 +2597,9 @@ pub async fn dry_run(ctx: &JobCtx, job: &Job, node_id: &str) -> Result<LoadDryRu
     let ups: Vec<String> =
         job.edges.iter().filter(|e| e.to == node.id).filter_map(|e| job.nodes.iter().find(|n| n.id == e.from).map(|n| n.name.clone())).collect();
     let sql = if node.sql.trim().is_empty() { default_load_sql(&ups) } else { Some(node.sql.clone()) };
+    if let Some(sql) = &sql {
+        refuse_parts_outside_query(sql)?;
+    }
     // Not a `job:` tab: its result is not the step's output. One per dry
     // run: two at once on one session would share (and end) a transaction.
     let tab = databrain_workspace::SessionRole::DryRun(format!("{}:{}:{}", job.id, node.id, uuid::Uuid::new_v4().simple())).key();
