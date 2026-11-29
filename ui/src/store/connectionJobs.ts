@@ -44,11 +44,11 @@ export async function offerPartRename(id: string, oldName: string): Promise<void
         // Open job tabs show the saved version (or ask, with edits of their own).
         for (const job of new Set(done.map((s) => s.job_id))) window.dispatchEvent(new CustomEvent("db:job-changed", { detail: { id: job } }));
         void useJobs.getState().refresh().catch(() => {});
-        const left = steps.length - done.length;
         const st = useStore.getState();
-        if (left > 0)
-          st.toast(`Updated ${done.length} of ${steps.length} job steps: ${left} changed meanwhile and still name @${oldName}. Save them, then rename again.`, "error");
-        else st.toast(`Updated ${done.length} job step${done.length === 1 ? "" : "s"}`, "success");
+        st.toast(`Updated ${done.length} job step${done.length === 1 ? "" : "s"}`, "success");
+        // Steps whose job changed meanwhile (saved elsewhere) still name
+        // @old: offered again, as they are now.
+        if (done.length < steps.length) void offerPartRename(id, oldName);
       } catch (e) {
         useStore.getState().toast(toError(e).message, "error");
       }

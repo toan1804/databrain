@@ -225,6 +225,10 @@ mod pieces_tests {
             ["my1", "pg1"]
         );
         assert_eq!(part_connections(&all, "with o as (@crm select 1), x as (@gone select 2) select * from o, x", ConnectorKind::Sqlite), ["my1"]);
+        assert!(
+            part_connections(&all, "with o as (@crm2 select 1), x as (@gone select 2) select * from o, x", ConnectorKind::Sqlite).is_empty(),
+            "@crm2 isn't @crm"
+        );
         // `@` that can't start a part (an e-mail, `@>`, a variable) in a WITH query isn't loose.
         for sql in [
             "with a as (select 'x@y.z' as m) select * from a",
@@ -247,10 +251,15 @@ pub fn part_connections(all: &[ConnectionProfile], sql: &str, kind: databrain_co
         Ok(p) => p.parts.into_iter().map(|p| p.connection_id).collect(),
         Err(_) => {
             let low = sql.to_lowercase();
+            // A reference ends where a name can't go on (`@crm` isn't `@crm2`).
+            let names = |r: &str| {
+                low.match_indices(r).any(|(at, _)| !low[at + r.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$')))
+            };
             all.iter()
                 .filter(|c| {
                     let name = c.name.trim().to_lowercase();
-                    [format!("@{name}"), format!("@\"{}\"", name.replace('"', "\"\"")), format!("@id:{}", c.id.to_lowercase())].iter().any(|r| low.contains(r))
+                    [format!("@{name}"), format!("@id:{}", c.id.to_lowercase())].iter().any(|r| names(r))
+                        || low.contains(&format!("@\"{}\"", name.replace('"', "\"\"")))
                 })
                 .map(|c| c.id.clone())
                 .collect()
