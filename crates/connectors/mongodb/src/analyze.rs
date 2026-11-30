@@ -17,7 +17,23 @@ pub fn analyze(text: &str) -> Option<MongoInfo> {
     let mut a = Acc { db: plan.db.clone(), reads: vec![], writes: vec![] };
     let kind = command_kind(&plan.command, &mut a, 0);
     let joins = lookups(&plan.command, plan.db.as_deref());
-    Some(MongoInfo { kind, reads: a.reads, writes: a.writes, every_document: every_document(&plan.command), joins })
+    let command = plan.command.keys().next().cloned().unwrap_or_default();
+    let keys = plan.command.keys().cloned().collect();
+    // A tailable cursor (asked for with any value), or a change stream
+    // anywhere in the command (a sub-pipeline too: refusing more is safe).
+    let endless =
+        plan.command.contains_key("tailable") || plan.command.contains_key("awaitData") || has_key(&Bson::Document(plan.command.clone()), "$changeStream");
+    Some(MongoInfo {
+        kind,
+        command,
+        method: plan.method,
+        keys,
+        endless,
+        reads: a.reads,
+        writes: a.writes,
+        every_document: every_document(&plan.command),
+        joins,
+    })
 }
 
 /// A delete of every match (`limit: 0`) or an update of every match
@@ -239,6 +255,15 @@ fn pipeline(stages: &[Bson], a: &mut Acc, depth: usize) -> bool {
     writes
 }
 
+/// Whether `key` is a key of a document anywhere in `v`.
+fn has_key(v: &Bson, key: &str) -> bool {
+    match v {
+        Bson::Document(d) => d.iter().any(|(k, v)| k == key || has_key(v, key)),
+        Bson::Array(a) => a.iter().any(|v| has_key(v, key)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +381,72 @@ mod tests {
             databrain_connector_core::language::classify("db.orders.deleteMany()", databrain_connector_core::traits::QueryLanguage::MongoJson).kind,
             StatementKind::Unknown
         );
+    }
+
+    /// A combined query's MongoDB part (docs/design/combined-phase3.md §8):
+    /// only a read that gives rows to join, in a form the allow-list names.
+    #[test]
+    fn combined_parts_are_finds_aggregates_counts_and_distincts() {
+        databrain_connector_core::language::set_mongo_analyzer(analyze);
+        let refusal = databrain_connector_core::language::mongo_part_refusal;
+        for t in [
+            "db.orders.find({status: 'paid'}, {_id: 0})",
+            "db.orders.find({}).sort({at: -1}).limit(10)",
+            "use shop\ndb.getCollection('orders').find({})",
+            "db.orders.aggregate([{$match: {a: 1}}, {$lookup: {from: 'c', localField: 'c', foreignField: '_id', as: 'c'}}])",
+            "db.orders.countDocuments({status: 'paid'})",
+            "db.orders.distinct('status')",
+            r#"{"find": "orders", "filter": {}}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$match": {}}], "cursor": {}}"#,
+            "db['my orders'].find({})",
+            "db.getSiblingDB('shop').orders.find({})",
+        ] {
+            assert_eq!(refusal(t), None, "{t}");
+        }
+        for t in [
+            // Reads that give no rows to join, or run any command.
+            "db.orders.findOne({})",
+            "db.orders.count()",
+            "db.orders.find({}).count()",
+            "db.orders.estimatedDocumentCount()",
+            "db.getCollectionNames()",
+            "db.orders.getIndexes()",
+            r#"{"count": "orders"}"#,
+            r#"{"explain": {"find": "orders"}}"#,
+            r#"{"listIndexes": "orders"}"#,
+            "db.runCommand({find: 'orders'})",
+            "db.runCommand({mapReduce: 'orders', map: 'f', reduce: 'g', out: {inline: 1}})",
+            // Writes, whatever their form.
+            "db.orders.aggregate([{$merge: 'copy'}])",
+            r#"{"aggregate": "orders", "pipeline": [{"$out": "copy"}], "cursor": {}}"#,
+            "db.runCommand({aggregate: 'orders', pipeline: [{$merge: 'x'}], cursor: {}})",
+            "db.orders.deleteMany({a: 1})",
+            "db.orders.insertOne({a: 1})",
+            "what is this",
+            // A `)` in a database name doesn't hide the method.
+            "db.getSiblingDB('a).x.find(').o.findOne({})",
+            "db.getSiblingDB('a).x.find(').runCommand({find: 'o'})",
+        ] {
+            assert!(refusal(t).is_some(), "{t}");
+        }
+        // One row of values, a plan, or a cursor that never ends: each says why.
+        for (t, why) in [
+            (r#"{"distinct": "orders", "key": "status"}"#, "as a JSON command a MongoDB part must be find or aggregate"),
+            ("db.orders.aggregate([{$match: {}}], {explain: true})", "can't explain"),
+            (r#"{"find": "orders", "explain": true}"#, "can't explain"),
+            (r#"{"aggregate": "orders", "pipeline": [], "cursor": {}, "explain": 1}"#, "can't explain"),
+            (r#"{"find": "orders", "tailable": true}"#, "must end"),
+            (r#"{"find": "orders", "tailable": 1}"#, "must end"),
+            (r#"{"find": "orders", "awaitData": 1.0}"#, "must end"),
+            ("db.orders.aggregate([{$changeStream: {}}])", "must end"),
+            ("db.orders.aggregate([{$match: {}}, {$changeStream: {}}])", "must end"),
+            ("db.orders.aggregate([{$facet: {a: [{$changeStream: {}}]}}])", "must end"),
+            ("db.orders.aggregate([], {pipeline: [{$changeStream: {}}]})", "must end"),
+        ] {
+            let got = refusal(t).unwrap_or_default();
+            assert!(got.contains(why), "{t}: {got}");
+        }
+        assert!(refusal("db.orders.findOne({})").unwrap().contains("this one runs findOne"));
     }
 
     /// mapReduce into a collection and a view report the collections they touch.

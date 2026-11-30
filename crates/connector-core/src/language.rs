@@ -114,6 +114,15 @@ fn decode_unicode_escapes(text: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MongoInfo {
     pub kind: StatementKind,
+    /// The database command it runs (`find`, `aggregate`, `count`…).
+    pub command: String,
+    /// The shell method written (`find`, `countDocuments`, `runCommand`…);
+    /// `None` for a JSON command.
+    pub method: Option<String>,
+    /// The command's own keys (its options: `explain`, `tailable`…).
+    pub keys: Vec<String>,
+    /// Its cursor never ends by itself (a change stream, a tailable cursor).
+    pub endless: bool,
     /// Collections read and written, `[db, coll]` or `[coll]`.
     pub reads: Vec<Vec<String>>,
     pub writes: Vec<Vec<String>>,
@@ -157,6 +166,50 @@ fn mongo_info(text: &str) -> Option<Option<MongoInfo>> {
 /// in this process or the command doesn't parse.
 pub fn mongo_joins(text: &str) -> Option<Vec<MongoJoin>> {
     mongo_info(text).flatten().map(|i| i.joins)
+}
+
+/// Why MongoDB command `text` can't be a combined query's part, or `None`
+/// when it can: a read (`classify`) that is one of `find`, `aggregate`
+/// (without `$out` or `$merge`, which make it a write), `countDocuments`
+/// or `distinct` in the shell's form, or `find` or `aggregate` as a JSON
+/// command (`{"distinct": …}` gives one row holding the values), that
+/// doesn't explain and ends (no change stream or tailable cursor). Other
+/// reads give no rows to join (`count`, `listIndexes`…) or run any command
+/// (`runCommand`). Read with the connector's parser, which also runs it:
+/// without it (a program without the MongoDB connector) none can.
+pub fn mongo_part_refusal(text: &str) -> Option<String> {
+    let info = match mongo_info(text) {
+        None => return Some("MongoDB parts can't be checked here (this program has no MongoDB connector)".into()),
+        Some(None) => return Some("it isn't a MongoDB command DataBrain can read".into()),
+        Some(Some(i)) => i,
+    };
+    if info.kind != StatementKind::Read {
+        return Some("a part must only read".into());
+    }
+    // How it is written (the shell method, or a JSON command) and what it
+    // runs, both from the connector's parser: `find().count()` runs count,
+    // `runCommand({find})` is no find.
+    let allowed = matches!(
+        (info.method.as_deref(), info.command.as_str()),
+        (Some("find"), "find")
+            | (Some("aggregate"), "aggregate")
+            | (Some("countDocuments"), "count")
+            | (Some("distinct"), "distinct")
+            | (None, "find" | "aggregate")
+    );
+    if !allowed {
+        return Some(match info.method.as_deref() {
+            Some(m) => format!("a MongoDB part must be find, aggregate, countDocuments or distinct: this one runs {m}"),
+            None => format!("as a JSON command a MongoDB part must be find or aggregate (this one is {})", info.command),
+        });
+    }
+    if info.keys.iter().any(|k| k == "explain") {
+        return Some("a MongoDB part can't explain (that gives a plan, not rows to join)".into());
+    }
+    if info.endless {
+        return Some("a MongoDB part must end (a change stream or a tailable cursor never does)".into());
+    }
+    None
 }
 
 /// `{"find": "orders", …}`, `db.orders.find({…})` or `db.orders.insertOne(…)`.
@@ -404,6 +457,13 @@ mod tests {
         assert_eq!(k(r"RETURN '\uD83D\uDE00' AS smile"), S::Read);
         assert_eq!(k(r"MATCH (n) WHERE n.path = 'C:\\users\\an' RETURN n"), S::Read);
         assert_eq!(decode_unicode_escapes(r"a\u0043\\u0043\U0001F600").as_deref(), Some(r"aC\\u0043😀"));
+    }
+
+    /// Without the MongoDB connector's parser (this crate's tests), no
+    /// MongoDB part is let through: its command can't be checked.
+    #[test]
+    fn mongodb_parts_need_the_connectors_parser() {
+        assert!(mongo_part_refusal("db.orders.find({})").is_some_and(|m| m.contains("can't be checked here")));
     }
 
     #[test]

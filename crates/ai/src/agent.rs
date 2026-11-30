@@ -270,7 +270,9 @@ pub fn system_prompt(profile: &ConnectionProfile, server: Option<&str>, mode: Mo
          SELECT a.id, a.total, b.amount FROM a FULL OUTER JOIN b ON a.id = b.order_id WHERE a.total IS DISTINCT FROM b.amount\n\
          Always write a part's connection as @\"Name\" with its exact name from list_connections (a \" in the name is \
          written twice); an unquoted @name ends at the first character that isn't a letter, digit, _, -, . or $. \
-         Check each part's tables with search_schema / describe_table (connection argument). Each part must be one read (not on MongoDB or Neo4j); \
+         Check each part's tables with search_schema / describe_table (connection argument). Each part must be one read (not on Neo4j; on MongoDB a part is \
+         db.<collection>.find(…), aggregate(…) without $out or $merge, countDocuments(…) or distinct(…), without :name parameters, \
+         and its nested values arrive as JSON text for DuckDB's JSON functions); \
          it is read whole (by default it fails past 1,000,000 rows: setting combined_part_rows), so keep parts filtered and narrow (only the columns and rows needed) and \
          do the joins and comparisons in the outer query. For a comparison, a FULL OUTER JOIN on the key with a status column \
          (only_in_a, only_in_b, different) works well. You cannot run a combined query yourself: the user runs it from a query \

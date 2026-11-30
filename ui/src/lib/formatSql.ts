@@ -420,6 +420,10 @@ async function formatPart(text: string, p: CombinedPartView, notes: string[], de
     return null;
   }
   const k = p.connection.kind;
+  if (traitsOf(k).language !== "sql") {
+    notes.push(`part \`${p.name}\` (a ${kindName(k)} command: Format works on SQL)`);
+    return null;
+  }
   if (quotedAcrossLines(written, k)) {
     notes.push(`part \`${p.name}\` (it has quoted text across lines)`);
     return null;

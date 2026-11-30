@@ -1,8 +1,10 @@
 //! Live: pushdown of combined queries on real servers (PostgreSQL, MySQL,
 //! SQL Server): the same rows with it on and off, and what was pushed in
 //! each dialect. `#[ignore]`d: run with `cargo test -- --ignored` (CI's live
-//! job; locally e.g. with podman containers). Each database is skipped
-//! unless its `DATABRAIN_<DB>_HOST` is set.
+//! job; locally e.g. with podman containers). In the pushdown test each
+//! database is skipped unless its `DATABRAIN_<DB>_HOST` is set; MongoDB
+//! parts (`mongodb_parts_on_a_real_server`) need `DATABRAIN_MONGO_URI` and
+//! fail without it.
 
 use std::sync::Arc;
 
@@ -247,4 +249,79 @@ async fn pushdown_gives_the_same_rows_on_real_servers() {
         let drop = if *kind == ConnectorKind::Mssql { "drop table dbo.dbr_pd" } else { "drop table dbr_pd" };
         run(&st, &p.id, drop, None).await;
     }
+}
+
+/// A MongoDB part (docs/design/combined-phase3.md §8) on a real server: its
+/// documents joined in DuckDB (nested values as JSON text), countDocuments
+/// and distinct as parts, and a part that can't be read whole fails: past
+/// the part cap, or with fields the first 1,000 documents don't have.
+#[ignore = "live: needs DATABRAIN_MONGO_URI (cargo test -- --ignored)"]
+#[tokio::test(flavor = "multi_thread")]
+async fn mongodb_parts_on_a_real_server() {
+    let Ok(uri) = std::env::var("DATABRAIN_MONGO_URI") else {
+        panic!("live test: DATABRAIN_MONGO_URI not set (run with --ignored)");
+    };
+    let ws = Arc::new(Workspace::open_in_memory().unwrap());
+    let st = AppState::new(ws, Arc::new(MemoryStore::default()), Arc::new(Events::default()), Arc::new(NoUi));
+    let mut c = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::None);
+    c.options.insert("uri".into(), uri);
+    c.database = Some("databrain_test".into());
+    let profile = ConnectionProfile {
+        id: String::new(),
+        name: "mongo".into(),
+        config: c,
+        color: None,
+        env: EnvTag::None,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: AiPolicy::default(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mongo = api::save_connection(&st, SaveConnectionArgs { profile, secret: None, clear_secret: false, extra_secrets: Default::default() }).unwrap();
+    let results = st.engine.results_connection().unwrap().id;
+    run(&st, &mongo.id, "db.dbr_parts.deleteMany({n: {$gte: 0}})", None).await;
+    run(&st, &mongo.id, "db.dbr_parts.insertMany([{n: 1, name: 'a', tags: ['x', 'y']}, {n: 2, name: 'b', tags: ['z']}, {n: 3, name: 'a', tags: []}])", None)
+        .await;
+    let q = "with m as (@mongo db.dbr_parts.find({n: {$lte: 2}}, {_id: 0})) select name, json_extract_string(tags, '$[0]') from m";
+    assert_eq!(rows(&st, &run(&st, &results, q, None).await), vec!["a|x", "b|z"]);
+    let q =
+        "with c as (@mongo db.dbr_parts.countDocuments({name: 'a'})), d as (@mongo db.dbr_parts.distinct('name')) select (select count(*) from d), * from c";
+    assert_eq!(rows(&st, &run(&st, &results, q, None).await), vec!["2|2"]);
+    // 1,001 documents, the last with a field the first 1,000 lack.
+    let many: Vec<String> = (0..1001).map(|i| if i == 1000 { format!("{{n: {i}, late: 1}}") } else { format!("{{n: {i}}}") }).collect();
+    run(&st, &mongo.id, "db.dbr_parts.deleteMany({n: {$gte: 0}})", None).await;
+    run(&st, &mongo.id, &format!("db.dbr_parts.insertMany([{}])", many.join(", ")), None).await;
+    let fails = |sql: &str, part_rows: Option<usize>| {
+        let st = &st;
+        let results = results.clone();
+        let sql = sql.to_string();
+        async move {
+            let r = RunRequest {
+                connection_id: results,
+                tab_id: format!("t-{}", uuid::Uuid::new_v4()),
+                sql,
+                base_offset: 0,
+                row_limit: None,
+                confirmed: true,
+                origin: Default::default(),
+                session_key: None,
+                output_name: None,
+                params: Default::default(),
+                output_masks: None,
+                part_rows,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+            };
+            let out = st.engine.run_and_wait(&st.hub, r, None).await.unwrap();
+            out.iter().find_map(|o| o.error.clone()).expect("the part fails")
+        }
+    };
+    let q = "with m as (@mongo db.dbr_parts.find({}, {_id: 0}).sort({n: 1})) select count(*) from m";
+    let e = fails(q, None).await;
+    assert!(e.message.contains("couldn't be read whole") && e.message.contains("late"), "{}", e.message);
+    let e = fails(q, Some(10)).await;
+    assert_eq!(e.code.as_deref(), Some("part_too_large"), "{}", e.message);
+    run(&st, &mongo.id, "db.dbr_parts.deleteMany({n: {$gte: 0}})", None).await;
 }

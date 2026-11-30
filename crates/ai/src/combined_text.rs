@@ -96,6 +96,8 @@ mod tests {
             conn("c3", "Payroll", ConnectorKind::Postgres, AiPolicy { ai_enabled: false, ..Default::default() }),
             conn("c4", "Local only", ConnectorKind::Mssql, AiPolicy { allowed_providers: vec!["local".into()], ..Default::default() }),
             conn("c5", "Mongo", ConnectorKind::Mongodb, AiPolicy::default()),
+            conn("c6", "Mongo HR", ConnectorKind::Mongodb, AiPolicy { ai_enabled: false, ..Default::default() }),
+            conn("c7", "Graph", ConnectorKind::Neo4j, AiPolicy::default()),
         ]
     }
 
@@ -129,10 +131,13 @@ mod tests {
         // A window that starts after the WITH: its parts can't be told.
         assert_eq!(check("1), p as (@Payroll select salary from staff) select * from o, p", "cloud").as_deref(), Some(CUT));
         assert_eq!(check("select 1), p as (@crm select 2) select * from p", "cloud").as_deref(), Some(CUT));
-        // An unknown connection, a part that isn't closed, a MongoDB part (not yet a part).
+        // An unknown connection, a part that isn't closed, a Neo4j part (not yet a part).
         assert_eq!(check("with a as (@nope select 1) select * from a", "cloud").as_deref(), Some(UNREADABLE));
         assert_eq!(check("with a as (@crm select 1 select * from a", "cloud").as_deref(), Some(UNREADABLE));
-        assert_eq!(check("with a as (@Mongo db.x.find()) select * from a", "cloud").as_deref(), Some(UNREADABLE));
+        assert_eq!(check("with a as (@Graph MATCH (n) RETURN n) select * from a", "cloud").as_deref(), Some(UNREADABLE));
+        // A MongoDB part is checked as any part: its connection decides.
+        assert_eq!(check("with a as (@Mongo db.x.find({a: ')'})) select * from a", "cloud"), None);
+        assert_eq!(check("with a as (@\"Mongo HR\" db.staff.find({})) select * from a", "cloud").as_deref(), Some(AI_OFF));
         // Loose: a reference in a comment of a statement that isn't combined.
         assert_eq!(check("select 1 -- with a as (@crm\n", "cloud").as_deref(), Some(CUT));
     }

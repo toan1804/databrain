@@ -14,6 +14,7 @@
 //! commas) with `ObjectId("…")`, `ISODate("…")`, `new Date("…")`,
 //! `NumberLong(…)`, `NumberInt(…)`, `NumberDecimal("…")` and `UUID("…")`.
 
+use databrain_connector_core::mongo_text::matching;
 use mongodb::bson::{Bson, Document, doc};
 
 /// What running the command produces.
@@ -37,6 +38,9 @@ pub struct Plan {
     pub db: Option<String>,
     pub command: Document,
     pub output: Output,
+    /// The shell method written (`find`, `countDocuments`, `runCommand`…);
+    /// `None` for a JSON command.
+    pub method: Option<String>,
 }
 
 pub fn parse(text: &str, max_rows: Option<usize>) -> Result<Plan, String> {
@@ -65,7 +69,7 @@ pub fn parse(text: &str, max_rows: Option<usize>) -> Result<Plan, String> {
             "insert" | "update" | "delete" | "findAndModify" => Output::Write,
             _ => Output::Document,
         };
-        return Ok(Plan { db, command, output });
+        return Ok(Plan { db, command, output, method: None });
     }
     if !(rest.starts_with("db.") || rest.starts_with("db[")) {
         return Err("Start with db. (db.orders.find({})) or write a JSON command ({\"find\": \"orders\"})".into());
@@ -97,14 +101,15 @@ pub fn parse(text: &str, max_rows: Option<usize>) -> Result<Plan, String> {
             Seg::Name(n) => Err(format!("unexpected .{n}")),
         })
         .collect::<Result<_, _>>()?;
-    match coll {
+    let plan = match coll {
         None => db_method(db, &method, &args),
         Some(c) => coll_method(db, &c, &method, &args, &modifiers, max_rows),
-    }
+    };
+    plan.map(|p| Plan { method: Some(method), ..p })
 }
 
 fn db_method(db: Option<String>, method: &str, args: &[serde_json::Value]) -> Result<Plan, String> {
-    let d = |command: Document, output| Ok(Plan { db: db.clone(), command, output });
+    let d = |command: Document, output| Ok(Plan { db: db.clone(), command, output, method: None });
     match method {
         "runCommand" => {
             let command = doc_arg(args, 0, method)?;
@@ -114,7 +119,7 @@ fn db_method(db: Option<String>, method: &str, args: &[serde_json::Value]) -> Re
             };
             d(command, output)
         }
-        "adminCommand" => Ok(Plan { db: Some("admin".into()), command: doc_arg(args, 0, method)?, output: Output::Document }),
+        "adminCommand" => Ok(Plan { db: Some("admin".into()), command: doc_arg(args, 0, method)?, output: Output::Document, method: None }),
         "getCollectionNames" | "getCollectionInfos" => d(doc! {"listCollections": 1, "nameOnly": method == "getCollectionNames"}, Output::Cursor),
         "createCollection" => {
             let mut c = doc! {"create": str_arg(args, 0, method)?};
@@ -138,7 +143,7 @@ fn coll_method(
     max_rows: Option<usize>,
 ) -> Result<Plan, String> {
     let opt_doc = |i: usize| -> Result<Option<Document>, String> { if args.len() > i { Ok(Some(doc_arg(args, i, method)?)) } else { Ok(None) } };
-    let plan = |command: Document, output| Ok(Plan { db: db.clone(), command, output });
+    let plan = |command: Document, output| Ok(Plan { db: db.clone(), command, output, method: None });
     // Arguments past the last one a method takes are refused, not ignored.
     let at_most = |n: usize| -> Result<(), String> {
         if args.len() > n { Err(format!("{method}() takes at most {n} argument{}", if n == 1 { "" } else { "s" })) } else { Ok(()) }
@@ -421,35 +426,6 @@ fn chain(text: &str) -> Result<Vec<Seg>, String> {
         }
     }
     Ok(out)
-}
-
-/// Index of the bracket closing the one at `open`, skipping strings.
-fn matching(b: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut i = open;
-    while i < b.len() {
-        match b[i] {
-            q @ (b'"' | b'\'' | b'`') => {
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn args(text: &str) -> Result<Vec<serde_json::Value>, String> {
