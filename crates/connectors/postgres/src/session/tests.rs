@@ -440,8 +440,11 @@ async fn live_stop_while_rows_arrive_cancels_on_the_server() {
     let cancel = databrain_connector_core::CancellationToken::new();
     let opts = ExecOptions { cancel: cancel.clone(), batch_size: 10, ..Default::default() };
     // Rows as fast as the server sends them (a row is ready whenever Stop
-    // comes), for longer than the test waits.
-    let mut st = s.execute(databrain_connector_core::Statement::internal("select g from generate_series(1, 100000000) g"), opts).await.unwrap();
+    // comes), for longer than the test waits. In the select list, not FROM:
+    // a function scan in FROM builds all its rows before sending the first
+    // (over 10 s on a slow CI runner); a set-returning function in the
+    // select list (ProjectSet) sends them as it makes them.
+    let mut st = s.execute(databrain_connector_core::Statement::internal("select generate_series(1, 100000000) as g"), opts).await.unwrap();
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(ev) = st.next().await {
             if matches!(ev, Ok(databrain_connector_core::StreamEvent::Batch(_))) {
