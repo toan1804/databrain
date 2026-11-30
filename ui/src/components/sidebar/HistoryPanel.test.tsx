@@ -135,6 +135,19 @@ describe("History → Running now", () => {
     render(<HistoryPanel />);
     await user.click(await screen.findByRole("button", { name: "Stop the query in Sales report" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("That query had already ended", "info"));
-    expect(screen.getByRole("button", { name: "Stop the query in Sales report" })).toHaveTextContent("Stop");
+    const button = screen.getByRole("button", { name: "Stop the query in Sales report" });
+    expect(button.textContent?.trim()).toBe("Stop");
+    expect(button).toBeEnabled();
+  });
+
+  it("reads history again when a run leaves, unless a tab followed it", () => {
+    useRunning.setState({ list: [run("a", {}), run("b", { run_key: "t2", place: { kind: "tab", tab: "t2" } })] });
+    // `b` is t2's run: its tab's end already read history again.
+    useStore.setState({ runs: { t2: { jobId: "b" } } as never });
+    const v = useStore.getState().historyVersion;
+    act(() => useRunning.getState().receive([run("a", {})]));
+    expect(useStore.getState().historyVersion).toBe(v);
+    act(() => useRunning.getState().receive([]));
+    expect(useStore.getState().historyVersion).toBe(v + 1);
   });
 });

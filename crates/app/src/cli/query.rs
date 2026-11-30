@@ -738,6 +738,8 @@ async fn run(opts: Opts) -> ExitCode {
     let mut stderr = std::io::stderr();
     let code = run_with(&state, opts, Io { out: &mut stdout, err: &mut stderr, ask: &ask, cancel: cancel.clone() }, terminal).await;
     let _ = stdout.flush();
+    // Its queries leave the app's Running now with it.
+    state.engine.unpublish();
     crate::api::remove_spill_folders(&state.engine);
     ExitCode::from(code)
 }

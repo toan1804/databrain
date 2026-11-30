@@ -2685,3 +2685,96 @@ async fn mcp_disconnect_stops_its_queries() {
         .unwrap();
     assert!(f.engine.running().is_empty());
 }
+
+/// The cases left: a provider the connection doesn't allow, SQL cut short,
+/// SQL on results the assistant may not read, a combined part not shared
+/// with MCP, a terminal's run, another process's assistant run (listed, not
+/// stoppable), Results for MCP, and a chat stopping a chat's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_queries_refused_cases() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, ..Default::default() }).await;
+    let local_only = other_connection(&f, "Local only", AiPolicy { mcp_enabled: true, allowed_providers: vec!["local".into()], ..Default::default() });
+    other_connection(&f, "Internal", AiPolicy { mcp_enabled: false, ..Default::default() });
+    let lake = {
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        cfg.file_path = Some(f._dir.0.join("lake.duckdb").to_string_lossy().into());
+        f.ws.save_connection(ConnectionProfile {
+            id: String::new(),
+            name: "Lake".into(),
+            config: cfg,
+            color: None,
+            env: EnvTag::Dev,
+            folder_id: None,
+            has_secret: false,
+            ai_policy: AiPolicy { mcp_enabled: true, ..Default::default() },
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap()
+        .id
+    };
+    let results = f.engine.results_connection().unwrap().id;
+    // Another process's runs, as it publishes them.
+    let row = |id: &str, conn: &str, origin: Origin, key: &str, sql: &str, cut: bool| databrain_workspace::RunningQuery {
+        id: id.into(),
+        owner: "app:9:other".into(),
+        origin,
+        run_key: key.into(),
+        place: databrain_workspace::RunPlace::of(key, origin),
+        connection_id: conn.into(),
+        statement: 1,
+        statements: 1,
+        sql: sql.into(),
+        sql_cut: cut,
+        started_at: databrain_workspace::now_ms() - 5_000,
+        stopping: false,
+    };
+    let rows = vec![
+        row("other-chat", &f.conn, Origin::Ai, "ai:other-chat", "select 'theirs'", false),
+        row("terminal", &f.conn, Origin::Cli, "cli:1", "select 'the user typed this'", false),
+        row("cut", &f.conn, Origin::Mcp, "ai:mcp", "select 'long'", true),
+        row("parts", &f.conn, Origin::Mcp, "ai:mcp", "with a as (@Internal select 1) select * from a", false),
+        row("gone", &lake, Origin::Mcp, "ai:mcp", "select * from results.gone", false),
+        row("outputs", &results, Origin::Mcp, "ai-outputs:mcp", "select 2", false),
+    ];
+    f.ws.running_publish("app:9:other", &rows, databrain_workspace::now_ms()).unwrap();
+    let mine = start_slow(&f, &local_only, "tab-1", Origin::User, SLOW);
+    let chat_run = start_slow(&f, &f.conn, "ai:chat-2", Origin::Ai, SLOW);
+    until("running", || f.engine.running().len() == 2).await;
+
+    let get = |o: &databrain_ai::tools::ToolOutput, id: &str| o.display["running"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned();
+    let over_mcp = scope(&f, databrain_ai::Caller::Mcp, None);
+    let o = over_mcp.list();
+    // An assistant's run in another process: listed with its SQL, not stoppable here.
+    let theirs = get(&o, "other-chat").expect("listed");
+    assert_eq!((theirs["sql"].as_str(), theirs["stoppable"].as_bool()), (Some("select 'theirs'"), Some(false)));
+    assert!(over_mcp.stop(&json!({"id": "other-chat"})).content.contains("wasn't started by the assistant here"));
+    // A terminal's: no SQL, not stoppable.
+    let t = get(&o, "terminal").expect("listed");
+    assert!(t["sql"].is_null() && t["stoppable"] == json!(false) && !o.content.contains("the user typed this"), "{}", o.content);
+    assert!(over_mcp.stop(&json!({"id": "terminal"})).content.starts_with("ERROR"));
+    // Cut short, a part not shared with MCP, results it may not read: no SQL, and why.
+    assert!(get(&o, "cut").unwrap()["sql"].is_null() && o.content.contains("too long to check"));
+    assert!(get(&o, "parts").unwrap()["sql"].is_null() && o.content.contains("a part's connection doesn't allow the assistant"));
+    assert!(get(&o, "gone").unwrap()["sql"].is_null() && o.content.contains("reads results the assistant may not read"));
+    // Results (where MCP's query_outputs runs) isn't "shared with MCP", but MCP sees it.
+    assert_eq!(get(&o, "outputs").unwrap()["sql"].as_str(), Some("select 2"));
+    // The chat: the combined statement's parts allow it; the provider decides the rest.
+    let chat = |provider: Option<&str>| databrain_ai::tools::RunningScope {
+        provider_id: provider.map(str::to_string),
+        ..scope(&f, databrain_ai::Caller::Agent, Some("chat-1"))
+    };
+    let o = chat(Some("cloud")).list();
+    assert_eq!(get(&o, "parts").unwrap()["sql"].as_str(), Some("with a as (@Internal select 1) select * from a"));
+    assert!(get(&o, &mine).is_none(), "a connection that doesn't allow this provider: left out");
+    assert!(chat(Some("cloud")).stop(&json!({"id": mine})).content.contains("No query with id"));
+    assert!(get(&chat(Some("local")).list(), &mine).is_some(), "its own provider: listed");
+    // A chat stops another chat's run in this process.
+    assert!(chat(Some("cloud")).stop(&json!({"id": chat_run})).content.starts_with("Stopped query"));
+    until("stopped", || !f.engine.is_running(&chat_run)).await;
+
+    f.engine.cancel(&mine);
+    until("all stopped", || f.engine.running().is_empty()).await;
+}

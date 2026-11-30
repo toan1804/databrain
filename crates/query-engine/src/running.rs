@@ -29,6 +29,9 @@ pub(crate) struct RunInfo {
     pub(crate) statements: u32,
     /// Its SQL as written (redacted when listed).
     pub(crate) sql: String,
+    /// `sql` as listed (redacted, cut, whether cut): made the first time
+    /// the statement is listed, not for every statement.
+    pub(crate) listed: Option<(String, bool)>,
     pub(crate) stop_reason: Option<String>,
 }
 
@@ -76,14 +79,23 @@ impl QueryEngine {
 
     /// This engine's runs, oldest first, their SQL redacted and cut.
     pub fn running(&self) -> Vec<RunningQuery> {
-        // Copied out under the lock, redacted after it.
+        // Copied out under the lock, redacted after it (once per statement:
+        // kept back in the entry while it is still that statement).
         let runs: Vec<(String, String, String, RunInfo)> =
             self.jobs.lock().iter().filter_map(|(id, j)| j.run.clone().map(|r| (id.clone(), j.tab_id.clone(), j.connection_id.clone(), r))).collect();
         let owner = self.owner();
+        let mut made = Vec::new();
         let mut out: Vec<RunningQuery> = runs
             .into_iter()
             .map(|(id, run_key, connection_id, r)| {
-                let (sql, sql_cut) = running_sql(&r.sql);
+                let (sql, sql_cut) = match r.listed {
+                    Some(l) => l,
+                    None => {
+                        let l = running_sql(&r.sql);
+                        made.push((id.clone(), r.statement, l.clone()));
+                        l
+                    }
+                };
                 RunningQuery {
                     id,
                     owner: owner.clone(),
@@ -100,12 +112,20 @@ impl QueryEngine {
                 }
             })
             .collect();
+        if !made.is_empty() {
+            let mut jobs = self.jobs.lock();
+            for (id, statement, l) in made {
+                if let Some(r) = jobs.get_mut(&id).and_then(|j| j.run.as_mut()).filter(|r| r.statement == statement) {
+                    r.listed = Some(l);
+                }
+            }
+        }
         out.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
         out
     }
 
     /// Every query running now on this workspace: this engine's, and what
-    /// DataBrain's other processes published (written in the last 30 s),
+    /// DataBrain's other processes published (written in the last 10 s),
     /// oldest first.
     pub fn running_everywhere(&self) -> Vec<RunningQuery> {
         let mut all = self.running();
@@ -143,7 +163,15 @@ impl QueryEngine {
     /// Run `job_id`'s record from its start (its claim is kept).
     pub(crate) fn begin_run_info(self: &Arc<Self>, job_id: &str, origin: Origin, statements: usize, first_sql: &str) {
         if let Some(j) = self.jobs.lock().get_mut(job_id) {
-            j.run = Some(RunInfo { origin, started_at: now_ms(), statement: 1, statements: statements as u32, sql: first_sql.to_string(), stop_reason: None });
+            j.run = Some(RunInfo {
+                origin,
+                started_at: now_ms(),
+                statement: 1,
+                statements: statements as u32,
+                sql: first_sql.to_string(),
+                listed: None,
+                stop_reason: None,
+            });
         }
         self.start_publisher();
     }
@@ -153,6 +181,16 @@ impl QueryEngine {
         if let Some(r) = self.jobs.lock().get_mut(job_id).and_then(|j| j.run.as_mut()) {
             r.statement = pos as u32 + 1;
             r.sql = sql.to_string();
+            r.listed = None;
+        }
+    }
+
+    /// Remove what this process published (it is ending): its rows would
+    /// stay listed elsewhere until they were seen as stale.
+    pub fn unpublish(&self) {
+        let owner = self.owner();
+        if let Err(e) = crate::blocking(|| self.workspace.running_publish(&owner, &[], now_ms())) {
+            tracing::warn!("running queries not removed: {e}");
         }
     }
 
@@ -195,10 +233,12 @@ impl QueryEngine {
         match tokio::task::spawn_blocking(move || ws.running_publish(&owner, &live, now)).await {
             Ok(Ok(stops)) => {
                 *published = has_live;
+                // Asked until the run ends: stopped (and logged) once.
                 for (id, reason) in stops {
-                    let reason = if reason.is_empty() { "Stopped from another DataBrain process" } else { reason.as_str() };
-                    let stopped = self.cancel_with(&id, reason);
-                    tracing::info!(job = %id, stopped, "stop asked from another process");
+                    if self.is_running(&id) && self.stop_reason(&id).is_none() {
+                        let stopped = self.cancel_with(&id, &reason);
+                        tracing::info!(job = %id, stopped, "stop asked from another process");
+                    }
                 }
             }
             // Tried again next time (its rows stay until then).

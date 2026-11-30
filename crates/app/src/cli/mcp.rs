@@ -76,6 +76,8 @@ async fn serve() -> ExitCode {
     let server = McpServer { engine: engine.clone(), hub };
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let served = server.serve(stdin, tokio::io::stdout()).await;
+    // Its queries leave the app's Running now with it.
+    engine.unpublish();
     // Results and DuckDB work kept on disk don't outlive the server.
     crate::api::remove_spill_folders(&engine);
     if let Err(e) = served {

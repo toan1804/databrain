@@ -129,7 +129,7 @@ impl ToolContext {
                 Some(self.cancel.clone()),
             )
             .await
-            .map_err(|e| self.run_error(e))?;
+            .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Query))?;
         let mut text = String::new();
         let mut display = Vec::new();
         for o in &outcomes {
@@ -614,7 +614,7 @@ impl ToolContext {
                 Some(self.cancel.clone()),
             )
             .await
-            .map_err(|e| self.run_error(e))?;
+            .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Outputs))?;
         let mut text = String::new();
         let mut display = Vec::new();
         for o in &outcomes {
@@ -700,7 +700,7 @@ impl ToolContext {
                 Some(self.cancel.clone()),
             )
             .await
-            .map_err(|e| self.run_error(e))?;
+            .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Sample))?;
         let o = outcomes.into_iter().next().ok_or_else(|| AiError::Internal("no result".into()))?;
         if let Some(e) = o.error {
             return Err(AiError::Policy(format!("{}{}", e.message, super::running::stopped_note(&e))));

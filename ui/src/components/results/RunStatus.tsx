@@ -32,7 +32,7 @@ export function RunSummary({ run }: { run: TabRun }) {
   }
   return (
     <span>
-      {run.finishedStatus === "cancelled" ? "Cancelled · " : run.finishedStatus === "error" ? "Failed · " : ""}
+      {run.finishedStatus === "cancelled" ? `${run.stopReason ?? "Cancelled"} · ` : run.finishedStatus === "error" ? "Failed · " : ""}
       {run.durationMs !== undefined && formatDuration(run.durationMs)}
     </span>
   );

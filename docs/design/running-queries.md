@@ -1,6 +1,17 @@
 # Design: running queries — see and stop what DataBrain runs
 
-Status: built (2026-11-30), revision 3, approved. As built: the MCP server stops its calls 5 s after its client's input ends (a script that sends requests and closes its end still gets its answers), not at once. Revision 2 came
+Status: built (2026-11-30), revision 3, approved. As built, after the
+code review: the MCP server stops its calls 5 s after its client's input
+ends (a script that sends requests and closes its end still gets its
+answers), not at once; a process removes its rows when it ends
+(`QueryEngine::unpublish`), so rows are listed while written in the last
+10 s, not 30 s; a stop request stays on its row until the run ends (the
+other processes show it stopping; the owner stops the run once), and a
+run stopping in its own process is published as stopping; a publish waits
+at most 250 ms for another process's write; a statement's redacted SQL is
+made once, when first listed; the assistant over MCP sees runs on the
+Results connection (its `query_outputs` runs there); the History list
+reloads when a run leaves that no tab followed. Revision 2 came
 after a review against the code and a debate (records kept in memory and
 published, a stop reason, what the assistant may see and stop, MCP's tools
 without a connection); revision 3 folds in the final review (how the reason

@@ -83,15 +83,18 @@ function RunningNow() {
   const list = useRunning((s) => s.list);
   const stopping = useRunning((s) => s.stopping);
   const connections = useStore((s) => s.connections);
-  // Labels read the tabs, notebooks and jobs: shown again when those change.
-  useStore((s) => s.tabs);
-  useJobs((s) => s.runs);
+  // Labels read the tabs' titles, notebooks and jobs: shown again when those change.
+  useStore((s) => s.tabs.map((t) => t.title).join("\n"));
+  useStore((s) => s.notebooks);
+  useJobs((s) => s.jobs);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!list.length) return;
+    // From now: a run that came while nothing ran is timed from its start.
+    setNow(Date.now());
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [list.length]);
+  }, [list]);
   const shown = shownRuns(list, now);
   if (!shown.length) return null;
   return (

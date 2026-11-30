@@ -75,6 +75,10 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// How long a workspace write waits for another process's (the app, the
+/// MCP server, the jobs runner share the file).
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -163,7 +167,7 @@ impl Workspace {
             tx.pragma_update(None, "user_version", version + 1)?;
             tx.commit()?;
         }
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let ws = Self { conn: Mutex::new(conn), kept_checked: std::sync::atomic::AtomicI64::new(0) };
         // A workspace a development build upgraded to an earlier draft of
         // v22 (it changed before it was released): brought to the final one.

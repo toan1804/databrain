@@ -19,6 +19,8 @@ interface RunningState {
 }
 
 let started = false;
+/** A list came by event: the first snapshot, older, must not replace it. */
+let heard = false;
 
 export const useRunning = create<RunningState>((set, get) => ({
   list: [],
@@ -26,14 +28,19 @@ export const useRunning = create<RunningState>((set, get) => ({
   init: async () => {
     if (started || !isTauri()) return;
     started = true;
-    await onRunningQueries((list) => get().receive(list));
-    get().receive(await api.listRunningQueries());
+    await onRunningQueries((list) => {
+      heard = true;
+      get().receive(list);
+    });
+    const first = await api.listRunningQueries();
+    if (!heard) get().receive(first);
   },
   receive: (list) => {
     const ids = new Set(list.map((r) => r.id));
-    // A run that ended has its history row now (another process's sends no
-    // event of this app's): the history list reads again.
-    if (get().list.some((r) => !ids.has(r.id))) useStore.getState().bumpHistory();
+    // A run that ended has its history row now: the history list reads
+    // again, unless a tab followed it (its end already did that).
+    const runs = useStore.getState().runs;
+    if (get().list.some((r) => !ids.has(r.id) && runs[r.run_key]?.jobId !== r.id)) useStore.getState().bumpHistory();
     set((s) => ({ list, stopping: Object.fromEntries(Object.keys(s.stopping).filter((id) => ids.has(id)).map((id) => [id, true as const])) }));
   },
   stop: async (id) => {

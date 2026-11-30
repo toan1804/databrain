@@ -67,10 +67,12 @@ impl RunningScope {
     }
 
     /// Whether this caller may know of work on `p`: the AI on, shared with
-    /// MCP over MCP, allowing the chat's provider.
+    /// MCP over MCP (Results always is: MCP's `query_outputs` runs there,
+    /// each output checked on its own connection), allowing the chat's provider.
     fn may_use(&self, p: &ConnectionProfile) -> bool {
+        let results = p.config.kind == databrain_connector_core::ConnectorKind::Duckdb && p.config.opt(databrain_query_engine::RESULTS_MARKER) == Some("1");
         p.ai_policy.ai_enabled
-            && (self.caller != Caller::Mcp || p.ai_policy.mcp_enabled)
+            && (self.caller != Caller::Mcp || p.ai_policy.mcp_enabled || results)
             && crate::policy::provider_allowed(&p.ai_policy, self.provider_id.as_deref())
     }
 
@@ -222,14 +224,15 @@ impl ToolContext {
         }
     }
 
-    /// A run refused or failed: over MCP, a busy session (its earlier query
-    /// still running, left by a client that gave up on it) says which query
-    /// and how to stop it.
-    pub(super) fn run_error(&self, e: EngineError) -> AiError {
+    /// A run on `part`'s session refused or failed: over MCP, a busy session
+    /// (its earlier query still running, left by a client that gave up on
+    /// it) says which query and how to stop it.
+    pub(super) fn run_error(&self, e: EngineError, part: databrain_workspace::AiPart) -> AiError {
         if e.kind != "busy" || self.caller != Caller::Mcp {
             return e.into();
         }
-        let Some(r) = self.engine.running().into_iter().find(|r| r.place == RunPlace::Mcp) else { return e.into() };
+        let key = databrain_workspace::SessionRole::Ai { chat: "mcp".into(), part }.key();
+        let Some(r) = self.engine.running().into_iter().find(|r| r.run_key == key) else { return e.into() };
         let conn = self.engine.workspace().get_connection(&r.connection_id).map(|c| c.name).unwrap_or_else(|_| r.connection_id.clone());
         AiError::Policy(format!(
             "Your earlier query on \"{conn}\" (running {}) is still running: wait for it, or stop it with stop_query {{\"id\": \"{}\"}}",

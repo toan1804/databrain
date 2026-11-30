@@ -11,8 +11,9 @@ use crate::{Origin, Result, SessionRole, Workspace};
 /// SQL kept in a record, at most (characters).
 pub const RUNNING_SQL_CHARS: usize = 4_000;
 /// A published row older than this (ms since its process last wrote it) is
-/// not listed: its process is gone, or asleep.
-pub const RUNNING_FRESH_MS: i64 = 30_000;
+/// not listed: its process is gone (one that ends removes its rows), or
+/// asleep (it writes them again when it wakes).
+pub const RUNNING_FRESH_MS: i64 = 10_000;
 /// A published row older than this is deleted by the next process that
 /// publishes (its process died without removing it).
 pub const RUNNING_STALE_MS: i64 = 60_000;
@@ -130,6 +131,52 @@ pub fn running_sql(sql: &str) -> (String, bool) {
     }
 }
 
+/// How long a publish waits for another process's write before it gives up
+/// (it is tried again on the next one).
+pub const PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn publish(c: &mut rusqlite::Connection, owner: &str, live: &[RunningQuery], now: i64) -> Result<Vec<(String, String)>> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    {
+        let mut up = tx.prepare_cached(
+            "INSERT INTO running_queries (id, owner, origin, run_key, connection_id, statement, statements, sql, sql_cut, started_at, heartbeat_at, stop_asked_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(id) DO UPDATE SET statement = excluded.statement, statements = excluded.statements, sql = excluded.sql, sql_cut = excluded.sql_cut, \
+             heartbeat_at = excluded.heartbeat_at, stop_asked_at = coalesce(running_queries.stop_asked_at, excluded.stop_asked_at)",
+        )?;
+        for r in live {
+            let stopping = r.stopping.then_some(now);
+            up.execute(params![
+                r.id,
+                owner,
+                r.origin.as_str(),
+                r.run_key,
+                r.connection_id,
+                r.statement,
+                r.statements,
+                r.sql,
+                r.sql_cut,
+                r.started_at,
+                now,
+                stopping
+            ])?;
+        }
+    }
+    let mine: Vec<String> =
+        tx.prepare("SELECT id FROM running_queries WHERE owner = ?1")?.query_map([owner], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in mine.iter().filter(|id| !live.iter().any(|r| &r.id == *id)) {
+        tx.execute("DELETE FROM running_queries WHERE id = ?1", [id])?;
+    }
+    // Asked by another process (with its reason): this process stops it.
+    let stops: Vec<(String, String)> = tx
+        .prepare("SELECT id, stop_reason FROM running_queries WHERE owner = ?1 AND stop_asked_at IS NOT NULL AND stop_reason IS NOT NULL")?
+        .query_map([owner], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute("DELETE FROM running_queries WHERE heartbeat_at < ?1", [now - RUNNING_STALE_MS])?;
+    tx.commit()?;
+    Ok(stops)
+}
+
 fn running_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunningQuery> {
     let origin = Origin::parse(&r.get::<_, String>(2)?);
     let run_key: String = r.get(3)?;
@@ -151,50 +198,22 @@ fn running_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunningQuery> {
 
 impl Workspace {
     /// Publish `owner`'s runs `live` at `now`, in one transaction: upsert
-    /// them (a row deleted meanwhile comes back), delete `owner`'s rows
-    /// whose run ended, take the stops asked for its runs (returned as
-    /// (run id, reason), and cleared), and delete any process's rows not
-    /// written for [`RUNNING_STALE_MS`].
+    /// them (a row deleted meanwhile comes back; one stopping here shows so
+    /// to the others), delete `owner`'s rows whose run ended, read the
+    /// stops another process asked for its runs (returned as (run id,
+    /// reason); a row stays asked until its run ends, so the others show it
+    /// stopping), and delete any process's rows not written for
+    /// [`RUNNING_STALE_MS`]. With no runs it removes `owner`'s rows (a
+    /// process that ends).
+    ///
+    /// It waits at most [`PUBLISH_WAIT`] for another process's write: this
+    /// process's other workspace work (history) waits on the same connection.
     pub fn running_publish(&self, owner: &str, live: &[RunningQuery], now: i64) -> Result<Vec<(String, String)>> {
         let mut c = self.conn.lock();
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut up = tx.prepare_cached(
-                "INSERT INTO running_queries (id, owner, origin, run_key, connection_id, statement, statements, sql, sql_cut, started_at, heartbeat_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                 ON CONFLICT(id) DO UPDATE SET statement = excluded.statement, statements = excluded.statements, sql = excluded.sql, sql_cut = excluded.sql_cut, heartbeat_at = excluded.heartbeat_at",
-            )?;
-            for r in live {
-                up.execute(params![
-                    r.id,
-                    owner,
-                    r.origin.as_str(),
-                    r.run_key,
-                    r.connection_id,
-                    r.statement,
-                    r.statements,
-                    r.sql,
-                    r.sql_cut,
-                    r.started_at,
-                    now
-                ])?;
-            }
-        }
-        let mine: Vec<String> =
-            tx.prepare("SELECT id FROM running_queries WHERE owner = ?1")?.query_map([owner], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for id in mine.iter().filter(|id| !live.iter().any(|r| &r.id == *id)) {
-            tx.execute("DELETE FROM running_queries WHERE id = ?1", [id])?;
-        }
-        let stops: Vec<(String, String)> = tx
-            .prepare("SELECT id, coalesce(stop_reason, '') FROM running_queries WHERE owner = ?1 AND stop_asked_at IS NOT NULL")?
-            .query_map([owner], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        if !stops.is_empty() {
-            tx.execute("UPDATE running_queries SET stop_asked_at = NULL, stop_reason = NULL WHERE owner = ?1", [owner])?;
-        }
-        tx.execute("DELETE FROM running_queries WHERE heartbeat_at < ?1", [now - RUNNING_STALE_MS])?;
-        tx.commit()?;
-        Ok(stops)
+        c.busy_timeout(PUBLISH_WAIT)?;
+        let done = publish(&mut c, owner, live, now);
+        c.busy_timeout(crate::BUSY_TIMEOUT)?;
+        done
     }
 
     /// The runs other processes than `owner` published, written in the
@@ -275,10 +294,19 @@ mod tests {
         assert!(ws.running_ask_stop("r1", "Stopped by the user", 1_100).unwrap());
         assert!(ws.running_others("mcp:2:b", 1_100).unwrap()[0].stopping);
         assert_eq!(ws.running_publish("app:1:a", &[run("r1", 10)], 2_000).unwrap(), vec![("r1".to_string(), "Stopped by the user".to_string())]);
-        assert!(ws.running_publish("app:1:a", &[run("r1", 10)], 3_000).unwrap().is_empty());
+        // Still asked (the others show it stopping) until its run ends.
+        assert_eq!(ws.running_publish("app:1:a", &[run("r1", 10)], 3_000).unwrap().len(), 1);
+        assert!(ws.running_others("mcp:2:b", 3_000).unwrap()[0].stopping);
         // Gone from its process: removed.
         ws.running_publish("app:1:a", &[], 4_000).unwrap();
         assert!(ws.running_others("mcp:2:b", 4_000).unwrap().is_empty());
+        // A run stopping in its own process shows so to the others, and isn't
+        // read back as a stop asked.
+        let mut own = run("r2", 10);
+        own.stopping = true;
+        assert!(ws.running_publish("app:1:a", &[own], 4_100).unwrap().is_empty());
+        assert!(ws.running_others("mcp:2:b", 4_100).unwrap()[0].stopping);
+        ws.running_publish("app:1:a", &[], 4_200).unwrap();
         // A missing run can't be asked to stop.
         assert!(!ws.running_ask_stop("r1", "x", 4_000).unwrap());
     }

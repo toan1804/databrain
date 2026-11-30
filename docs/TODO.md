@@ -12,7 +12,7 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 
 - Not listed: catalog calls (listing, describe, completion), full exports, "Load into…" loads, EXPLAIN ANALYZE and connection tests (none goes through `QueryEngine::start`; exports and loads have Stop in the activity bar).
 - Rows read so far are not shown, and Running now can't open the tab, notebook or job a query runs in.
-- Another process's query shows only once it has run about 2 s, and stays up to 2 s after it ends (it publishes every 2 s, with no wake-up).
+- Another process's query shows only once it has run about 2 s, and stays up to 2 s after it ends (it publishes every 2 s, with no wake-up); one whose process crashed stays up to 10 s.
 - After a statement fails, the statements a waiting caller's run didn't get to still read as done (`run_and_watch` marks them only for a run stopped for a reason).
 - The chat can stop only queries of assistant chats in the app; MCP's queries are stopped from History.
 
@@ -265,7 +265,7 @@ Phase 3, PR 6 done (2026-11-29): completion per part (cache-only `storeProvider`
 
 Phase 3, PR 7 done (2026-11-29): MongoDB parts (find, aggregate without `$out`/`$merge`, countDocuments, distinct). Left: Neo4j parts (no live fixture; when built: read access mode sessions, `--` as a relationship, `$p` parameters); `:name` parameters in MongoDB parts (refused); "Run the join only" never reuses a MongoDB part (which of its writes and clock values, `$$NOW` or `new Date()`, change its rows isn't told yet); nothing is pushed into a MongoDB part; a comment outside a MongoDB command's arguments (`db.o.find({}) // note`) isn't read by the connector's parser, so such a part is refused as unreadable; JSON `distinct` isn't a part (it gives one row holding the values); a combined job step whose outer query uses DuckDB's JSON functions (`json_extract_string`, as for a MongoDB part's nested values) isn't retried after a connection error, as those functions aren't in the list of functions known to only read (`PURE_FUNCTIONS`, shared by every dialect, so a user function of that name on PostgreSQL would pass too); the live test `mongodb_parts_on_a_real_server` (crates/app/tests/combined_live.rs) runs in CI's live job (MongoDB container) and wasn't run locally.
 
-Test `duckdb_appended_loads_write_what_inserts_do` (crates/app/tests/jobs.rs) takes about 76 s alone and fails with "job did not finish" (its 60 s wait in `finished`) when the whole workspace's tests run at once on a loaded machine: it passes on its own. Its wait should scale with the rows it loads, or the test load fewer.
+Test `duckdb_appended_loads_write_what_inserts_do` (crates/app/tests/jobs.rs) takes about 76 s alone and fails with "job did not finish" (its 60 s wait in `finished`) when the whole workspace's tests run at once on a loaded machine: it passes on its own. Its wait should scale with the rows it loads, or the test load fewer. `sql::redact::review_tests::long_repeats_stay_linear` (crates/connector-core) is a timing test that fails the same way under the full suite's load and passes alone (5.5 s).
 
 Test `parts_share_the_statements_memory` (crates/app/tests/combined.rs) fails with `NotFound` on its join's result when the disk has little free space (2 GB here): the result store refuses to spill, so the parts can't move to disk. It should skip, or say so, when the spill folder is low.
 
