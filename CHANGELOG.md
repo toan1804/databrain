@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Run in tab** on a combined query the assistant writes: the chat's SQL block opens it in a new query tab and runs it there (each part read whole on its connection), at once unless a part is on a production connection or the block holds other SQL; the assistant then reads its result as an output.
+
 ### Fixed
 
 - The assistant's audit log (Settings → AI → Audit) records the connection a tool call used: another connection named in the call (`run_query` and the schema tools, with their approval, refusal and errors), and Results for `query_outputs`, not always the conversation's. A connection the call may not use (unknown, not shared, another provider's) is still recorded as the conversation's, and what the model writes in a call can't choose it.
@@ -12,7 +16,6 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Added
 
-- **Run in tab** on a combined query the assistant writes: the chat's SQL block opens it in a new query tab and runs it there (each part read whole on its connection), at once unless a part is on a production connection or the block holds other SQL; the assistant then reads its result as an output.
 - **Running now** in History: every query DataBrain is running, from a query tab, a notebook, a dashboard, the explorer, a job step, the assistant, an MCP client or `dbr -i`, with where it runs, its connection, how long it has run and its SQL, and Stop, also for queries in DataBrain's other processes (the MCP server, `dbr -i`, the background job runner). A stopped query says who stopped it. The History icon pulses while anything runs. The assistant and MCP clients can list running queries (`list_running_queries`: SQL only of an assistant's) and stop the ones an assistant started (`stop_query`); over MCP, a query held up by the client's earlier one says which one runs and how to stop it.
 - **MongoDB parts in combined queries:** a part can be a MongoDB `find`, `aggregate` (without `$out` or `$merge`), `countDocuments` or `distinct` (`find` and `aggregate` also as JSON commands); its documents are joined in DuckDB, nested values as JSON text. Other commands and `:name` parameters are refused before anything runs, and a part whose later documents have fields the first 1,000 lack fails instead of joining without them. The MongoDB shell reader now also skips `//` and `/* */` comments when it finds where an argument ends.
 - **Completion in combined queries:** after `AS (@` the connections' names; inside a part its own connection's tables and columns, in its dialect and only from what DataBrain already knows (typing never wakes that part's warehouse); in the query around the parts each part's columns, from the CTE's column list, the part's last rows in the tab, the columns its last run read, or its select list.
