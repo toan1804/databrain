@@ -2742,7 +2742,8 @@ async fn running_queries_refused_cases() {
     // Results reading kept outputs of a connection not shared with MCP, and
     // of one with the AI off: MCP sees the runs (Results), not their SQL.
     let internal = f.ws.list_connections().unwrap().into_iter().find(|c| c.name == "Internal").unwrap().id;
-    let secret = other_connection(&f, "Secret", AiPolicy { ai_enabled: false, ..Default::default() });
+    // Shared with MCP, but the AI is off: the AI switch alone hides it.
+    let secret = other_connection(&f, "Secret", AiPolicy { ai_enabled: false, mcp_enabled: true, ..Default::default() });
     for (conn, name) in [(&internal, "internal_rows"), (&secret, "secret_rows")] {
         let out = f
             .engine
