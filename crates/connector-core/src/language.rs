@@ -198,10 +198,10 @@ pub fn mongo_part_refusal(text: &str) -> Option<String> {
             | (None, "find" | "aggregate")
     );
     if !allowed {
-        let runs = info.method.as_deref().unwrap_or(&info.command);
-        return Some(format!(
-            "a MongoDB part must be find, aggregate, countDocuments or distinct (or find or aggregate as a JSON command): this one runs {runs}"
-        ));
+        return Some(match info.method.as_deref() {
+            Some(m) => format!("a MongoDB part must be find, aggregate, countDocuments or distinct: this one runs {m}"),
+            None => format!("as a JSON command a MongoDB part must be find or aggregate (this one is {})", info.command),
+        });
     }
     if info.keys.iter().any(|k| k == "explain") {
         return Some("a MongoDB part can't explain (that gives a plan, not rows to join)".into());

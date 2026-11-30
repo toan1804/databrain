@@ -19,9 +19,10 @@ pub fn analyze(text: &str) -> Option<MongoInfo> {
     let joins = lookups(&plan.command, plan.db.as_deref());
     let command = plan.command.keys().next().cloned().unwrap_or_default();
     let keys = plan.command.keys().cloned().collect();
-    // A tailable find, or a pipeline that opens a change stream.
-    let endless = plan.command.get_bool("tailable").unwrap_or(false)
-        || plan.command.get_array("pipeline").is_ok_and(|p| p.iter().any(|s| s.as_document().is_some_and(|d| d.contains_key("$changeStream"))));
+    // A tailable cursor (asked for with any value), or a change stream
+    // anywhere in the command (a sub-pipeline too: refusing more is safe).
+    let endless =
+        plan.command.contains_key("tailable") || plan.command.contains_key("awaitData") || has_key(&Bson::Document(plan.command.clone()), "$changeStream");
     Some(MongoInfo {
         kind,
         command,
@@ -254,6 +255,15 @@ fn pipeline(stages: &[Bson], a: &mut Acc, depth: usize) -> bool {
     writes
 }
 
+/// Whether `key` is a key of a document anywhere in `v`.
+fn has_key(v: &Bson, key: &str) -> bool {
+    match v {
+        Bson::Document(d) => d.iter().any(|(k, v)| k == key || has_key(v, key)),
+        Bson::Array(a) => a.iter().any(|v| has_key(v, key)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,13 +426,25 @@ mod tests {
             // A `)` in a database name doesn't hide the method.
             "db.getSiblingDB('a).x.find(').o.findOne({})",
             "db.getSiblingDB('a).x.find(').runCommand({find: 'o'})",
-            // One row of values, a plan, or a cursor that never ends.
-            r#"{"distinct": "orders", "key": "status"}"#,
-            "db.orders.aggregate([{$match: {}}], {explain: true})",
-            r#"{"find": "orders", "tailable": true}"#,
-            "db.orders.aggregate([{$changeStream: {}}])",
         ] {
             assert!(refusal(t).is_some(), "{t}");
+        }
+        // One row of values, a plan, or a cursor that never ends: each says why.
+        for (t, why) in [
+            (r#"{"distinct": "orders", "key": "status"}"#, "as a JSON command a MongoDB part must be find or aggregate"),
+            ("db.orders.aggregate([{$match: {}}], {explain: true})", "can't explain"),
+            (r#"{"find": "orders", "explain": true}"#, "can't explain"),
+            (r#"{"aggregate": "orders", "pipeline": [], "cursor": {}, "explain": 1}"#, "can't explain"),
+            (r#"{"find": "orders", "tailable": true}"#, "must end"),
+            (r#"{"find": "orders", "tailable": 1}"#, "must end"),
+            (r#"{"find": "orders", "awaitData": 1.0}"#, "must end"),
+            ("db.orders.aggregate([{$changeStream: {}}])", "must end"),
+            ("db.orders.aggregate([{$match: {}}, {$changeStream: {}}])", "must end"),
+            ("db.orders.aggregate([{$facet: {a: [{$changeStream: {}}]}}])", "must end"),
+            ("db.orders.aggregate([], {pipeline: [{$changeStream: {}}]})", "must end"),
+        ] {
+            let got = refusal(t).unwrap_or_default();
+            assert!(got.contains(why), "{t}: {got}");
         }
         assert!(refusal("db.orders.findOne({})").unwrap().contains("this one runs findOne"));
     }

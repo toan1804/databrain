@@ -1020,7 +1020,7 @@ async fn mongodb_parts_only_read_rows() {
         ("db.orders.aggregate([{$match: {}}, {$merge: 'copy'}])", "must be a query that only reads"),
         ("db.runCommand({find: 'orders'})", "must be find, aggregate, countDocuments or distinct"),
         ("db.orders.findOne({})", "must be find, aggregate, countDocuments or distinct"),
-        (r#"{"explain": {"find": "orders"}}"#, "must be find, aggregate, countDocuments or distinct"),
+        (r#"{"explain": {"find": "orders"}}"#, "as a JSON command a MongoDB part must be find or aggregate"),
         ("db.orders.find({at: {$gt: :since}})", "parameters aren't bound in MongoDB parts yet (:since)"),
     ] {
         let e = s.run(req(&s.sales, "t-mongo", &with(part))).await.unwrap_err();
