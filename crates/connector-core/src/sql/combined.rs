@@ -290,17 +290,21 @@ fn part(
         connection_ref(text, at + 1).ok_or_else(|| err(format!("Part `{name}`: name its connection after @ (@name, @\"a name\" or @id:…)"), at))?;
     let kind = resolve(&connection).map_err(|m| err(format!("Part `{name}`: {m}"), at))?;
     let traits = kind.traits();
-    if traits.language != QueryLanguage::Sql {
-        return Err(err(format!("Part `{name}`: {} connections can't be parts yet, only SQL ones", traits.name), at));
-    }
     // From after the name (DuckDB text, read already): the part's own lexer
-    // reads only the part's SQL.
-    let close = close_paren_from(text, ref_end, 1, &traits.syntax).ok_or_else(|| err(format!("Part `{name}`: its closing parenthesis is missing"), open))?;
+    // reads only the part's text. A MongoDB command as the connector's
+    // parser reads it (its strings and comments: `mongo_text`).
+    let close = match traits.language {
+        QueryLanguage::Sql => close_paren_from(text, ref_end, 1, &traits.syntax),
+        QueryLanguage::MongoJson => crate::mongo_text::matching_from(text.as_bytes(), ref_end, 1),
+        QueryLanguage::Cypher => return Err(err(format!("Part `{name}`: {} connections can't be parts yet, only SQL and MongoDB ones", traits.name), at)),
+    }
+    .ok_or_else(|| err(format!("Part `{name}`: its closing parenthesis is missing"), open))?;
     let raw = &text[ref_end..close];
     let lead = raw.len() - raw.trim_start().len();
     let sql = raw.trim();
     if sql.is_empty() {
-        return Err(err(format!("Part `{name}` has no SQL after @{connection}"), ref_end));
+        let what = if traits.language == QueryLanguage::Sql { "SQL" } else { "command" };
+        return Err(err(format!("Part `{name}` has no {what} after @{connection}"), ref_end));
     }
     let start = ref_end + lead;
     Ok(CombinedPart {
@@ -528,8 +532,9 @@ mod tests {
         let e = err("with a as (@nope select 1) select * from a");
         assert_eq!(e.message, "Part `a`: no connection named \"nope\"");
         assert_eq!(e.position, 11);
-        assert!(err("with a as (@mongo {\"find\": \"x\"}) select * from a").message.contains("MongoDB connections can't be parts yet"));
-        assert!(err("with a as (@graph MATCH (n) RETURN n) select * from a").message.contains("can't be parts yet"));
+        assert!(err("with a as (@graph MATCH (n) RETURN n) select * from a").message.contains("Neo4j connections can't be parts yet"));
+        assert_eq!(err("with a as (@mongo  ) select * from a").message, "Part `a` has no command after @mongo");
+        assert_eq!(err("with a as (@mongo db.o.find({a: \")\"}) select * from a").message, "Part `a`: its closing parenthesis is missing");
         assert_eq!(err("with a as (@pg select (1) select * from a").message, "Part `a`: its closing parenthesis is missing");
         assert_eq!(err("with a as (@pg   ) select * from a").message, "Part `a` has no SQL after @pg");
         assert_eq!(err("with a as (@ select 1) select * from a").message, "Part `a`: name its connection after @ (@name, @\"a name\" or @id:…)");
@@ -556,6 +561,26 @@ mod tests {
         let r = parse_combined(q, &mut |_| Ok(ConnectorKind::Mysql)).unwrap().unwrap();
         assert_eq!(r.parts[0].sql, "select 'x)'");
         assert_eq!(parse("with a as (@pg select 1);").unwrap_err().message, "The query that reads the parts is missing after the WITH list");
+    }
+
+    /// A MongoDB part ends where the connector's parser says its command
+    /// does: past `)` in its strings (any quote, backslash escapes) and
+    /// comments, and past its brackets.
+    #[test]
+    fn mongodb_parts_are_read_as_the_shell_reads_them() {
+        let q = "with o as (@mongo db.orders.find({note: \")\", t: 'it\\'s )', c: `)`} /* ) */, {_id: 0} // )\n)), c as (@pg select 1) select * from o, c";
+        let p = parts(q);
+        assert_eq!((p[0].kind, p[1].kind), (ConnectorKind::Mongodb, ConnectorKind::Postgres));
+        assert_eq!(p[0].sql, "db.orders.find({note: \")\", t: 'it\\'s )', c: `)`} /* ) */, {_id: 0} // )\n)");
+        assert_eq!(&q[p[0].body_span.clone()], format!("(@mongo {})", p[0].sql));
+        let json = parts(r#"with a as (@mongo {"aggregate": "o", "pipeline": [{"$match": {"a": "(" }}], "cursor": {}}) select * from a"#);
+        assert!(json[0].sql.ends_with(r#""cursor": {}}"#), "{}", json[0].sql);
+        // A statement after it splits where it ends.
+        let s =
+            super::super::split_statements_with_parts("with o as (@mongo db.o.find({a: ';'})) select * from o; select 2", ConnectorKind::Duckdb, &mut |r| {
+                kinds(r).ok()
+            });
+        assert_eq!(s.len(), 2, "{s:?}");
     }
 
     #[test]

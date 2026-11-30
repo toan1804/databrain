@@ -50,10 +50,7 @@ function fakeParts(_kind: ConnectorKind, text: string): Promise<CombinedStatemen
         unknown: kind ? null : `no connection named "${ref}"`,
       } as CombinedStatementView["parts"][number];
     });
-    // As `parse_combined`: a MongoDB part fails the statement (until §8).
-    const mongo = parts.find((p) => p.connection?.kind === "mongodb");
-    if (mongo) out.push({ start, end, parts: [], error: { message: `Part \`${mongo.name}\`: MongoDB connections can't be parts yet`, position: start }, loose: false });
-    else out.push({ start, end, parts, error: null, loose: false });
+    out.push({ start, end, parts, error: null, loose: false });
   }
   return Promise.resolve(out);
 }
@@ -117,9 +114,10 @@ describe("Format of a combined query (docs/design/combined-phase3.md §3)", () =
     expect(out.text).toContain("  a AS (@nope select   1\n      from t),");
     expect(out.text).toContain("    @\"Sales MY\"\n    SELECT\n      `x`");
     expect(out.notes).toEqual(['part `a` (no connection named "nope")']);
-    // A MongoDB part: the statement doesn't read yet, so all of it stays.
-    const mongo = "with m as (@mongo db.c.find({})) select * from m";
-    expect(await formatScript(mongo, "postgres", deps)).toEqual({ text: mongo, notes: ["a combined query that can't be read (Part `m`: MongoDB connections can't be parts yet)"] });
+    // A MongoDB part: left exactly as written, the rest formatted.
+    const mongo = await formatScript("with m as (@mongo db.c.find({a: 1})) select * from m", "postgres", deps);
+    expect(mongo.text).toContain("  m AS (@mongo db.c.find({a: 1}))\nSELECT");
+    expect(mongo.notes).toEqual(["part `m` (a MongoDB command: Format works on SQL)"]);
   });
 
   it("never changes quoted text across lines", async () => {

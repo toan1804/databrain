@@ -40,6 +40,16 @@ pub type Row = Vec<(String, Cell)>;
 /// Rows per inferred schema.
 pub const INFER_ROWS: usize = 1000;
 
+/// How the notice of fields left out (they first appear after the rows the
+/// columns were inferred from) starts: a reader that needs every field (a
+/// combined query's part) fails on it ([`left_fields_out`]).
+const DROPPED_FIELDS: &str = "Fields that first appear after the first ";
+
+/// Whether notice `n` says fields were left out of the rows.
+pub fn left_fields_out(n: &str) -> bool {
+    n.starts_with(DROPPED_FIELDS)
+}
+
 pub struct RowBatcher {
     batch_size: usize,
     infer_rows: usize,
@@ -105,7 +115,7 @@ impl RowBatcher {
         if !self.dropped.is_empty() {
             let names: Vec<&str> = self.dropped.iter().take(20).map(String::as_str).collect();
             out.push(StreamEvent::Notice(format!(
-                "Fields that first appear after the first {} rows are not shown: {}{}",
+                "{DROPPED_FIELDS}{} rows are not shown: {}{}",
                 self.infer_rows,
                 names.join(", "),
                 if self.dropped.len() > 20 { ", …" } else { "" }
@@ -245,7 +255,9 @@ mod tests {
         assert_eq!(last.num_rows(), 2);
         assert!(last.column(1).is_valid(0), "the string 'x' kept in the text column");
         let rest = b.finish().unwrap();
-        assert!(matches!(&rest[..], [StreamEvent::Notice(n)] if n.contains("new_field")), "{rest:?}");
+        assert!(matches!(&rest[..], [StreamEvent::Notice(n)] if n.contains("new_field") && left_fields_out(n)), "{rest:?}");
+        // The type notices aren't that one.
+        assert!(!left_fields_out("n: int, double and string mixed, shown as text (types are inferred from the first 3 rows)"));
     }
 
     #[test]

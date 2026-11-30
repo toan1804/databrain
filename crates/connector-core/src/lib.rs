@@ -11,6 +11,7 @@ pub mod external;
 #[doc(hidden)]
 pub mod invariants;
 pub mod language;
+pub mod mongo_text;
 pub mod quote;
 pub mod spill_dir;
 pub mod sql;

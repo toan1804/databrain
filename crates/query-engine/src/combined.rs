@@ -173,6 +173,12 @@ impl QueryEngine {
             let profile = &found[&p.connection];
             let at = p.sql_span.start;
             let on = format!("Part `{}` (on \"{}\")", p.name, profile.name);
+            // A MongoDB part: no `:name` is bound in it (refused, not sent as
+            // written), and only commands that give rows to join (§8).
+            let mongo = p.kind.traits().language == databrain_connector_core::traits::QueryLanguage::MongoJson;
+            if mongo && let Some((off, name)) = databrain_connector_core::mongo_text::colon_parameter(&p.sql) {
+                return Err(refused(text, at + off, format!("{on}: parameters aren't bound in MongoDB parts yet (:{name})")));
+            }
             let sent = match Checked::new(p.sql.clone(), p.kind).bind(p.kind, params) {
                 Ok(c) => c,
                 Err(names) => {
@@ -186,6 +192,9 @@ impl QueryEngine {
                     at,
                     format!("{on} must be a query that only reads: this one is {} ({})", sent.classification().keyword, kind_words(sent.kind())),
                 ));
+            }
+            if mongo && let Some(why) = databrain_connector_core::language::mongo_part_refusal(&p.sql) {
+                return Err(refused(text, at, format!("{on}: {why}")));
             }
             let one = [PlannedStatement { index: 0, start: 0, end: 0, checked: sent.clone(), combined: false }];
             Self::check_intent(profile, &Intent::Run { plan: &one, confirmed: true }).map_err(|e| EngineError {
@@ -280,6 +289,10 @@ impl QueryEngine {
         let mut types: Vec<Option<Vec<(String, crate::pushdown::TypeClass)>>> = vec![None; plan.parts.len()];
         let mut asks = tokio::task::JoinSet::new();
         for (i, p) in plan.parts.iter().enumerate() {
+            // A part not in SQL is asked as written: nothing is pushed into it.
+            if !p.kind.traits().language.is_sql() {
+                continue;
+            }
             if !fresh && let Some(t) = self.kept_part_types(&p.connection_id, p.bound.sql()) {
                 types[i] = Some(t);
                 from_cache[i] = true;
@@ -305,7 +318,7 @@ impl QueryEngine {
         let pushed = crate::pushdown::plan_with(&outer, &inputs, limit_with_where);
         for ((p, x), t) in plan.parts.iter_mut().zip(pushed).zip(types) {
             p.types = t;
-            let Some(x) = x else { continue };
+            let Some(x) = x.filter(|_| p.kind.traits().language.is_sql()) else { continue };
             let sent = Checked::new(x.sent, p.kind);
             let one = [PlannedStatement { index: 0, start: 0, end: 0, checked: sent.clone(), combined: false }];
             let allowed = self
@@ -442,8 +455,10 @@ impl QueryEngine {
     /// (it may read files, or results here that ran again, which no write
     /// marks; and it is local, so cheap to read again), nor one whose rows
     /// change with the time (`now()`, `random()`).
+    /// Nor a MongoDB part (which writes and which values read the clock,
+    /// `$$NOW` or `new Date()`, aren't told apart yet: read again).
     fn claim_part(&self, req: &RunRequest, p: &PartPlan) -> Option<OutputInfo> {
-        if p.kind == ConnectorKind::Duckdb || volatile(p.bound.sql()) {
+        if p.kind == ConnectorKind::Duckdb || !p.kind.traits().language.is_sql() || volatile(p.bound.sql()) {
             return None;
         }
         let seq = self.write_seq(&p.connection_id)?;
@@ -815,6 +830,12 @@ impl QueryEngine {
                 EngineError::new("invalid", format!("it couldn't be read whole, so the join would be wrong. {why}"))
             });
         }
+        // Documents whose later fields were left out of the columns (MongoDB
+        // infers them from the first rows): the join would miss them.
+        if let Some(why) = left_out(&o.notices) {
+            self.results.remove(&r.id);
+            return Err(EngineError::new("invalid", format!("it couldn't be read whole, so the join would be wrong. {why}")));
+        }
         Ok(r)
     }
 
@@ -986,6 +1007,11 @@ fn volatile(sql: &str) -> bool {
     false
 }
 
+/// The notice saying a part's rows left fields out, if one does.
+fn left_out(notices: &[String]) -> Option<&String> {
+    notices.iter().find(|n| databrain_connector_core::documents::left_fields_out(n))
+}
+
 /// The outputs a held attempt's part events carry.
 fn outputs_of(held: &[JobEvent]) -> Vec<OutputInfo> {
     held.iter()
@@ -1069,6 +1095,27 @@ fn group_digits(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part whose documents had fields left out (MongoDB infers its
+    /// columns from the first rows) fails: the join would miss them.
+    #[test]
+    fn a_part_with_fields_left_out_isnt_whole() {
+        let mut b = databrain_connector_core::documents::RowBatcher::with_inference(10, 1);
+        let cell = |v: i64| databrain_connector_core::documents::Cell::new(databrain_connector_core::value::Value::Int(v), "int");
+        b.push(vec![("a".into(), cell(1))]).unwrap();
+        b.push(vec![("a".into(), cell(2)), ("later".into(), cell(3))]).unwrap();
+        let notices: Vec<String> = b
+            .finish()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                databrain_connector_core::stream::StreamEvent::Notice(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert!(left_out(&notices).is_some_and(|n| n.contains("later")), "{notices:?}");
+        assert!(left_out(&["a type notice".to_string()]).is_none());
+    }
 
     /// A part's session is its tab's, or its notebook cell's (never the
     /// notebook's shared one, which every cell runs on).

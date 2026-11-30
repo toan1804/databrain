@@ -17,7 +17,8 @@ pub fn analyze(text: &str) -> Option<MongoInfo> {
     let mut a = Acc { db: plan.db.clone(), reads: vec![], writes: vec![] };
     let kind = command_kind(&plan.command, &mut a, 0);
     let joins = lookups(&plan.command, plan.db.as_deref());
-    Some(MongoInfo { kind, reads: a.reads, writes: a.writes, every_document: every_document(&plan.command), joins })
+    let command = plan.command.keys().next().cloned().unwrap_or_default();
+    Some(MongoInfo { kind, command, reads: a.reads, writes: a.writes, every_document: every_document(&plan.command), joins })
 }
 
 /// A delete of every match (`limit: 0`) or an update of every match
@@ -356,6 +357,51 @@ mod tests {
             databrain_connector_core::language::classify("db.orders.deleteMany()", databrain_connector_core::traits::QueryLanguage::MongoJson).kind,
             StatementKind::Unknown
         );
+    }
+
+    /// A combined query's MongoDB part (docs/design/combined-phase3.md §8):
+    /// only a read that gives rows to join, in a form the allow-list names.
+    #[test]
+    fn combined_parts_are_finds_aggregates_counts_and_distincts() {
+        databrain_connector_core::language::set_mongo_analyzer(analyze);
+        let refusal = databrain_connector_core::language::mongo_part_refusal;
+        for t in [
+            "db.orders.find({status: 'paid'}, {_id: 0})",
+            "db.orders.find({}).sort({at: -1}).limit(10)",
+            "use shop\ndb.getCollection('orders').find({})",
+            "db.orders.aggregate([{$match: {a: 1}}, {$lookup: {from: 'c', localField: 'c', foreignField: '_id', as: 'c'}}])",
+            "db.orders.countDocuments({status: 'paid'})",
+            "db.orders.distinct('status')",
+            r#"{"find": "orders", "filter": {}}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$match": {}}], "cursor": {}}"#,
+            r#"{"distinct": "orders", "key": "status"}"#,
+        ] {
+            assert_eq!(refusal(t), None, "{t}");
+        }
+        for t in [
+            // Reads that give no rows to join, or run any command.
+            "db.orders.findOne({})",
+            "db.orders.count()",
+            "db.orders.find({}).count()",
+            "db.orders.estimatedDocumentCount()",
+            "db.getCollectionNames()",
+            "db.orders.getIndexes()",
+            r#"{"count": "orders"}"#,
+            r#"{"explain": {"find": "orders"}}"#,
+            r#"{"listIndexes": "orders"}"#,
+            "db.runCommand({find: 'orders'})",
+            "db.runCommand({mapReduce: 'orders', map: 'f', reduce: 'g', out: {inline: 1}})",
+            // Writes, whatever their form.
+            "db.orders.aggregate([{$merge: 'copy'}])",
+            r#"{"aggregate": "orders", "pipeline": [{"$out": "copy"}], "cursor": {}}"#,
+            "db.runCommand({aggregate: 'orders', pipeline: [{$merge: 'x'}], cursor: {}})",
+            "db.orders.deleteMany({a: 1})",
+            "db.orders.insertOne({a: 1})",
+            "what is this",
+        ] {
+            assert!(refusal(t).is_some(), "{t}");
+        }
+        assert!(refusal("db.orders.findOne({})").unwrap().contains("this one runs findone"));
     }
 
     /// mapReduce into a collection and a view report the collections they touch.

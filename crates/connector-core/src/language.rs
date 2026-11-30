@@ -114,6 +114,8 @@ fn decode_unicode_escapes(text: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MongoInfo {
     pub kind: StatementKind,
+    /// The database command it runs (`find`, `aggregate`, `count`…).
+    pub command: String,
     /// Collections read and written, `[db, coll]` or `[coll]`.
     pub reads: Vec<Vec<String>>,
     pub writes: Vec<Vec<String>>,
@@ -157,6 +159,36 @@ fn mongo_info(text: &str) -> Option<Option<MongoInfo>> {
 /// in this process or the command doesn't parse.
 pub fn mongo_joins(text: &str) -> Option<Vec<MongoJoin>> {
     mongo_info(text).flatten().map(|i| i.joins)
+}
+
+/// Why MongoDB command `text` can't be a combined query's part, or `None`
+/// when it can: a read (`classify`) that is one of `find`, `aggregate`
+/// (without `$out` or `$merge`, which make it a write), `countDocuments`
+/// or `distinct`, in the shell's form or as a JSON command (`{"find": …}`).
+/// Other reads give no rows to join (`count`, `listIndexes`, `explain`…)
+/// or run any command (`runCommand`). Read with the connector's parser:
+/// without it (a program without the MongoDB connector) none can.
+pub fn mongo_part_refusal(text: &str) -> Option<String> {
+    let info = match mongo_info(text) {
+        None => return Some("MongoDB parts can't be checked here (this program has no MongoDB connector)".into()),
+        Some(None) => return Some("it isn't a MongoDB command DataBrain can read".into()),
+        Some(Some(i)) => i,
+    };
+    if info.kind != StatementKind::Read {
+        return Some("a part must only read".into());
+    }
+    // How it is written (the shell method, or a JSON command's name) and what it runs.
+    let written = mongo_op(&text.to_ascii_lowercase()).unwrap_or_default();
+    let allowed = matches!(
+        (written.as_str(), info.command.as_str()),
+        ("find", "find") | ("aggregate", "aggregate") | ("countdocuments", "count") | ("distinct", "distinct")
+    );
+    (!allowed).then(|| {
+        if written.is_empty() {
+            return "a MongoDB part must be db.<collection>.find(…), aggregate(…), countDocuments(…) or distinct(…), or one of those as a JSON command".into();
+        }
+        format!("a MongoDB part must be find, aggregate, countDocuments or distinct (this one runs {written})")
+    })
 }
 
 /// `{"find": "orders", …}`, `db.orders.find({…})` or `db.orders.insertOne(…)`.

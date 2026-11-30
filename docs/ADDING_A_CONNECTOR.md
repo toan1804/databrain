@@ -200,10 +200,13 @@ What each connector supports today, from the code above. Add a column for the ne
 | Schema compare | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | – | – |
 | Job load target | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | Insert / Replace only | – | – |
 | Load in one transaction | ✓ | ✓ | ✓ unless DDL | ✓ | – | – | – | – | ✓ | – | – | – |
+| Part of a combined query | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (never reused) | ✓ | find, aggregate, countDocuments, distinct²| – |
 
 Sources: `ui/src/lib/sourceTraits.json` (language, levels, explain, formatter, load), each connector's `info().capabilities.ssh`, `server_read_only`, `TX_KINDS`, `plan_support`, `apply_style`. Grid edits also need a primary key that `describe` reports.
 
 ¹ Only where `describe` reports a primary key. The Databricks and BigQuery metadata queries report none, and ClickHouse reports its sorting key; edits on these three have not been checked against a live server.
+
+² Read whole, no parameters, nothing pushed into it, never reused by Run the join only (`mongo_part_refusal` in `crates/connector-core/src/language.rs`).
 
 ## 6. Tests
 

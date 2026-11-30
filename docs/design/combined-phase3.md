@@ -306,6 +306,16 @@ Moved up: "schedulable" is why combined queries exist.
   appears later, with a notice (`documents.rs`): a part with dropped fields
   fails ("it couldn't be read whole"), as one cut for memory does (test).
 - **Pushdown:** skipped for non-SQL parts explicitly ("asked as written").
+- As built: `connector-core/src/mongo_text.rs` holds the scanner (with
+  comments) and `colon_parameter`; `MongoInfo` gained the command it runs,
+  and `language::mongo_part_refusal` checks the allow-list against how the
+  command is written (`mongo_op`: the shell method or a JSON command's
+  name) and what it runs (so `find().count()` and `runCommand({find})` are
+  refused); the JSON forms of find, aggregate and distinct are allowed.
+  Without the connector's analyzer in the process, MongoDB parts are
+  refused. "Run the join only" never reuses a MongoDB part. Format leaves
+  it as written with a note, completion offers nothing inside it, and the
+  Lineage tab shows it as not traced.
 - **Neo4j parts:** deferred to TODO.md (no live fixture; few users join
   Cypher with SQL). When built: read access mode sessions, `--` as a
   relationship, `$p` parameters.

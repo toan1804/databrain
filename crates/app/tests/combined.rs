@@ -989,3 +989,53 @@ async fn notebook_cells_run_combined_queries() {
     s.run(req(&s.sales, "t-switch", "rollback")).await.unwrap();
     assert!(s.run(req(&s.crm, "t-switch", JOIN)).await.unwrap()[0].error.is_none());
 }
+
+/// MongoDB parts (docs/design/combined-phase3.md §8): a read that gives
+/// rows to join (find, aggregate without $out or $merge, countDocuments,
+/// distinct), without `:name` parameters, is let through; anything else is
+/// refused before anything runs. No server here: a part that passes fails
+/// only when it connects.
+#[tokio::test(flavor = "multi_thread")]
+async fn mongodb_parts_only_read_rows() {
+    let s = setup().await;
+    let mut c = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::None);
+    c.host = Some("db.invalid".into());
+    s.st.workspace
+        .save_connection(ConnectionProfile {
+            id: String::new(),
+            name: "mongo".into(),
+            config: c,
+            color: None,
+            env: EnvTag::None,
+            folder_id: None,
+            has_secret: false,
+            ai_policy: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    let with = |part: &str| format!("with m as (@mongo {part}), c as (@crm select id, name from customers) select * from m join c on true");
+    for (part, why) in [
+        ("db.orders.deleteMany({a: 1})", "must be a query that only reads"),
+        ("db.orders.aggregate([{$match: {}}, {$merge: 'copy'}])", "must be a query that only reads"),
+        ("db.runCommand({find: 'orders'})", "must be find, aggregate, countDocuments or distinct"),
+        ("db.orders.findOne({})", "must be find, aggregate, countDocuments or distinct"),
+        (r#"{"explain": {"find": "orders"}}"#, "must be find, aggregate, countDocuments or distinct"),
+        ("db.orders.find({at: {$gt: :since}})", "parameters aren't bound in MongoDB parts yet (:since)"),
+    ] {
+        let e = s.run(req(&s.sales, "t-mongo", &with(part))).await.unwrap_err();
+        assert!(e.message.contains("Part `m` (on \"mongo\")") && e.message.contains(why), "{part}: {}", e.message);
+        assert!(!s.st.engine.outputs().list().iter().any(|o| o.tab_id == "t-mongo"), "{part}: nothing ran");
+    }
+    // Allowed: it gets as far as connecting (and the other part's rows aren't the join's).
+    for part in
+        ["db.orders.find({status: 'paid', at: '10:30'}, {_id: 0})", "db.orders.countDocuments({})", r#"{"aggregate": "orders", "pipeline": [], "cursor": {}}"#]
+    {
+        let out = s.run(req(&s.sales, "t-mongo2", &with(part))).await;
+        let e = match out {
+            Err(e) => e,
+            Ok(o) => o[0].error.clone().expect("no server: the part fails"),
+        };
+        assert!(!e.message.contains("must be") && !e.message.contains("parameters"), "{part}: {}", e.message);
+    }
+}

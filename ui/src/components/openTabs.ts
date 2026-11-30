@@ -43,6 +43,7 @@ export function openPartLineage(from: Tab, part: CombinedPartView) {
   const st = useStore.getState();
   const ref = from.lineage;
   if (!ref || !part.connection) return;
+  if (traitsOf(part.connection.kind).language !== "sql") return st.toast(`Lineage traces SQL; ${traitsOf(part.connection.kind).name} queries aren't supported`, "info");
   // Where the part's SQL is in the source editor (Show in SQL goes there).
   const at = from.sql.slice(part.inner_start, part.inner_end).indexOf(part.sql);
   const lineage = { source: ref.source, base: ref.base + part.inner_start + Math.max(0, at), whole: false, part: part.name };

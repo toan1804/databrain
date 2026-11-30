@@ -14,6 +14,7 @@
 //! commas) with `ObjectId("…")`, `ISODate("…")`, `new Date("…")`,
 //! `NumberLong(…)`, `NumberInt(…)`, `NumberDecimal("…")` and `UUID("…")`.
 
+use databrain_connector_core::mongo_text::matching;
 use mongodb::bson::{Bson, Document, doc};
 
 /// What running the command produces.
@@ -421,35 +422,6 @@ fn chain(text: &str) -> Result<Vec<Seg>, String> {
         }
     }
     Ok(out)
-}
-
-/// Index of the bracket closing the one at `open`, skipping strings.
-fn matching(b: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut i = open;
-    while i < b.len() {
-        match b[i] {
-            q @ (b'"' | b'\'' | b'`') => {
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn args(text: &str) -> Result<Vec<serde_json::Value>, String> {

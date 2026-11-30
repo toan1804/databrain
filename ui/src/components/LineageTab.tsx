@@ -1,3 +1,4 @@
+import { traitsOf } from "../lib/sourceTraits";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEvent, useWidth } from "../lib/hooks";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -507,17 +508,28 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
                 ))}
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {combined.flatMap((s) =>
-                  s.parts.map((p) => (
-                    <button
-                      key={`${s.start}:${p.name}`}
-                      className="btn-ghost border border-line py-0.5 text-[11.5px]"
-                      disabled={!p.connection}
-                      title={p.connection ? `Lineage of part ${p.name} on ${p.connection.name}, in a new tab` : (p.unknown ?? `No connection named ${p.reference}`)}
-                      onClick={() => tab && openPartLineage(tab, p)}
-                    >
-                      <Network size={11} /> {p.name} · {p.connection?.name ?? `${p.reference}?`}
-                    </button>
-                  )),
+                  s.parts.map((p) => {
+                    // A MongoDB part isn't SQL: nothing to trace.
+                    const notSql = !!p.connection && traitsOf(p.connection.kind).language !== "sql";
+                    return (
+                      <button
+                        key={`${s.start}:${p.name}`}
+                        className="btn-ghost border border-line py-0.5 text-[11.5px]"
+                        disabled={!p.connection || notSql}
+                        title={
+                          !p.connection
+                            ? (p.unknown ?? `No connection named ${p.reference}`)
+                            : notSql
+                              ? `Not traced: lineage traces SQL, and ${p.name} is a ${traitsOf(p.connection.kind).name} command`
+                              : `Lineage of part ${p.name} on ${p.connection.name}, in a new tab`
+                        }
+                        onClick={() => tab && openPartLineage(tab, p)}
+                      >
+                        <Network size={11} /> {p.name} · {p.connection?.name ?? `${p.reference}?`}
+                        {notSql && " (not traced)"}
+                      </button>
+                    );
+                  }),
                 )}
               </div>
             </div>
