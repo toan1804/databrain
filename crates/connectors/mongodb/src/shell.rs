@@ -38,6 +38,9 @@ pub struct Plan {
     pub db: Option<String>,
     pub command: Document,
     pub output: Output,
+    /// The shell method written (`find`, `countDocuments`, `runCommand`…);
+    /// `None` for a JSON command.
+    pub method: Option<String>,
 }
 
 pub fn parse(text: &str, max_rows: Option<usize>) -> Result<Plan, String> {
@@ -66,7 +69,7 @@ pub fn parse(text: &str, max_rows: Option<usize>) -> Result<Plan, String> {
             "insert" | "update" | "delete" | "findAndModify" => Output::Write,
             _ => Output::Document,
         };
-        return Ok(Plan { db, command, output });
+        return Ok(Plan { db, command, output, method: None });
     }
     if !(rest.starts_with("db.") || rest.starts_with("db[")) {
         return Err("Start with db. (db.orders.find({})) or write a JSON command ({\"find\": \"orders\"})".into());
@@ -98,14 +101,15 @@ pub fn parse(text: &str, max_rows: Option<usize>) -> Result<Plan, String> {
             Seg::Name(n) => Err(format!("unexpected .{n}")),
         })
         .collect::<Result<_, _>>()?;
-    match coll {
+    let plan = match coll {
         None => db_method(db, &method, &args),
         Some(c) => coll_method(db, &c, &method, &args, &modifiers, max_rows),
-    }
+    };
+    plan.map(|p| Plan { method: Some(method), ..p })
 }
 
 fn db_method(db: Option<String>, method: &str, args: &[serde_json::Value]) -> Result<Plan, String> {
-    let d = |command: Document, output| Ok(Plan { db: db.clone(), command, output });
+    let d = |command: Document, output| Ok(Plan { db: db.clone(), command, output, method: None });
     match method {
         "runCommand" => {
             let command = doc_arg(args, 0, method)?;
@@ -115,7 +119,7 @@ fn db_method(db: Option<String>, method: &str, args: &[serde_json::Value]) -> Re
             };
             d(command, output)
         }
-        "adminCommand" => Ok(Plan { db: Some("admin".into()), command: doc_arg(args, 0, method)?, output: Output::Document }),
+        "adminCommand" => Ok(Plan { db: Some("admin".into()), command: doc_arg(args, 0, method)?, output: Output::Document, method: None }),
         "getCollectionNames" | "getCollectionInfos" => d(doc! {"listCollections": 1, "nameOnly": method == "getCollectionNames"}, Output::Cursor),
         "createCollection" => {
             let mut c = doc! {"create": str_arg(args, 0, method)?};
@@ -139,7 +143,7 @@ fn coll_method(
     max_rows: Option<usize>,
 ) -> Result<Plan, String> {
     let opt_doc = |i: usize| -> Result<Option<Document>, String> { if args.len() > i { Ok(Some(doc_arg(args, i, method)?)) } else { Ok(None) } };
-    let plan = |command: Document, output| Ok(Plan { db: db.clone(), command, output });
+    let plan = |command: Document, output| Ok(Plan { db: db.clone(), command, output, method: None });
     // Arguments past the last one a method takes are refused, not ignored.
     let at_most = |n: usize| -> Result<(), String> {
         if args.len() > n { Err(format!("{method}() takes at most {n} argument{}", if n == 1 { "" } else { "s" })) } else { Ok(()) }

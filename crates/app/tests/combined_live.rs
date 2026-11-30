@@ -1,8 +1,10 @@
 //! Live: pushdown of combined queries on real servers (PostgreSQL, MySQL,
 //! SQL Server): the same rows with it on and off, and what was pushed in
 //! each dialect. `#[ignore]`d: run with `cargo test -- --ignored` (CI's live
-//! job; locally e.g. with podman containers). Each database is skipped
-//! unless its `DATABRAIN_<DB>_HOST` is set.
+//! job; locally e.g. with podman containers). In the pushdown test each
+//! database is skipped unless its `DATABRAIN_<DB>_HOST` is set; MongoDB
+//! parts (`mongodb_parts_on_a_real_server`) need `DATABRAIN_MONGO_URI` and
+//! fail without it.
 
 use std::sync::Arc;
 

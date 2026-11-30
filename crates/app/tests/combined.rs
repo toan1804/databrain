@@ -1036,6 +1036,7 @@ async fn mongodb_parts_only_read_rows() {
             Err(e) => e,
             Ok(o) => o[0].error.clone().expect("no server: the part fails"),
         };
-        assert!(!e.message.contains("must be") && !e.message.contains("parameters"), "{part}: {}", e.message);
+        // Refused by nothing: it fails only reaching the server.
+        assert_eq!(e.kind, "connection", "{part}: {e:?}");
     }
 }

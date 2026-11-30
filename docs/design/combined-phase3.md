@@ -308,10 +308,12 @@ Moved up: "schedulable" is why combined queries exist.
 - **Pushdown:** skipped for non-SQL parts explicitly ("asked as written").
 - As built: `connector-core/src/mongo_text.rs` holds the scanner (with
   comments) and `colon_parameter`; `MongoInfo` gained the command it runs,
-  and `language::mongo_part_refusal` checks the allow-list against how the
-  command is written (`mongo_op`: the shell method or a JSON command's
-  name) and what it runs (so `find().count()` and `runCommand({find})` are
-  refused); the JSON forms of find, aggregate and distinct are allowed.
+  and `language::mongo_part_refusal` checks the allow-list against the shell
+  method and the command it runs, both from the connector's parser (so
+  `find().count()` and `runCommand({find})` are refused); the JSON forms of
+  find and aggregate are allowed (JSON `distinct` gives one row holding the
+  values), and an `explain` option, a change stream or a tailable cursor
+  are refused.
   Without the connector's analyzer in the process, MongoDB parts are
   refused. "Run the join only" never reuses a MongoDB part. Format leaves
   it as written with a note, completion offers nothing inside it, and the

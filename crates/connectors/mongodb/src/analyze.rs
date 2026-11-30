@@ -18,7 +18,21 @@ pub fn analyze(text: &str) -> Option<MongoInfo> {
     let kind = command_kind(&plan.command, &mut a, 0);
     let joins = lookups(&plan.command, plan.db.as_deref());
     let command = plan.command.keys().next().cloned().unwrap_or_default();
-    Some(MongoInfo { kind, command, reads: a.reads, writes: a.writes, every_document: every_document(&plan.command), joins })
+    let keys = plan.command.keys().cloned().collect();
+    // A tailable find, or a pipeline that opens a change stream.
+    let endless = plan.command.get_bool("tailable").unwrap_or(false)
+        || plan.command.get_array("pipeline").is_ok_and(|p| p.iter().any(|s| s.as_document().is_some_and(|d| d.contains_key("$changeStream"))));
+    Some(MongoInfo {
+        kind,
+        command,
+        method: plan.method,
+        keys,
+        endless,
+        reads: a.reads,
+        writes: a.writes,
+        every_document: every_document(&plan.command),
+        joins,
+    })
 }
 
 /// A delete of every match (`limit: 0`) or an update of every match
@@ -374,7 +388,8 @@ mod tests {
             "db.orders.distinct('status')",
             r#"{"find": "orders", "filter": {}}"#,
             r#"{"aggregate": "orders", "pipeline": [{"$match": {}}], "cursor": {}}"#,
-            r#"{"distinct": "orders", "key": "status"}"#,
+            "db['my orders'].find({})",
+            "db.getSiblingDB('shop').orders.find({})",
         ] {
             assert_eq!(refusal(t), None, "{t}");
         }
@@ -398,10 +413,18 @@ mod tests {
             "db.orders.deleteMany({a: 1})",
             "db.orders.insertOne({a: 1})",
             "what is this",
+            // A `)` in a database name doesn't hide the method.
+            "db.getSiblingDB('a).x.find(').o.findOne({})",
+            "db.getSiblingDB('a).x.find(').runCommand({find: 'o'})",
+            // One row of values, a plan, or a cursor that never ends.
+            r#"{"distinct": "orders", "key": "status"}"#,
+            "db.orders.aggregate([{$match: {}}], {explain: true})",
+            r#"{"find": "orders", "tailable": true}"#,
+            "db.orders.aggregate([{$changeStream: {}}])",
         ] {
             assert!(refusal(t).is_some(), "{t}");
         }
-        assert!(refusal("db.orders.findOne({})").unwrap().contains("this one runs findone"));
+        assert!(refusal("db.orders.findOne({})").unwrap().contains("this one runs findOne"));
     }
 
     /// mapReduce into a collection and a view report the collections they touch.
