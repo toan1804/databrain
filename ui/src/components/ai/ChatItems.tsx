@@ -25,10 +25,14 @@ export async function runCombinedInTab(code: string): Promise<void> {
   const kind = st.connections.find((c) => c.id === connectionId)?.config.kind ?? "duckdb";
   const id = st.newTab({ title: "AI combined query", sql: code, connection_id: connectionId });
   let plan: RunInTab;
-  try {
-    plan = runInTabPlan(code, isTauri() ? await api.combinedParts(kind, code) : []);
-  } catch (e) {
-    plan = { run: false, why: `Its parts couldn't be read: ${toError(e).message}` };
+  if (!isTauri()) plan = { run: false, why: "Queries run in the DataBrain app." };
+  else if (!connectionId) plan = { run: false, why: "Choose the tab's connection, then press Run." };
+  else {
+    try {
+      plan = runInTabPlan(code, await api.combinedParts(kind, code));
+    } catch (e) {
+      plan = { run: false, why: `Its parts couldn't be read: ${toError(e).message}` };
+    }
   }
   if (!plan.run) {
     st.toast(`Not run yet. ${plan.why}`, "info");

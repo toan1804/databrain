@@ -2,7 +2,9 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), isTauri: () => true }));
+/** Whether the test runs as the desktop app. */
+let inApp = true;
+vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), isTauri: () => inApp }));
 
 const { api } = await import("../../lib/api");
 const { useStore } = await import("../../store");
@@ -45,6 +47,7 @@ describe("Run in tab", () => {
       connections: [{ id: "chat-conn", name: "Shop", connected: false, config: { kind: "postgres", auth: { method: "none" }, options: {} } }] as never,
     });
     useAi.setState({ connectionId: "chat-conn" });
+    inApp = true;
   });
 
   it("is offered on a combined query only", () => {
@@ -86,6 +89,25 @@ describe("Run in tab", () => {
     await user.click(screen.getByRole("button", { name: /Run in tab/ }));
     await waitFor(() => expect(toast).toHaveBeenCalled());
     expect(toast.mock.calls[0][0]).toContain("backend gone");
+    expect(runTab).not.toHaveBeenCalled();
+  });
+
+  it("only opens it when the chat has no connection, or outside the app", async () => {
+    const user = userEvent.setup();
+    const parts = vi.spyOn(api, "combinedParts").mockResolvedValue([]);
+    useAi.setState({ connectionId: null });
+    const { unmount } = render(<SqlBlock code={q} lang="sql" />);
+    await user.click(screen.getByRole("button", { name: /Run in tab/ }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(toast.mock.calls[0][0]).toContain("Choose the tab's connection");
+    unmount();
+    useAi.setState({ connectionId: "chat-conn" });
+    inApp = false;
+    render(<SqlBlock code={q} lang="sql" />);
+    await user.click(screen.getByRole("button", { name: /Run in tab/ }));
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
+    expect(toast.mock.calls[1][0]).toContain("run in the DataBrain app");
+    expect(parts).not.toHaveBeenCalled();
     expect(runTab).not.toHaveBeenCalled();
   });
 });
