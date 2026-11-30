@@ -2739,6 +2739,41 @@ async fn running_queries_refused_cases() {
         row("gone", &lake, Origin::Mcp, "ai:mcp", "select * from results.gone", false),
         row("outputs", &results, Origin::Mcp, "ai-outputs:mcp", "select 2", false),
     ];
+    // Results reading kept outputs of a connection not shared with MCP, and
+    // of one with the AI off: MCP sees the runs (Results), not their SQL.
+    let internal = f.ws.list_connections().unwrap().into_iter().find(|c| c.name == "Internal").unwrap().id;
+    let secret = other_connection(&f, "Secret", AiPolicy { ai_enabled: false, ..Default::default() });
+    for (conn, name) in [(&internal, "internal_rows"), (&secret, "secret_rows")] {
+        let out = f
+            .engine
+            .run_and_wait(
+                &f.hub,
+                RunRequest {
+                    connection_id: conn.clone(),
+                    tab_id: format!("tab-{name}"),
+                    sql: "select 1 as x".into(),
+                    base_offset: 0,
+                    row_limit: None,
+                    confirmed: true,
+                    origin: Origin::User,
+                    session_key: None,
+                    output_name: Some(name.into()),
+                    params: Default::default(),
+                    output_masks: None,
+                    part_rows: None,
+                    pushdown: None,
+                    only_part: None,
+                    reuse_parts: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    }
+    let mut rows = rows;
+    rows.push(row("not-shared-input", &results, Origin::Mcp, "ai-outputs:mcp", "select * from results.internal_rows", false));
+    rows.push(row("ai-off-input", &results, Origin::Mcp, "ai-outputs:mcp", "select * from results.secret_rows", false));
     f.ws.running_publish("app:9:other", &rows, databrain_workspace::now_ms()).unwrap();
     let mine = start_slow(&f, &local_only, "tab-1", Origin::User, SLOW);
     let chat_run = start_slow(&f, &f.conn, "ai:chat-2", Origin::Ai, SLOW);
@@ -2759,8 +2794,11 @@ async fn running_queries_refused_cases() {
     assert!(get(&o, "cut").unwrap()["sql"].is_null() && o.content.contains("too long to check"));
     assert!(get(&o, "parts").unwrap()["sql"].is_null() && o.content.contains("a part's connection doesn't allow the assistant"));
     assert!(get(&o, "gone").unwrap()["sql"].is_null() && o.content.contains("reads results the assistant may not read"));
-    // Results (where MCP's query_outputs runs) isn't "shared with MCP", but MCP sees it.
+    // Results (where MCP's query_outputs runs) isn't "shared with MCP", but MCP sees it,
+    // and not the SQL of a run there reading outputs it may not read.
     assert_eq!(get(&o, "outputs").unwrap()["sql"].as_str(), Some("select 2"));
+    assert!(get(&o, "not-shared-input").expect("listed")["sql"].is_null(), "{}", o.content);
+    assert!(get(&o, "ai-off-input").expect("listed")["sql"].is_null(), "{}", o.content);
     // The chat: the combined statement's parts allow it; the provider decides the rest.
     let chat = |provider: Option<&str>| databrain_ai::tools::RunningScope {
         provider_id: provider.map(str::to_string),

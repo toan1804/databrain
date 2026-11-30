@@ -216,6 +216,12 @@ impl Workspace {
         done
     }
 
+    /// Remove `owner`'s rows (its process is ending), waiting for another
+    /// process's write as long as any workspace write does.
+    pub fn running_unpublish(&self, owner: &str, now: i64) -> Result<()> {
+        publish(&mut self.conn.lock(), owner, &[], now).map(|_| ())
+    }
+
     /// The runs other processes than `owner` published, written in the
     /// last [`RUNNING_FRESH_MS`], oldest first.
     pub fn running_others(&self, owner: &str, now: i64) -> Result<Vec<RunningQuery>> {

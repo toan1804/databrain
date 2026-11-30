@@ -507,6 +507,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Keep each tab's last result for the next start.
                 if let Some(state) = app.try_state::<AppState>() {
+                    // Its queries leave the other processes' lists with it.
+                    state.engine.unpublish();
                     state.engine.outputs().persist_active();
                     // Then the rows kept on disk go (unmasked copies of query results).
                     api::remove_spill_folders(&state.engine);

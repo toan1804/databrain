@@ -12,7 +12,7 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 
 - Not listed: catalog calls (listing, describe, completion), full exports, "Load into…" loads, EXPLAIN ANALYZE and connection tests (none goes through `QueryEngine::start`; exports and loads have Stop in the activity bar).
 - Rows read so far are not shown, and Running now can't open the tab, notebook or job a query runs in.
-- Another process's query shows only once it has run about 2 s, and stays up to 2 s after it ends (it publishes every 2 s, with no wake-up); one whose process crashed stays up to 10 s.
+- Another process's query shows only once it has run about 2 s, and stays up to 2 s after it ends (it publishes every 2 s, with no wake-up); one whose process crashed (or was killed) stays up to 10 s.
 - After a statement fails, the statements a waiting caller's run didn't get to still read as done (`run_and_watch` marks them only for a run stopped for a reason).
 - The chat can stop only queries of assistant chats in the app; MCP's queries are stopped from History.
 

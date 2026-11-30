@@ -2201,3 +2201,28 @@ async fn another_process_lists_and_stops_a_run() {
     drop(app_sink);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A process that ends removes what it published, and its publisher writes
+/// nothing after that (a tick that had its list before can't put it back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ending_process_unpublishes_for_good() {
+    let f = fixture(EnvTag::None);
+    f.engine.set_owner_kind("cli");
+    f.engine.set_publish_interval(Duration::from_millis(20));
+    let job = started(f.engine.run(req(&f, SLOW)).unwrap());
+    let other = |ws: &Workspace| ws.running_others("app:0:x", now_ms()).unwrap();
+    for _ in 0..500 {
+        if other(&f.ws).iter().any(|r| r.id == job) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(other(&f.ws).iter().any(|r| r.id == job), "published");
+    f.engine.unpublish();
+    assert!(other(&f.ws).is_empty());
+    // Still running, ticks go on: nothing comes back.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(f.engine.is_running(&job) && other(&f.ws).is_empty());
+    f.engine.cancel(&job);
+    wait_job(&f, &job).await;
+}

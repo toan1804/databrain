@@ -40,6 +40,9 @@ pub(crate) struct Publisher {
     owner: Mutex<String>,
     started: AtomicBool,
     every_ms: AtomicU64,
+    /// The process is ending ([`QueryEngine::unpublish`]): held through each
+    /// publish, so a tick that took its list before can't write it back.
+    closed: Arc<Mutex<bool>>,
 }
 
 fn owner_of(kind: &str) -> String {
@@ -49,7 +52,12 @@ fn owner_of(kind: &str) -> String {
 
 impl Default for Publisher {
     fn default() -> Self {
-        Self { owner: Mutex::new(owner_of("app")), started: AtomicBool::new(false), every_ms: AtomicU64::new(PUBLISH_EVERY.as_millis() as u64) }
+        Self {
+            owner: Mutex::new(owner_of("app")),
+            started: AtomicBool::new(false),
+            every_ms: AtomicU64::new(PUBLISH_EVERY.as_millis() as u64),
+            closed: Arc::default(),
+        }
     }
 }
 
@@ -189,7 +197,9 @@ impl QueryEngine {
     /// stay listed elsewhere until they were seen as stale.
     pub fn unpublish(&self) {
         let owner = self.owner();
-        if let Err(e) = crate::blocking(|| self.workspace.running_publish(&owner, &[], now_ms())) {
+        let mut closed = self.publisher.closed.lock();
+        *closed = true;
+        if let Err(e) = crate::blocking(|| self.workspace.running_unpublish(&owner, now_ms())) {
             tracing::warn!("running queries not removed: {e}");
         }
     }
@@ -230,7 +240,12 @@ impl QueryEngine {
         let has_live = !live.is_empty();
         let ws = self.workspace.clone();
         let owner = self.owner();
-        match tokio::task::spawn_blocking(move || ws.running_publish(&owner, &live, now)).await {
+        let closed = self.publisher.closed.clone();
+        let write = move || {
+            let closed = closed.lock();
+            if *closed { Ok(vec![]) } else { ws.running_publish(&owner, &live, now) }
+        };
+        match tokio::task::spawn_blocking(write).await {
             Ok(Ok(stops)) => {
                 *published = has_live;
                 // Asked until the run ends: stopped (and logged) once.

@@ -763,7 +763,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             running: false,
             // A refreshed result: the run's own status and time stand, unless the refresh failed.
             finishedStatus: run.refreshOf !== undefined && e.status === "success" ? run.finishedStatus : e.status,
-            stopReason: e.stop_reason ?? undefined,
+            stopReason: run.refreshOf !== undefined && e.status === "success" ? run.stopReason : (e.stop_reason ?? undefined),
             durationMs: run.refreshOf !== undefined ? run.durationMs : e.duration_ms,
             refreshOf: undefined,
             statements: statements.map((x) =>

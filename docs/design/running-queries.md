@@ -140,7 +140,7 @@ primary key), `owner`, `origin`, `run_key`, `connection_id`, `statement`,
 - Every process publishes, the app too, so an MCP server lists the app's
   runs and the app lists the MCP server's.
 - **Listing** in a process: its engine's `running()`, plus the table's
-  rows of other owners with `heartbeat_at` in the last 30 s (a plain
+  rows of other owners with `heartbeat_at` in the last 10 s (a plain
   SELECT). `api::running::list()` in the app, the tools in the AI crate.
 
 Cost: none on the run loop. A query over 2 s adds one upsert every 2 s
