@@ -274,7 +274,7 @@ pub fn system_prompt(profile: &ConnectionProfile, server: Option<&str>, mode: Mo
          it is read whole (by default it fails past 1,000,000 rows: setting combined_part_rows), so keep parts filtered and narrow (only the columns and rows needed) and \
          do the joins and comparisons in the outer query. For a comparison, a FULL OUTER JOIN on the key with a status column \
          (only_in_a, only_in_b, different) works well. You cannot run a combined query yourself: the user runs it from a query \
-         tab, whatever the tab's connection (not from a notebook or dashboard), so say so. For a quick look you may still run_query each connection and compare the outputs with \
+         tab or a notebook cell, whatever its connection (not from a dashboard), so say so. For a quick look you may still run_query each connection and compare the outputs with \
          query_outputs over results.<handle>. Propose a job only when the user wants it saved, kept, loaded into a table, \
          exported to a file or scheduled: one query step per connection, a Results (DuckDB) step that joins/compares them, \
          then optionally a load or export step. Explain the plan first, create_job (the user approves), then offer run_job and \

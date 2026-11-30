@@ -246,6 +246,26 @@ describe("combined queries", () => {
     expect([ran.at(-1)!.only_part, ran.at(-1)!.part_rows]).toEqual([undefined, 0]);
   });
 
+  it("runs a notebook cell again without the limit, as the cell ran", async () => {
+    emitBeforeResolve = false;
+    const sql = "with a as (@pg select 1), b as (@pg select 2) select * from a, b";
+    useStore.setState({
+      tabs: [{ id: "nbtab", title: "N", sql: "", connection_id: null, notebook_id: "n7" }],
+      connections: [{ id: "conn", name: "c", config: { kind: "postgres" } }] as never,
+    });
+    await useStore.getState().runSql("nb:n7:c1", "conn", sql, 0, "nb:n7", "joined");
+    handler?.({ type: "job_finished", job_id: useStore.getState().runs["nb:n7:c1"].jobId!, tab_id: "nb:n7:c1", status: "error", duration_ms: 1, in_transaction: false });
+    await useStore.getState().runWithoutPartLimit("nb:n7:c1", sql, 0);
+    const req = ran.at(-1)!;
+    expect([req.tab_id, req.connection_id, req.session_key, req.output_name, req.part_rows]).toEqual(["nb:n7:c1", "conn", "nb:n7", "joined", 0]);
+    // A cell of a notebook that isn't open: nothing runs.
+    const n = ran.length;
+    useStore.setState({ tabs: [] });
+    handler?.({ type: "job_finished", job_id: useStore.getState().runs["nb:n7:c1"].jobId!, tab_id: "nb:n7:c1", status: "error", duration_ms: 1, in_transaction: false });
+    await useStore.getState().runWithoutPartLimit("nb:n7:c1", sql, 0);
+    expect(ran.length).toBe(n);
+  });
+
   it("says why when the statement's parts can't be read", async () => {
     const doc = "with a as (@pg select 1";
     useStore.setState({ tabs: [{ id: "te", title: "T", sql: doc, connection_id: "conn" }], connections: [{ id: "conn", name: "c", config: { kind: "postgres" } }] as never });

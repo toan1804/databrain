@@ -400,15 +400,23 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
 
   runWithoutPartLimit: async (tabId, sql, base) => {
     const s = get();
+    const run = s.runs[tabId];
+    if (run?.running) return;
+    // A notebook cell's run goes again as the cell ran: on the connection it
+    // ran on, the notebook's session, under its output name, with the
+    // notebook's parameters. A query tab's on the tab's connection.
+    const [key, nb] = tabId.split(":");
+    const nbTab = key === "nb" && nb ? s.tabs.find((t) => t.notebook_id === nb) : undefined;
     const tab = s.tabs.find((t) => t.id === tabId);
-    if (!isQueryTab(tab) || s.runs[tabId]?.running) return;
-    const conn = s.connections.find((c) => c.id === tab.connection_id);
+    const connId = nbTab ? run?.connectionId : isQueryTab(tab) ? tab.connection_id : undefined;
+    const conn = s.connections.find((c) => c.id === connId);
     if (!conn) return;
     // A part run alone runs alone again: not every part and the join.
-    const onlyPart = s.runs[tabId]?.onlyPart;
-    const values = await get().paramsFor(tabId, conn.config.kind, sql);
+    const onlyPart = run?.onlyPart;
+    const values = await get().paramsFor(nbTab?.id ?? tabId, conn.config.kind, sql);
     if (!values) return;
-    await get().runSql(tabId, conn.id, sql, base, undefined, undefined, values, undefined, undefined, undefined, 0, onlyPart);
+    const session = nbTab ? (run?.sessionKey ?? `nb:${nb}`) : undefined;
+    await get().runSql(tabId, conn.id, sql, base, session, nbTab ? run?.outputName : undefined, values, undefined, undefined, undefined, 0, onlyPart);
   },
 
   runSql: async (runKey, connectionId, sql, base = 0, sessionKey, outputName, params, rowLimit, replaces, origin, partRows, onlyPart, reuseParts) => {
@@ -505,6 +513,8 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
                 activeIndex: null,
                 connectionId,
                 ...(onlyPart ? { onlyPart } : {}),
+                ...(sessionKey ? { sessionKey } : {}),
+                ...(outputName ? { outputName } : {}),
               },
             },
           };

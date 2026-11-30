@@ -246,6 +246,15 @@ Moved up: "schedulable" is why combined queries exist.
 - `runCell` sends a combined cell as is (no redirect to Results for its
   `results.` references: the engine decides).
 - Dashboards stay refused (a chart pin holds one connection).
+- As built: one helper, `part_session`, keys a part's session for the
+  join's parts, Run this part and the types query. The transaction check
+  drops `plan_combined`'s `tab_connection` (every part's connection is
+  checked against the run's session). The cell's editor marks the parts
+  (`CellEditor` `parts`), and its label comes from the same `combined_parts`
+  answer (`onParts`). `runCell` still moves a cell to Results when a plain
+  statement beside the combined one reads `results.`
+  (`readsOutputsOutsideParts`). Run this part and Run the join only aren't
+  offered in cells yet (TODO.md).
 
 ## 8. MongoDB parts
 

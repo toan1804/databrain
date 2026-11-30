@@ -116,14 +116,14 @@ impl QueryEngine {
     /// `None` when it isn't one. Refused, with the part it is about, unless
     /// every connection exists, every part is one read there (the
     /// connection's own rules: read-only, its dialect), the outer query is a
-    /// read in DuckDB, and no part is on `tab_connection` while the tab's
-    /// session there has a transaction open (the part would not see it).
+    /// read in DuckDB, and no part is on a connection where `session_key`
+    /// (the tab's, or a notebook's shared one) has a transaction open (the
+    /// part runs on a session of its own, which wouldn't see it).
     pub(crate) fn plan_combined(
         &self,
         text: &str,
         params: &HashMap<String, databrain_connector_core::sql::ParamValue>,
         origin: Origin,
-        tab_connection: &str,
         session_key: &str,
     ) -> Result<Option<CombinedPlan>> {
         if !looks_combined(text) {
@@ -131,12 +131,10 @@ impl QueryEngine {
         }
         // Who may run one is decided before any connection is looked up: a
         // refusal names none (the assistant sees no connection's name).
-        // A job's steps are its user's (who owns its connections), as `dbr`'s.
+        // A job's steps are its user's (who owns its connections), as `dbr`'s;
+        // a notebook's cells too. A dashboard's chart pins one connection.
         let elsewhere = match origin {
-            Origin::User | Origin::Cli | Origin::Job => {
-                let notebook = matches!(SessionRole::parse(session_key), SessionRole::Notebook { .. });
-                (notebook || session_key.starts_with("dash:")).then_some(if notebook { "a notebook" } else { "a dashboard" })
-            }
+            Origin::User | Origin::Cli | Origin::Job => session_key.starts_with("dash:").then_some("a dashboard"),
             o => Some(o.as_str()),
         };
         // A stand-in for every name, so the answer never depends on which
@@ -147,7 +145,7 @@ impl QueryEngine {
                 Ok(None) => Ok(None),
                 _ => Err(EngineError::new(
                     "unsupported",
-                    format!("A query with parts on other connections (@connection) runs from a query tab, a job or `dbr` for now, not from {from}"),
+                    format!("A query with parts on other connections (@connection) runs from a query tab, a notebook, a job or `dbr` for now, not from {from}"),
                 )),
             };
         }
@@ -195,11 +193,16 @@ impl QueryEngine {
                 position: Some(position_at(text, at)),
                 ..e
             })?;
-            if profile.id == tab_connection && self.in_transaction(tab_connection, session_key) {
+            // Any part's connection, not only the tab's: a notebook's cells
+            // share one session per connection (another cell may have begun
+            // one there), and a tab keeps its session on a connection it
+            // switched away from.
+            if self.in_transaction(&profile.id, session_key) {
+                let whose = if matches!(SessionRole::parse(session_key), SessionRole::Notebook { .. }) { "this notebook's" } else { "this tab's" };
                 return Err(refused(
                     text,
                     at,
-                    format!("{on} runs on a session of its own, which wouldn't see this tab's open transaction: commit or roll it back first"),
+                    format!("{on} runs on a session of its own, which wouldn't see {whose} open transaction there: commit or roll it back first"),
                 ));
             }
             parts.push(PartPlan {
@@ -406,7 +409,7 @@ impl QueryEngine {
         }
         let mut on = req.clone();
         on.connection_id = p.connection_id.clone();
-        on.session_key = Some(SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key());
+        on.session_key = Some(part_session(req, &p.name));
         on.output_masks = None;
         // One row: a small fixed share, never a reservation of the job's
         // budget of its own (which frees idle job outputs to make room).
@@ -491,7 +494,7 @@ impl QueryEngine {
                 limit_with_where = false;
             }
             let mut plan = self
-                .plan_combined(text, &req.params, req.origin, &req.connection_id, req.session_key())?
+                .plan_combined(text, &req.params, req.origin, req.session_key())?
                 .ok_or_else(|| EngineError::new("internal", "the statement is no longer a combined query"))?;
             let mut from_cache = vec![false; plan.parts.len()];
             if self.pushdown_on(req) {
@@ -728,7 +731,7 @@ impl QueryEngine {
     /// in that connection's history. More rows than `cap` fail it, as does
     /// anything else that would keep fewer rows than the server has.
     async fn run_part(self: &Arc<Self>, req: &RunRequest, p: &PartPlan, run: PartRun, cap: Option<usize>, cancel: CancellationToken) -> Result<OutputInfo> {
-        let key = SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key();
+        let key = part_session(req, &p.name);
         let mut on = req.clone();
         on.connection_id = p.connection_id.clone();
         on.session_key = Some(key.clone());
@@ -834,7 +837,7 @@ impl QueryEngine {
     ) -> Result<StatementOutcome> {
         let text = &req.sql[stmt.start..stmt.end];
         let plan = self
-            .plan_combined(text, &req.params, req.origin, &req.connection_id, req.session_key())?
+            .plan_combined(text, &req.params, req.origin, req.session_key())?
             .ok_or_else(|| EngineError::new("internal", "the statement is no longer a combined query"))?;
         let p = plan
             .parts
@@ -852,7 +855,7 @@ impl QueryEngine {
         // Known before it runs: a failed run is the part's connection's too (its history).
         *resolved = Some((part_of.clone(), p.bound.sql().to_string()));
         let cap = self.part_rows(req);
-        let key = SessionRole::Part { tab: req.session_key().to_string(), name: p.name.clone() }.key();
+        let key = part_session(req, &p.name);
         let mut on = req.clone();
         on.connection_id = p.connection_id.clone();
         on.session_key = Some(key.clone());
@@ -871,6 +874,18 @@ impl QueryEngine {
         };
         Ok(StatementOutcome { result: Some(r), rows_affected: None, notices, server_ms, ran_sql: Some(p.bound.sql().to_string()), part_of: Some(part_of) })
     }
+}
+
+/// The session part `name` of a combined statement in `req` runs on
+/// ([`SessionRole::Part`]): the tab's, or a notebook cell's (its run key,
+/// not the notebook's shared session, so two cells' parts of one name
+/// never share one, and closing the cell releases them).
+pub(crate) fn part_session(req: &RunRequest, name: &str) -> String {
+    let tab = match SessionRole::parse(req.session_key()) {
+        SessionRole::Notebook { .. } => &req.tab_id,
+        _ => req.session_key(),
+    };
+    SessionRole::Part { tab: tab.to_string(), name: name.to_string() }.key()
 }
 
 /// The memory a part's types query (one row) may keep in a job step.
@@ -1054,6 +1069,43 @@ fn group_digits(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part's session is its tab's, or its notebook cell's (never the
+    /// notebook's shared one, which every cell runs on).
+    #[test]
+    fn a_part_runs_on_its_tabs_or_cells_session() {
+        let req = |tab: &str, session: Option<&str>| RunRequest {
+            connection_id: "c".into(),
+            tab_id: tab.into(),
+            sql: String::new(),
+            base_offset: 0,
+            row_limit: None,
+            confirmed: true,
+            origin: Origin::User,
+            session_key: session.map(str::to_string),
+            output_name: None,
+            params: Default::default(),
+            output_masks: None,
+            part_rows: None,
+            pushdown: None,
+            only_part: None,
+            reuse_parts: false,
+        };
+        let owner = |r: &RunRequest| match SessionRole::parse(&part_session(r, "o")) {
+            SessionRole::Part { tab, name } => {
+                assert_eq!(name, "o");
+                tab
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(owner(&req("t1", None)), "t1");
+        assert_eq!(owner(&req("nb:n1:c1", Some("nb:n1"))), "nb:n1:c1");
+        assert_eq!(owner(&req("nb:n1:c2", Some("nb:n1"))), "nb:n1:c2");
+        // A run key sharing another session that is no notebook's: that session's.
+        assert_eq!(owner(&req("t1#x", Some("t1"))), "t1");
+        let cell = SessionRole::parse(&part_session(&req("nb:n1:c1", Some("nb:n1")), "o"));
+        assert!(cell.belongs_to("nb:n1:c1") && !cell.belongs_to("nb:n1") && !cell.belongs_to("nb:n1:c2"));
+    }
 
     /// Parts whose rows change with the time (or are random) aren't
     /// reused; a word that only contains one is no such function.
