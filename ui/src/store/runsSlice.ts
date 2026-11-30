@@ -79,6 +79,8 @@ export interface RunsSlice {
   /** Manual commit (false) or auto-commit (true) for a query tab. */
   setAutoCommit: (tabId: string, on: boolean) => void;
   historyVersion: number;
+  /** The history list reads again (a query of another process ended: no event of this app says so). */
+  bumpHistory: () => void;
   runTab: (tabId: string, mode: "statement" | "all", input: RunInput) => Promise<void>;
   /** Run the part of a combined query at the cursor alone, on its connection ("Run this part"). */
   runPart: (tabId: string, input: RunInput) => Promise<void>;
@@ -319,6 +321,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     if (isTauri()) api.setAutoCommit(tabId, on).catch(() => {});
   },
   historyVersion: 0,
+  bumpHistory: () => set((s) => ({ historyVersion: s.historyVersion + 1 })),
   runTab: async (tabId, mode, input) => {
     const s = get();
     const tab = s.tabs.find((t) => t.id === tabId);

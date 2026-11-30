@@ -1,6 +1,6 @@
 # Design: running queries — see and stop what DataBrain runs
 
-Status: draft, revision 3 (2026-11-30), for approval. Revision 2 came
+Status: built (2026-11-30), revision 3, approved. As built: the MCP server stops its calls 5 s after its client's input ends (a script that sends requests and closes its end still gets its answers), not at once. Revision 2 came
 after a review against the code and a debate (records kept in memory and
 published, a stop reason, what the assistant may see and stop, MCP's tools
 without a connection); revision 3 folds in the final review (how the reason

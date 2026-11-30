@@ -1,6 +1,7 @@
-import { type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Bookmark, Database, NotebookPen, Sparkles, History, Layers, Workflow } from "lucide-react";
 import { useAi } from "../aiStore";
+import { shownRuns, useRunning } from "../runningStore";
 import { OutputsPanel } from "./OutputsPanel";
 import { useJobs } from "../jobsStore";
 import { useActivity } from "../activityStore";
@@ -29,7 +30,7 @@ export function Sidebar() {
   );
 }
 
-function ActivityRail() {
+export function ActivityRail() {
   const panel = useStore((s) => s.sidebarPanel);
   const setPanel = useStore((s) => s.setSidebarPanel);
   const aiOpen = useAi((s) => s.open);
@@ -37,6 +38,16 @@ function ActivityRail() {
   const scheduled = useJobs((s) => s.jobs.filter((j) => j.schedule.enabled).length);
   // Run by the app, or by the background runner (another process).
   const runningJobs = useJobs((s) => new Set([...Object.values(s.runs).filter((r) => r.status === "running").map((r) => r.job_id), ...Object.keys(s.elsewhere).filter((id) => s.elsewhere[id])]).size);
+  // Queries running anywhere in DataBrain (History → Running now), once they have run a second.
+  const runningList = useRunning((s) => s.list);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!runningList.length) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [runningList]);
+  const runningQueries = shownRuns(runningList, now).length;
   const item = (p: SidebarPanel, icon: ReactNode, label: string, dot = false, dotClass = "bg-danger") => (
     <button
       key={p}
@@ -71,7 +82,7 @@ function ActivityRail() {
         runningJobs > 0 ? "animate-pulse bg-accent" : "bg-danger",
       )}
       {item("outputs", <Layers size={18} />, "Outputs")}
-      {item("history", <History size={18} />, "History")}
+      {item("history", <History size={18} />, runningQueries ? `History · ${runningQueries} running` : "History", runningQueries > 0, "animate-pulse bg-accent")}
       <div className="flex-1" />
       <button
         title={kbd("AI assistant (⌘L)")}

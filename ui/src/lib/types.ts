@@ -107,6 +107,9 @@ import type { ExportOptions } from "./bindings/ExportOptions";
 import type { BatchLimits } from "./bindings/BatchLimits";
 import type { SavedQuery } from "./bindings/SavedQuery";
 import type { HistoryEntry } from "./bindings/HistoryEntry";
+import type { RunningQuery } from "./bindings/RunningQuery";
+import type { RunPlace } from "./bindings/RunPlace";
+import type { StopOutcome } from "./bindings/StopOutcome";
 import type { Origin } from "./bindings/Origin";
 import type { HistoryQuery } from "./bindings/HistoryQuery";
 import type { HistoryClear } from "./bindings/HistoryClear";
@@ -303,6 +306,9 @@ export type {
   BatchLimits,
   SavedQuery,
   HistoryEntry,
+  RunningQuery,
+  RunPlace,
+  StopOutcome,
   Origin,
   HistoryQuery,
   HistoryClear,

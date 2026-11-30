@@ -103,6 +103,16 @@ pub fn specs(include_editor: bool) -> Vec<ToolSpec> {
             "List the user's connections the assistant may use (name, engine, environment, read-only, connected), including the Results (DuckDB) connection that combines outputs. Pass a name as `connection` to run_query, list_tables, search_schema and describe_table to work on it; use it to answer across databases and to plan jobs.",
             json!({"type": "object", "properties": {}}),
         ),
+        s(
+            "list_running_queries",
+            "List the queries DataBrain is running now (query tabs, notebooks, the assistant, MCP clients, terminals, job steps) on the connections the assistant may use: who started each, its connection, how long it has run, and whether you can stop it. SQL is shown only for queries an assistant started.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        s(
+            "stop_query",
+            "Stop a running query an assistant started (an id from list_running_queries marked as yours to stop), e.g. one left running after you gave up on it. Others' queries are stopped by the user in DataBrain.",
+            json!({"type": "object", "properties": {"id": {"type": "string", "description": "The query's id from list_running_queries"}}, "required": ["id"]}),
+        ),
         s("list_jobs", "List the user's jobs (steps, schedule, last run status).", json!({"type": "object", "properties": {"filter": {"type": "string"}}})),
         s(
             "get_job",

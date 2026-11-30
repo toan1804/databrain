@@ -2470,3 +2470,218 @@ async fn combined_statements_reach_the_ai_only_when_every_part_allows_it() {
     let o = ctx("with l as (@\"Local only\" select 1) select * from l", "local-model").call("get_editor", &json!({})).await.content;
     assert!(o.contains("select 1"), "{o}");
 }
+
+// ------------------------------------------------------------------ running queries
+
+const SLOW: &str = "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c";
+
+/// Another SQLite connection of the fixture's workspace, with `policy`.
+fn other_connection(f: &Fixture, name: &str, policy: AiPolicy) -> String {
+    let db = f._dir.0.join(format!("{name}.db"));
+    rusqlite::Connection::open(&db).unwrap().execute_batch("create table t(x integer);").unwrap();
+    let mut cfg = ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None);
+    cfg.file_path = Some(db.to_string_lossy().into());
+    f.ws.save_connection(ConnectionProfile {
+        id: String::new(),
+        name: name.into(),
+        config: cfg,
+        color: None,
+        env: EnvTag::Dev,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: policy,
+        created_at: 0,
+        updated_at: 0,
+    })
+    .unwrap()
+    .id
+}
+
+/// Start a slow run on `conn` with run key `key`, as `origin` would.
+fn start_slow(f: &Fixture, conn: &str, key: &str, origin: Origin, sql: &str) -> String {
+    let r = f
+        .engine
+        .run(RunRequest {
+            connection_id: conn.into(),
+            tab_id: key.into(),
+            sql: sql.into(),
+            base_offset: 0,
+            row_limit: None,
+            confirmed: true,
+            origin,
+            session_key: None,
+            output_name: None,
+            params: Default::default(),
+            output_masks: None,
+            part_rows: None,
+            pushdown: None,
+            only_part: None,
+            reuse_parts: false,
+        })
+        .unwrap();
+    match r {
+        databrain_query_engine::RunResponse::Started { job_id, .. } => job_id,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{what}");
+}
+
+fn scope(f: &Fixture, caller: databrain_ai::Caller, session: Option<&str>) -> databrain_ai::tools::RunningScope {
+    databrain_ai::tools::RunningScope {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        caller,
+        session_id: session.map(str::to_string),
+        provider_id: None,
+        host: Arc::new(Host { approvals: AtomicUsize::new(0), approve: false }),
+        cancel: Default::default(),
+    }
+}
+
+/// What the assistant sees of running queries (over MCP and in a chat), and
+/// which it may stop: an assistant's in this process, never the user's, a
+/// job step's or one on a connection it may not use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_assistant_sees_and_stops_running_queries() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    // Customers may not be read by the assistant.
+    let f = fixture(port, AiPolicy { mcp_enabled: true, read_deny: vec!["customers".into()], ..Default::default() }).await;
+    let secret = other_connection(&f, "Secret", AiPolicy { ai_enabled: false, ..Default::default() });
+    let internal = other_connection(&f, "Internal", AiPolicy { mcp_enabled: false, ..Default::default() });
+    let user = start_slow(&f, &f.conn, "tab-1", Origin::User, &format!("{SLOW} -- the user's literal 'a@x.io'"));
+    let mcp = start_slow(&f, &f.conn, "ai:mcp", Origin::Mcp, SLOW);
+    let chat = start_slow(&f, &f.conn, "ai:chat-1", Origin::Ai, &format!("{SLOW}, customers"));
+    let step = start_slow(&f, &f.conn, "job:j1:n1", Origin::Ai, SLOW);
+    let off = start_slow(&f, &secret, "tab-2", Origin::User, SLOW);
+    let not_mcp = start_slow(&f, &internal, "tab-3", Origin::User, SLOW);
+    until("all running", || f.engine.running().len() == 6).await;
+
+    let over_mcp = scope(&f, databrain_ai::Caller::Mcp, None);
+    let o = over_mcp.list();
+    let listed = |o: &databrain_ai::tools::ToolOutput| {
+        o.display["running"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let ids = listed(&o);
+    for id in [&user, &mcp, &chat, &step] {
+        assert!(ids.contains(id), "{id} listed: {}", o.content);
+    }
+    assert!(!ids.contains(&off) && !ids.contains(&not_mcp), "AI off, or not shared with MCP: left out, not counted: {}", o.content);
+    assert!(!o.content.contains("Secret") && !o.content.contains("Internal") && o.content.starts_with("Running now (4)"), "{}", o.content);
+    let row = |id: &str| o.display["running"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+    // SQL: an assistant's only, and not one that reads a table it may not read.
+    assert!(row(&mcp)["sql"].as_str().unwrap().starts_with("with recursive"));
+    assert!(row(&user)["sql"].is_null() && !o.content.contains("a@x.io"), "the user's SQL is never shared");
+    assert!(row(&step)["sql"].is_null(), "a job step's neither, though the AI wrote it");
+    assert!(row(&chat)["sql"].is_null() && o.content.contains("reads tables the assistant may not read"), "{}", o.content);
+    assert_eq!((row(&mcp)["stoppable"].clone(), row(&user)["stoppable"].clone(), row(&step)["stoppable"].clone()), (json!(true), json!(false), json!(false)));
+
+    // A chat sees the connection not shared with MCP, not the one with the AI off.
+    let in_chat = scope(&f, databrain_ai::Caller::Agent, Some("chat-1"));
+    let o = in_chat.list();
+    let ids = listed(&o);
+    assert!(ids.contains(&not_mcp) && !ids.contains(&off), "{}", o.content);
+    assert!(o.content.contains("this chat"), "{}", o.content);
+
+    // Refused: the user's, a job step's (even AI-written), one it can't see.
+    let stop = |s: &databrain_ai::tools::RunningScope, id: &str| s.stop(&json!({"id": id})).content;
+    assert!(stop(&over_mcp, &user).contains("wasn't started by the assistant"), "{}", stop(&over_mcp, &user));
+    assert!(stop(&over_mcp, &step).contains("job step"));
+    assert!(stop(&over_mcp, &off).contains("No query with id"));
+    assert!(stop(&over_mcp, &not_mcp).contains("No query with id"), "not shared with MCP: as if not running");
+    assert!(f.engine.is_running(&user) && f.engine.is_running(&step) && f.engine.is_running(&off));
+    // Allowed: its own, with the reason in history and the audit.
+    assert!(stop(&over_mcp, &mcp).starts_with("Stopped query"));
+    until("stopped", || !f.engine.is_running(&mcp)).await;
+    let h = f.ws.list_history(&HistoryQuery::default()).unwrap();
+    assert!(h.iter().any(|e| e.error.as_deref() == Some("Stopped by the assistant")), "{h:?}");
+    let audit = f.ws.list_audit(10).unwrap();
+    assert!(audit.iter().any(|a| a.tool == "stop_query" && a.decision == "stopped"));
+    assert!(audit.iter().any(|a| a.tool == "stop_query" && a.decision == "blocked"));
+
+    for id in [&user, &chat, &step, &off, &not_mcp] {
+        f.engine.cancel(id);
+    }
+    until("all stopped", || f.engine.running().is_empty()).await;
+}
+
+/// Over MCP: a query left running holds the next one, which says which and
+/// how to stop it; stopped by the assistant, the model is told not to run it
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_busy_names_the_running_query_and_a_stop_says_not_to_rerun() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let mcp = databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: None,
+        caller: databrain_ai::Caller::Mcp,
+        host: Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+    };
+    let mcp = Arc::new(mcp);
+    let first = {
+        let mcp = mcp.clone();
+        tokio::spawn(async move { mcp.call("run_query", &json!({"sql": SLOW})).await.content })
+    };
+    until("running", || f.engine.running().len() == 1).await;
+    let id = f.engine.running()[0].id.clone();
+    let busy = mcp.call("run_query", &json!({"sql": "select 1"})).await.content;
+    assert!(busy.contains("still running") && busy.contains(&format!("stop_query {{\"id\": \"{id}\"}}")), "{busy}");
+    assert!(scope(&f, databrain_ai::Caller::Mcp, None).stop(&json!({"id": id})).content.starts_with("Stopped query"));
+    let first = first.await.unwrap();
+    assert!(first.contains("Stopped by the assistant") && first.contains("Don't run it again unless the user asks"), "{first}");
+}
+
+/// MCP lists the running-query tools without a `connection` argument, the
+/// list read-only and the stop not destructive.
+#[tokio::test]
+async fn mcp_offers_the_running_tools_without_a_connection() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, ..Default::default() }).await;
+    let server = databrain_ai::mcp::McpServer { engine: f.engine.clone(), hub: f.hub.clone() };
+    let r = server.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+    let tools = r["result"]["tools"].as_array().unwrap();
+    let t = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
+    assert!(t("list_running_queries")["inputSchema"]["properties"].get("connection").is_none());
+    assert_eq!(t("stop_query")["inputSchema"]["required"], json!(["id"]));
+    assert_eq!(t("list_running_queries")["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(t("stop_query")["annotations"]["destructiveHint"], json!(false));
+    let r =
+        server.handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_running_queries", "arguments": {}}})).await.unwrap();
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("No queries are running"), "{r}");
+    assert_eq!(r["result"]["isError"], false);
+}
+
+/// A client that disconnects stops its calls: their queries don't run on
+/// for nobody (and the server ends).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_disconnect_stops_its_queries() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let server = databrain_ai::mcp::McpServer { engine: f.engine.clone(), hub: f.hub.clone() };
+    let input = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "Shop", "sql": SLOW}}})
+        .to_string();
+    let mut out = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(20), server.serve(tokio::io::BufReader::new(input.as_bytes()), &mut out))
+        .await
+        .expect("the server ends once the client is gone")
+        .unwrap();
+    assert!(f.engine.running().is_empty());
+}

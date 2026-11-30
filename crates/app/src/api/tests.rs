@@ -2599,3 +2599,97 @@ async fn switching_the_oracle_driver_with_tls_settings_asks_for_the_password() {
     assert!(!moved.has_secret);
     assert!(st.secrets.get(&SecretRef::for_connection(&saved.id)).unwrap().map(|s| s.expose_secret().to_string()).is_none());
 }
+
+// ------------------------------------------------------------ running queries
+
+/// Stop from History: a run here stops at once with the reason; one in
+/// another process is asked through the workspace; a job step's try that its
+/// job no longer runs is stopped as a run; nothing running is said so. The
+/// list goes to the UI when it changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_queries_are_listed_and_stopped_from_history() {
+    let (st, sink, dir) = state();
+    let mut c = ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None);
+    c.file_path = Some(dir.path().join("r.db").to_string_lossy().into());
+    let conn = save_profile(&st, "Local", c, None).id;
+    let slow = "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c";
+    let start = |key: &str| {
+        let r = st
+            .engine
+            .run(RunRequest {
+                connection_id: conn.clone(),
+                tab_id: key.into(),
+                sql: slow.into(),
+                base_offset: 0,
+                row_limit: None,
+                confirmed: true,
+                origin: databrain_workspace::Origin::User,
+                session_key: None,
+                output_name: None,
+                params: Default::default(),
+                output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+            })
+            .unwrap();
+        let RunResponse::Started { job_id, .. } = r else { panic!("{r:?}") };
+        job_id
+    };
+    let ui = Arc::new(TestUi::default());
+    tokio::spawn(watch_running(st.engine.clone(), st.hub.clone(), ui.clone()));
+
+    let tab = start("tab-1");
+    let step = start("job:j1:n1");
+    assert_eq!(list_running(&st).len(), 2);
+    // The UI hears of them (just after they start).
+    let heard = |id: &str| ui.0.lock().iter().any(|(ch, v)| ch == RUNNING_EVENT && v.as_array().is_some_and(|a| a.iter().any(|r| r["id"] == id)));
+    for _ in 0..300 {
+        if heard(&tab) && heard(&step) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(heard(&tab) && heard(&step), "{:?}", ui.0.lock());
+    assert_eq!(stop_running(&st, &tab).unwrap(), StopOutcome::Stopped);
+    // No job runs `j1`: its step's query is stopped as a run left behind.
+    assert_eq!(stop_running(&st, &step).unwrap(), StopOutcome::Stopped);
+    for job in [&tab, &step] {
+        finished_results(&sink, job).await;
+    }
+    let h = st.workspace.list_history(&Default::default()).unwrap();
+    assert!(h.iter().all(|e| e.error.as_deref() == Some(STOPPED_FROM_HISTORY)), "{h:?}");
+    assert_eq!(stop_running(&st, &tab).unwrap(), StopOutcome::NotRunning);
+
+    // Another process's run (published to the workspace): asked.
+    let other = databrain_workspace::RunningQuery {
+        id: "elsewhere".into(),
+        owner: "mcp:1:abcd".into(),
+        origin: databrain_workspace::Origin::Mcp,
+        run_key: "ai:mcp".into(),
+        place: databrain_workspace::RunPlace::Mcp,
+        connection_id: conn.clone(),
+        statement: 1,
+        statements: 1,
+        sql: "select 1".into(),
+        sql_cut: false,
+        started_at: databrain_workspace::now_ms(),
+        stopping: false,
+    };
+    st.workspace.running_publish("mcp:1:abcd", std::slice::from_ref(&other), databrain_workspace::now_ms()).unwrap();
+    assert!(list_running(&st).iter().any(|r| r.id == "elsewhere"));
+    assert_eq!(stop_running(&st, "elsewhere").unwrap(), StopOutcome::Asked);
+    assert!(list_running(&st).iter().find(|r| r.id == "elsewhere").unwrap().stopping);
+    let stops = st.workspace.running_publish("mcp:1:abcd", &[other], databrain_workspace::now_ms()).unwrap();
+    assert_eq!(stops, vec![("elsewhere".to_string(), STOPPED_FROM_HISTORY.to_string())]);
+
+    // The other process's run reaches the UI too (its 2 s read).
+    for _ in 0..300 {
+        if heard("elsewhere") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(heard("elsewhere"));
+}

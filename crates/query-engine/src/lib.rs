@@ -26,6 +26,7 @@ pub mod probe;
 mod pushdown;
 pub mod related;
 mod run;
+mod running;
 pub mod schema_diff;
 mod sessions;
 pub mod testdata;
@@ -38,6 +39,7 @@ pub use load::{LoadCheck, LoadDryRun, LoadEvent, LoadObserver, LoadReport, LoadR
 pub use metadata::DefaultNamespace;
 pub use outputs::{NewOutput, OutputInfo, OutputRegistry, OutputState, OutputTables};
 pub use run::{RowTap, TappedBatch};
+pub use running::{PUBLISH_EVERY, STOPPED};
 
 use databrain_auth::{
     AuthStatus, CredentialSource, ExposeSecret, InlineCredentialSource, Interaction, NonInteractive, SecretRef, SecretStore, credential_source,
@@ -196,6 +198,9 @@ struct JobHandle {
     /// Its tab was closed while it ran: outputs it still adds are freed
     /// when it ends.
     tab_closed: bool,
+    /// A run's (not an edit's, plan's or export's claim): what the list of
+    /// running queries shows ([`QueryEngine::running`]).
+    run: Option<running::RunInfo>,
 }
 
 /// Gets one run's outcome events (see [`QueryEngine::run_and_wait`]).
@@ -272,6 +277,8 @@ pub struct QueryEngine {
     /// file busy or failing): none of their parts is reused while the
     /// engine lives ([`QueryEngine::write_seq`]).
     unmarked: Mutex<std::collections::HashSet<String>>,
+    /// This process's runs as published for the others ([`running`]).
+    publisher: running::Publisher,
 }
 
 impl QueryEngine {
@@ -300,6 +307,7 @@ impl QueryEngine {
             manual_commit: Mutex::new(Default::default()),
             describes: Default::default(),
             unmarked: Mutex::new(Default::default()),
+            publisher: Default::default(),
             results,
         })
     }

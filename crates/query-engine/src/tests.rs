@@ -692,7 +692,14 @@ async fn outputs_of_a_run_whose_tab_closed_are_freed() {
         let job = format!("job-{tab}");
         f.engine.jobs.lock().insert(
             job.clone(),
-            JobHandle { connection_id: String::new(), tab_id: tab.into(), session_key: tab.into(), cancel: CancellationToken::new(), tab_closed: false },
+            JobHandle {
+                connection_id: String::new(),
+                tab_id: tab.into(),
+                session_key: tab.into(),
+                cancel: CancellationToken::new(),
+                tab_closed: false,
+                run: None,
+            },
         );
         if close {
             f.engine.close_tab(tab);
@@ -1226,7 +1233,14 @@ async fn a_run_that_dies_frees_its_tab() {
     let f = fixture(EnvTag::Dev);
     f.engine.jobs.lock().insert(
         "dead".into(),
-        JobHandle { connection_id: String::new(), tab_id: "tab1".into(), session_key: "tab1".into(), cancel: CancellationToken::new(), tab_closed: false },
+        JobHandle {
+            connection_id: String::new(),
+            tab_id: "tab1".into(),
+            session_key: "tab1".into(),
+            cancel: CancellationToken::new(),
+            tab_closed: false,
+            run: None,
+        },
     );
     assert!(f.engine.run(req(&f, "select 1")).is_err(), "busy while the job is listed");
     // What a panic in the task does: the guard drops without finishing.
@@ -1242,7 +1256,14 @@ async fn a_run_that_dies_frees_its_tab() {
     // A guard that finished does nothing.
     f.engine.jobs.lock().insert(
         "live".into(),
-        JobHandle { connection_id: String::new(), tab_id: "t2".into(), session_key: "t2".into(), cancel: CancellationToken::new(), tab_closed: false },
+        JobHandle {
+            connection_id: String::new(),
+            tab_id: "t2".into(),
+            session_key: "t2".into(),
+            cancel: CancellationToken::new(),
+            tab_closed: false,
+            run: None,
+        },
     );
     crate::run::JobGuard { engine: f.engine.clone(), job_id: "live".into(), tab_id: "t2".into(), waiter: None, done: false }.finish();
     assert_eq!(f.engine.jobs.lock().len(), 1);
@@ -1973,4 +1994,210 @@ fn only_the_users_runs_split_parts_by_their_connection() {
     for o in [Origin::Ai, Origin::Mcp, Origin::Explorer] {
         assert_eq!(n(o), tab, "{o:?}");
     }
+}
+
+// ------------------------------------------------------------ running queries
+
+const SLOW: &str = "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c";
+
+async fn until_listed(engine: &QueryEngine, job: &str) -> databrain_workspace::RunningQuery {
+    for _ in 0..500 {
+        if let Some(r) = engine.running_everywhere().into_iter().find(|r| r.id == job) {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{job} never listed");
+}
+
+/// A run is listed while it runs (a claim that isn't a run is not), and a
+/// stop for a reason fails its statement with it, in history too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_is_listed_and_stopped_for_a_reason() {
+    let f = fixture(EnvTag::None);
+    f.engine.jobs.lock().insert(
+        "claim".into(),
+        JobHandle {
+            connection_id: f.conn_id.clone(),
+            tab_id: "edit".into(),
+            session_key: "edit".into(),
+            cancel: CancellationToken::new(),
+            tab_closed: false,
+            run: None,
+        },
+    );
+    let mut r = req(&f, &format!("{SLOW}; select 2"));
+    r.row_limit = None;
+    let job = started(f.engine.run(r).unwrap());
+    let listed = until_listed(&f.engine, &job).await;
+    assert_eq!((listed.statement, listed.statements), (1, 2));
+    assert_eq!(listed.place, databrain_workspace::RunPlace::Tab { tab: "tab1".into() });
+    assert!(listed.sql.starts_with("with recursive") && !listed.stopping, "{listed:?}");
+    assert_eq!(f.engine.running().len(), 1, "the edit's claim isn't a running query");
+    f.engine.jobs.lock().remove("claim");
+
+    assert!(f.engine.cancel_with(&job, "Stopped by the user in DataBrain (History)"));
+    assert!(f.engine.cancel_with(&job, "a second reason") || !f.engine.is_running(&job));
+    let evs = wait_job(&f, &job).await;
+    let failed = evs.iter().find_map(|e| match e {
+        JobEvent::StatementFailed { error, .. } => Some(error.clone()),
+        _ => None,
+    });
+    let failed = failed.expect("the statement failed");
+    assert_eq!(
+        (failed.kind.as_str(), failed.code.as_deref(), failed.message.as_str()),
+        ("cancelled", Some(crate::STOPPED), "Stopped by the user in DataBrain (History)")
+    );
+    assert!(
+        matches!(evs.last(), Some(JobEvent::JobFinished { status: RunStatus::Cancelled, stop_reason: Some(r), .. }) if r == "Stopped by the user in DataBrain (History)"),
+        "{:?}",
+        evs.last()
+    );
+    let h = f.ws.list_history(&Default::default()).unwrap();
+    assert_eq!((h[0].status, h[0].error.as_deref()), (RunStatus::Cancelled, Some("Stopped by the user in DataBrain (History)")));
+    assert!(f.engine.running().is_empty());
+}
+
+/// A plain Stop (a tab's, Ctrl-C) is as before: no reason, no error kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_stop_has_no_reason() {
+    let f = fixture(EnvTag::None);
+    let job = started(f.engine.run(req(&f, SLOW)).unwrap());
+    until_listed(&f.engine, &job).await;
+    assert!(f.engine.cancel(&job));
+    let evs = wait_job(&f, &job).await;
+    assert!(matches!(evs.last(), Some(JobEvent::JobFinished { status: RunStatus::Cancelled, stop_reason: None, .. })), "{:?}", evs.last());
+    let h = f.ws.list_history(&Default::default()).unwrap();
+    assert_eq!((h[0].status, h[0].error.as_deref()), (RunStatus::Cancelled, None));
+}
+
+/// A caller waiting on a run stopped for a reason (the assistant, `dbr -i`)
+/// gets the reason on the statements that never ran too, not "done".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiter_sees_the_reason_on_statements_not_run() {
+    let f = fixture(EnvTag::None);
+    let mut r = req(&f, &format!("{SLOW}; select 2"));
+    (r.row_limit, r.confirmed, r.tab_id) = (None, true, "ai:chat".into());
+    let stopper = {
+        let engine = f.engine.clone();
+        tokio::spawn(async move {
+            for _ in 0..500 {
+                if let Some(run) = engine.running().into_iter().next() {
+                    return engine.cancel_with(&run.id, "Stopped by the assistant");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        })
+    };
+    let hub = EventHub::new(Arc::new(CollectingSink::default()));
+    let out = f.engine.run_and_wait(&hub, r, None).await.unwrap();
+    assert!(stopper.await.unwrap());
+    let why = |i: usize| out[i].error.as_ref().map(|e| (e.code.clone(), e.message.clone()));
+    assert_eq!(why(0), Some((Some(crate::STOPPED.into()), "Stopped by the assistant".into())));
+    assert_eq!(why(1), Some((Some(crate::STOPPED.into()), "Stopped by the assistant".into())), "the statement it didn't get to");
+
+    // A plain cancel (the caller's own token) leaves the unrun one as before.
+    let mut r = req(&f, &format!("{SLOW}; select 2"));
+    (r.row_limit, r.confirmed, r.tab_id) = (None, true, "ai:chat".into());
+    let token = CancellationToken::new();
+    let t = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        t.cancel();
+    });
+    let out = f.engine.run_and_wait(&hub, r, Some(token)).await.unwrap();
+    assert_eq!(out[0].error.as_ref().map(|e| e.kind.as_str()), Some("cancelled"));
+    assert!(out[0].error.as_ref().unwrap().code.is_none());
+    assert!(out[1].error.is_none());
+}
+
+/// Two engines on one workspace file (the app and the MCP server): a run
+/// that lasts is published and listed by the other, which stops it through
+/// the file; one that ends at once is never written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_process_lists_and_stops_a_run() {
+    let dir = std::env::temp_dir().join(format!("databrain-qe-running-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("data.db");
+    let open = |kind: &str| {
+        let ws = Arc::new(Workspace::open(dir.join("workspace.db")).unwrap());
+        let mut reg = ConnectorRegistry::new();
+        reg.register(Arc::new(SqliteConnector));
+        let sink = Arc::new(CollectingSink::default());
+        let engine = QueryEngine::new(reg, ws.clone(), Arc::new(MemoryStore::default()), Arc::new(ResultStore::new()), sink.clone());
+        engine.set_owner_kind(kind);
+        engine.set_publish_interval(Duration::from_millis(50));
+        (engine, ws, sink)
+    };
+    let (app, app_ws, app_sink) = open("app");
+    let (mcp, _mcp_ws, _) = open("mcp");
+    assert!(app.owner().starts_with("app:") && mcp.owner().starts_with("mcp:"));
+    let conn = app_ws
+        .save_connection(ConnectionProfile {
+            id: String::new(),
+            name: "Local".into(),
+            config: {
+                let mut c = ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None);
+                c.file_path = Some(db.to_string_lossy().into());
+                c
+            },
+            color: None,
+            env: EnvTag::None,
+            folder_id: None,
+            has_secret: false,
+            ai_policy: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap()
+        .id;
+    let run = |sql: &str| RunRequest {
+        connection_id: conn.clone(),
+        tab_id: "ai:mcp".into(),
+        sql: sql.into(),
+        base_offset: 0,
+        row_limit: None,
+        confirmed: true,
+        origin: Origin::Mcp,
+        session_key: None,
+        output_name: None,
+        params: Default::default(),
+        output_masks: None,
+        part_rows: None,
+        pushdown: None,
+        only_part: None,
+        reuse_parts: false,
+    };
+    // Over at once: the other engine never sees it.
+    let quick = started(mcp.run(run("select 1")).unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!app.running_everywhere().iter().any(|r| r.id == quick));
+
+    let mut r = run(SLOW);
+    r.tab_id = "ai:mcp".into();
+    let job = started(mcp.run(r).unwrap());
+    let seen = until_listed(&app, &job).await;
+    assert!(seen.owner.starts_with("mcp:") && seen.place == databrain_workspace::RunPlace::Mcp, "{seen:?}");
+    // The app asks; the MCP server's next publish stops it with the reason.
+    assert!(app_ws.running_ask_stop(&job, "Stopped by the user in DataBrain (History)", now_ms()).unwrap());
+    for _ in 0..500 {
+        if !mcp.is_running(&job) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!mcp.is_running(&job), "stopped through the workspace");
+    let h = app_ws.list_history(&Default::default()).unwrap();
+    assert_eq!(h[0].error.as_deref(), Some("Stopped by the user in DataBrain (History)"));
+    // And it leaves the list once its process published again.
+    for _ in 0..100 {
+        if !app.running_everywhere().iter().any(|r| r.id == job) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!app.running_everywhere().iter().any(|r| r.id == job));
+    drop(app_sink);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -191,6 +191,8 @@ impl QueryEngine {
             // The job's task ends the entry (`JobGuard`, `run_job`).
             Guarded::Go { claim, .. } => claim.expect("held").keep(),
         }
+        // Listed as running from now (`QueryEngine::running`).
+        self.begin_run_info(&job_id, req.origin, plan.len(), plan[0].sql());
         // Previous outputs of this tab become "recent" (evictable); a
         // refreshed result only replaces its own.
         match replaces {
@@ -267,6 +269,10 @@ impl QueryEngine {
             })
             .collect();
         let cancel = cancel.unwrap_or_default();
+        // Statements that said how they ended: when the run was stopped for a
+        // reason, the others never ran and fail with it (they would read as
+        // done, empty).
+        let mut ended = std::collections::HashSet::new();
         // Forwarded once: `cancelled()` stays ready, so selecting on it again
         // would spin and starve the task that interrupts the statement.
         let mut forwarded = false;
@@ -288,6 +294,7 @@ impl QueryEngine {
             }
             match ev {
                 JobEvent::StatementFinished { index, result, rows_affected, duration_ms, notices, .. } => {
+                    ended.insert(index);
                     if let Some(o) = out.get_mut(index) {
                         o.result = result;
                         o.rows_affected = rows_affected;
@@ -296,13 +303,21 @@ impl QueryEngine {
                     }
                 }
                 JobEvent::StatementFailed { index, error, duration_ms, .. } => {
+                    ended.insert(index);
                     if let Some(o) = out.get_mut(index) {
                         o.error = Some(error);
                         o.duration_ms = duration_ms;
                     }
                 }
                 JobEvent::Progress { rows: n, elapsed_ms, .. } => rows(n as u64, elapsed_ms),
-                JobEvent::JobFinished { status, .. } => return finished(status, out),
+                JobEvent::JobFinished { status, stop_reason, .. } => {
+                    if let Some(why) = stop_reason {
+                        for o in out.iter_mut().filter(|o| !ended.contains(&o.index)) {
+                            o.error = Some(crate::running::stopped(&why));
+                        }
+                    }
+                    return finished(status, out);
+                }
                 _ => {}
             }
         }
@@ -351,12 +366,13 @@ impl QueryEngine {
         // meanwhile isn't reused, nor one read before ("Run the join only").
         let mut writing: Option<crate::describe_cache::WriteMark<'_>> = None;
 
-        for stmt in &plan {
+        for (pos, stmt) in plan.iter().enumerate() {
             if cancel.is_cancelled() {
                 status = RunStatus::Cancelled;
                 break;
             }
             self.events.emit(JobEvent::StatementStarted { job_id: job_id.clone(), tab_id: req.tab_id.clone(), index: stmt.index, sql: stmt.sql().to_string() });
+            self.run_info_statement(&job_id, pos, stmt.sql());
             match &mut writing {
                 Some(w) => w.renew(),
                 None if may_write(stmt, conn_kind, read_only) => writing = Some(self.write_mark(&req.connection_id)),
@@ -382,6 +398,12 @@ impl QueryEngine {
                 }
             };
             let duration_ms = t0.elapsed().as_millis() as u64;
+            // Stopped for a reason (from History, by the assistant): that is
+            // its error, where a plain Stop says only "cancelled".
+            let outcome = match outcome {
+                Err(e) if e.kind == "cancelled" => Err(self.stop_reason(&job_id).map(|why| crate::running::stopped(&why)).unwrap_or(e)),
+                o => o,
+            };
             // What may have changed a table (DDL; a call or block we can't
             // tell; a COMMIT of DDL run in a transaction): its kept
             // descriptions go, even after an error (part of a script may
@@ -426,7 +448,7 @@ impl QueryEngine {
             }
             let (hist_status, rows, error) = match &outcome {
                 Ok(o) => (RunStatus::Success, o.result.as_ref().map(|r| r.total_rows as i64).or(o.rows_affected.map(|n| n as i64)), None),
-                Err(e) if e.kind == "cancelled" => (RunStatus::Cancelled, None, None),
+                Err(e) if e.kind == "cancelled" => (RunStatus::Cancelled, None, (e.code.as_deref() == Some(crate::STOPPED)).then(|| e.message.clone())),
                 Err(e) => (RunStatus::Error, None, Some(e.message.clone())),
             };
             let _ = crate::blocking(|| {
@@ -492,7 +514,9 @@ impl QueryEngine {
         // Removed under the jobs lock `close_tab` marks it under: a tab
         // closed before this point is seen here, one closed after it has
         // every output of this run to free.
-        let tab_closed = self.jobs.lock().remove(&job_id).is_some_and(|j| j.tab_closed);
+        let removed = self.jobs.lock().remove(&job_id);
+        let tab_closed = removed.as_ref().is_some_and(|j| j.tab_closed);
+        let stop_reason = removed.and_then(|j| j.run).and_then(|r| r.stop_reason).filter(|_| status == RunStatus::Cancelled);
         if tab_closed {
             // Outputs added after the tab closed would stay active (never
             // evicted) for a tab that no longer exists.
@@ -502,7 +526,7 @@ impl QueryEngine {
         let in_transaction = self.in_transaction(&req.connection_id, req.session_key());
         // What ran and how it ended; never the SQL itself.
         tracing::debug!(connection = %req.connection_id, tab = %req.tab_id, origin = req.origin.as_str(), statements = plan.len(), ?status, ms = job_start.elapsed().as_millis() as u64, "run finished");
-        emit(JobEvent::JobFinished { job_id, tab_id: req.tab_id, status, duration_ms: job_start.elapsed().as_millis() as u64, in_transaction });
+        emit(JobEvent::JobFinished { job_id, tab_id: req.tab_id, status, duration_ms: job_start.elapsed().as_millis() as u64, in_transaction, stop_reason });
     }
 
     /// Move result `rs` to disk (its own folder), or why it wasn't.
@@ -922,8 +946,14 @@ impl Drop for JobGuard {
             return;
         }
         tracing::error!(job = %self.job_id, "a run ended without finishing (panic); its tab is free again");
-        let ev =
-            JobEvent::JobFinished { job_id: self.job_id.clone(), tab_id: self.tab_id.clone(), status: RunStatus::Error, duration_ms: 0, in_transaction: false };
+        let ev = JobEvent::JobFinished {
+            job_id: self.job_id.clone(),
+            tab_id: self.tab_id.clone(),
+            status: RunStatus::Error,
+            duration_ms: 0,
+            in_transaction: false,
+            stop_reason: None,
+        };
         if let Some(w) = &self.waiter {
             let _ = w.send(ev.clone());
         }

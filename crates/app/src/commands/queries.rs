@@ -87,6 +87,18 @@ pub(crate) async fn cancel_query(state: State<'_, AppState>, job_id: String) -> 
     Ok(api::cancel_query(&state, &job_id))
 }
 
+/// Every query running now on this workspace (History → Running now).
+#[tauri::command]
+pub(crate) async fn list_running_queries(state: State<'_, AppState>) -> R<Vec<databrain_workspace::RunningQuery>> {
+    Ok(api::list_running(&state))
+}
+
+/// Stop a running query, wherever it runs.
+#[tauri::command]
+pub(crate) async fn stop_running_query(state: State<'_, AppState>, id: String) -> R<api::StopOutcome> {
+    api::stop_running(&state, &id)
+}
+
 #[tauri::command]
 pub(crate) async fn close_tab(state: State<'_, AppState>, tab_id: String) -> R<()> {
     api::close_tab(&state, &tab_id);

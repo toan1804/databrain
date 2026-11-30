@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useJobs } from "./jobsStore";
+import { useRunning } from "./runningStore";
 import { Command, Moon, Settings2, Sparkles, Sun, TriangleAlert } from "lucide-react";
 import { useStore } from "./store";
 import { toError } from "./lib/api";
@@ -134,6 +135,8 @@ export default function App() {
         Promise.allSettled([
           useAi.getState().init().catch(toast("The assistant")),
           useJobs.getState().init().catch(toast("Jobs")),
+          // Queries running anywhere in DataBrain (History → Running now).
+          useRunning.getState().init().catch(toast("Running queries")),
           // What `dbr` hands the app (and sent while it was starting).
           startDbrOpens().catch(toast("Opening from dbr")),
         ]),

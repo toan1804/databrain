@@ -20,6 +20,7 @@ pub mod notebooks;
 pub mod outputs;
 pub mod params;
 pub mod paths;
+mod running;
 mod session_role;
 mod tabs_settings;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub use notebooks::{CellKind, CellRunSummary, Notebook, NotebookCell, NotebookSu
 pub use outputs::OutputRecord;
 pub use params::ParamSet;
 pub use paths::{path_parts, quote_name, split_reference, table_path};
+pub use running::{RUNNING_FRESH_MS, RUNNING_SQL_CHARS, RUNNING_STALE_MS, RunPlace, RunningQuery, running_sql};
 pub use session_role::{AiPart, SessionRole};
 
 pub use connection_lookup::{SqlPart, SqlPieces, find_connection, part_connections, part_kind, rename_part_refs, sql_pieces};
