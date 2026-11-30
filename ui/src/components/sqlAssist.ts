@@ -358,12 +358,15 @@ function outerProvider(slice: (from: number, to: number) => string, stmt: Combin
 /** After `AS (@` (a part's connection being written): the connections, by name. */
 function connectionNames(ctx: CompletionContext, kind: ConnectorKind | undefined): CompletionResult | null {
   const before = ctx.state.sliceDoc(Math.max(0, ctx.pos - 300), ctx.pos);
-  const m = /(\S+)\s+as\s*(?:(?:not\s+)?materialized\s*)?\(\s*@(?:"([^"\n]*)|([\w$.-]*))$/i.exec(before);
-  // Not in a string or a comment, nor a generated column (`GENERATED ALWAYS AS (@x)`: PostgreSQL's `@` is abs).
-  if (!m || m[1].toLowerCase() === "always") return null;
-  if (inStringOrComment(before, before.length, lexOptionsFor(kind))) return null;
-  const quoted = m[2] !== undefined;
-  const typed = (m[2] ?? m[3] ?? "").toLowerCase();
+  const m = /\bas\s*(?:(?:not\s+)?materialized\s*)?\(\s*@(?:"([^"\n]*)|([\w$.-]*))$/i.exec(before);
+  if (!m) return null;
+  // Not a generated column (`GENERATED ALWAYS AS (@x)`: PostgreSQL's `@` is abs).
+  if (/\bgenerated\s+always\s*$/i.test(before.slice(0, m.index))) return null;
+  // Not in a string or a comment, read from where completion reads.
+  const line = ctx.state.doc.lineAt(Math.max(0, ctx.pos - WINDOW_BEFORE)).from;
+  if (inStringOrComment(ctx.state.sliceDoc(line, ctx.pos), ctx.pos - line, lexOptionsFor(kind))) return null;
+  const quoted = m[1] !== undefined;
+  const typed = (m[1] ?? m[2] ?? "").toLowerCase();
   const from = ctx.pos - typed.length - (quoted ? 1 : 0);
   const options: Completion[] = [];
   for (const c of useStore.getState().connections) {

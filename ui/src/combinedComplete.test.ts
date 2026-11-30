@@ -166,8 +166,12 @@ describe("completion in a combined query (docs/design/combined-phase3.md §4)", 
     for (const q of ["select 'x as (@cr|", "-- with o as (@cr|", "create table t (a int generated always as (@cr|"]) {
       expect(await complete(q, "pg", null), q).not.toContain("crm");
     }
-    // A CTE with a column list.
+    // A CTE with a column list, written tight, or named `always`.
     expect(await complete("with c(a, b) as (@cr|", "pg", null)).toContain("crm");
+    expect(await complete("with c(a)as (@cr|", "pg", null)).toContain("crm");
+    expect(await complete("with always as (@cr|", "pg", null)).toContain("crm");
+    // A long comment with an apostrophe before it doesn't hide them.
+    expect(await complete(`-- ${"Don't ".repeat(80)}\nwith o as (@cr|`, "pg", null)).toContain("crm");
   });
 
   it("keeps a part's end before text typed right after it, and completes around it", async () => {
@@ -199,6 +203,7 @@ describe("completion in a combined query (docs/design/combined-phase3.md §4)", 
     // `*` with commas after the FROM list; operands that aren't names; quoted keywords; casts.
     expect(selectListColumns("select * from t where id in (1, 2) order by a, b", "postgres")).toEqual({ star: ["t"] });
     expect(selectListColumns('select a and b, not x, ts at time zone \'UTC\', y::int, "order", z as "from" from t', "postgres")).toEqual({ columns: ["y", "order", "from"] });
+    expect(selectListColumns("select x::int as y, x::double precision as d, time t, a.zone z from t", "postgres")).toEqual({ columns: ["y", "d", "t", "z"] });
   });
 
   it("asks a part's server nothing in the cache-only mode, and the connection's when live", async () => {

@@ -106,7 +106,12 @@ function mapStatement(s: CombinedStatementView, map: (pos: number, assoc: 1 | -1
     start: map(s.start, 1),
     end: map(s.end, 1),
     error: s.error ? { ...s.error, position: map(s.error.position, 1) } : null,
-    parts: s.parts.map((p) => ({ ...p, body_start: map(p.body_start, 1), body_end: map(p.body_end, -1), inner_start: map(p.inner_start, 1), inner_end: map(p.inner_end, 1) })),
+    parts: s.parts.map((p) => {
+      const inner_end = map(p.inner_end, 1);
+      // Past its SQL's end always (a `)` typed again after one deleted).
+      const end = map(p.body_end, -1);
+      return { ...p, body_start: map(p.body_start, 1), body_end: end > inner_end ? end : map(p.body_end, 1), inner_start: map(p.inner_start, 1), inner_end };
+    }),
   };
 }
 

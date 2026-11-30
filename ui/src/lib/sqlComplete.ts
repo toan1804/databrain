@@ -176,8 +176,8 @@ export function tableRefs(stmt: string): TableRef[] {
 
 /** Words that end an expression but never name it (`CASE … END`, `x IS NULL`). */
 const NOT_A_NAME = new Set(["end", "null", "true", "false", "asc", "desc", "and", "or", "not", "distinct", "all"]);
-/** Words after which the next one is an operand, not a name (`a AND b`, `AT TIME ZONE x`). */
-const OPERAND_AFTER = new Set(["and", "or", "not", "is", "in", "like", "ilike", "between", "when", "then", "else", "case", "at", "time", "zone", "interval", "distinct", "select", "by", "on"]);
+/** Words after which the next one is an operand, not a name (`a AND b`; `AT TIME ZONE x` apart). */
+const OPERAND_AFTER = new Set(["and", "or", "not", "is", "in", "like", "ilike", "between", "when", "then", "else", "case", "interval", "distinct"]);
 
 /** Clause words that end a select list or a FROM list at the top level. */
 const CLAUSE = /\b(select|from|where|group|order|limit|union|intersect|except|having|qualify|window|into|fetch|offset)\b/gi;
@@ -234,6 +234,12 @@ export function selectListColumns(sql: string, kind: ConnectorKind): { columns: 
       return refs.length === 1 && !/\bjoin\b|,/i.test(bare.slice(fromList[0], fromList[1])) ? { star: refs[0].parts } : null;
     }
     if (/\.\s*\*$/.test(t)) return null;
+    // `… AS name`: always its name (a cast before it too: `x::int AS y`).
+    const as = new RegExp(`\\bas\\s+(${IDENT})$`, "i").exec(t);
+    if (as) {
+      columns.push(unquote(as[1]));
+      continue;
+    }
     if (path.test(t)) {
       // `t.col` or `col::type`: the column's own name.
       const ps = splitPath(t.replace(/\s*::.*$/, "").replace(/\s*\.\s*/g, "."));
@@ -245,7 +251,7 @@ export function selectListColumns(sql: string, kind: ConnectorKind): { columns: 
     // `a AND b`, `x AT TIME ZONE z`: an operand, not a name (`AS b` always is one).
     const before = t.slice(0, m.index + m[0].length - m[1].length).trimEnd();
     const word = /(\w+)$/.exec(before)?.[1]?.toLowerCase();
-    if (!/\bas$/i.test(before) && word && OPERAND_AFTER.has(word)) continue;
+    if ((word && OPERAND_AFTER.has(word)) || /\bat\s+time$/i.test(before)) continue;
     columns.push(unquote(m[1]));
   }
   return columns.length ? { columns } : null;
