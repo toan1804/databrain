@@ -127,6 +127,7 @@ export async function formatRange(doc: string, from: number, to: number, kind: C
 /** How a dialect quotes and comments (its traits' `syntax`). */
 interface Quoting {
   backslash_escapes?: boolean;
+  dash_comment_needs_space?: boolean;
   backslash_in_double_quotes?: boolean;
   backslash_in_backticks?: boolean;
   backtick?: boolean;
@@ -146,38 +147,39 @@ const CLOSE: Record<string, string> = { "[": "]", "(": ")", "{": "}", "<": ">" }
 
 /**
  * The comments and quoted text (strings, quoted names) of `sql` as `kind`'s
- * dialect reads them, from its traits: backslashes per quote, `E'…'`,
- * `r'…'`, `$tag$…$tag$`, Oracle `q'[…]'`, triple quotes, `[names]`, `#` and
- * `//` comments. One not closed runs to the end of the text.
+ * dialect reads them, from its traits: the reading of the backend's
+ * statement splitter (`skip_token` in connector-core's `sql/splitter.rs`),
+ * in its order, so both see the same quotes. One not closed runs to the end.
  */
 function quotedSpans(sql: string, kind: ConnectorKind): { start: number; end: number; quoted: boolean }[] {
   const t = (traitsOf(kind) as unknown as { syntax?: Quoting }).syntax ?? {};
   const out: { start: number; end: number; quoted: boolean }[] = [];
   const n = sql.length;
-  const word = (k: number) => /[\w$]/.test(sql[k] ?? "");
-  // The end of a quote `q` whose text starts at `from`.
-  const until = (from: number, q: string, backslash: boolean) => {
-    let j = from;
+  // The character before `k` continues a name (`x.r'…'` is no raw string).
+  const ident = (k: number) => k > 0 && (/[\w$.]/.test(sql[k - 1]) || sql.charCodeAt(k - 1) >= 0x80);
+  const line = (k: number) => {
+    const j = sql.indexOf("\n", k);
+    return j < 0 ? n : j;
+  };
+  // `skip_quoted`: a doubled quote is one; with `backslash`, `\` escapes.
+  const quotedEnd = (k: number, q: string, backslash: boolean) => {
+    let j = k + 1;
     while (j < n) {
       if (backslash && sql[j] === "\\") j += 2;
-      else if (sql.startsWith(q, j)) {
-        if (q.length === 1 && sql[j + 1] === q) j += 2;
-        else return j + q.length;
+      else if (sql[j] === q) {
+        if (sql[j + 1] === q) j += 2;
+        else return j + 1;
       } else j++;
     }
     return n;
   };
-  let i = 0;
-  while (i < n) {
+  const token = (i: number): [number, boolean] | null => {
     const c = sql[i];
-    const d = sql[i + 1];
-    let end = -1;
-    let quoted = true;
-    if ((c === "-" && d === "-") || (t.hash_comment && c === "#") || (t.slash_comment && c === "/" && d === "/")) {
-      const j = sql.indexOf("\n", i);
-      end = j < 0 ? n : j;
-      quoted = false;
-    } else if (c === "/" && d === "*") {
+    const next = sql[i + 1];
+    if (c === "-" && next === "-" && (!t.dash_comment_needs_space || i + 2 >= n || sql.charCodeAt(i + 2) <= 32 || sql.charCodeAt(i + 2) === 0x7f)) return [line(i), false];
+    if (c === "#" && t.hash_comment) return [line(i), false];
+    if (c === "/" && t.slash_comment && next === "/") return [line(i), false];
+    if (c === "/" && next === "*") {
       let depth = 1;
       let j = i + 2;
       while (j < n && depth > 0) {
@@ -189,40 +191,61 @@ function quotedSpans(sql: string, kind: ConnectorKind): { start: number; end: nu
           j += 2;
         } else j++;
       }
-      end = j;
-      quoted = false;
-    } else if (t.q_quotes && (c === "q" || c === "Q") && d === "'" && !word(i - 1) && i + 2 < n) {
-      const open = sql[i + 2];
-      const j = sql.indexOf((CLOSE[open] ?? open) + "'", i + 3);
-      end = j < 0 ? n : j + 2;
-    } else if (t.triple_quotes && (c === "'" || c === '"') && sql.startsWith(c.repeat(3), i)) {
-      end = until(i + 3, c.repeat(3), !!t.backslash_escapes);
-    } else if (c === "$" && t.dollar && t.dollar !== "none" && !word(i - 1)) {
-      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i, i + 66));
-      if (m && (t.dollar === "tagged" || m[0] === "$$")) {
-        const j = sql.indexOf(m[0], i + m[0].length);
-        end = j < 0 ? n : j + m[0].length;
-      }
-    } else if (c === "'") {
-      const prefix = sql[i - 1] ?? "";
-      const raw = !!t.raw_strings && /[rR]/.test(prefix) && !word(i - 2);
-      const esc = !!t.escape_strings && /[eE]/.test(prefix) && !word(i - 2);
-      end = until(i + 1, "'", !raw && (!!t.backslash_escapes || esc));
-    } else if (c === '"') {
-      end = until(i + 1, '"', !!t.backslash_in_double_quotes);
-    } else if (c === "`" && t.backtick) {
-      end = until(i + 1, "`", !!t.backslash_in_backticks);
-    } else if (c === "[" && t.brackets) {
-      let j = i + 1;
-      while (j < n && !(sql[j] === "]" && !(t.bracket_doubling && sql[j + 1] === "]"))) j += sql[j] === "]" ? 2 : 1;
-      end = Math.min(n, j + 1);
+      return [j, false];
     }
-    if (end < 0) {
+    if ((c === "'" || c === '"') && t.triple_quotes && sql.startsWith(c.repeat(3), i)) {
+      const j = sql.indexOf(c.repeat(3), i + 3);
+      return [j < 0 ? n : j + 3, true];
+    }
+    if (c === "'") return [quotedEnd(i, "'", !!t.backslash_escapes), true];
+    if (c === '"') return [quotedEnd(i, '"', !!t.backslash_in_double_quotes), true];
+    if (c === "`" && t.backtick) return [quotedEnd(i, "`", !!t.backslash_in_backticks), true];
+    if (c === "[" && t.brackets) {
+      let k = i + 1;
+      while (k < n) {
+        if (sql[k] === "]") {
+          if (t.bracket_doubling && sql[k + 1] === "]") {
+            k += 2;
+            continue;
+          }
+          return [k + 1, true];
+        }
+        k++;
+      }
+      return [n, true];
+    }
+    if (c === "$" && t.dollar && t.dollar !== "none") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i, i + 66));
+      if (!m || (t.dollar !== "tagged" && m[0] !== "$$")) return null;
+      const j = sql.indexOf(m[0], i + m[0].length);
+      return [j < 0 ? n : j + m[0].length, true];
+    }
+    // Databricks r'…' / R"…": raw, the first closing quote ends it.
+    if ((c === "r" || c === "R") && t.raw_strings && (next === "'" || next === '"') && !ident(i)) {
+      const j = sql.indexOf(next, i + 2);
+      return [j < 0 ? n : j + 1, true];
+    }
+    // Postgres/DuckDB E'…': backslashes escape inside.
+    if ((c === "e" || c === "E") && t.escape_strings && next === "'" && !ident(i)) return [quotedEnd(i + 1, "'", true), true];
+    // Oracle q'[…]' / nq'{…}': up to the closing delimiter and a quote.
+    if (/[qQnN]/.test(c) && t.q_quotes && !ident(i)) {
+      const q = /[nN]/.test(c) && /[qQ]/.test(next ?? "") ? i + 1 : i;
+      if (!/[qQ]/.test(sql[q]) || sql[q + 1] !== "'" || q + 2 >= n) return null;
+      const close = (CLOSE[sql[q + 2]] ?? sql[q + 2]) + "'";
+      const j = sql.indexOf(close, q + 3);
+      return [j < 0 ? n : j + close.length, true];
+    }
+    return null;
+  };
+  let i = 0;
+  while (i < n) {
+    const tok = token(i);
+    if (!tok) {
       i++;
       continue;
     }
-    out.push({ start: i, end, quoted });
-    i = Math.max(end, i + 1);
+    out.push({ start: i, end: tok[0], quoted: tok[1] });
+    i = Math.max(tok[0], i + 1);
   }
   return out;
 }

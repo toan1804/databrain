@@ -4,7 +4,7 @@ import type { ConnectorKind } from "./types";
 import { formatRange, formatScript, type FormatDeps } from "./formatSql";
 
 /** The connections the fake knows: name → kind. */
-const KINDS: Record<string, ConnectorKind> = { pg: "postgres", ms: "mssql", ora: "oracle", mongo: "mongodb", "Sales MY": "mysql", my: "mysql", lite: "sqlite", bq: "bigquery" };
+const KINDS: Record<string, ConnectorKind> = { pg: "postgres", ms: "mssql", ora: "oracle", mongo: "mongodb", "Sales MY": "mysql", my: "mysql", lite: "sqlite", bq: "bigquery", dbx: "databricks" };
 
 /**
  * What `combined_parts` answers, read loosely: statements split on `;`; one
@@ -142,7 +142,7 @@ describe("Format of a combined query (docs/design/combined-phase3.md §3)", () =
     const br = "with a as (@ms select 1 as [a\n  b]) select * from a";
     expect((await formatScript(br, "postgres", deps)).text).toContain("(@ms select 1 as [a\n  b])");
     // Each dialect's own quotes: MySQL `\"` in a "string", SQLite [names], BigQuery triple quotes.
-    for (const part of ['@my select "a\\"\n  b"', "@lite select 1 as [a\n  b]", "@bq select '''a\n  b'''"]) {
+    for (const part of ['@my select "a\\"\n  b"', "@lite select 1 as [a\n  b]", "@bq select '''a\n  b'''", '@dbx select r"C:\\" as p, "a\n b"', "@ora select nq'[it's]' as p, 'a\n b' from dual"]) {
       const q2 = `with a as (${part}) select * from a`;
       expect((await formatScript(q2, "postgres", deps)).text, part).toContain(`(${part})`);
     }
