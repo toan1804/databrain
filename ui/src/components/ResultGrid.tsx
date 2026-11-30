@@ -670,7 +670,7 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
       )}
       {menu && (
         <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-60">
-          <div role="menu" aria-label="Cell actions">
+          <div role="group" aria-label="Cell actions">
             <MenuItem
               icon={<Copy size={13} />}
               label="Copy"

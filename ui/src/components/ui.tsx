@@ -150,12 +150,22 @@ export function Popover({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    let placed = false;
     const place = () => {
-      // Capped by us (taller than the window): its natural height is `scrollHeight`.
+      // Capped by us (taller than the window): its natural height is the
+      // content's plus the border, which `scrollHeight` leaves out (measured
+      // without the border it would fit, lose the cap, and flicker).
       const r = el.getBoundingClientRect();
-      const height = el.style.maxHeight ? el.scrollHeight : r.height;
+      const height = el.style.maxHeight ? el.scrollHeight + el.offsetHeight - el.clientHeight : r.height;
       const next = placePopover(x, y, r.width, height, window.innerWidth, window.innerHeight);
-      setPos((p) => (p.x === next.x && p.y === next.y && p.tall === next.tall ? p : next));
+      const first = !placed;
+      placed = true;
+      setPos((p) => {
+        // Once placed, only up or left: a list that shrinks while the user
+        // types in the popover's field doesn't pull it back under the caret.
+        const n = first ? next : { ...next, x: Math.min(p.x, next.x), y: Math.min(p.y, next.y) };
+        return p.x === n.x && p.y === n.y && p.tall === n.tall ? p : n;
+      });
     };
     place();
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
@@ -182,6 +192,7 @@ export function Popover({
   return createPortal(
     <div
       ref={ref}
+      data-popover
       className={`fixed z-50 rounded-lg border border-line bg-panel p-1 shadow-xl ${className}`}
       style={{ left: pos.x, top: pos.y, ...(pos.tall ? { maxHeight: `calc(100vh - ${4 + EDGE}px)`, overflowY: "auto" as const } : {}) }}
     >
@@ -210,12 +221,31 @@ export function SubMenu({ icon, label, hint, children }: { icon?: ReactNode; lab
       setPos(null);
       return;
     }
-    const b = btn.current?.getBoundingClientRect();
-    const p = panel.current?.getBoundingClientRect();
-    if (!b || !p) return;
-    const right = b.right + 2;
-    const x = right + p.width <= window.innerWidth - EDGE ? right : Math.max(4, b.left - p.width - 2);
-    setPos({ x, y: placePopover(0, b.top - 5, 0, p.height, window.innerWidth, window.innerHeight).y });
+    const place = () => {
+      const b = btn.current?.getBoundingClientRect();
+      const p = panel.current?.getBoundingClientRect();
+      if (!b || !p) return;
+      const right = b.right + 2;
+      const x = right + p.width <= window.innerWidth - EDGE ? right : Math.max(4, b.left - p.width - 2);
+      const y = placePopover(0, b.top - 5, 0, p.height, window.innerWidth, window.innerHeight).y;
+      setPos((q) => (q?.x === x && q.y === y ? q : { x, y }));
+    };
+    place();
+    // Beside its entry while the menu moves (entries arriving), scrolls or
+    // the window is resized, and while its own entries change.
+    const menu = btn.current?.closest("[data-popover]");
+    const moved = typeof MutationObserver === "undefined" || !menu ? null : new MutationObserver(place);
+    if (menu) moved?.observe(menu, { attributes: true, attributeFilter: ["style"] });
+    const ro = typeof ResizeObserver === "undefined" || !panel.current ? null : new ResizeObserver(place);
+    if (panel.current) ro?.observe(panel.current);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      moved?.disconnect();
+      ro?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
   }, [open]);
   const show = () => {
     clearTimeout(closing.current);
@@ -232,7 +262,7 @@ export function SubMenu({ icon, label, hint, children }: { icon?: ReactNode; lab
       <button
         ref={btn}
         type="button"
-        aria-haspopup="menu"
+        aria-haspopup="true"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         onClick={() => (show(), focusFirst())}
@@ -254,8 +284,6 @@ export function SubMenu({ icon, label, hint, children }: { icon?: ReactNode; lab
         <div
           ref={panel}
           id={id}
-          role="menu"
-          aria-label={label}
           className="fixed z-50 w-60 rounded-lg border border-line bg-panel p-1 shadow-xl"
           style={pos ? { left: pos.x, top: pos.y, maxHeight: `calc(100vh - ${4 + EDGE}px)`, overflowY: "auto" } : { left: 0, top: 0, visibility: "hidden" }}
           onKeyDown={(e) => {
