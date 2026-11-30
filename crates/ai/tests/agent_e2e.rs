@@ -3070,8 +3070,13 @@ async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
     // find_join_path refused on Other, search_schema there: on Other.
     let from = last();
     let o = ctx(yes(), agent, None).call("find_join_path", &json!({"from": "t", "to": "nowhere", "connection": "Other"})).await;
-    assert!(o.content.starts_with("ERROR") || o.content.contains("No join path"), "{}", o.content);
-    on(from, &other);
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let got = on(from, &other);
+    assert!(got.iter().any(|(t, d, _)| t == "find_join_path" && d == "refused"), "{got:?}");
+    // run_query naming Results: on Results.
+    let from = last();
+    ctx(yes(), agent, None).call("run_query", &json!({"sql": "select 1", "connection": "Results (DuckDB)"})).await;
+    on(from, &results);
     let from = last();
     ctx(yes(), agent, None).call("search_schema", &json!({"query": "t", "connection": "Other"})).await;
     on(from, &other);
