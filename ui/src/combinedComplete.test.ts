@@ -138,17 +138,55 @@ describe("completion in a combined query (docs/design/combined-phase3.md §4)", 
 
   it("takes a part's columns from its last output first, then the kept types, then its text", async () => {
     const doc = DOC.replace("|", "");
-    const stmt = stmtOf(doc);
-    const o = stmt.parts[0];
-    expect(await partColumns(doc, stmt, o, "tab1")).toEqual(["id", "total", "customer_id"]);
+    const o = stmtOf(doc).parts[0];
+    const head = doc.slice(0, o.body_start);
+    expect(await partColumns(head, o, "tab1")).toEqual(["id", "total", "customer_id"]);
     kept[`pg|${o.sql}`] = ["id", "total"];
-    expect(await partColumns(doc, stmt, o, "tab1")).toEqual(["id", "total"]);
+    expect(await partColumns(head, o, "tab1")).toEqual(["id", "total"]);
+    const out = (handle: string, tab: string, at: number, sql: string, cols: string[]) => ({ handle, tab_id: tab, part: "o", connection_id: "pg", state: "live", created_at: at, sql, columns: cols.map((name) => ({ name })) });
     state.outputs = [
-      { handle: "r1", tab_id: "tab1", part: "o", connection_id: "pg", state: "live", created_at: 1, columns: [{ name: "old" }] },
-      { handle: "r2", tab_id: "tab1", part: "o", connection_id: "pg", state: "live", created_at: 2, columns: [{ name: "id" }, { name: "x" }] },
-      { handle: "r3", tab_id: "other", part: "o", connection_id: "pg", state: "live", created_at: 3, columns: [{ name: "not_mine" }] },
+      out("r1", "tab1", 1, o.sql, ["old"]),
+      out("r2", "tab1", 2, o.sql, ["id", "x"]),
+      out("r3", "other", 3, o.sql, ["not_mine"]),
+      // Pushdown's read (only the columns a query used), and an older SQL's: neither stands for it.
+      out("r4", "tab1", 4, `SELECT "id" FROM (${o.sql}) databrain_part`, ["id"]),
+      out("r5", "tab1", 5, "select id from orders", ["id"]),
     ];
-    expect(await partColumns(doc, stmt, o, "tab1")).toEqual(["id", "x"]);
+    expect(await partColumns(head, o, "tab1")).toEqual(["id", "x"]);
+    // The CTE's own column list comes first, whatever its head says around it.
+    expect(await partColumns("with c (a, b) using key (a) as materialized ", { ...o, name: "c" }, "tab1")).toEqual(["a", "b"]);
+  });
+
+  it("replaces the closing quote the editor added, and offers no names in strings, comments or generated columns", async () => {
+    const sql = 'with o as (@"Sal|")';
+    const doc = sql.replace("|", "");
+    const s = EditorState.create({ doc, extensions: [combinedField] });
+    const r = await completionSource(() => "crm", () => "tab1")(new CompletionContext(s, sql.indexOf("|"), true));
+    expect([r?.from, r?.to]).toEqual([doc.indexOf('"'), doc.indexOf('")') + 1]);
+    for (const q of ["select 'x as (@cr|", "-- with o as (@cr|", "create table t (a int generated always as (@cr|"]) {
+      expect(await complete(q, "pg", null), q).not.toContain("crm");
+    }
+    // A CTE with a column list.
+    expect(await complete("with c(a, b) as (@cr|", "pg", null)).toContain("crm");
+  });
+
+  it("keeps a part's end before text typed right after it, and completes around it", async () => {
+    const doc = 'with o as (@"Sales PG" select * from orders) select * from o';
+    let s = EditorState.create({ doc, extensions: [combinedField] });
+    s = s.update({ effects: setCombined.of([{ ...stmtOf(doc), parts: stmtOf(doc).parts.filter((p) => p.name === "o") }]) }).state;
+    const after = doc.indexOf(") select") + 1;
+    s = s.update({ changes: { from: after, insert: ", x as (select o." } }).state;
+    const pos = after + ", x as (select o.".length;
+    const r = await completionSource(() => "crm", () => "tab1")(new CompletionContext(s, pos, true));
+    expect(r?.options.map((o) => o.label)).toEqual(expect.arrayContaining(["id", "total", "customer_id"]));
+  });
+
+  it("completes as before in a statement that doesn't read now", async () => {
+    const doc = 'with o as (@"Sales PG" select * from ord';
+    let s = EditorState.create({ doc, extensions: [combinedField] });
+    s = s.update({ effects: setCombined.of([{ start: 0, end: doc.length, parts: [], error: { message: "a part isn't closed", position: doc.length }, loose: false }]) }).state;
+    const r = await completionSource(() => "pg", () => "tab1")(new CompletionContext(s, doc.length, true));
+    expect(r?.options.length).toBeGreaterThan(0);
   });
 
   it("reads a part's select list", () => {
@@ -158,6 +196,9 @@ describe("completion in a combined query (docs/design/combined-phase3.md §4)", 
     expect(selectListColumns("select * from a join b on true", "postgres")).toBeNull();
     expect(selectListColumns("select t.* from t", "postgres")).toBeNull();
     expect(selectListColumns("with x as (select q from z) select q, (select 1) as one from x", "postgres")).toEqual({ columns: ["q", "one"] });
+    // `*` with commas after the FROM list; operands that aren't names; quoted keywords; casts.
+    expect(selectListColumns("select * from t where id in (1, 2) order by a, b", "postgres")).toEqual({ star: ["t"] });
+    expect(selectListColumns('select a and b, not x, ts at time zone \'UTC\', y::int, "order", z as "from" from t', "postgres")).toEqual({ columns: ["y", "order", "from"] });
   });
 
   it("asks a part's server nothing in the cache-only mode, and the connection's when live", async () => {

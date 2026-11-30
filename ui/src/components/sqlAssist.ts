@@ -11,6 +11,7 @@ import { completeSql, resolveTable, selectListColumns, unquote, type MetaProvide
 import type { CombinedPartView } from "../lib/bindings/CombinedPartView";
 import type { CombinedStatementView } from "../lib/bindings/CombinedStatementView";
 import { partAt } from "./combinedExt";
+import { inStringOrComment, lexOptionsFor } from "../lib/sqlText";
 import { allSnippets, matchSnippets, snippetPreview } from "../lib/snippets";
 import type { ConnectorKind, DbObject } from "../lib/types";
 import { columnRoles } from "../lib/queryHints";
@@ -296,9 +297,9 @@ const IDENT_RE = String.raw`(?:[A-Za-z_][\w$]*|"(?:[^"]|"")*"|\x60[^\x60]*\x60|\
  * in this tab (`key`, the run key); the kept part types; the part's own
  * select list, or for `SELECT * FROM t` the cached columns of `t`.
  */
-export async function partColumns(doc: string, stmt: CombinedStatementView, p: CombinedPartView, key: string | undefined): Promise<string[] | undefined> {
-  const head = doc.slice(stmt.start, p.body_start);
-  const list = new RegExp(`(${IDENT_RE})\\s*\\(([^()]*)\\)\\s*as\\s+(?:not\\s+)?(?:materialized\\s+)?$`, "i").exec(head);
+export async function partColumns(head: string, p: CombinedPartView, key: string | undefined): Promise<string[] | undefined> {
+  // `name (a, b) [USING KEY (…)] AS [NOT] [MATERIALIZED] (`: the text before the body.
+  const list = new RegExp(`(${IDENT_RE})\\s*\\(([^()]*)\\)\\s*(?:using\\s+key\\s*\\([^()]*\\)\\s*)?\\bas\\s*(?:not\\s+)?(?:materialized\\s*)?$`, "i").exec(head);
   if (list && unquote(list[1]).toLowerCase() === p.name.toLowerCase()) {
     const names = list[2].split(",").map((x) => unquote(x.trim())).filter(Boolean);
     if (names.length) return names;
@@ -308,7 +309,10 @@ export async function partColumns(doc: string, stmt: CombinedStatementView, p: C
   const name = p.name.toLowerCase();
   const out = useStore
     .getState()
-    .outputs.filter((o) => key && o.tab_id === key && o.state !== "evicted" && o.connection_id === conn.id && (o.part ?? o.part_of)?.toLowerCase() === name)
+    // Read as written now: not one pushdown cut to the columns a query used, nor an older SQL's.
+    .outputs.filter(
+      (o) => key && o.tab_id === key && o.state !== "evicted" && o.connection_id === conn.id && (o.part ?? o.part_of)?.toLowerCase() === name && o.sql.trim() === p.sql.trim(),
+    )
     .sort((a, b) => b.created_at - a.created_at)[0];
   if (out?.columns.length) return out.columns.map((c) => c.name);
   const kept = await keptPartColumns(conn.id, p.sql);
@@ -337,7 +341,7 @@ const emptyProvider = (kind: ConnectorKind): MetaProvider => ({
  * Results connection: its tables are the parts (their columns from
  * [`partColumns`]) and the outputs, never the tab's connection's.
  */
-function outerProvider(doc: string, stmt: CombinedStatementView, key: string | undefined, onLate: () => void): MetaProvider {
+function outerProvider(slice: (from: number, to: number) => string, stmt: CombinedStatementView, key: string | undefined, onLate: () => void): MetaProvider {
   const results = useStore.getState().connections.find((c) => c.config.kind === "duckdb" && c.config.options?.databrain_results === "1");
   const base = (results && storeProvider(results.id, onLate)) || { ...emptyProvider("duckdb"), virtualTables: outputTables };
   return {
@@ -345,18 +349,21 @@ function outerProvider(doc: string, stmt: CombinedStatementView, key: string | u
     kind: "duckdb",
     cteColumns: (name) => {
       const p = stmt.parts.find((x) => x.name.toLowerCase() === name.toLowerCase());
-      return p ? partColumns(doc, stmt, p, key) : undefined;
+      // The text before its body: a column list is in the CTE's head.
+      return p ? partColumns(slice(Math.max(stmt.start, p.body_start - 2000), p.body_start), p, key) : undefined;
     },
   };
 }
 
 /** After `AS (@` (a part's connection being written): the connections, by name. */
-function connectionNames(ctx: CompletionContext): CompletionResult | null {
+function connectionNames(ctx: CompletionContext, kind: ConnectorKind | undefined): CompletionResult | null {
   const before = ctx.state.sliceDoc(Math.max(0, ctx.pos - 300), ctx.pos);
-  const m = /\bas\s*(?:(?:not\s+)?materialized\s*)?\(\s*@(?:"([^"\n]*)|([\w$.-]*))$/i.exec(before);
-  if (!m) return null;
-  const quoted = m[1] !== undefined;
-  const typed = (m[1] ?? m[2] ?? "").toLowerCase();
+  const m = /(\S+)\s+as\s*(?:(?:not\s+)?materialized\s*)?\(\s*@(?:"([^"\n]*)|([\w$.-]*))$/i.exec(before);
+  // Not in a string or a comment, nor a generated column (`GENERATED ALWAYS AS (@x)`: PostgreSQL's `@` is abs).
+  if (!m || m[1].toLowerCase() === "always") return null;
+  if (inStringOrComment(before, before.length, lexOptionsFor(kind))) return null;
+  const quoted = m[2] !== undefined;
+  const typed = (m[2] ?? m[3] ?? "").toLowerCase();
   const from = ctx.pos - typed.length - (quoted ? 1 : 0);
   const options: Completion[] = [];
   for (const c of useStore.getState().connections) {
@@ -372,7 +379,9 @@ function connectionNames(ctx: CompletionContext): CompletionResult | null {
       boost: rank === 0 ? 10 : 0,
     });
   }
-  return options.length ? { from, options, filter: false } : null;
+  // A closing quote the editor added after the cursor is replaced too.
+  const to = quoted && ctx.state.sliceDoc(ctx.pos, ctx.pos + 1) === '"' ? ctx.pos + 1 : ctx.pos;
+  return options.length ? { from, to, options, filter: false } : null;
 }
 
 const CM_TYPE: Record<SqlOption["type"], string> = {
@@ -429,25 +438,28 @@ export function completionSource(getConnId: () => string | null | undefined, get
     const onLate = () => {
       if (view && view.state.doc === doc0) startCompletion(view);
     };
-    const named = connectionNames(ctx);
+    const tabKind = useStore.getState().connections.find((c) => c.id === id)?.config.kind;
+    const named = connectionNames(ctx, tabKind);
     if (named) return named;
     const lineFrom = (pos: number) => ctx.state.doc.lineAt(pos).from;
     let base = ctx.pos > WINDOW_BEFORE ? lineFrom(ctx.pos - WINDOW_BEFORE) : 0;
     let end = Math.min(ctx.state.doc.length, ctx.pos + WINDOW_AFTER);
     let p: MetaProvider | null;
     let doc: string;
-    const at = partAt(ctx.state, ctx.pos);
+    // A statement that doesn't read now (a part being written) has no parts
+    // to go by: completed as any SQL of the tab.
+    const found = partAt(ctx.state, ctx.pos);
+    const at = found && !found.stmt.error && found.stmt.parts.length ? found : null;
     if (at?.part) {
       // Inside a part: its SQL only, on its connection, from what is known (never asks its server).
       if (ctx.pos < at.part.inner_start || !at.part.connection) return null;
-      base = at.part.inner_start;
-      end = at.part.inner_end;
+      base = Math.max(at.part.inner_start, base);
+      end = Math.min(at.part.inner_end, end);
       p = storeProvider(at.part.connection.id, onLate, { live: false }) ?? emptyProvider(at.part.connection.kind);
       doc = ctx.state.doc.sliceString(base, end);
     } else if (at) {
       // Around the parts: their bodies left out (their tables aren't this query's).
-      const all = ctx.state.doc.toString();
-      p = outerProvider(all, at.stmt, getKey?.(), onLate);
+      p = outerProvider((from, to) => ctx.state.sliceDoc(from, to), at.stmt, getKey?.(), onLate);
       let text = ctx.state.doc.sliceString(base, end);
       for (const x of at.stmt.parts) {
         const from = Math.max(x.body_start + 1, base);
