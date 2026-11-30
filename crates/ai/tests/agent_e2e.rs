@@ -2576,8 +2576,9 @@ async fn the_assistant_sees_and_stops_running_queries() {
     let secret = other_connection(&f, "Secret", AiPolicy { ai_enabled: false, ..Default::default() });
     let internal = other_connection(&f, "Internal", AiPolicy { mcp_enabled: false, ..Default::default() });
     let user = start_slow(&f, &f.conn, "tab-1", Origin::User, &format!("{SLOW} -- the user's literal 'a@x.io'"));
-    // MCP's own, waited on as its tool call would: its outcome says why it
-    // stopped, whether its statement had started or not (then nothing reaches history).
+    // MCP's own, waited on as its tool call would: once its statement has
+    // started, the stop's reason is its outcome and its history row's error.
+    let mut events = f.hub.subscribe();
     let mcp_run = {
         let (engine, hub, conn) = (f.engine.clone(), f.hub.clone(), f.conn.clone());
         tokio::spawn(async move {
@@ -2601,7 +2602,17 @@ async fn the_assistant_sees_and_stops_running_queries() {
             engine.run_and_wait(&hub, req, None).await
         })
     };
-    until("MCP's run listed", || f.engine.running().iter().any(|r| r.run_key == "ai:mcp")).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok(JobEvent::StatementStarted { tab_id, .. }) = events.recv().await
+                && tab_id == "ai:mcp"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("MCP's statement started");
     let mcp = f.engine.running().into_iter().find(|r| r.run_key == "ai:mcp").unwrap().id;
     let chat = start_slow(&f, &f.conn, "ai:chat-1", Origin::Ai, &format!("{SLOW}, customers"));
     let step = start_slow(&f, &f.conn, "job:j1:n1", Origin::Ai, SLOW);
@@ -2647,7 +2658,7 @@ async fn the_assistant_sees_and_stops_running_queries() {
     let out = mcp_run.await.unwrap().unwrap();
     assert_eq!(out[0].error.as_ref().map(|e| e.message.as_str()), Some("Stopped by the assistant"));
     let h = f.ws.list_history(&HistoryQuery::default()).unwrap();
-    assert!(h.iter().all(|e| e.error.is_none() || e.error.as_deref() == Some("Stopped by the assistant")), "{h:?}");
+    assert!(h.iter().any(|e| e.error.as_deref() == Some("Stopped by the assistant")), "{h:?}");
     let audit = f.ws.list_audit(10).unwrap();
     assert!(audit.iter().any(|a| a.tool == "stop_query" && a.decision == "stopped"));
     assert!(audit.iter().any(|a| a.tool == "stop_query" && a.decision == "blocked"));
@@ -3021,6 +3032,49 @@ async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
     ctx(yes(), agent, None).call("index_tables", &json!({"tables": ["t"], "connection": "Other"})).await;
     let got = on(from, &other);
     assert!(got.iter().any(|(t, d, _)| t == "index_tables" && d == "approved"), "{got:?}");
+
+    // SQL over an output on a connection that isn't DuckDB runs on Results:
+    // its refusal is recorded there.
+    f.engine
+        .run_and_wait(
+            &f.hub,
+            RunRequest {
+                connection_id: f.conn.clone(),
+                tab_id: "tab-out".into(),
+                sql: "select 1 as x".into(),
+                base_offset: 0,
+                row_limit: None,
+                confirmed: true,
+                origin: Origin::User,
+                session_key: None,
+                output_name: Some("kept".into()),
+                params: Default::default(),
+                output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let from = last();
+    let o = ctx(yes(), agent, None).call("run_query", &json!({"sql": "create table y as select * from results.kept"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    on(from, &results);
+    // `connection` naming Results: on Results.
+    let from = last();
+    ctx(yes(), agent, None).call("list_tables", &json!({"connection": "Results (DuckDB)"})).await;
+    on(from, &results);
+    // find_join_path refused on Other, search_schema there: on Other.
+    let from = last();
+    let o = ctx(yes(), agent, None).call("find_join_path", &json!({"from": "t", "to": "nowhere", "connection": "Other"})).await;
+    assert!(o.content.starts_with("ERROR") || o.content.contains("No join path"), "{}", o.content);
+    on(from, &other);
+    let from = last();
+    ctx(yes(), agent, None).call("search_schema", &json!({"query": "t", "connection": "Other"})).await;
+    on(from, &other);
 
     // MCP: the call's connection is the context's; its client's approval and a block are recorded there.
     let mut trusting = f.ws.get_connection(&other).unwrap();
