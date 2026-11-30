@@ -4,7 +4,6 @@ import type { ConnectorKind } from "./types";
 import type { CombinedPartView } from "./bindings/CombinedPartView";
 import type { CombinedStatementView } from "./bindings/CombinedStatementView";
 import { traitsOf } from "./sourceTraits";
-import { lexOptionsFor, sqlSpans } from "./sqlText";
 
 export function formatterDialect(kind: ConnectorKind | undefined): SqlLanguage {
   return (traitsOf(kind).formatter || "sql") as SqlLanguage;
@@ -76,7 +75,8 @@ export function formatSql(sql: string, kind: ConnectorKind | undefined, opts: { 
     out = run("sql");
   }
   out = restore(out);
-  if (indent) out = out.split("\n").map((l, i) => (i === 0 || !l ? l : indent + l)).join("\n");
+  // Not when that would shift quoted text across lines (its value).
+  if (indent && !quotedAcrossLines(out, kind ?? "duckdb")) out = out.split("\n").map((l, i) => (i === 0 || !l ? l : indent + l)).join("\n");
   return lead + out + trail;
 }
 
@@ -113,7 +113,7 @@ export async function formatRange(doc: string, from: number, to: number, kind: C
       if (s.end <= from || to <= s.start || (from <= s.start && s.end <= to)) continue;
       // `AS (@` only in a string or a comment: an ordinary statement.
       if (s.loose && !holdsPartRef(doc.slice(s.start, s.end), kind)) continue;
-      if (s.loose) throw new Error("this statement holds `AS (@` but isn't a combined query (it must start with WITH): select all of it to leave it as written");
+      if (s.loose) throw new Error("this statement holds `AS (@` but doesn't read as a combined query: select all of it to leave it as written");
       const p = s.parts.find((p) => p.inner_start <= from && to <= p.inner_end);
       if (!p) throw new Error("select a whole combined query, or text inside one of its parts");
       if (!p.connection) throw new Error(`part \`${p.name}\`: ${p.unknown ?? "its connection isn't known"}`);
@@ -124,26 +124,120 @@ export async function formatRange(doc: string, from: number, to: number, kind: C
   return formatScript(text, kind, deps);
 }
 
-/**
- * Whether `sql` has quoted text across lines (a string, a quoted name, an
- * Oracle `q'…'` string, an SQL Server `[name]`), read in `kind`'s dialect:
- * indenting its lines would change that text.
- */
-function quotedAcrossLines(sql: string, kind: ConnectorKind): boolean {
-  if (!sql.includes("\n")) return false;
-  if (sqlSpans(sql, lexOptionsFor(kind)).some((x) => x.kind !== "comment" && sql.slice(x.start, x.end).includes("\n"))) return true;
-  // Quotes the reading above doesn't know: any of them on a line break is enough.
-  if (kind === "oracle" && /(^|[^\w])[qQ]'/.test(sql)) return true;
-  if (kind === "mssql" && /\[[^\]]*\n/.test(sql)) return true;
-  return false;
+/** How a dialect quotes and comments (its traits' `syntax`). */
+interface Quoting {
+  backslash_escapes?: boolean;
+  backslash_in_double_quotes?: boolean;
+  backslash_in_backticks?: boolean;
+  backtick?: boolean;
+  brackets?: boolean;
+  bracket_doubling?: boolean;
+  dollar?: string;
+  escape_strings?: boolean;
+  hash_comment?: boolean;
+  slash_comment?: boolean;
+  nested_block_comments?: boolean;
+  q_quotes?: boolean;
+  raw_strings?: boolean;
+  triple_quotes?: boolean;
 }
 
-/** `AS (@` outside strings and comments, read in `kind`'s dialect: a part's reference, not text. */
+const CLOSE: Record<string, string> = { "[": "]", "(": ")", "{": "}", "<": ">" };
+
+/**
+ * The comments and quoted text (strings, quoted names) of `sql` as `kind`'s
+ * dialect reads them, from its traits: backslashes per quote, `E'…'`,
+ * `r'…'`, `$tag$…$tag$`, Oracle `q'[…]'`, triple quotes, `[names]`, `#` and
+ * `//` comments. One not closed runs to the end of the text.
+ */
+function quotedSpans(sql: string, kind: ConnectorKind): { start: number; end: number; quoted: boolean }[] {
+  const t = (traitsOf(kind) as unknown as { syntax?: Quoting }).syntax ?? {};
+  const out: { start: number; end: number; quoted: boolean }[] = [];
+  const n = sql.length;
+  const word = (k: number) => /[\w$]/.test(sql[k] ?? "");
+  // The end of a quote `q` whose text starts at `from`.
+  const until = (from: number, q: string, backslash: boolean) => {
+    let j = from;
+    while (j < n) {
+      if (backslash && sql[j] === "\\") j += 2;
+      else if (sql.startsWith(q, j)) {
+        if (q.length === 1 && sql[j + 1] === q) j += 2;
+        else return j + q.length;
+      } else j++;
+    }
+    return n;
+  };
+  let i = 0;
+  while (i < n) {
+    const c = sql[i];
+    const d = sql[i + 1];
+    let end = -1;
+    let quoted = true;
+    if ((c === "-" && d === "-") || (t.hash_comment && c === "#") || (t.slash_comment && c === "/" && d === "/")) {
+      const j = sql.indexOf("\n", i);
+      end = j < 0 ? n : j;
+      quoted = false;
+    } else if (c === "/" && d === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < n && depth > 0) {
+        if (sql.startsWith("*/", j)) {
+          depth--;
+          j += 2;
+        } else if (t.nested_block_comments && sql.startsWith("/*", j)) {
+          depth++;
+          j += 2;
+        } else j++;
+      }
+      end = j;
+      quoted = false;
+    } else if (t.q_quotes && (c === "q" || c === "Q") && d === "'" && !word(i - 1) && i + 2 < n) {
+      const open = sql[i + 2];
+      const j = sql.indexOf((CLOSE[open] ?? open) + "'", i + 3);
+      end = j < 0 ? n : j + 2;
+    } else if (t.triple_quotes && (c === "'" || c === '"') && sql.startsWith(c.repeat(3), i)) {
+      end = until(i + 3, c.repeat(3), !!t.backslash_escapes);
+    } else if (c === "$" && t.dollar && t.dollar !== "none" && !word(i - 1)) {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i, i + 66));
+      if (m && (t.dollar === "tagged" || m[0] === "$$")) {
+        const j = sql.indexOf(m[0], i + m[0].length);
+        end = j < 0 ? n : j + m[0].length;
+      }
+    } else if (c === "'") {
+      const prefix = sql[i - 1] ?? "";
+      const raw = !!t.raw_strings && /[rR]/.test(prefix) && !word(i - 2);
+      const esc = !!t.escape_strings && /[eE]/.test(prefix) && !word(i - 2);
+      end = until(i + 1, "'", !raw && (!!t.backslash_escapes || esc));
+    } else if (c === '"') {
+      end = until(i + 1, '"', !!t.backslash_in_double_quotes);
+    } else if (c === "`" && t.backtick) {
+      end = until(i + 1, "`", !!t.backslash_in_backticks);
+    } else if (c === "[" && t.brackets) {
+      let j = i + 1;
+      while (j < n && !(sql[j] === "]" && !(t.bracket_doubling && sql[j + 1] === "]"))) j += sql[j] === "]" ? 2 : 1;
+      end = Math.min(n, j + 1);
+    }
+    if (end < 0) {
+      i++;
+      continue;
+    }
+    out.push({ start: i, end, quoted });
+    i = Math.max(end, i + 1);
+  }
+  return out;
+}
+
+/** Whether `sql` has quoted text across lines in `kind`'s dialect: indenting its lines would change that text. */
+export function quotedAcrossLines(sql: string, kind: ConnectorKind): boolean {
+  return sql.includes("\n") && quotedSpans(sql, kind).some((x) => x.quoted && sql.slice(x.start, x.end).includes("\n"));
+}
+
+/** `AS (@` outside strings, names and comments, read in `kind`'s dialect: a part's reference, not text. */
 function holdsPartRef(sql: string, kind: ConnectorKind | undefined): boolean {
   let bare = "";
   let at = 0;
-  for (const x of sqlSpans(sql, lexOptionsFor(kind))) {
-    bare += sql.slice(at, x.start) + (x.kind === "name" ? sql.slice(x.start, x.end) : " ");
+  for (const x of quotedSpans(sql, kind ?? "duckdb")) {
+    bare += sql.slice(at, x.start) + " ";
     at = x.end;
   }
   bare += sql.slice(at);
@@ -171,11 +265,17 @@ export async function formatScript(text: string, kind: ConnectorKind | undefined
     const params = kind ? await deps.sqlParameters(kind, seg).catch(() => []) : [];
     return formatSql(seg, kind, { params, tabWidth: opts.tabWidth });
   };
-  // After a statement's `;`: the rest of its line (a comment) stays as it is,
-  // so it isn't taken for the indentation of what follows.
+  // After a statement's `;`: the spaces and comments up to the next
+  // statement stay as written, and it starts where it is (they are never
+  // taken for an indentation to add to its lines).
   const after = async (seg: string) => {
-    const keep = /^[ \t]*(?:--[^\n]*)?(?:\n|$)/.exec(seg)?.[0] ?? "";
-    return keep + (await format1(seg.slice(keep.length)));
+    let k = 0;
+    for (const x of quotedSpans(seg, kind ?? "duckdb")) {
+      if (x.quoted || seg.slice(k, x.start).trim()) break;
+      k = x.end;
+    }
+    k += /^\s*/.exec(seg.slice(k))![0].length;
+    return seg.slice(0, k) + (await format1(seg.slice(k)));
   };
   let stmts: CombinedStatementView[] = [];
   if (mayHaveParts(text)) {
@@ -185,6 +285,8 @@ export async function formatScript(text: string, kind: ConnectorKind | undefined
       if (holdsPartRef(text, kind)) throw new Error(`the combined query's parts couldn't be read (${e instanceof Error ? e.message : String(e)}), so nothing was changed`, { cause: e });
     }
   }
+  // Listed only because `AS (@` is in a string or a comment: ordinary statements.
+  stmts = stmts.filter((s) => !s.loose || holdsPartRef(text.slice(s.start, s.end), kind));
   if (!stmts.length) return { text: await format1(text), notes: [] };
   const notes: string[] = [];
   let out = "";
@@ -200,11 +302,7 @@ export async function formatScript(text: string, kind: ConnectorKind | undefined
     let done: string | null = null;
     // Lines it may indent (none holds quoted text across lines).
     let mayIndent = true;
-    if (s.loose && !holdsPartRef(written, kind)) {
-      // `AS (@` only in a string or a comment: an ordinary statement.
-      done = await format1(written);
-      mayIndent = !quotedAcrossLines(written, kind ?? "duckdb");
-    } else if (s.loose) notes.push("a statement holding `AS (@` that isn't a combined query (it must start with WITH)");
+    if (s.loose) notes.push("a statement holding `AS (@` that doesn't read as a combined query");
     else if (s.error || !s.parts.length) notes.push(`a combined query that can't be read${s.error ? ` (${s.error.message})` : ""}`);
     else {
       const c = await formatCombined(text, s, deps, notes, opts.tabWidth ?? 2);

@@ -4,7 +4,7 @@ import type { ConnectorKind } from "./types";
 import { formatRange, formatScript, type FormatDeps } from "./formatSql";
 
 /** The connections the fake knows: name → kind. */
-const KINDS: Record<string, ConnectorKind> = { pg: "postgres", ms: "mssql", ora: "oracle", mongo: "mongodb", "Sales MY": "mysql" };
+const KINDS: Record<string, ConnectorKind> = { pg: "postgres", ms: "mssql", ora: "oracle", mongo: "mongodb", "Sales MY": "mysql", my: "mysql", lite: "sqlite", bq: "bigquery" };
 
 /**
  * What `combined_parts` answers, read loosely: statements split on `;`; one
@@ -21,11 +21,13 @@ function fakeParts(_kind: ConnectorKind, text: string): Promise<CombinedStatemen
     const base = at;
     at += seg.length + 1;
     if (!/\(\s*@/.test(seg)) continue;
-    if (!/^\s*with\b/i.test(seg)) {
+    // As `parse_combined`: a WITH whose `(@` is only in a string is no combined query.
+    const bare = seg.replace(/'[^']*'/g, "''");
+    if (!/^\s*with\b/i.test(seg) || !/\(\s*@/.test(bare)) {
       out.push({ start, end, parts: [], error: null, loose: true });
       continue;
     }
-    if ((seg.match(/\(/g) ?? []).length !== (seg.match(/\)/g) ?? []).length) {
+    if ((bare.match(/\(/g) ?? []).length !== (bare.match(/\)/g) ?? []).length) {
       out.push({ start, end, parts: [], error: { message: "a part isn't closed", position: end }, loose: false });
       continue;
     }
@@ -139,6 +141,15 @@ describe("Format of a combined query (docs/design/combined-phase3.md §3)", () =
     expect((await formatScript(q, "postgres", deps)).text).toContain("(@ora select q'[it's\n  here]' from dual)");
     const br = "with a as (@ms select 1 as [a\n  b]) select * from a";
     expect((await formatScript(br, "postgres", deps)).text).toContain("(@ms select 1 as [a\n  b])");
+    // Each dialect's own quotes: MySQL `\"` in a "string", SQLite [names], BigQuery triple quotes.
+    for (const part of ['@my select "a\\"\n  b"', "@lite select 1 as [a\n  b]", "@bq select '''a\n  b'''"]) {
+      const q2 = `with a as (${part}) select * from a`;
+      expect((await formatScript(q2, "postgres", deps)).text, part).toContain(`(${part})`);
+    }
+    // A selection inside a part, or an indented one, never shifts a string's lines.
+    const sel = "with a as (@pg\n  select 'x\n y' as s\n  from t) select * from a";
+    const from = sel.indexOf("  select 'x");
+    expect((await formatRange(sel, from, sel.indexOf("\n  from t") + 9, "postgres", deps)).text).toContain("'x\n y'");
   });
 
   it("refuses a text holding a part when its parts can't be asked for, and formats one that only looks like it", async () => {
@@ -151,9 +162,25 @@ describe("Format of a combined query (docs/design/combined-phase3.md §3)", () =
     expect((await formatRange("select 'x as (@y' from t", 0, 6, "postgres", deps)).text).toBe("SELECT");
   });
 
-  it("keeps a comment after a combined query's semicolon on its line", async () => {
-    const out = await formatScript("with a as (@pg select 1) select * from a; -- done\nselect 2", "postgres", deps);
-    expect(out.text.endsWith("  a; -- done\nSELECT\n  2")).toBe(true);
+  it("keeps what follows a combined query's semicolon where it is, and its strings as written", async () => {
+    const q = "with a as (@pg select 1) select * from a;";
+    for (const [rest, want] of [
+      [" -- done\nselect 2", " -- done\nSELECT\n  2"],
+      ["\n  select 'x\n y'", "\n  SELECT\n  'x\n y'"],
+      [" select 'x\n y'", " SELECT\n  'x\n y'"],
+      [" select 2;\nselect 3", " SELECT\n  2;\n\nSELECT\n  3"],
+      [" /* c */\nselect 2", " /* c */\nSELECT\n  2"],
+    ]) {
+      const out = await formatScript(q + rest, "postgres", deps);
+      expect(out.text.endsWith("  a;" + want), JSON.stringify(out.text)).toBe(true);
+      expect((await formatScript(out.text, "postgres", deps)).text, rest).toBe(out.text);
+    }
+  });
+
+  it("formats a script whose only `AS (@` is in a string as it did before", async () => {
+    const sql = "with a as (select 1) select 'as (@x' from a;\n\n\nselect 2";
+    const before = await formatScript(sql, "postgres", { ...deps, combinedParts: () => Promise.resolve([]) });
+    expect((await formatScript(sql, "postgres", deps)).text).toBe(before.text);
   });
 
   it("never takes a word of the text, in any case, for a placeholder", async () => {
@@ -185,7 +212,7 @@ describe("Format of a combined query (docs/design/combined-phase3.md §3)", () =
     await expect(formatRange(doc, doc.indexOf("@pg"), doc.length, "postgres", deps)).rejects.toThrow(/whole combined query/);
     await expect(formatRange(doc, 0, doc.indexOf("), b"), "postgres", deps)).rejects.toThrow(/whole combined query/);
     const loose = "insert into t with a as (@pg select 1) select * from a";
-    await expect(formatRange(loose, 0, 6, "postgres", deps)).rejects.toThrow(/must start with WITH/);
+    await expect(formatRange(loose, 0, 6, "postgres", deps)).rejects.toThrow(/doesn't read as a combined query/);
     // A selection holding the whole statement is formatted as the script is.
     const all = await formatRange(`select 1;\n${doc}`, 0, `select 1;\n${doc}`.length, "postgres", deps);
     expect(all.text).toContain("    @ms\n    SELECT\n      TOP 5 [id]");
