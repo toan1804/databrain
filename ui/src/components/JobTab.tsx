@@ -704,7 +704,7 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
         </aside>
       </div>
       {menu && (
-        <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
+        <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-max max-w-[calc(100vw-16px)]">
           {menu.node ? (
             <>
               {["running", "waiting"].includes(nodeStatus(byId.get(menu.node)!, run)?.status ?? "") ? (

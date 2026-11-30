@@ -119,11 +119,13 @@ const EDGE = 8;
  * of `vw` × `vh`: moved left or up as far as needed, never past the top-left
  * corner. `tall`: it is taller than the window (it scrolls).
  */
-export function placePopover(x: number, y: number, width: number, height: number, vw: number, vh: number) {
+export function placePopover(x: number, y: number, width: number, height: number, vw: number, vh: number, capped = false) {
   return {
     x: Math.max(4, Math.min(x, vw - width - EDGE)),
     y: Math.max(4, Math.min(y, vh - height - EDGE)),
-    tall: height > vh - 4 - EDGE,
+    // Already capped, measured in whole pixels where the uncapped height had
+    // a fraction (788.25 reads 788): a pixel's grace keeps it from flickering.
+    tall: height > vh - 4 - EDGE - (capped ? 1 : 0),
   };
 }
 
@@ -156,8 +158,9 @@ export function Popover({
       // content's plus the border, which `scrollHeight` leaves out (measured
       // without the border it would fit, lose the cap, and flicker).
       const r = el.getBoundingClientRect();
-      const height = el.style.maxHeight ? el.scrollHeight + el.offsetHeight - el.clientHeight : r.height;
-      const next = placePopover(x, y, r.width, height, window.innerWidth, window.innerHeight);
+      const capped = !!el.style.maxHeight;
+      const height = capped ? el.scrollHeight + el.offsetHeight - el.clientHeight : r.height;
+      const next = placePopover(x, y, r.width, height, window.innerWidth, window.innerHeight, capped);
       const first = !placed;
       placed = true;
       setPos((p) => {
@@ -231,13 +234,14 @@ export function SubMenu({ icon, label, hint, children }: { icon?: ReactNode; lab
       setPos((q) => (q?.x === x && q.y === y ? q : { x, y }));
     };
     place();
-    // Beside its entry while the menu moves (entries arriving), scrolls or
-    // the window is resized, and while its own entries change.
+    // Beside its entry while the menu moves (entries arriving), resizes or
+    // scrolls, the window is resized, and while its own entries change.
     const menu = btn.current?.closest("[data-popover]");
     const moved = typeof MutationObserver === "undefined" || !menu ? null : new MutationObserver(place);
     if (menu) moved?.observe(menu, { attributes: true, attributeFilter: ["style"] });
     const ro = typeof ResizeObserver === "undefined" || !panel.current ? null : new ResizeObserver(place);
     if (panel.current) ro?.observe(panel.current);
+    if (menu) ro?.observe(menu);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {

@@ -60,9 +60,10 @@ describe("placePopover", () => {
 describe("Popover", () => {
   // jsdom has no layout: each test says how big the panel is.
   let height = 200;
+  let width = 240;
   let observed: ResizeObserverCallback | null = null;
   const size = { width: window.innerWidth, height: window.innerHeight };
-  const box = () => ({ x: 0, y: 0, top: 0, left: 0, right: 240, bottom: height, width: 240, height, toJSON: () => ({}) }) as DOMRect;
+  const box = () => ({ x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height, toJSON: () => ({}) }) as DOMRect;
   const resized = () => act(() => observed!([], {} as ResizeObserver));
   beforeEach(() => {
     vi.stubGlobal(
@@ -83,18 +84,20 @@ describe("Popover", () => {
     vi.unstubAllGlobals();
     Object.assign(window, { innerWidth: size.width, innerHeight: size.height });
     height = 200;
+    width = 240;
   });
-  const open = (y: number) => {
-    render(
-      <Popover x={10} y={y} onClose={() => {}}>
-        <span>menu</span>
-      </Popover>,
-    );
-    return screen.getByText("menu").parentElement!;
+  const menu = (x: number, y: number) => (
+    <Popover x={x} y={y} onClose={() => {}}>
+      <span>menu</span>
+    </Popover>
+  );
+  const open = (y: number, x = 10) => {
+    const r = render(menu(x, y));
+    return { panel: screen.getByText("menu").parentElement!, rerender: r.rerender };
   };
 
   it("is placed again when its entries grow after it opened", () => {
-    const panel = open(500);
+    const { panel } = open(500);
     expect(panel.style.top).toBe("500px");
     // The foreign keys arrive: 400px now, it would end past the bottom.
     height = 400;
@@ -104,7 +107,7 @@ describe("Popover", () => {
   });
 
   it("taller than the window: at the top, capped, and it stays capped", () => {
-    const panel = open(500);
+    const { panel } = open(500);
     // 789px with its 1px borders: just over the 788px that fit.
     height = 789;
     resized();
@@ -120,8 +123,44 @@ describe("Popover", () => {
     expect(panel.style.top).toBe("4px");
   });
 
+  it("a pixel's grace once capped: a fractional height measured in whole pixels keeps the cap", () => {
+    const { panel } = open(500);
+    // 788.25px: over the 788px that fit, so capped.
+    height = 788.25;
+    resized();
+    expect(panel.style.overflowY).toBe("auto");
+    // Capped, its whole-pixel measures add up to 788: still capped.
+    height = 788;
+    Object.defineProperties(panel, { scrollHeight: { value: 786, configurable: true }, offsetHeight: { value: 788, configurable: true }, clientHeight: { value: 786, configurable: true } });
+    resized();
+    expect(panel.style.overflowY).toBe("auto");
+    // Well under the window once its entries shrink: the cap comes off.
+    height = 300;
+    Object.defineProperties(panel, { scrollHeight: { value: 298, configurable: true }, offsetHeight: { value: 300, configurable: true }, clientHeight: { value: 298, configurable: true } });
+    resized();
+    expect(panel.style.overflowY).toBe("");
+  });
+
+  it("moves left when it grows wider than the room on the right", () => {
+    const { panel } = open(100, 900);
+    expect(panel.style.left).toBe("900px");
+    width = 400;
+    resized();
+    expect(panel.style.left).toBe("792px");
+  });
+
+  it("opened at another point: placed from there, not kept at the higher of the two", () => {
+    const { panel, rerender } = open(500);
+    height = 400;
+    resized();
+    expect(panel.style.top).toBe("392px");
+    height = 100;
+    rerender(menu(10, 600));
+    expect(panel.style.top).toBe("600px");
+  });
+
   it("doesn't move back down when it shrinks (a list filtered while typing)", () => {
-    const panel = open(500);
+    const { panel } = open(500);
     height = 400;
     resized();
     expect(panel.style.top).toBe("392px");
