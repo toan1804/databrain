@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, CheckCircle2, ChevronDown, Info, X, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Info, X, XCircle } from "lucide-react";
 import { useStore } from "../store";
 import { comboMatches, placeComboList } from "../lib/util";
 
@@ -111,7 +111,27 @@ export function Modal({
   );
 }
 
-/** Floating panel anchored to a screen point; closes on outside click / Escape. */
+/** Margin kept between a popover and the window's edges. */
+const EDGE = 8;
+
+/**
+ * Where a panel of `width` × `height` opened at (`x`, `y`) fits in a window
+ * of `vw` × `vh`: moved left or up as far as needed, never past the top-left
+ * corner. `tall`: it is taller than the window (it scrolls).
+ */
+export function placePopover(x: number, y: number, width: number, height: number, vw: number, vh: number) {
+  return {
+    x: Math.max(4, Math.min(x, vw - width - EDGE)),
+    y: Math.max(4, Math.min(y, vh - height - EDGE)),
+    tall: height > vh - 4 - EDGE,
+  };
+}
+
+/**
+ * Floating panel anchored to a screen point; closes on outside click / Escape.
+ * Placed again whenever its size changes (entries that load after it opens)
+ * or the window is resized; taller than the window, it scrolls.
+ */
 export function Popover({
   x,
   y,
@@ -126,15 +146,25 @@ export function Popover({
   className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ x, y });
+  const [pos, setPos] = useState({ x, y, tall: false });
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const r = el.getBoundingClientRect();
-    setPos({
-      x: Math.max(4, Math.min(x, window.innerWidth - r.width - 8)),
-      y: Math.max(4, Math.min(y, window.innerHeight - r.height - 8)),
-    });
+    const place = () => {
+      // Capped by us (taller than the window): its natural height is `scrollHeight`.
+      const r = el.getBoundingClientRect();
+      const height = el.style.maxHeight ? el.scrollHeight : r.height;
+      const next = placePopover(x, y, r.width, height, window.innerWidth, window.innerHeight);
+      setPos((p) => (p.x === next.x && p.y === next.y && p.tall === next.tall ? p : next));
+    };
+    place();
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    ro?.observe(el);
+    window.addEventListener("resize", place);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", place);
+    };
   }, [x, y]);
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -153,11 +183,96 @@ export function Popover({
     <div
       ref={ref}
       className={`fixed z-50 rounded-lg border border-line bg-panel p-1 shadow-xl ${className}`}
-      style={{ left: pos.x, top: pos.y }}
+      style={{ left: pos.x, top: pos.y, ...(pos.tall ? { maxHeight: `calc(100vh - ${4 + EDGE}px)`, overflowY: "auto" as const } : {}) }}
     >
       {children}
     </div>,
     document.body,
+  );
+}
+
+/**
+ * Menu entry that opens more entries beside the menu: on hover, on click, or
+ * with → (← or Escape closes). Its panel is a child of the menu, so a click
+ * in it is not an outside click; it is placed to the right of the entry, or
+ * to the left where the window ends.
+ */
+export function SubMenu({ icon, label, hint, children }: { icon?: ReactNode; label: string; hint?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const closing = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const id = useId();
+  useEffect(() => () => clearTimeout(closing.current), []);
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const b = btn.current?.getBoundingClientRect();
+    const p = panel.current?.getBoundingClientRect();
+    if (!b || !p) return;
+    const right = b.right + 2;
+    const x = right + p.width <= window.innerWidth - EDGE ? right : Math.max(4, b.left - p.width - 2);
+    setPos({ x, y: placePopover(0, b.top - 5, 0, p.height, window.innerWidth, window.innerHeight).y });
+  }, [open]);
+  const show = () => {
+    clearTimeout(closing.current);
+    setOpen(true);
+  };
+  // A moment's grace: the pointer crosses the gap to the panel.
+  const hide = () => {
+    clearTimeout(closing.current);
+    closing.current = setTimeout(() => setOpen(false), 150);
+  };
+  const focusFirst = () => requestAnimationFrame(() => panel.current?.querySelector<HTMLElement>("button:not([disabled])")?.focus());
+  return (
+    <div onMouseEnter={show} onMouseLeave={hide}>
+      <button
+        ref={btn}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={() => (show(), focusFirst())}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            show();
+            focusFirst();
+          }
+        }}
+        className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-fg hover:bg-hover ${open ? "bg-hover" : ""}`}
+      >
+        <span className="flex w-4 justify-center text-muted">{icon}</span>
+        <span className="flex-1">{label}</span>
+        {hint && <span className="text-[11px] text-muted">{hint}</span>}
+        <ChevronRight size={13} className="text-muted" aria-hidden />
+      </button>
+      {open && (
+        <div
+          ref={panel}
+          id={id}
+          role="menu"
+          aria-label={label}
+          className="fixed z-50 w-60 rounded-lg border border-line bg-panel p-1 shadow-xl"
+          style={pos ? { left: pos.x, top: pos.y, maxHeight: `calc(100vh - ${4 + EDGE}px)`, overflowY: "auto" } : { left: 0, top: 0, visibility: "hidden" }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft" || e.key === "Escape") {
+              // Escape closes only this panel, not the whole menu.
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              setOpen(false);
+              btn.current?.focus();
+            }
+          }}
+        >
+          {children}
+        </div>
+      )}
+    </div>
   );
 }
 
