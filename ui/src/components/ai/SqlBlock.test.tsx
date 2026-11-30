@@ -100,13 +100,16 @@ describe("Run in tab", () => {
     await user.click(screen.getByRole("button", { name: /Run in tab/ }));
     await waitFor(() => expect(toast).toHaveBeenCalled());
     expect(toast.mock.calls[0][0]).toContain("Choose the tab's connection");
+    expect(useStore.getState().tabs.at(-1)?.sql).toBe(q);
     unmount();
+    useStore.setState({ tabs: [] });
     useAi.setState({ connectionId: "chat-conn" });
     inApp = false;
     render(<SqlBlock code={q} lang="sql" />);
     await user.click(screen.getByRole("button", { name: /Run in tab/ }));
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
     expect(toast.mock.calls[1][0]).toContain("run in the DataBrain app");
+    expect(useStore.getState().tabs.at(-1)?.sql).toBe(q);
     expect(parts).not.toHaveBeenCalled();
     expect(runTab).not.toHaveBeenCalled();
   });
