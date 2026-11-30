@@ -128,7 +128,7 @@ export function sqlEditorExtensions(o: SqlEditorSetup): Extension[] {
     bracketMatching(),
     closeBrackets(),
     // Keywords for the clause, the connection's tables and columns.
-    sqlAssist(o.connectionId),
+    sqlAssist(o.connectionId, () => o.editorKey),
     // Inline AI suggestions (Tab accepts), when turned on in Settings → Editor.
     ghostCompletion(o.connectionId),
     // Tips after a run: partition / index / cluster key (underlines + hover).

@@ -7,7 +7,10 @@ import { LanguageSupport } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { api } from "../lib/api";
-import { completeSql, type MetaProvider, type SqlOption } from "../lib/sqlComplete";
+import { completeSql, resolveTable, selectListColumns, unquote, type MetaProvider, type SqlOption } from "../lib/sqlComplete";
+import type { CombinedPartView } from "../lib/bindings/CombinedPartView";
+import type { CombinedStatementView } from "../lib/bindings/CombinedStatementView";
+import { partAt } from "./combinedExt";
 import { allSnippets, matchSnippets, snippetPreview } from "../lib/snippets";
 import type { ConnectorKind, DbObject } from "../lib/types";
 import { columnRoles } from "../lib/queryHints";
@@ -150,12 +153,16 @@ export function canFetchMetadata(conn: { connected: boolean; config: { auth: { m
 /**
  * Metadata for completion (loads on demand, filtered by the typed text).
  * `onLate` runs when a server answer arrives after the list was shown.
+ * `live: false`: only what is known without asking the server (the
+ * explorer's cache, the local index), never a connection opened: a
+ * combined query's part, while typing in another connection's tab, must
+ * not wake its warehouse (docs/design/combined-phase3.md §4).
  */
-export function storeProvider(connId: string, onLate?: () => void): MetaProvider | null {
+export function storeProvider(connId: string, onLate?: () => void, opts: { live?: boolean } = {}): MetaProvider | null {
   const st = useStore.getState();
   const conn = st.connections.find((c) => c.id === connId);
   if (!conn) return null;
-  const live = canFetchMetadata(conn);
+  const live = opts.live !== false && canFetchMetadata(conn);
   const once = (key: string, f: () => Promise<unknown>) => {
     if (loading.has(key)) return;
     loading.add(key);
@@ -244,18 +251,128 @@ export function storeProvider(connId: string, onLate?: () => void): MetaProvider
       if (l === undefined && live) void loadLayout(connId, schema, table);
       return l ? columnRoles(l) : undefined;
     },
-    virtualTables: () =>
-      conn.config.kind !== "duckdb"
-        ? []
-        : useStore
-            .getState()
-            .outputs.filter((o) => o.state !== "evicted")
-            .flatMap((o) => {
-              const cols = o.columns.map((c) => c.name);
-              const names = [o.handle, ...(o.name ? [o.name] : []), ...(o.version_of ? [`${o.version_of[0]}__${o.version_of[1]}`] : [])];
-              return names.map((name) => ({ schema: "results", name, columns: cols }));
-            }),
+    virtualTables: () => (conn.config.kind !== "duckdb" ? [] : outputTables()),
   };
+}
+
+/** The outputs as DuckDB reads them (`results.<handle>`, `results.<name>`). */
+function outputTables(): { schema: string; name: string; columns: string[] }[] {
+  return useStore
+    .getState()
+    .outputs.filter((o) => o.state !== "evicted")
+    .flatMap((o) => {
+      const cols = o.columns.map((c) => c.name);
+      const names = [o.handle, ...(o.name ? [o.name] : []), ...(o.version_of ? [`${o.version_of[0]}__${o.version_of[1]}`] : [])];
+      return names.map((name) => ({ schema: "results", name, columns: cols }));
+    });
+}
+
+/**
+ * Kept part columns found lately, by connection and SQL (asked again after
+ * a while: a run may read them anew). None found is asked again next time
+ * (a run may keep them any moment; the question is a local lookup).
+ */
+const keptColumns = new Map<string, { at: number; cols: string[] }>();
+const KEPT_TTL = 10_000;
+
+async function keptPartColumns(connId: string, sql: string): Promise<string[]> {
+  const key = `${connId}\u0000${sql}`;
+  const hit = keptColumns.get(key);
+  if (hit && Date.now() - hit.at < KEPT_TTL) return hit.cols;
+  const cols = await api.keptPartColumns(connId, sql).catch(() => [] as string[]);
+  if (cols.length) {
+    keptColumns.set(key, { at: Date.now(), cols });
+    if (keptColumns.size > 200) keptColumns.delete(keptColumns.keys().next().value!);
+  }
+  return cols;
+}
+
+const IDENT_RE = String.raw`(?:[A-Za-z_][\w$]*|"(?:[^"]|"")*"|\x60[^\x60]*\x60|\[[^\]]*\])`;
+
+/**
+ * Part `p`'s columns, for the query around the parts, from what is known
+ * without asking a server (docs/design/combined-phase3.md §4), in order: the
+ * CTE's own column list (`c(cid, name) AS (@crm …)`); the part's last output
+ * in this tab (`key`, the run key); the kept part types; the part's own
+ * select list, or for `SELECT * FROM t` the cached columns of `t`.
+ */
+export async function partColumns(doc: string, stmt: CombinedStatementView, p: CombinedPartView, key: string | undefined): Promise<string[] | undefined> {
+  const head = doc.slice(stmt.start, p.body_start);
+  const list = new RegExp(`(${IDENT_RE})\\s*\\(([^()]*)\\)\\s*as\\s+(?:not\\s+)?(?:materialized\\s+)?$`, "i").exec(head);
+  if (list && unquote(list[1]).toLowerCase() === p.name.toLowerCase()) {
+    const names = list[2].split(",").map((x) => unquote(x.trim())).filter(Boolean);
+    if (names.length) return names;
+  }
+  const conn = p.connection;
+  if (!conn) return undefined;
+  const name = p.name.toLowerCase();
+  const out = useStore
+    .getState()
+    .outputs.filter((o) => key && o.tab_id === key && o.state !== "evicted" && o.connection_id === conn.id && (o.part ?? o.part_of)?.toLowerCase() === name)
+    .sort((a, b) => b.created_at - a.created_at)[0];
+  if (out?.columns.length) return out.columns.map((c) => c.name);
+  const kept = await keptPartColumns(conn.id, p.sql);
+  if (kept.length) return kept;
+  const read = selectListColumns(p.sql, conn.kind);
+  if (!read) return undefined;
+  if ("columns" in read) return read.columns;
+  const cache = storeProvider(conn.id, undefined, { live: false });
+  if (!cache) return undefined;
+  const t = await resolveTable(cache, read.star);
+  return t ? cache.columns(t.schema, t.name) : undefined;
+}
+
+/** A provider of nothing, in `kind`'s dialect. */
+const emptyProvider = (kind: ConnectorKind): MetaProvider => ({
+  kind,
+  schemas: () => undefined,
+  objects: async () => undefined,
+  cachedObjects: () => [],
+  searchTables: async () => [],
+  columns: async () => undefined,
+});
+
+/**
+ * The query around a combined statement's parts runs in DuckDB on the
+ * Results connection: its tables are the parts (their columns from
+ * [`partColumns`]) and the outputs, never the tab's connection's.
+ */
+function outerProvider(doc: string, stmt: CombinedStatementView, key: string | undefined, onLate: () => void): MetaProvider {
+  const results = useStore.getState().connections.find((c) => c.config.kind === "duckdb" && c.config.options?.databrain_results === "1");
+  const base = (results && storeProvider(results.id, onLate)) || { ...emptyProvider("duckdb"), virtualTables: outputTables };
+  return {
+    ...base,
+    kind: "duckdb",
+    cteColumns: (name) => {
+      const p = stmt.parts.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      return p ? partColumns(doc, stmt, p, key) : undefined;
+    },
+  };
+}
+
+/** After `AS (@` (a part's connection being written): the connections, by name. */
+function connectionNames(ctx: CompletionContext): CompletionResult | null {
+  const before = ctx.state.sliceDoc(Math.max(0, ctx.pos - 300), ctx.pos);
+  const m = /\bas\s*(?:(?:not\s+)?materialized\s*)?\(\s*@(?:"([^"\n]*)|([\w$.-]*))$/i.exec(before);
+  if (!m) return null;
+  const quoted = m[1] !== undefined;
+  const typed = (m[1] ?? m[2] ?? "").toLowerCase();
+  const from = ctx.pos - typed.length - (quoted ? 1 : 0);
+  const options: Completion[] = [];
+  for (const c of useStore.getState().connections) {
+    const n = c.name.toLowerCase();
+    const rank = n.startsWith(typed) ? 0 : n.includes(typed) ? 1 : -1;
+    if (rank < 0) continue;
+    const bare = /^[A-Za-z_][\w$]*$/.test(c.name);
+    options.push({
+      label: c.name,
+      type: "namespace",
+      detail: [traitsOf(c.config.kind).name, c.env !== "none" ? c.env : "", c.config.read_only ? "read-only" : ""].filter(Boolean).join(" · "),
+      apply: bare && !quoted ? c.name : `"${c.name.replace(/"/g, '""')}"`,
+      boost: rank === 0 ? 10 : 0,
+    });
+  }
+  return options.length ? { from, options, filter: false } : null;
 }
 
 const CM_TYPE: Record<SqlOption["type"], string> = {
@@ -290,9 +407,21 @@ function toCompletion(o: SqlOption): Completion {
 const WINDOW_BEFORE = 20_000;
 const WINDOW_AFTER = 5_000;
 
-/** Completion for the connection returned by `getConnId` (read on each request). */
-export function sqlAssist(getConnId: () => string | null | undefined): Extension {
-  const source = async (ctx: CompletionContext): Promise<CompletionResult | null> => {
+/**
+ * Completion for the connection returned by `getConnId` (read on each
+ * request). In a combined query (docs/design/combined-phase3.md §4): after
+ * `AS (@` the connections' names; inside a part its own connection's
+ * tables and columns, cache-only and in its dialect; in the query around
+ * the parts DuckDB's, with each part's columns. `getKey`: the run key, whose
+ * outputs hold the parts' last rows.
+ */
+export function sqlAssist(getConnId: () => string | null | undefined, getKey?: () => string | undefined): Extension {
+  return autocompletion({ override: [completionSource(getConnId, getKey)], activateOnTyping: true, icons: true, maxRenderedOptions: 80, defaultKeymap: true });
+}
+
+/** [`sqlAssist`]'s completion source. */
+export function completionSource(getConnId: () => string | null | undefined, getKey?: () => string | undefined) {
+  return async (ctx: CompletionContext): Promise<CompletionResult | null> => {
     const id = getConnId();
     const view = ctx.view;
     const doc0 = ctx.state.doc;
@@ -300,20 +429,39 @@ export function sqlAssist(getConnId: () => string | null | undefined): Extension
     const onLate = () => {
       if (view && view.state.doc === doc0) startCompletion(view);
     };
-    const p = id ? storeProvider(id, onLate) : null;
+    const named = connectionNames(ctx);
+    if (named) return named;
+    const lineFrom = (pos: number) => ctx.state.doc.lineAt(pos).from;
+    let base = ctx.pos > WINDOW_BEFORE ? lineFrom(ctx.pos - WINDOW_BEFORE) : 0;
+    let end = Math.min(ctx.state.doc.length, ctx.pos + WINDOW_AFTER);
+    let p: MetaProvider | null;
+    let doc: string;
+    const at = partAt(ctx.state, ctx.pos);
+    if (at?.part) {
+      // Inside a part: its SQL only, on its connection, from what is known (never asks its server).
+      if (ctx.pos < at.part.inner_start || !at.part.connection) return null;
+      base = at.part.inner_start;
+      end = at.part.inner_end;
+      p = storeProvider(at.part.connection.id, onLate, { live: false }) ?? emptyProvider(at.part.connection.kind);
+      doc = ctx.state.doc.sliceString(base, end);
+    } else if (at) {
+      // Around the parts: their bodies left out (their tables aren't this query's).
+      const all = ctx.state.doc.toString();
+      p = outerProvider(all, at.stmt, getKey?.(), onLate);
+      let text = ctx.state.doc.sliceString(base, end);
+      for (const x of at.stmt.parts) {
+        const from = Math.max(x.body_start + 1, base);
+        const to = Math.min(x.body_end - 1, end);
+        if (from < to) text = text.slice(0, from - base) + text.slice(from - base, to - base).replace(/[^\n]/g, " ") + text.slice(to - base);
+      }
+      doc = text;
+    } else {
+      p = id ? storeProvider(id, onLate) : null;
+      doc = ctx.state.doc.sliceString(base, end);
+    }
     // SQL completion only for SQL sources (other languages: none yet).
     if (p && traitsOf(p.kind).language !== "sql") return null;
-    const lineFrom = (pos: number) => ctx.state.doc.lineAt(pos).from;
-    const base = ctx.pos > WINDOW_BEFORE ? lineFrom(ctx.pos - WINDOW_BEFORE) : 0;
-    const doc = ctx.state.doc.sliceString(base, Math.min(ctx.state.doc.length, ctx.pos + WINDOW_AFTER));
-    const provider: MetaProvider = p ?? {
-      kind: "postgres",
-      schemas: () => undefined,
-      objects: async () => undefined,
-      cachedObjects: () => [],
-      searchTables: async () => [],
-      columns: async () => undefined,
-    };
+    const provider: MetaProvider = p ?? emptyProvider("postgres");
     const r = await completeSql(doc, ctx.pos - base, provider, ctx.explicit);
     if (ctx.aborted) return null;
     // Snippets for the word being typed (not after a dot: that's a path).
@@ -328,5 +476,4 @@ export function sqlAssist(getConnId: () => string | null | undefined): Extension
     if (snipOptions.length && word && base + r.from === word.from) options.splice(Math.min(1, options.length), 0, ...snipOptions);
     return { from: base + r.from, options, filter: false };
   };
-  return autocompletion({ override: [source], activateOnTyping: true, icons: true, maxRenderedOptions: 80, defaultKeymap: true });
 }

@@ -305,6 +305,7 @@ pub fn run() {
             commands::queries::statement_at_cursor,
             commands::queries::statement_spans,
             commands::queries::combined_parts,
+            commands::queries::kept_part_columns,
             commands::results::summarize_selection,
             commands::results::load_result,
             commands::results::edit_target,

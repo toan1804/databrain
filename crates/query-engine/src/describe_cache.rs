@@ -119,6 +119,14 @@ impl QueryEngine {
         self.describes.forget(connection_id);
     }
 
+    /// The column names of a combined query's part as they were last read
+    /// for pushdown (by connection and the part's SQL with its parameters
+    /// bound), for completion in the query around the parts: never asks
+    /// the server. Empty when none are kept.
+    pub fn kept_part_columns(&self, connection_id: &str, sql: &str) -> Vec<String> {
+        self.describes.part_types(connection_id, sql).map(|v| v.into_iter().map(|(n, _)| n).collect()).unwrap_or_default()
+    }
+
     pub(crate) fn kept_part_types(&self, connection_id: &str, sql: &str) -> Option<Vec<(String, crate::pushdown::TypeClass)>> {
         self.describes.part_types(connection_id, sql)
     }

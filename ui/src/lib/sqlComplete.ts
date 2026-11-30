@@ -32,6 +32,8 @@ export interface MetaProvider {
   packageMembers?(schema: string, pkg: string): Promise<DbObject[]>;
   /** Extra virtual tables, e.g. DuckDB `results.<output>`. */
   virtualTables?(): { schema: string; name: string; columns: string[] }[];
+  /** The columns of a CTE of the statement, when known (a combined query's part); asks no server. */
+  cteColumns?(name: string): Promise<string[] | undefined> | string[] | undefined;
 }
 
 export type OptionType = "keyword" | "function" | "procedure" | "package" | "table" | "view" | "column" | "schema" | "catalog" | "alias";
@@ -170,6 +172,74 @@ export function tableRefs(stmt: string): TableRef[] {
     }
   }
   return out;
+}
+
+/** Words that end an expression but never name it (`CASE … END`, `x IS NULL`). */
+const NOT_A_NAME = new Set(["end", "null", "true", "false", "asc", "desc", "and", "or", "not", "distinct", "all"]);
+
+/**
+ * The columns a query gives, read from its text (a combined query's part):
+ * the names in its top-level select list (an alias, else a column's last
+ * name; an expression without a name is left out), or, for `SELECT * FROM
+ * t`, the table it reads (`star`). `null` when neither can be told.
+ */
+export function selectListColumns(sql: string, kind: ConnectorKind): { columns: string[] } | { star: string[] } | null {
+  const clean = blankLiterals(sql, lexOptionsFor(kind));
+  let depth = 0;
+  let from = -1;
+  let to = clean.length;
+  let fromAt = -1;
+  const re = /[()]|\b(select|from|where|group|order|limit|union|intersect|except|having|qualify|window|into|fetch|offset)\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(clean))) {
+    if (m[0] === "(") depth++;
+    else if (m[0] === ")") depth--;
+    else if (depth !== 0) continue;
+    else if (from < 0) {
+      if (m[1].toLowerCase() === "select") from = m.index + m[0].length;
+    } else {
+      to = m.index;
+      if (m[1].toLowerCase() === "from") fromAt = m.index;
+      break;
+    }
+  }
+  if (from < 0) return null;
+  // The list's items, split at its top-level commas.
+  const items: string[] = [];
+  let d = 0;
+  let at = from;
+  for (let i = from; i < to; i++) {
+    const c = clean[i];
+    if (c === "(") d++;
+    else if (c === ")") d--;
+    else if (c === "," && d === 0) {
+      items.push(clean.slice(at, i));
+      at = i + 1;
+    }
+  }
+  items.push(clean.slice(at, to));
+  if (items.length) items[0] = items[0].replace(/^\s*(?:distinct\s+on\s*\([^)]*\)|distinct|all)\s+/i, " ").replace(/^\s*top\s+\d+(?:\s+percent)?\s+/i, " ");
+  const path = new RegExp(`^${IDENT}(?:\\s*\\.\\s*${IDENT})*$`);
+  const named = new RegExp(`(?:\\bas\\s+|[\\w)\\]"\x60]\\s+)(${IDENT})$`, "i");
+  const columns: string[] = [];
+  for (const raw of items) {
+    const t = raw.trim();
+    if (!t) continue;
+    if (t === "*") {
+      if (items.length > 1 || fromAt < 0) return null;
+      const refs = tableRefs(clean.slice(fromAt));
+      return refs.length === 1 && !/\bjoin\b|,/i.test(clean.slice(fromAt)) ? { star: refs[0].parts } : null;
+    }
+    if (/\.\s*\*$/.test(t)) return null;
+    if (path.test(t)) {
+      const ps = splitPath(t.replace(/\s*\.\s*/g, "."));
+      columns.push(unquote(ps[ps.length - 1]));
+      continue;
+    }
+    const a = named.exec(t);
+    if (a && !NOT_A_NAME.has(a[1].toLowerCase())) columns.push(unquote(a[1]));
+  }
+  return columns.length ? { columns } : null;
 }
 
 /** Names defined as CTEs (`WITH name AS (`). */
@@ -316,6 +386,10 @@ async function columnsFor(
   p: MetaProvider,
   parts: string[],
 ): Promise<{ table: string; columns: string[]; roles?: Record<string, string>; comments?: Record<string, string> } | undefined> {
+  if (parts.length === 1 && p.cteColumns) {
+    const cte = await p.cteColumns(parts[0]);
+    if (cte) return { table: parts[0], columns: cte };
+  }
   const virt = p.virtualTables?.() ?? [];
   const last = parts[parts.length - 1].toLowerCase();
   const v = virt.find((t) => t.name.toLowerCase() === last && (parts.length === 1 || parts[parts.length - 2].toLowerCase() === t.schema.toLowerCase()));
