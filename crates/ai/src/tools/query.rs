@@ -128,12 +128,13 @@ impl ToolContext {
                 },
                 Some(self.cancel.clone()),
             )
-            .await?;
+            .await
+            .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Query))?;
         let mut text = String::new();
         let mut display = Vec::new();
         for o in &outcomes {
             if let Some(e) = &o.error {
-                text.push_str(&format!("Statement {} failed: {}\n", o.index + 1, e.message));
+                text.push_str(&format!("Statement {} failed: {}{}\n", o.index + 1, e.message, super::running::stopped_note(e)));
                 display.push(json!({"index": o.index, "error": e.message}));
                 continue;
             }
@@ -226,22 +227,32 @@ impl ToolContext {
                 )));
             }
         }
-        if depth < 5 && src.config.kind == databrain_connector_core::ConnectorKind::Duckdb {
-            // An input that is no longer kept (dropped, not saved at quit,
-            // trimmed) can't be checked: its rows' connection is unknown, so
-            // the output isn't shared (a combined query's join reads its parts so).
-            let names = databrain_connector_core::external::referenced_results(&o.sql);
-            let inputs = self.engine.outputs().referenced(&o.sql);
-            if inputs.len() < names.len() {
-                return Err(AiError::Policy(format!(
-                    "{} is built on a result that is no longer kept, so where its rows came from can't be checked; run its query again",
-                    o.handle
-                )));
-            }
-            for input in inputs {
-                if input.result_id != o.result_id {
-                    self.check_output_tables(&input, depth + 1)?;
-                }
+        if src.config.kind == databrain_connector_core::ConnectorKind::Duckdb {
+            self.check_sql_inputs(&o.sql, Some(&o.result_id), depth + 1, &o.handle)?;
+        }
+        Ok(())
+    }
+
+    /// The outputs DuckDB SQL `sql` reads (`results.<x>`) may be shared, each
+    /// checked as an input at `depth` (deeper than 5: not checked further);
+    /// `label` names what is built on them, `own` its own result (skipped).
+    pub(super) fn check_sql_inputs(&self, sql: &str, own: Option<&str>, depth: usize, label: &str) -> Result<()> {
+        if depth > 5 {
+            return Ok(());
+        }
+        // An input that is no longer kept (dropped, not saved at quit,
+        // trimmed) can't be checked: its rows' connection is unknown, so
+        // the output isn't shared (a combined query's join reads its parts so).
+        let names = databrain_connector_core::external::referenced_results(sql);
+        let inputs = self.engine.outputs().referenced(sql);
+        if inputs.len() < names.len() {
+            return Err(AiError::Policy(format!(
+                "{label} is built on a result that is no longer kept, so where its rows came from can't be checked; run its query again"
+            )));
+        }
+        for input in inputs {
+            if Some(input.result_id.as_str()) != own {
+                self.check_output_tables(&input, depth)?;
             }
         }
         Ok(())
@@ -602,12 +613,13 @@ impl ToolContext {
                 },
                 Some(self.cancel.clone()),
             )
-            .await?;
+            .await
+            .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Outputs))?;
         let mut text = String::new();
         let mut display = Vec::new();
         for o in &outcomes {
             if let Some(e) = &o.error {
-                text.push_str(&format!("ERROR: {}\n", e.message));
+                text.push_str(&format!("ERROR: {}{}\n", e.message, super::running::stopped_note(e)));
                 continue;
             }
             for n in &o.notices {
@@ -665,8 +677,9 @@ impl ToolContext {
                 &self.hub,
                 RunRequest {
                     connection_id: self.profile.id.clone(),
+                    // Over MCP, the MCP server's (`ai-sample:mcp`), as its other runs.
                     tab_id: databrain_workspace::SessionRole::Ai {
-                        chat: self.session_id.clone().unwrap_or_default(),
+                        chat: self.session_id.clone().unwrap_or_else(|| "mcp".into()),
                         part: databrain_workspace::AiPart::Sample,
                     }
                     .key(),
@@ -674,7 +687,7 @@ impl ToolContext {
                     base_offset: 0,
                     row_limit: Some(n),
                     confirmed: true,
-                    origin: Origin::Ai,
+                    origin: if self.caller == Caller::Mcp { Origin::Mcp } else { Origin::Ai },
                     session_key: None,
                     output_name: None,
                     params: Default::default(),
@@ -686,10 +699,11 @@ impl ToolContext {
                 },
                 Some(self.cancel.clone()),
             )
-            .await?;
+            .await
+            .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Sample))?;
         let o = outcomes.into_iter().next().ok_or_else(|| AiError::Internal("no result".into()))?;
         if let Some(e) = o.error {
-            return Err(AiError::Policy(e.message));
+            return Err(AiError::Policy(format!("{}{}", e.message, super::running::stopped_note(&e))));
         }
         let r = o.result.ok_or_else(|| AiError::Internal("no rows".into()))?;
         let rs = self.engine.results().get(&r.id).map_err(|e| AiError::Internal(e.to_string()))?;

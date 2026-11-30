@@ -341,7 +341,11 @@ async fn run(args: Vec<String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // What its job steps run is listed (History → Running now) as the background runner's.
+    state.engine.set_owner_kind("jobs");
     let code = command(cmd, &args, &state).await;
+    // Its queries leave the app's Running now with it.
+    state.engine.unpublish();
     // Results and DuckDB work kept on disk don't outlive the run.
     crate::api::remove_spill_folders(&state.engine);
     code

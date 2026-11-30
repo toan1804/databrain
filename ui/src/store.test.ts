@@ -23,6 +23,8 @@ const pins: [string, boolean][] = [];
 let loadFails = false;
 /** What run_query was asked. */
 const ran: RunRequest[] = [];
+/** How the next refresh of one result (rerun_output) ends. */
+let rerunStatus: "success" | "error" = "success";
 
 vi.mock("./lib/api", () => ({
   isTauri: () => false,
@@ -77,7 +79,7 @@ vi.mock("./lib/api", () => ({
       const output = { ...out("r9", t, 1), state: "live" };
       handler?.({ type: "statement_started", job_id, tab_id: t, index: 1, sql: req.sql });
       handler?.({ type: "statement_finished", job_id, tab_id: t, index: 1, result: null, output, rows_affected: 0, duration_ms: 3, notices: [] } as never);
-      handler?.({ type: "job_finished", job_id, tab_id: t, status: "success", duration_ms: 7, in_transaction: false });
+      handler?.({ type: "job_finished", job_id, tab_id: t, status: rerunStatus, duration_ms: 7, in_transaction: false });
       return { status: "started", job_id, statements: [plan] };
     },
     deleteConnection: async (id: string) => {
@@ -579,6 +581,27 @@ describe("refreshing one result after saving edits", () => {
     expect(run.durationMs).toBe(500);
     expect(run.finishedStatus).toBe("success");
     expect(run.refreshOf).toBeUndefined();
+  });
+
+  it("keeps the run's stop reason; a failed refresh says it failed", async () => {
+    const plan = (i: number) => ({ index: i, sql: `select ${i}`, start: i * 10, end: i * 10 + 8, classification: { kind: "read" as const, missing_where: false, keyword: "SELECT" } });
+    const done = (i: number) => ({ plan: plan(i), status: "done" as const, notices: [], output: out(`r${i + 1}`, "t", i) });
+    const stopped = () =>
+      useStore.setState({
+        tabs: [{ id: "t", title: "q", sql: "", connection_id: "conn" } as never],
+        runs: { t: { jobId: "old", running: false, startedAt: 0, finishedStatus: "cancelled", stopReason: "Stopped by the assistant", durationMs: 500, statements: [done(0), done(1)], activeIndex: 1, connectionId: "conn" } },
+      });
+    stopped();
+    expect(await useStore.getState().refreshResult("t", 1)).toBe(true);
+    expect([useStore.getState().runs.t.finishedStatus, useStore.getState().runs.t.stopReason]).toEqual(["cancelled", "Stopped by the assistant"]);
+    stopped();
+    rerunStatus = "error";
+    try {
+      expect(await useStore.getState().refreshResult("t", 1)).toBe(true);
+      expect([useStore.getState().runs.t.finishedStatus, useStore.getState().runs.t.stopReason]).toEqual(["error", undefined]);
+    } finally {
+      rerunStatus = "success";
+    }
   });
 
   it("does nothing for a statement without a result, or while the tab runs", async () => {

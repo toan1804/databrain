@@ -558,6 +558,27 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE TABLE conn_writes_open (id INTEGER PRIMARY KEY AUTOINCREMENT, connection_id TEXT NOT NULL, since INTEGER NOT NULL);
     CREATE INDEX conn_writes_open_conn ON conn_writes_open (connection_id);
     "#,
+    // v29: queries running now in a process, published for the others to
+    // list and stop (docs/design/running-queries.md). Rows are the
+    // publishing process's to write; another only asks a stop.
+    r#"
+    CREATE TABLE running_queries (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        run_key TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        statement INTEGER NOT NULL,
+        statements INTEGER NOT NULL,
+        sql TEXT NOT NULL,
+        sql_cut INTEGER NOT NULL DEFAULT 0,
+        started_at INTEGER NOT NULL,
+        heartbeat_at INTEGER NOT NULL,
+        stop_asked_at INTEGER,
+        stop_reason TEXT
+    );
+    CREATE INDEX running_queries_owner ON running_queries (owner);
+    "#,
 ];
 
 impl Workspace {

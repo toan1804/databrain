@@ -13,6 +13,7 @@ use databrain_connector_core::sql::{ConnectionRef, parse_combined, part_ref_posi
 use databrain_workspace::{ConnectionProfile, find_connection, part_kind};
 
 const AI_OFF: &str = "a combined statement in it has a part on a connection where the AI is off";
+const NOT_MCP: &str = "a combined statement in it has a part on a connection that isn't shared with MCP";
 const PROVIDER: &str = "a combined statement in it has a part on a connection that doesn't allow this AI provider";
 const UNREADABLE: &str =
     "a combined statement in it can't be read (an unknown connection, or a part that isn't closed), so its parts' connections can't be checked";
@@ -28,6 +29,12 @@ const CUT: &str = "it holds a part of a combined statement without the start of 
 /// body, after its `@connection`, can't be told from SQL of the editor's
 /// own connection: the UI clips ghost text's window to the part there.
 pub fn refusal(all: &[ConnectionProfile], text: &str, kind: ConnectorKind, provider: Option<&str>) -> Option<String> {
+    refusal_for(all, text, kind, provider, false)
+}
+
+/// [`refusal`]; `mcp`: for an MCP client, which also needs every part's
+/// connection shared with MCP.
+pub fn refusal_for(all: &[ConnectionProfile], text: &str, kind: ConnectorKind, provider: Option<&str>, mcp: bool) -> Option<String> {
     let refs = part_ref_positions(text);
     if refs.is_empty() {
         return None;
@@ -37,7 +44,7 @@ pub fn refusal(all: &[ConnectionProfile], text: &str, kind: ConnectorKind, provi
         if !refs.iter().any(|r| (s.start..s.end).contains(r)) {
             continue;
         }
-        if let Some(why) = statement_refusal(all, &s.sql, provider) {
+        if let Some(why) = statement_refusal(all, &s.sql, provider, mcp) {
             return Some(why.into());
         }
         passed.push(s.start..s.end);
@@ -46,7 +53,7 @@ pub fn refusal(all: &[ConnectionProfile], text: &str, kind: ConnectorKind, provi
 }
 
 /// [`refusal`] for one statement holding a part reference.
-fn statement_refusal(all: &[ConnectionProfile], sql: &str, provider: Option<&str>) -> Option<&'static str> {
+fn statement_refusal(all: &[ConnectionProfile], sql: &str, provider: Option<&str>, mcp: bool) -> Option<&'static str> {
     let mut why = None;
     let parsed = parse_combined(sql, &mut |r| {
         let p = match r {
@@ -55,6 +62,8 @@ fn statement_refusal(all: &[ConnectionProfile], sql: &str, provider: Option<&str
         };
         if !p.ai_policy.ai_enabled {
             why.get_or_insert(AI_OFF);
+        } else if mcp && !p.ai_policy.mcp_enabled {
+            why.get_or_insert(NOT_MCP);
         } else if !crate::policy::provider_allowed(&p.ai_policy, provider) {
             why.get_or_insert(PROVIDER);
         }
@@ -122,6 +131,16 @@ mod tests {
 
     #[test]
     fn text_with_a_part_that_doesnt_allow_the_ai_is_refused() {
+        // For an MCP client, a part on a connection not shared with MCP;
+        // the same text passes for the chat, and a shared part passes both.
+        let mut conns = all();
+        conns.push(conn("c8", "Internal", ConnectorKind::Postgres, AiPolicy { mcp_enabled: false, ..Default::default() }));
+        conns.iter_mut().filter(|c| c.id != "c8").for_each(|c| c.ai_policy.mcp_enabled = true);
+        let internal = "with a as (@Internal select 1) select * from a";
+        assert_eq!(refusal_for(&conns, internal, ConnectorKind::Postgres, None, true).as_deref(), Some(NOT_MCP));
+        assert_eq!(refusal_for(&conns, internal, ConnectorKind::Postgres, Some("cloud"), false), None);
+        assert_eq!(refusal_for(&conns, "with a as (@crm select 1) select * from a", ConnectorKind::Postgres, None, true), None);
+
         let off = "with o as (@\"Sales PG\" select 1), p as (@Payroll select salary from staff) select * from o, p";
         assert_eq!(check(off, "cloud").as_deref(), Some(AI_OFF));
         assert_eq!(check("with a as (@\"Local only\" select 1) select * from a", "cloud").as_deref(), Some(PROVIDER));

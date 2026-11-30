@@ -719,6 +719,8 @@ async fn run(opts: Opts) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Listed in the app (History → Running now) as the terminal's, and stoppable from there.
+    state.engine.set_owner_kind("cli");
     // Ctrl-C: the statement stops on the server, reading and printing stop,
     // a question waiting for an answer is left.
     let cancel = databrain_connector_core::CancellationToken::new();
@@ -736,6 +738,8 @@ async fn run(opts: Opts) -> ExitCode {
     let mut stderr = std::io::stderr();
     let code = run_with(&state, opts, Io { out: &mut stdout, err: &mut stderr, ask: &ask, cancel: cancel.clone() }, terminal).await;
     let _ = stdout.flush();
+    // Its queries leave the app's Running now with it.
+    state.engine.unpublish();
     crate::api::remove_spill_folders(&state.engine);
     ExitCode::from(code)
 }

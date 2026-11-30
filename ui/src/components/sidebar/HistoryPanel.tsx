@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertCircle, Ban, CheckCircle2, Sparkles, History, Loader2, Play, Plug, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
+import { AlertCircle, Ban, CheckCircle2, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
 import { api, toError } from "../../lib/api";
-import type { HistoryClear, HistoryEntry, RunStatus } from "../../lib/types";
+import type { HistoryClear, HistoryEntry, Origin, RunningQuery, RunStatus } from "../../lib/types";
+import { useJobs } from "../../jobsStore";
+import { shownRuns, useRunning } from "../../runningStore";
 import { formatCount, formatDuration, relativeTime, sqlPreview } from "../../lib/util";
 import { openOutput } from "../../outputs";
 import { useStore } from "../../store";
@@ -9,6 +11,134 @@ import { MenuItem, MenuSeparator, Modal, Popover } from "../ui";
 import { PanelHeader, SearchBox } from "./primitives";
 
 // ------------------------------------------------------------------ history
+
+/** Who ran it, when not the user in a tab: a job step, a terminal, the explorer, the assistant, MCP. */
+function OriginBadge({ origin }: { origin: Origin }) {
+  if (origin === "job")
+    return (
+      <span className="flex shrink-0 items-center gap-0.5 rounded bg-hover px-1 text-fg" title="Run by a job step">
+        <Workflow size={9} /> Job
+      </span>
+    );
+  if (origin === "cli")
+    return (
+      <span className="flex shrink-0 items-center gap-0.5 rounded bg-hover px-1 text-fg" title="Run from a terminal with dbr">
+        <SquareTerminal size={9} /> Terminal
+      </span>
+    );
+  if (origin === "explorer")
+    return (
+      <span className="flex shrink-0 items-center gap-0.5 rounded bg-hover px-1 text-fg" title="Sample rows read by a table explorer tab">
+        <Table2 size={9} /> Explorer
+      </span>
+    );
+  if (origin === "ai" || origin === "mcp")
+    return (
+      <span className="flex shrink-0 items-center gap-0.5 rounded bg-accent/10 px-1 text-accent" title={origin === "mcp" ? "Run by an MCP client" : "Run by the AI assistant"}>
+        <Sparkles size={9} /> {origin === "mcp" ? "MCP" : "AI"}
+      </span>
+    );
+  return null;
+}
+
+/** Where a running query runs, in the user's names (an open tab's title, a job's and its step's…). */
+export function runPlaceLabel(r: RunningQuery): string {
+  const st = useStore.getState();
+  const jobs = useJobs.getState();
+  const tabTitle = (id: string) => st.tabs.find((t) => t.id === id)?.title;
+  const p = r.place;
+  switch (p.kind) {
+    case "tab":
+      return tabTitle(p.tab) ?? "Closed tab";
+    case "notebook": {
+      const name = st.notebooks.find((n) => n.id === p.notebook)?.name;
+      return name ? `Notebook ${name}` : "Notebook";
+    }
+    case "dashboard": {
+      const name = st.dashboards.find((d) => d.id === p.dashboard)?.name;
+      return name ? `Dashboard ${name}` : "Dashboard";
+    }
+    case "explorer": {
+      const t = tabTitle(p.tab);
+      return t ? `Explorer: ${t}` : "Table explorer";
+    }
+    case "assistant":
+      return "Assistant";
+    case "mcp":
+      return "MCP client";
+    case "terminal":
+      return "Terminal (dbr)";
+    case "job_step": {
+      const job = jobs.jobs.find((j) => j.id === p.job);
+      const step = (jobs.runs[p.job]?.nodes ?? job?.last_run?.nodes ?? []).find((n) => n.node_id === p.node)?.name;
+      return [job ? `Job ${job.name}` : "Job", step].filter(Boolean).join(" · ");
+    }
+    default:
+      return "DataBrain";
+  }
+}
+
+/** History → Running now: every query running in DataBrain (this app, the MCP server, dbr, the job runner), with Stop. */
+function RunningNow() {
+  const list = useRunning((s) => s.list);
+  const stopping = useRunning((s) => s.stopping);
+  const connections = useStore((s) => s.connections);
+  // Labels read the tabs' titles, notebooks and jobs: shown again when those change.
+  useStore((s) => s.tabs.map((t) => t.title).join("\n"));
+  useStore((s) => s.notebooks);
+  useJobs((s) => s.jobs);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!list.length) return;
+    // From now: a run that came while nothing ran is timed from its start.
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [list]);
+  const shown = shownRuns(list, now);
+  if (!shown.length) return null;
+  return (
+    <section aria-label="Running now" className="mx-1.5 mb-1.5 max-h-[40vh] shrink-0 overflow-auto rounded-md border border-line bg-panel-2/50 px-1 pb-1">
+      <div className="flex items-center gap-1.5 px-1.5 pb-0.5 pt-1.5 text-[10.5px] font-medium uppercase tracking-wide text-muted">
+        <Loader2 size={11} className="animate-spin text-accent" /> Running now · {shown.length}
+      </div>
+      {shown.map((r) => {
+        const busy = r.stopping || !!stopping[r.id];
+        const conn = connections.find((c) => c.id === r.connection_id)?.name ?? "Results";
+        return (
+          <div key={r.id} className="rounded-md px-1.5 py-1 hover:bg-hover" title={r.sql}>
+            <div className="flex items-start gap-1.5">
+              <span className="line-clamp-2 min-w-0 flex-1 break-all font-mono text-[11.5px]">{sqlPreview(r.sql, 140)}</span>
+              <button
+                type="button"
+                className="btn-ghost -my-0.5 shrink-0 px-1.5 py-0.5 text-[11px]"
+                disabled={busy}
+                aria-label={`Stop the query in ${runPlaceLabel(r)}`}
+                onClick={() => void useRunning.getState().stop(r.id)}
+              >
+                {busy ? <Loader2 size={10} className="animate-spin" /> : <Square size={9} />} {busy ? "Stopping…" : "Stop"}
+              </button>
+            </div>
+            <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[10.5px] text-muted">
+              <span className="min-w-0 truncate text-fg/80">{runPlaceLabel(r)}</span>
+              <span className="flex min-w-0 shrink items-center gap-1 truncate">
+                <Plug size={10} />
+                {conn}
+              </span>
+              <span className="shrink-0 tabular-nums">{formatDuration(Math.max(0, now - r.started_at))}</span>
+              {r.statements > 1 && (
+                <span className="shrink-0">
+                  statement {r.statement} of {r.statements}
+                </span>
+              )}
+              <OriginBadge origin={r.origin} />
+            </div>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
 
 /** Output produced by a history entry: opens it if it is still available. */
 function HistoryOutput({ handle }: { handle: string }) {
@@ -210,6 +340,7 @@ export function HistoryPanel() {
           }}
         />
       )}
+      <RunningNow />
       <div
         className="min-h-0 flex-1 overflow-auto px-1.5 pb-3"
         onScroll={(e) => {
@@ -299,26 +430,7 @@ export function HistoryPanel() {
                   {h.connection_name}
                 </span>
               )}
-              {h.origin === "job" && (
-                <span className="flex shrink-0 items-center gap-0.5 rounded bg-hover px-1 text-fg" title="Run by a job step">
-                  <Workflow size={9} /> Job
-                </span>
-              )}
-              {h.origin === "cli" && (
-                <span className="flex shrink-0 items-center gap-0.5 rounded bg-hover px-1 text-fg" title="Run from a terminal with dbr">
-                  <SquareTerminal size={9} /> Terminal
-                </span>
-              )}
-              {h.origin === "explorer" && (
-                <span className="flex shrink-0 items-center gap-0.5 rounded bg-hover px-1 text-fg" title="Sample rows read by a table explorer tab">
-                  <Table2 size={9} /> Explorer
-                </span>
-              )}
-              {(h.origin === "ai" || h.origin === "mcp") && (
-                <span className="flex shrink-0 items-center gap-0.5 rounded bg-accent/10 px-1 text-accent" title={h.origin === "mcp" ? "Run by an MCP client" : "Run by the AI assistant"}>
-                  <Sparkles size={9} /> {h.origin === "mcp" ? "MCP" : "AI"}
-                </span>
-              )}
+              <OriginBadge origin={h.origin} />
               {h.output_handle && <HistoryOutput handle={h.output_handle} />}
             </div>
           </div>

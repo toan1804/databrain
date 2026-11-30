@@ -57,6 +57,8 @@ async fn serve() -> ExitCode {
     }
     let engine = QueryEngine::new(crate::api::registry_with_outputs(Some(slot.clone())), ws, secrets, Arc::new(ResultStore::new()), hub.clone());
     slot.set(engine.external_tables());
+    // Listed in the app (History → Running now) as the MCP server's, and stoppable from there.
+    engine.set_owner_kind("mcp");
     crate::api::apply_results_memory_to(&engine);
     // Pinned outputs saved by the app are readable (read-only use) here too.
     if let Some(dir) = path.parent() {
@@ -74,6 +76,8 @@ async fn serve() -> ExitCode {
     let server = McpServer { engine: engine.clone(), hub };
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let served = server.serve(stdin, tokio::io::stdout()).await;
+    // Its queries leave the app's Running now with it.
+    engine.unpublish();
     // Results and DuckDB work kept on disk don't outlive the server.
     crate::api::remove_spill_folders(&engine);
     if let Err(e) = served {

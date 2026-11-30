@@ -134,6 +134,8 @@ export interface TabRun {
   running: boolean;
   startedAt: number;
   finishedStatus?: RunStatus;
+  /** Why it was stopped, when stopped for a reason (from History, by the assistant). */
+  stopReason?: string;
   durationMs?: number;
   statements: StatementRun[];
   /** Results kept from earlier runs of the tab (the user's "Keep"), shown

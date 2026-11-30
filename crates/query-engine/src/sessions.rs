@@ -343,7 +343,14 @@ impl QueryEngine {
         }
         jobs.insert(
             id.clone(),
-            JobHandle { connection_id: connection_id.to_string(), tab_id: tab_id.to_string(), session_key: session_key.to_string(), cancel, tab_closed: false },
+            JobHandle {
+                connection_id: connection_id.to_string(),
+                tab_id: tab_id.to_string(),
+                session_key: session_key.to_string(),
+                cancel,
+                tab_closed: false,
+                run: None,
+            },
         );
         Ok(Claim { engine: self, id, kept: false })
     }

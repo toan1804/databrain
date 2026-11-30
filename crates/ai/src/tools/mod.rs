@@ -6,6 +6,9 @@ mod jobs;
 mod notes;
 pub use notes::MAX_PENDING_NOTES;
 mod query;
+mod running;
+pub(crate) use running::RUNNING_TOOLS;
+pub use running::RunningScope;
 mod schema;
 mod specs;
 mod ui;
@@ -155,6 +158,8 @@ impl ToolContext {
             "list_knowledge_notes" => self.list_notes(args),
             "save_query" => self.save_query(args).await,
             "list_connections" => self.list_connections(),
+            "list_running_queries" => Ok(self.running_scope().list()),
+            "stop_query" => Ok(self.running_scope().stop(args)),
             "list_jobs" => self.list_jobs(args),
             "get_job" => self.get_job(args),
             "create_job" => self.create_job(args).await,

@@ -32,7 +32,7 @@ export function RunSummary({ run }: { run: TabRun }) {
   }
   return (
     <span>
-      {run.finishedStatus === "cancelled" ? "Cancelled · " : run.finishedStatus === "error" ? "Failed · " : ""}
+      {run.finishedStatus === "cancelled" ? `${run.stopReason ?? "Cancelled"} · ` : run.finishedStatus === "error" ? "Failed · " : ""}
       {run.durationMs !== undefined && formatDuration(run.durationMs)}
     </span>
   );
@@ -62,6 +62,8 @@ export function RunningView({ run, tabId }: { run: TabRun; tabId: string }) {
 export function ErrorView({ stmt, tabId, connectionId, count, noEditor = false }: { stmt: StatementRun; tabId: string; connectionId?: string | null; count: number; noEditor?: boolean }) {
   const e = stmt.error!;
   const cancelled = stmt.status === "cancelled";
+  // Stopped from elsewhere (History, the assistant): the reason is its message.
+  const stoppedFor = cancelled && e.code === "stopped";
   const send = useAi((s) => s.send);
   // Line in the editor, so "statement 1" isn't read as the editor's first one
   // when only a later statement was run.
@@ -84,10 +86,12 @@ export function ErrorView({ stmt, tabId, connectionId, count, noEditor = false }
       >
         <div className="mb-1 flex items-center gap-2 text-[13px] font-semibold">
           {cancelled ? <Ban size={15} className="text-muted" /> : <AlertCircle size={15} className="text-danger" />}
-          {cancelled
-            ? "Query cancelled"
-            : `${count > 1 ? `Statement ${stmt.plan.index + 1} of ${count}` : "Statement"} failed${line ? ` · line ${line}` : ""}`}
-          {e.code && <span className="rounded bg-panel px-1.5 font-mono text-[11px] text-muted">{e.code}</span>}
+          {stoppedFor
+            ? e.message
+            : cancelled
+              ? "Query cancelled"
+              : `${count > 1 ? `Statement ${stmt.plan.index + 1} of ${count}` : "Statement"} failed${line ? ` · line ${line}` : ""}`}
+          {e.code && !stoppedFor && <span className="rounded bg-panel px-1.5 font-mono text-[11px] text-muted">{e.code}</span>}
         </div>
         {!cancelled && <pre className="whitespace-pre-wrap break-words font-mono text-[12px] select-text">{e.message}</pre>}
         <div className="mt-2 font-mono text-[11px] text-muted">{sqlPreview(stmt.plan.sql, 200)}</div>

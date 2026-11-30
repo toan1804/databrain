@@ -26,6 +26,7 @@ mod lineage;
 mod outputs;
 mod queries;
 mod results;
+mod running;
 pub use connections::*;
 pub use drivers::*;
 pub use explorer::*;
@@ -35,6 +36,7 @@ pub use lineage::*;
 pub use outputs::*;
 pub use queries::*;
 pub use results::*;
+pub use running::*;
 
 /// Largest page the grid may request at once.
 const MAX_PAGE: usize = 5_000;

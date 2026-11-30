@@ -5,6 +5,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  RunningQuery,
+  StopOutcome,
   ExploreRows,
   TableUsageView,
   Job,
@@ -315,6 +317,10 @@ export const api = {
   /** Run the statement of output `handle` again as that result only; the tab's other results stay. */
   rerunOutput: (req: RunRequest, handle: string) => call<RunResponse>("rerun_output", { req, handle }),
   cancelQuery: (jobId: string) => call<boolean>("cancel_query", { jobId }),
+  /** Every query running now on this workspace (History → Running now). */
+  listRunningQueries: () => call<RunningQuery[]>("list_running_queries"),
+  /** Stop a running query, wherever it runs. */
+  stopRunningQuery: (id: string) => call<StopOutcome>("stop_running_query", { id }),
   closeTab: (tabId: string) => call<void>("close_tab", { tabId }),
   readSqlFile: (path: string) => call<SqlFile>("read_sql_file", { path }),
   /** Write connections (all when `ids` is null) to a file, without secrets. */
@@ -583,6 +589,11 @@ export const api = {
 
 export function onJobEvent(handler: (e: JobEvent) => void): Promise<UnlistenFn> {
   return listen<JobEvent>("job-event", (e) => handler(e.payload));
+}
+
+/** The list of running queries, whenever it changes. */
+export function onRunningQueries(handler: (list: RunningQuery[]) => void): Promise<UnlistenFn> {
+  return listen<RunningQuery[]>("running-queries", (e) => handler(e.payload));
 }
 
 export function onJobRun(handler: (e: JobRunEvent) => void): Promise<UnlistenFn> {

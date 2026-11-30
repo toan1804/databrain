@@ -232,6 +232,7 @@ UI: fetch_page(result_id, view, offset, limit ≤ 5,000) → rows as display str
 - `run_and_wait` is the same run for the AI, MCP and job steps. Its outcome comes on a channel of its own, so a lagging event subscriber can't lose the end of a run.
 - `connect.rs` resolves credentials, opens the SSH tunnel and applies the connect timeout. `probe.rs` does a DNS and TCP check first so a test tells "unknown host", "refused" and "no answer" apart.
 - Every run is written to `query_history` with its origin.
+- Running queries (docs/design/running-queries.md): a run's entry in the engine's `jobs` holds a `RunInfo` (origin, start, statement, its SQL) from its start to its end, listed by `QueryEngine::running`. Each process's engine publishes its runs that last over 2 s to `running_queries` in the workspace every 2 s (`running.rs`: upsert, remove the ended, take the stops asked for them, drop rows of a process not seen for 60 s), so the app lists the MCP server's, `dbr -i`'s and the background runner's (`running_everywhere`) and stops them through the table (`running_ask_stop`). The app sends the list to the UI as `running-queries` (`api::watch_running`).
 - Sessions, the run loop, cancellation, transactions, outputs and which safety check lives where: [QUERY_ENGINE.md](QUERY_ENGINE.md).
 
 ---
@@ -387,6 +388,7 @@ Defined once in `specs()` in `crates/ai/src/tools.rs`, with hand-written JSON Sc
 | `list_knowledge_notes`, `add_knowledge_note`, `update_knowledge_note` | Notes and glossary | saved as proposed unless `auto_approve_notes` |
 | `add_knowledge_join` | A join written in a document or said by the user (tables and columns checked against the index, with its source); used by `find_join_path` and `describe_table` without being seen in queries | saved as proposed unless `auto_approve_notes`; a join the user rejected is not recorded |
 | `list_connections` | Connections the assistant may use, plus Results (DuckDB) | |
+| `list_running_queries`, `stop_query` | Queries running now in any DataBrain process (`QueryEngine::running_everywhere`); stop one an assistant started in this process (`cancel_with`). No `connection` over MCP | each run on its own connection's rules: AI on, shared with MCP, provider allowed; SQL only of an assistant's run, under the outputs' checks (`tools/running.rs`) |
 | `list_jobs`, `get_job`, `create_job`, `update_job`, `run_job` | Read, create, change and run jobs (over MCP only `list_jobs` and `get_job`) | approval with a summary of what changes |
 | `save_query` | Save to saved queries | approval |
 | `get_editor`, `write_editor` | Read the editor; propose SQL as a diff (insert, replace selection, replace all, new tab) | the user accepts or rejects the diff |

@@ -247,6 +247,11 @@ pub fn run() {
             }
             // Scheduled jobs run while the app is open.
             tauri::async_runtime::spawn(async move { jobs::spawn_scheduler(jobs) });
+            // Running now (History): the list, sent when it changes.
+            {
+                let st = app.state::<AppState>();
+                tauri::async_runtime::spawn(api::watch_running(st.engine.clone(), st.hub.clone(), st.ui.clone()));
+            }
             // Idle sessions go back to the server (setting idle_disconnect_minutes).
             {
                 let engine = app.state::<AppState>().engine.clone();
@@ -332,6 +337,8 @@ pub fn run() {
             commands::queries::run_query,
             commands::queries::rerun_output,
             commands::queries::cancel_query,
+            commands::queries::list_running_queries,
+            commands::queries::stop_running_query,
             commands::queries::close_tab,
             commands::queries::set_auto_commit,
             commands::queries::read_sql_file,
@@ -500,6 +507,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Keep each tab's last result for the next start.
                 if let Some(state) = app.try_state::<AppState>() {
+                    // Its queries leave the other processes' lists with it.
+                    state.engine.unpublish();
                     state.engine.outputs().persist_active();
                     // Then the rows kept on disk go (unmasked copies of query results).
                     api::remove_spill_folders(&state.engine);

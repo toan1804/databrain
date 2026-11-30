@@ -73,6 +73,11 @@ pub enum JobEvent {
         /// The run's session has a transaction open afterwards.
         #[serde(default)]
         in_transaction: bool,
+        /// Why it was stopped, when it was stopped for a reason
+        /// ([`QueryEngine::cancel_with`](crate::QueryEngine::cancel_with)).
+        #[serde(default)]
+        #[ts(optional)]
+        stop_reason: Option<String>,
     },
     /// A part of combined statement `index` was read: its rows are
     /// `output`, a result of the tab (shown after the statement's own).
