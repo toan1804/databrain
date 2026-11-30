@@ -125,28 +125,41 @@ fn arg<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 }
 
 impl ToolContext {
-    /// Record a tool call in the audit log, on the connection it used: the
-    /// call's `connection_id` (what ran, as the approval card shows it), else
-    /// its `connection` argument (another connection's tables or SQL), else
-    /// this conversation's.
+    /// Record a tool call in the audit log, on this conversation's
+    /// connection ([`Self::audit_on`] for another).
     fn audit(&self, tool: &str, args: &Value, decision: &str, summary: Option<&str>) {
-        let connection = self.audited_connection(args);
-        tracing::info!(tool, decision, caller = ?self.caller, connection = %connection, "AI tool call");
-        let _ = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(&connection), tool, args, decision, summary);
+        self.audit_on(&self.profile.id, tool, args, decision, summary);
     }
 
-    /// The connection a call with `args` used ([`Self::audit`]). A
-    /// `connection` that doesn't resolve (refused, unknown) leaves this one.
-    fn audited_connection(&self, args: &Value) -> String {
-        if let Some(id) = args.get("connection_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            return id.to_string();
+    /// Record a tool call in the audit log on `connection`, the one it
+    /// used. Always given by the code, never read from the call's arguments
+    /// (the model writes those).
+    fn audit_on(&self, connection: &str, tool: &str, args: &Value, decision: &str, summary: Option<&str>) {
+        tracing::info!(tool, decision, caller = ?self.caller, connection = %connection, "AI tool call");
+        let _ = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(connection), tool, args, decision, summary);
+    }
+
+    /// The connection tool `name` works on with `args`, for the audit of a
+    /// refusal or an error: another connection only for the tools that take
+    /// `connection` (when it resolves), Results for SQL over outputs.
+    fn connection_used(&self, name: &str, args: &Value) -> String {
+        let results = || self.engine.results_connection().map(|p| p.id).unwrap_or_else(|_| self.profile.id.clone());
+        match name {
+            "query_outputs" => results(),
+            "search_schema" | "describe_table" | "find_join_path" | "index_tables" | "list_tables" | "run_query" => {
+                let Ok(target) = self.schema_target(args) else { return self.profile.id.clone() };
+                // SQL naming outputs on a connection other than DuckDB runs on Results (`run_query`).
+                let sql = args.get("sql").and_then(Value::as_str).unwrap_or("");
+                if name == "run_query"
+                    && target.config.kind != databrain_connector_core::ConnectorKind::Duckdb
+                    && !self.engine.outputs().referenced(sql).is_empty()
+                {
+                    return results();
+                }
+                target.id
+            }
+            _ => self.profile.id.clone(),
         }
-        if args.get("connection").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty())
-            && let Ok(p) = self.schema_target(args)
-        {
-            return p.id;
-        }
-        self.profile.id.clone()
     }
 
     /// Execute one tool call. Errors are returned to the model as text.
@@ -195,7 +208,7 @@ impl ToolContext {
             Ok(o) => o,
             Err(e) => {
                 let decision = if matches!(e, AiError::Policy(_)) { "blocked" } else { "error" };
-                self.audit(name, args, decision, Some(&e.to_string()));
+                self.audit_on(&self.connection_used(name, args), name, args, decision, Some(&e.to_string()));
                 out(format!("ERROR: {e}"), json!({"error": e.to_string()}))
             }
         }

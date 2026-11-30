@@ -7,7 +7,7 @@ use crate::types::{AiError, Result};
 
 impl ToolContext {
     pub(super) async fn save_query(&self, args: &Value) -> Result<ToolOutput> {
-        let v = self.gate("save_query", Decision::Ask("Save query".into()), arg(args, "name")?, args).await?;
+        let v = self.gate("save_query", &self.profile.id, Decision::Ask("Save query".into()), arg(args, "name")?, args).await?;
         let saved = self.engine.workspace().save_query(SavedQuery {
             id: String::new(),
             name: v.get("name").and_then(|n| n.as_str()).unwrap_or("AI query").to_string(),

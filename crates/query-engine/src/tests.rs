@@ -2000,6 +2000,17 @@ fn only_the_users_runs_split_parts_by_their_connection() {
 
 const SLOW: &str = "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c";
 
+/// Until `job`'s statement has started (a stop before it fails no statement).
+async fn until_started(sink: &CollectingSink, job: &str) {
+    for _ in 0..500 {
+        if sink.0.lock().iter().any(|e| matches!(e, JobEvent::StatementStarted { job_id, .. } if job_id == job)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{job} never started");
+}
+
 async fn until_listed(engine: &QueryEngine, job: &str) -> databrain_workspace::RunningQuery {
     for _ in 0..500 {
         if let Some(r) = engine.running_everywhere().into_iter().find(|r| r.id == job) {
@@ -2031,6 +2042,7 @@ async fn a_run_is_listed_and_stopped_for_a_reason() {
     let job = started(f.engine.run(r).unwrap());
     let listed = until_listed(&f.engine, &job).await;
     assert_eq!((listed.statement, listed.statements), (1, 2));
+    until_started(&f.sink, &job).await;
     assert_eq!(listed.place, databrain_workspace::RunPlace::Tab { tab: "tab1".into() });
     assert!(listed.sql.starts_with("with recursive") && !listed.stopping, "{listed:?}");
     assert_eq!(f.engine.running().len(), 1, "the edit's claim isn't a running query");
@@ -2131,7 +2143,7 @@ async fn another_process_lists_and_stops_a_run() {
         (engine, ws, sink)
     };
     let (app, app_ws, app_sink) = open("app");
-    let (mcp, _mcp_ws, _) = open("mcp");
+    let (mcp, _mcp_ws, mcp_sink) = open("mcp");
     assert!(app.owner().starts_with("app:") && mcp.owner().starts_with("mcp:"));
     let conn = app_ws
         .save_connection(ConnectionProfile {
@@ -2178,6 +2190,7 @@ async fn another_process_lists_and_stops_a_run() {
     r.tab_id = "ai:mcp".into();
     let job = started(mcp.run(r).unwrap());
     let seen = until_listed(&app, &job).await;
+    until_started(&mcp_sink, &job).await;
     assert!(seen.owner.starts_with("mcp:") && seen.place == databrain_workspace::RunPlace::Mcp, "{seen:?}");
     // The app asks; the MCP server's next publish stops it with the reason.
     assert!(app_ws.running_ask_stop(&job, "Stopped by the user in DataBrain (History)", now_ms()).unwrap());

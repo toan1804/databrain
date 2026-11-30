@@ -84,6 +84,7 @@ impl ToolContext {
         let approved = self
             .gate(
                 "run_query",
+                &target.id,
                 review.decision.clone(),
                 &format!("{purpose}{on}"),
                 &json!({"sql": sql, "purpose": purpose, "kind": review.kind, "connection": target.name, "connection_id": target.id}),
@@ -162,12 +163,7 @@ impl ToolContext {
                 }
             }
         }
-        self.audit(
-            "run_query",
-            &json!({"sql": sql, "connection": target.name, "connection_id": target.id}),
-            "executed",
-            Some(text.lines().next().unwrap_or("")),
-        );
+        self.audit_on(&target.id, "run_query", &json!({"sql": sql, "connection": target.name}), "executed", Some(text.lines().next().unwrap_or("")));
         Ok(out(
             format!("{}{text}", if on.is_empty() { String::new() } else { format!("Ran{on}.\n") }),
             json!({"sql": sql, "statements": display, "connection_id": target.id}),
@@ -659,7 +655,7 @@ impl ToolContext {
             }
         }
         // On Results, where it ran (its rows' own connections are the outputs').
-        self.audit("query_outputs", &json!({"sql": sql, "connection_id": results_conn.id}), "executed", Some(&format!("{} outputs", refs.len())));
+        self.audit_on(&results_conn.id, "query_outputs", &json!({"sql": sql}), "executed", Some(&format!("{} outputs", refs.len())));
         Ok(out(text, json!({"sql": sql, "statements": display})))
     }
 
