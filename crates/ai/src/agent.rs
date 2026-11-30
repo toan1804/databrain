@@ -276,7 +276,9 @@ pub fn system_prompt(profile: &ConnectionProfile, server: Option<&str>, mode: Mo
          it is read whole (by default it fails past 1,000,000 rows: setting combined_part_rows), so keep parts filtered and narrow (only the columns and rows needed) and \
          do the joins and comparisons in the outer query. For a comparison, a FULL OUTER JOIN on the key with a status column \
          (only_in_a, only_in_b, different) works well. You cannot run a combined query yourself: the user runs it from a query \
-         tab or a notebook cell, whatever its connection (not from a dashboard), so say so. For a quick look you may still run_query each connection and compare the outputs with \
+         tab or a notebook cell, whatever its connection (not from a dashboard): \"Run in tab\" under your SQL block opens it \
+         in a new tab and runs it (it waits for the user's Run when a part is on a production connection), so say so; once it \
+         ran, its result is an output you can read with list_outputs and query_outputs. For a quick look you may still run_query each connection and compare the outputs with \
          query_outputs over results.<handle>. Propose a job only when the user wants it saved, kept, loaded into a table, \
          exported to a file or scheduled: one query step per connection, a Results (DuckDB) step that joins/compares them, \
          then optionally a load or export step. Explain the plan first, create_job (the user approves), then offer run_job and \
@@ -901,6 +903,8 @@ mod tests {
             "Always write a part's connection as @\"Name\"",
             "combined_part_rows",
             "the user runs it from a query",
+            "\"Run in tab\" under your SQL block",
+            "read with list_outputs and query_outputs",
         ] {
             assert!(p.contains(needle), "prompt lacks {needle}");
         }

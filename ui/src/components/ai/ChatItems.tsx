@@ -3,6 +3,9 @@ import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, FileCode2, GitFork
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { ResultInfo } from "../../lib/types";
 import { emptyView, lineDiff, sqlPreview } from "../../lib/util";
+import { api, isTauri, toError } from "../../lib/api";
+import { looksCombined } from "../../lib/cost";
+import { runInTabPlan, type RunInTab } from "../../lib/runInTab";
 import { useStore } from "../../store";
 import { canComparePlans, openPlanCompare } from "../PlanCompareTab";
 import { useAi, type ChatItem } from "../../aiStore";
@@ -10,11 +13,36 @@ import { editorBridge } from "../../editorBridge";
 import { Markdown, type CodeRenderer } from "../Markdown";
 import { ResultGrid } from "../ResultGrid";
 
+/**
+ * "Run in tab" on a combined query: opened in a new query tab on the chat's
+ * connection, its parts marked; run at once only when it is that one
+ * combined statement and no part is on a production connection (else the
+ * user checks it and presses Run).
+ */
+export async function runCombinedInTab(code: string): Promise<void> {
+  const st = useStore.getState();
+  const connectionId = useAi.getState().connectionId ?? undefined;
+  const kind = st.connections.find((c) => c.id === connectionId)?.config.kind ?? "duckdb";
+  const id = st.newTab({ title: "AI combined query", sql: code, connection_id: connectionId });
+  let plan: RunInTab;
+  try {
+    plan = runInTabPlan(code, isTauri() ? await api.combinedParts(kind, code) : []);
+  } catch (e) {
+    plan = { run: false, why: `Its parts couldn't be read: ${toError(e).message}` };
+  }
+  if (!plan.run) {
+    st.toast(`Not run yet. ${plan.why}`, "info");
+    return;
+  }
+  void useStore.getState().runTab(id, "all", { doc: code, selFrom: 0, selTo: 0, cursor: 0 });
+}
+
 /** SQL code block with copy / insert / run actions. */
 export function SqlBlock({ code, lang }: { code: string; lang: string }) {
   // No store subscription: a chat has many blocks, and they read the store only when clicked.
   const st = useStore.getState;
   const isSql = !lang || lang === "sql";
+  const combined = isSql && looksCombined(code);
   return (
     <div className="overflow-hidden rounded-md border border-line bg-panel-2">
       {/* Long lines wrap: the panel is narrow, and a line cut at its edge
@@ -33,8 +61,17 @@ export function SqlBlock({ code, lang }: { code: string; lang: string }) {
               className="btn-ghost h-6 px-1.5 py-0 text-[11px]"
               onClick={() => st().newTab({ title: "AI query", sql: code, connection_id: useAi.getState().connectionId })}
             >
-              <Play size={11} /> Open in tab
+              {combined ? <FileCode2 size={11} /> : <Play size={11} />} Open in tab
             </button>
+            {combined && (
+              <button
+                className="btn-ghost h-6 px-1.5 py-0 text-[11px]"
+                title="Run it in a new query tab, where each part is read whole on its connection (at once unless a part is on a production connection)"
+                onClick={() => void runCombinedInTab(code)}
+              >
+                <Play size={11} /> Run in tab
+              </button>
+            )}
           </>
         )}
       </div>

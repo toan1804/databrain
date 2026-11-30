@@ -1,6 +1,13 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { SqlBlock } from "./ChatItems";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), isTauri: () => true }));
+
+const { api } = await import("../../lib/api");
+const { useStore } = await import("../../store");
+const { useAi } = await import("../../aiStore");
+const { SqlBlock } = await import("./ChatItems");
 
 describe("SqlBlock", () => {
   it("wraps long lines instead of cutting them at the panel's edge, and keeps the text as it is", () => {
@@ -10,5 +17,75 @@ describe("SqlBlock", () => {
     // Wrapped where it can, and inside a long name if it must.
     expect(pre).toHaveClass("whitespace-pre-wrap", "wrap-anywhere");
     expect(pre.textContent).toContain("partition by range (booking_date);");
+  });
+});
+
+describe("Run in tab", () => {
+  const q = "with a as (@Sales select 1), b as (@crm select 2) select * from a, b";
+  const part = (name: string, env: "dev" | "prod") => ({
+    name,
+    reference: name,
+    body_start: 0,
+    body_end: 0,
+    inner_start: 0,
+    inner_end: 0,
+    sql: "select 1",
+    connection: { id: name, name, kind: "postgres" as const, env, read_only: false, color: null },
+    unknown: null,
+  });
+  const runTab = vi.fn(async () => {});
+  const toast = vi.fn();
+  beforeEach(() => {
+    runTab.mockClear();
+    toast.mockClear();
+    useStore.setState({
+      tabs: [],
+      runTab,
+      toast,
+      connections: [{ id: "chat-conn", name: "Shop", connected: false, config: { kind: "postgres", auth: { method: "none" }, options: {} } }] as never,
+    });
+    useAi.setState({ connectionId: "chat-conn" });
+  });
+
+  it("is offered on a combined query only", () => {
+    const { rerender } = render(<SqlBlock code="select 1 from orders" lang="sql" />);
+    expect(screen.queryByRole("button", { name: /Run in tab/ })).not.toBeInTheDocument();
+    rerender(<SqlBlock code={q} lang="sql" />);
+    expect(screen.getByRole("button", { name: /Run in tab/ })).toBeInTheDocument();
+    rerender(<SqlBlock code={q} lang="python" />);
+    expect(screen.queryByRole("button", { name: /Run in tab/ })).not.toBeInTheDocument();
+  });
+
+  it("opens it in a tab on the chat's connection and runs it", async () => {
+    const user = userEvent.setup();
+    const parts = vi.spyOn(api, "combinedParts").mockResolvedValue([{ start: 0, end: q.length, parts: [part("Sales", "dev"), part("crm", "dev")], error: null, loose: false }]);
+    render(<SqlBlock code={q} lang="sql" />);
+    await user.click(screen.getByRole("button", { name: /Run in tab/ }));
+    await waitFor(() => expect(runTab).toHaveBeenCalled());
+    const tab = useStore.getState().tabs.at(-1)!;
+    expect([tab.sql, tab.connection_id]).toEqual([q, "chat-conn"]);
+    expect(parts).toHaveBeenCalledWith("postgres", q);
+    expect(runTab).toHaveBeenCalledWith(tab.id, "all", expect.objectContaining({ doc: q }));
+  });
+
+  it("only opens it when a part is on a production connection, and says why", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "combinedParts").mockResolvedValue([{ start: 0, end: q.length, parts: [part("Sales", "prod"), part("crm", "dev")], error: null, loose: false }]);
+    render(<SqlBlock code={q} lang="sql" />);
+    await user.click(screen.getByRole("button", { name: /Run in tab/ }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(toast.mock.calls[0][0]).toContain('"Sales", a production connection');
+    expect(useStore.getState().tabs.at(-1)?.sql).toBe(q);
+    expect(runTab).not.toHaveBeenCalled();
+  });
+
+  it("only opens it when its parts can't be read", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "combinedParts").mockRejectedValue({ kind: "internal", message: "backend gone" });
+    render(<SqlBlock code={q} lang="sql" />);
+    await user.click(screen.getByRole("button", { name: /Run in tab/ }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(toast.mock.calls[0][0]).toContain("backend gone");
+    expect(runTab).not.toHaveBeenCalled();
   });
 });
