@@ -125,9 +125,28 @@ fn arg<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 }
 
 impl ToolContext {
+    /// Record a tool call in the audit log, on the connection it used: the
+    /// call's `connection_id` (what ran, as the approval card shows it), else
+    /// its `connection` argument (another connection's tables or SQL), else
+    /// this conversation's.
     fn audit(&self, tool: &str, args: &Value, decision: &str, summary: Option<&str>) {
-        tracing::info!(tool, decision, caller = ?self.caller, connection = %self.profile.id, "AI tool call");
-        let _ = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(&self.profile.id), tool, args, decision, summary);
+        let connection = self.audited_connection(args);
+        tracing::info!(tool, decision, caller = ?self.caller, connection = %connection, "AI tool call");
+        let _ = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(&connection), tool, args, decision, summary);
+    }
+
+    /// The connection a call with `args` used ([`Self::audit`]). A
+    /// `connection` that doesn't resolve (refused, unknown) leaves this one.
+    fn audited_connection(&self, args: &Value) -> String {
+        if let Some(id) = args.get("connection_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return id.to_string();
+        }
+        if args.get("connection").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty())
+            && let Ok(p) = self.schema_target(args)
+        {
+            return p.id;
+        }
+        self.profile.id.clone()
     }
 
     /// Execute one tool call. Errors are returned to the model as text.

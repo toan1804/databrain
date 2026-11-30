@@ -744,6 +744,10 @@ async fn ai_tools_use_output_handles_with_source_policies() {
         .call("query_outputs", &json!({"sql": "select a.country, a.total from results.by_country a join results.r1 b using (country) order by 2 desc"}))
         .await;
     assert!(o.content.contains("2 rows") && o.content.contains("Vietnam\t300"), "{}", o.content);
+    // Audited on Results, where it ran, not on the chat's connection.
+    let audit = f.ws.list_audit(20).unwrap();
+    let ran = audit.iter().find(|a| a.tool == "query_outputs" && a.decision == "executed").expect("audited");
+    assert_eq!(ran.connection_id.as_deref(), Some(engine.results_connection().unwrap().id.as_str()));
     let o = ctx.call("query_outputs", &json!({"sql": "create table x as select 1"})).await;
     assert!(o.content.starts_with("ERROR"), "{}", o.content);
     // run_query on the current (SQLite) connection with results.<name> runs on Results (DuckDB) instead.
@@ -2816,4 +2820,68 @@ async fn running_queries_refused_cases() {
 
     f.engine.cancel(&mine);
     until("all stopped", || f.engine.running().is_empty()).await;
+}
+
+/// The audit log records the connection a call used: another connection
+/// named by `connection` (run_query's approval and run, the schema tools, a
+/// refusal there), the conversation's own without it, and the conversation's
+/// when the name doesn't resolve.
+#[tokio::test]
+async fn audit_entries_name_the_connection_used() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let other = other_connection(&f, "Other", AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() });
+    let ctx = databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: Some("s".into()),
+        caller: databrain_ai::Caller::Agent,
+        host: Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+    };
+    // Entries since `from`, oldest first: (tool, decision, connection).
+    let since = |from: i64| {
+        let mut v: Vec<_> =
+            f.ws.list_audit(100).unwrap().into_iter().filter(|a| a.id > from).map(|a| (a.tool, a.decision, a.connection_id.unwrap_or_default())).collect();
+        v.reverse();
+        v
+    };
+    let last = || f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
+
+    let from = last();
+    let o = ctx.call("run_query", &json!({"sql": "select count(*) from t", "connection": "Other"})).await;
+    assert!(o.content.contains("returned 1 rows"), "{}", o.content);
+    let got = since(from);
+    assert!(!got.is_empty() && got.iter().all(|(_, _, c)| *c == other), "on Other: {got:?}");
+    assert!(got.iter().any(|(t, d, _)| t == "run_query" && d == "executed"));
+
+    let from = last();
+    ctx.call("run_query", &json!({"sql": "select count(*) from orders"})).await;
+    let got = since(from);
+    assert!(!got.is_empty() && got.iter().all(|(_, _, c)| *c == f.conn), "on the chat's own: {got:?}");
+
+    let from = last();
+    ctx.call("list_tables", &json!({"connection": "Other"})).await;
+    ctx.call("describe_table", &json!({"table": "t", "connection": "Other"})).await;
+    let got = since(from);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|(_, _, c)| *c == other), "{got:?}");
+
+    // Refused on Other (a write): blocked, on Other.
+    let from = last();
+    let o = ctx.call("run_query", &json!({"sql": "delete from t", "connection": "Other"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let got = since(from);
+    assert!(got.iter().any(|(t, d, c)| t == "run_query" && d == "blocked" && *c == other), "{got:?}");
+
+    // A name that doesn't resolve: the conversation's connection.
+    let from = last();
+    let o = ctx.call("list_tables", &json!({"connection": "Nope"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let got = since(from);
+    assert!(!got.is_empty() && got.iter().all(|(_, _, c)| *c == f.conn), "{got:?}");
 }

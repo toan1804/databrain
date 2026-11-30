@@ -6,6 +6,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- The assistant's audit log (Settings → AI → Audit) records the connection a tool call used: another connection named in the call (`run_query`, the schema tools, their approval and refusal), and Results for `query_outputs`, not always the conversation's.
 - An MCP client that disconnects stops the queries of its calls in progress (5 s after its input ends); they ran on for nobody and made its next query wait as "already running". The MCP server's sample rows are recorded as MCP's, not the assistant's.
 - A query stopped between statements no longer reports the statements it didn't get to as done (to the assistant, "Statement N OK"; to `dbr`, "done") when it was stopped for a reason (from History, by the assistant).
 - The result grid's right-click menu is no longer cut off at the bottom of the window. Menus are placed again when entries arrive after they open (the foreign-key entries) and scroll when taller than the window; the grid's menu is shorter, with the copy formats under "Copy as" and the foreign keys under "Related rows".
