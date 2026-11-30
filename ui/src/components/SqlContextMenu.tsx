@@ -20,6 +20,7 @@ export async function formatInView(view: EditorView, kind: ConnectorKind | undef
   if (!text.trim()) return false;
   const doc = view.state.doc.toString();
   let out: string;
+  let notes: string[];
   try {
     // Loaded on first use (the formatter's dialect grammars are large).
     const { formatRange } = await import("../lib/formatSql");
@@ -33,13 +34,14 @@ export async function formatInView(view: EditorView, kind: ConnectorKind | undef
       combinedParts: (k, t) => (app ? api.combinedParts(k, t) : Promise.resolve([])),
     });
     out = done.text;
-    if (done.notes.length) useStore.getState().toast(`Formatted. Left as written: ${done.notes.join("; ")}`, "info");
+    notes = done.notes;
   } catch (e) {
     useStore.getState().toast(`Could not format: ${toError(e).message}`, "error");
     return false;
   }
-  // Edited meanwhile: don't overwrite.
-  if (view.state.sliceDoc(from, to) !== text) return false;
+  // Edited meanwhile (anywhere: a part's `@connection` outside the selection
+  // decides its dialect): don't overwrite.
+  if (view.state.doc.toString() !== doc) return false;
   if (out !== text) {
     view.dispatch({
       changes: { from, to, insert: out },
@@ -48,6 +50,7 @@ export async function formatInView(view: EditorView, kind: ConnectorKind | undef
       userEvent: "input.format",
     });
   }
+  if (notes.length) useStore.getState().toast(`Formatted. Left as written: ${notes.join("; ")}`, "info");
   view.focus();
   return true;
 }

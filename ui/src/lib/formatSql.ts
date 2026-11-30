@@ -4,6 +4,7 @@ import type { ConnectorKind } from "./types";
 import type { CombinedPartView } from "./bindings/CombinedPartView";
 import type { CombinedStatementView } from "./bindings/CombinedStatementView";
 import { traitsOf } from "./sourceTraits";
+import { lexOptionsFor, sqlSpans } from "./sqlText";
 
 export function formatterDialect(kind: ConnectorKind | undefined): SqlLanguage {
   return (traitsOf(kind).formatter || "sql") as SqlLanguage;
@@ -110,8 +111,11 @@ export async function formatRange(doc: string, from: number, to: number, kind: C
   if ((from > 0 || to < doc.length) && mayHaveParts(doc)) {
     for (const s of await deps.combinedParts(kind ?? "duckdb", doc)) {
       if (s.end <= from || to <= s.start || (from <= s.start && s.end <= to)) continue;
+      // `AS (@` only in a string or a comment: an ordinary statement.
+      if (s.loose && !holdsPartRef(doc.slice(s.start, s.end), kind)) continue;
+      if (s.loose) throw new Error("this statement holds `AS (@` but isn't a combined query (it must start with WITH): select all of it to leave it as written");
       const p = s.parts.find((p) => p.inner_start <= from && to <= p.inner_end);
-      if (!p || s.loose) throw new Error("select a whole combined query, or text inside one of its parts");
+      if (!p) throw new Error("select a whole combined query, or text inside one of its parts");
       if (!p.connection) throw new Error(`part \`${p.name}\`: ${p.unknown ?? "its connection isn't known"}`);
       const k = p.connection.kind;
       return { text: formatSql(text, k, { params: await deps.sqlParameters(k, text).catch(() => []) }), notes: [] };
@@ -121,23 +125,67 @@ export async function formatRange(doc: string, from: number, to: number, kind: C
 }
 
 /**
+ * Whether `sql` has quoted text across lines (a string, a quoted name, an
+ * Oracle `q'…'` string, an SQL Server `[name]`), read in `kind`'s dialect:
+ * indenting its lines would change that text.
+ */
+function quotedAcrossLines(sql: string, kind: ConnectorKind): boolean {
+  if (!sql.includes("\n")) return false;
+  if (sqlSpans(sql, lexOptionsFor(kind)).some((x) => x.kind !== "comment" && sql.slice(x.start, x.end).includes("\n"))) return true;
+  // Quotes the reading above doesn't know: any of them on a line break is enough.
+  if (kind === "oracle" && /(^|[^\w])[qQ]'/.test(sql)) return true;
+  if (kind === "mssql" && /\[[^\]]*\n/.test(sql)) return true;
+  return false;
+}
+
+/** `AS (@` outside strings and comments, read in `kind`'s dialect: a part's reference, not text. */
+function holdsPartRef(sql: string, kind: ConnectorKind | undefined): boolean {
+  let bare = "";
+  let at = 0;
+  for (const x of sqlSpans(sql, lexOptionsFor(kind))) {
+    bare += sql.slice(at, x.start) + (x.kind === "name" ? sql.slice(x.start, x.end) : " ");
+    at = x.end;
+  }
+  bare += sql.slice(at);
+  return /\b(as|materialized)\s*\(\s*@/i.test(bare);
+}
+
+/** `text` with `indent` before each line after the first (not blank ones). */
+const indentLines = (text: string, indent: string) => (indent ? text.split("\n").map((l, i) => (i === 0 || !l ? l : indent + l)).join("\n") : text);
+
+/**
  * Format a script for a tab of `kind`. Statements outside combined queries
  * as [`formatSql`] does; a combined statement part by part: each part's SQL
  * in its connection's dialect, the query around the parts as DuckDB with
  * each part's body replaced by a placeholder (a tag that can't occur in the
  * text, as [`protectParams`] makes), then the bodies put back indented under
  * their CTE. A part that doesn't format (an unknown connection, SQL its
- * dialect's formatter can't read) is left as written, and so is a statement
- * that can't be read as a combined query; `notes` say which.
+ * dialect's formatter can't read, quoted text across lines) is left exactly
+ * as written, and so is a statement that can't be read as a combined query;
+ * `notes` say which. When its parts can't be asked for, a text that holds
+ * one is refused (formatting it in the tab's dialect would break `@name`).
  */
 export async function formatScript(text: string, kind: ConnectorKind | undefined, deps: FormatDeps, opts: { tabWidth?: number } = {}): Promise<Formatted> {
-  const plain = async (seg: string) => {
+  const format1 = async (seg: string) => {
     if (!seg.trim()) return seg;
     const params = kind ? await deps.sqlParameters(kind, seg).catch(() => []) : [];
     return formatSql(seg, kind, { params, tabWidth: opts.tabWidth });
   };
-  const stmts = mayHaveParts(text) ? await deps.combinedParts(kind ?? "duckdb", text).catch(() => [] as CombinedStatementView[]) : [];
-  if (!stmts.length) return { text: await plain(text), notes: [] };
+  // After a statement's `;`: the rest of its line (a comment) stays as it is,
+  // so it isn't taken for the indentation of what follows.
+  const after = async (seg: string) => {
+    const keep = /^[ \t]*(?:--[^\n]*)?(?:\n|$)/.exec(seg)?.[0] ?? "";
+    return keep + (await format1(seg.slice(keep.length)));
+  };
+  let stmts: CombinedStatementView[] = [];
+  if (mayHaveParts(text)) {
+    try {
+      stmts = await deps.combinedParts(kind ?? "duckdb", text);
+    } catch (e) {
+      if (holdsPartRef(text, kind)) throw new Error(`the combined query's parts couldn't be read (${e instanceof Error ? e.message : String(e)}), so nothing was changed`, { cause: e });
+    }
+  }
+  if (!stmts.length) return { text: await format1(text), notes: [] };
   const notes: string[] = [];
   let out = "";
   let at = 0;
@@ -147,27 +195,40 @@ export async function formatScript(text: string, kind: ConnectorKind | undefined
     let end = s.end;
     const semi = /^\s*;/.exec(text.slice(end));
     if (semi) end += semi[0].length;
-    out += await plain(text.slice(at, s.start));
+    out += at === 0 ? await format1(text.slice(0, s.start)) : await after(text.slice(at, s.start));
     const written = text.slice(s.start, s.end);
     let done: string | null = null;
-    if (s.loose) notes.push("a statement holding `AS (@` that isn't a combined query");
+    // Lines it may indent (none holds quoted text across lines).
+    let mayIndent = true;
+    if (s.loose && !holdsPartRef(written, kind)) {
+      // `AS (@` only in a string or a comment: an ordinary statement.
+      done = await format1(written);
+      mayIndent = !quotedAcrossLines(written, kind ?? "duckdb");
+    } else if (s.loose) notes.push("a statement holding `AS (@` that isn't a combined query (it must start with WITH)");
     else if (s.error || !s.parts.length) notes.push(`a combined query that can't be read${s.error ? ` (${s.error.message})` : ""}`);
-    else done = await formatCombined(text, s, deps, notes, opts.tabWidth ?? 2);
-    if (done !== null) {
+    else {
+      const c = await formatCombined(text, s, deps, notes, opts.tabWidth ?? 2);
+      done = c?.text ?? null;
+      mayIndent = !c?.verbatimLines;
+    }
+    if (done !== null && mayIndent) {
       // Lined up under where the statement starts, as a selection is.
       const line = text.slice(text.lastIndexOf("\n", s.start - 1) + 1, s.start);
-      const indent = /^\s*$/.test(line) ? line : "";
-      if (indent) done = done.split("\n").map((l, i) => (i === 0 || !l ? l : indent + l)).join("\n");
+      done = indentLines(done, /^\s*$/.test(line) ? line : "");
     }
     out += (done ?? written) + text.slice(s.end, end);
     at = end;
   }
-  out += await plain(text.slice(at));
+  out += at === 0 ? await format1(text) : await after(text.slice(at));
   return { text: out, notes };
 }
 
-/** One combined statement `s` of `text`, formatted; `null` when it can't be (left as written). */
-async function formatCombined(text: string, s: CombinedStatementView, deps: FormatDeps, notes: string[], tabWidth: number): Promise<string | null> {
+/**
+ * One combined statement `s` of `text`, formatted (`verbatimLines`: a part
+ * left as written spans lines, which mustn't be indented); `null` when it
+ * can't be (left as written).
+ */
+async function formatCombined(text: string, s: CombinedStatementView, deps: FormatDeps, notes: string[], tabWidth: number): Promise<{ text: string; verbatimLines: boolean } | null> {
   const stmt = text.slice(s.start, s.end);
   const parts = [...s.parts].sort((a, b) => a.body_start - b.body_start);
   const rel = (n: number) => n - s.start;
@@ -175,8 +236,9 @@ async function formatCombined(text: string, s: CombinedStatementView, deps: Form
     notes.push("a combined query whose parts moved while it was formatted");
     return null;
   }
+  // Found again case-blind below: never a word of the text in any case.
   let tag = "dbpart";
-  while (stmt.includes(tag)) tag += "x";
+  while (stmt.toLowerCase().includes(tag)) tag += "x";
   // The query around the parts, each body `(SELECT <tag>i<tag>)`.
   let outer = "";
   let at = 0;
@@ -185,6 +247,10 @@ async function formatCombined(text: string, s: CombinedStatementView, deps: Form
     at = rel(p.body_end);
   });
   outer += stmt.slice(at);
+  if (quotedAcrossLines(outer, "duckdb")) {
+    notes.push("a combined query with quoted text across lines around its parts");
+    return null;
+  }
   let formatted: string;
   try {
     formatted = formatSql(outer, "duckdb", { params: await deps.sqlParameters("duckdb", outer).catch(() => []), tabWidth });
@@ -192,6 +258,7 @@ async function formatCombined(text: string, s: CombinedStatementView, deps: Form
     notes.push(`a combined query whose outer query didn't format (${e instanceof Error ? e.message : String(e)})`);
     return null;
   }
+  let verbatimLines = false;
   for (const [i, p] of parts.entries()) {
     const re = new RegExp(`\\(\\s*select\\s+${tag}${i}${tag}\\s*\\)`, "i");
     const m = re.exec(formatted);
@@ -199,46 +266,57 @@ async function formatCombined(text: string, s: CombinedStatementView, deps: Form
       notes.push("a combined query the formatter rearranged");
       return null;
     }
-    const lineStart = formatted.lastIndexOf("\n", m.index - 1) + 1;
-    const lineIndent = /^\s*/.exec(formatted.slice(lineStart))?.[0] ?? "";
-    const inner = lineIndent + " ".repeat(tabWidth);
-    const body = await formatPart(text, p, notes, deps, tabWidth);
-    const lines = body.split("\n").map((l) => (l.trim() ? inner + l : ""));
-    const put = `(\n${lines.join("\n")}\n${lineIndent})`;
+    const sql = await formatPart(text, p, notes, deps, tabWidth);
+    let put: string;
+    if (sql === null) {
+      // Exactly as written, parentheses and all.
+      put = text.slice(p.body_start, p.body_end);
+      verbatimLines ||= put.includes("\n");
+    } else {
+      const lineStart = formatted.lastIndexOf("\n", m.index - 1) + 1;
+      const lineIndent = /^\s*/.exec(formatted.slice(lineStart))?.[0] ?? "";
+      const inner = lineIndent + " ".repeat(tabWidth);
+      put = `(\n${sql
+        .split("\n")
+        .map((l) => (l.trim() ? inner + l : ""))
+        .join("\n")}\n${lineIndent})`;
+    }
     formatted = formatted.slice(0, m.index) + put + formatted.slice(m.index + m[0].length);
   }
-  return formatted;
+  return { text: formatted, verbatimLines };
 }
 
-/** What goes inside part `p`'s parentheses: `@connection`, then its SQL (formatted, or as written). */
-async function formatPart(text: string, p: CombinedPartView, notes: string[], deps: FormatDeps, tabWidth: number): Promise<string> {
-  // What is between `(` and the part's SQL: `@connection` (and any comment before it).
+/**
+ * What goes inside part `p`'s parentheses, formatted: `@connection`, then
+ * its SQL in its connection's dialect. `null` (left as written, with a note)
+ * for an unknown connection, quoted text across lines (indenting would
+ * change it), or SQL the formatter can't read.
+ */
+async function formatPart(text: string, p: CombinedPartView, notes: string[], deps: FormatDeps, tabWidth: number): Promise<string | null> {
+  const written = text.slice(p.inner_start, p.inner_end).trim();
+  if (!p.connection) {
+    notes.push(`part \`${p.name}\` (${p.unknown ?? "its connection isn't known"})`);
+    return null;
+  }
+  const k = p.connection.kind;
+  if (quotedAcrossLines(written, k)) {
+    notes.push(`part \`${p.name}\` (it has quoted text across lines)`);
+    return null;
+  }
+  let sql: string;
+  try {
+    sql = formatSql(written, k, { params: await deps.sqlParameters(k, written).catch(() => []), tabWidth });
+  } catch {
+    notes.push(`part \`${p.name}\` (it didn't format as ${kindName(k)})`);
+    return null;
+  }
+  // What is between `(` and the part's SQL: `@connection`, and any comment
+  // before it (a `--` one ends its line, so each keeps one of its own).
   const head = text
     .slice(p.body_start + 1, p.inner_start)
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean)
     .join("\n");
-  const written = text.slice(p.inner_start, p.inner_end).trim();
-  // As written: its lines as they are, only their common indentation taken off.
-  const asWritten = () => {
-    const ls = written.split("\n");
-    const rest = ls.slice(1).filter((l) => l.trim());
-    const cut = rest.length ? Math.min(...rest.map((l) => /^\s*/.exec(l)![0].length)) : 0;
-    return [ls[0], ...ls.slice(1).map((l) => l.slice(Math.min(cut, /^\s*/.exec(l)![0].length)))].join("\n");
-  };
-  let sql: string;
-  if (!p.connection) {
-    notes.push(`part \`${p.name}\` (${p.unknown ?? "its connection isn't known"})`);
-    sql = asWritten();
-  } else {
-    const k = p.connection.kind;
-    try {
-      sql = formatSql(written, k, { params: await deps.sqlParameters(k, written).catch(() => []), tabWidth });
-    } catch {
-      notes.push(`part \`${p.name}\` (it didn't format as ${kindName(k)})`);
-      sql = asWritten();
-    }
-  }
   return `${head}\n${sql}`;
 }
