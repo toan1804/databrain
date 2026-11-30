@@ -111,6 +111,22 @@ formatting fails is left as written; MongoDB bodies are left as written.
 Today Format runs the tab's dialect over `@"Sales PG"` and may mangle it:
 this comes early.
 
+As built: in the UI (`formatSql.ts`: `formatRange`, `formatScript`,
+`formatCombined`), with `combined_parts` asked when Format runs. Each body
+becomes `(SELECT <tag>i<tag>)` in the outer query, found again in the
+formatted text, and replaced by `@connection` and the part's SQL on lines of
+their own one indent deeper than the CTE. What is left as written (a part
+that doesn't format, an unknown connection, quoted text across lines, which
+indenting would change, a loose statement, one that doesn't parse) is named
+in a note after formatting; a part is left exactly as written, parentheses
+and all. A statement with a MongoDB part doesn't parse yet (§8), so all of it
+is left as written. When `combined_parts` can't be asked, a text holding
+`AS (@` outside strings and comments is refused, not formatted in the tab's
+dialect. A selection inside a
+part's SQL is formatted in that part's dialect; one cutting a combined
+statement otherwise is refused. The whitespace between statements stays as
+written (sql-formatter's blank line between statements isn't added there).
+
 ## 4. Completion (never connects)
 
 - After `@` at the start of a CTE body: the connection names (quoted when

@@ -18,19 +18,30 @@ export async function formatInView(view: EditorView, kind: ConnectorKind | undef
   const [from, to] = whole || sel.empty ? [0, view.state.doc.length] : [sel.from, sel.to];
   const text = view.state.sliceDoc(from, to);
   if (!text.trim()) return false;
+  const doc = view.state.doc.toString();
   let out: string;
+  let notes: string[];
   try {
     // Loaded on first use (the formatter's dialect grammars are large).
-    const { formatSql } = await import("../lib/formatSql");
-    // `:name` parameters as the engine finds them (not in strings, comments or `::` casts): kept as written.
-    const params = kind && isTauri() ? await api.sqlParameters(kind, text).catch(() => []) : [];
-    out = formatSql(text, kind, { params });
+    const { formatRange } = await import("../lib/formatSql");
+    // `:name` parameters as the engine finds them (not in strings, comments or
+    // `::` casts): kept as written. A combined query's parts, as the run reads
+    // them: each formatted in its connection's dialect. Asked now, never from
+    // the marks (which may be a moment old).
+    const app = isTauri();
+    const done = await formatRange(doc, from, to, kind, {
+      sqlParameters: (k, t) => (app ? api.sqlParameters(k, t) : Promise.resolve([])),
+      combinedParts: (k, t) => (app ? api.combinedParts(k, t) : Promise.resolve([])),
+    });
+    out = done.text;
+    notes = done.notes;
   } catch (e) {
     useStore.getState().toast(`Could not format: ${toError(e).message}`, "error");
     return false;
   }
-  // Edited meanwhile: don't overwrite.
-  if (view.state.sliceDoc(from, to) !== text) return false;
+  // Edited meanwhile (anywhere: a part's `@connection` outside the selection
+  // decides its dialect): don't overwrite.
+  if (view.state.doc.toString() !== doc) return false;
   if (out !== text) {
     view.dispatch({
       changes: { from, to, insert: out },
@@ -39,6 +50,7 @@ export async function formatInView(view: EditorView, kind: ConnectorKind | undef
       userEvent: "input.format",
     });
   }
+  if (notes.length) useStore.getState().toast(`Formatted. Left as written: ${notes.join("; ")}`, "info");
   view.focus();
   return true;
 }
