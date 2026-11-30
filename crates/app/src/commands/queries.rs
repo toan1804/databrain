@@ -66,6 +66,12 @@ pub(crate) async fn combined_parts(state: State<'_, AppState>, kind: ConnectorKi
     Ok(api::combined_parts(&state, kind, &text))
 }
 
+/// A combined query's part's columns as pushdown last read them (none asked of the server).
+#[tauri::command]
+pub(crate) async fn kept_part_columns(state: State<'_, AppState>, connection_id: String, sql: String) -> R<Vec<String>> {
+    Ok(state.engine.kept_part_columns(&connection_id, &sql))
+}
+
 #[tauri::command]
 pub(crate) async fn run_query(state: State<'_, AppState>, req: RunRequest) -> R<RunResponse> {
     api::run_query(&state, req)

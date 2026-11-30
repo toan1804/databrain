@@ -309,6 +309,8 @@ export const api = {
   statementSpans: (kind: ConnectorKind, text: string) => call<Span[]>("statement_spans", { kind, text }),
   /** The combined statements of an editor text, their parts and the parts' connections (UTF-16 offsets). */
   combinedParts: (kind: ConnectorKind, text: string) => call<CombinedStatementView[]>("combined_parts", { kind, text }),
+  /** A combined query's part's columns as pushdown last read them (by connection and the part's bound SQL; never asks the server). */
+  keptPartColumns: (connectionId: string, sql: string) => call<string[]>("kept_part_columns", { connectionId, sql }),
   runQuery: (req: RunRequest) => call<RunResponse>("run_query", { req }),
   /** Run the statement of output `handle` again as that result only; the tab's other results stay. */
   rerunOutput: (req: RunRequest, handle: string) => call<RunResponse>("rerun_output", { req, handle }),

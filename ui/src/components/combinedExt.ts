@@ -95,14 +95,23 @@ function build(state: EditorState, stmts: CombinedStatementView[]): Parts {
   return { stmts, deco: Decoration.set(deco, true), bars: RangeSet.of(bars, true) };
 }
 
-/** `s` with its positions moved through `map`. */
-function mapStatement(s: CombinedStatementView, map: (pos: number) => number): CombinedStatementView {
+/**
+ * `s` with its positions moved through `map` (`assoc` 1: text typed at a
+ * position goes before it). A part's end stays before text typed right
+ * after its `)` (the query around the parts goes on there).
+ */
+function mapStatement(s: CombinedStatementView, map: (pos: number, assoc: 1 | -1) => number): CombinedStatementView {
   return {
     ...s,
-    start: map(s.start),
-    end: map(s.end),
-    error: s.error ? { ...s.error, position: map(s.error.position) } : null,
-    parts: s.parts.map((p) => ({ ...p, body_start: map(p.body_start), body_end: map(p.body_end), inner_start: map(p.inner_start), inner_end: map(p.inner_end) })),
+    start: map(s.start, 1),
+    end: map(s.end, 1),
+    error: s.error ? { ...s.error, position: map(s.error.position, 1) } : null,
+    parts: s.parts.map((p) => {
+      const inner_end = map(p.inner_end, 1);
+      // Past its SQL's end always (a `)` typed again after one deleted).
+      const end = map(p.body_end, -1);
+      return { ...p, body_start: map(p.body_start, 1), body_end: end > inner_end ? end : map(p.body_end, 1), inner_start: map(p.inner_start, 1), inner_end };
+    }),
   };
 }
 
@@ -113,7 +122,7 @@ export const combinedField = StateField.define<Parts>({
     if (!tr.docChanged || v.stmts.length === 0) return v;
     return build(
       tr.state,
-      v.stmts.map((s) => mapStatement(s, (pos) => tr.changes.mapPos(pos, 1))),
+      v.stmts.map((s) => mapStatement(s, (pos, assoc) => tr.changes.mapPos(pos, assoc))),
     );
   },
   provide: (f) => EditorView.decorations.from(f, (v) => v.deco),

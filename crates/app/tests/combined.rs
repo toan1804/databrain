@@ -367,6 +367,10 @@ async fn pushdown_asks_for_less_and_changes_no_answer() {
     assert!(part.0.iter().any(|w| w == "\"id\" > 1") && !part.0.iter().any(|w| w.contains("total >")), "{:?}", part.0);
     assert!(part.1.contains("databrain_part") && part.1.contains("WHERE \"id\" > 1"), "{}", part.1);
     assert_eq!(part.2, 2, "the server sent only the rows that pass");
+    // The part's columns are kept for completion (by connection and its SQL), never asked again for it.
+    assert_eq!(s.st.engine.kept_part_columns(&s.sales, "select * from orders"), vec!["id", "customer_id", "total"]);
+    assert!(s.st.engine.kept_part_columns(&s.crm, "select * from orders").is_empty(), "another connection's");
+    assert!(s.st.engine.kept_part_columns(&s.sales, "select id from orders").is_empty(), "other SQL");
     // The same rows with it off, the part as written.
     let queries = [
         q,

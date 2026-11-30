@@ -149,6 +149,14 @@ written (sql-formatter's blank line between statements isn't added there).
   typing (a describe would wake a warehouse or bill a query). An explicit
   "Describe parts" action (context menu) runs the parts' type queries on
   sessions of their own and keeps them.
+- As built: in `sqlAssist.ts`'s `completionSource`, from `combinedField`'s
+  parts (`partAt`). In the query around the parts the provider is the
+  Results connection's (DuckDB; its outputs), with the part bodies blanked
+  so their tables aren't this query's, and `MetaProvider.cteColumns` gives
+  a part's columns (`partColumns`); the CTE's own column list comes first.
+  `kept_part_columns(connection, sql)` is asked with the part's SQL as
+  written, so a part with parameters isn't found there (its select list is
+  read instead). "Describe parts" isn't built (TODO.md).
 
 ## 5. Run this part, Run the join only
 

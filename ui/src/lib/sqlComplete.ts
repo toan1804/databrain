@@ -32,6 +32,8 @@ export interface MetaProvider {
   packageMembers?(schema: string, pkg: string): Promise<DbObject[]>;
   /** Extra virtual tables, e.g. DuckDB `results.<output>`. */
   virtualTables?(): { schema: string; name: string; columns: string[] }[];
+  /** The columns of a CTE of the statement, when known (a combined query's part); asks no server. */
+  cteColumns?(name: string): Promise<string[] | undefined> | string[] | undefined;
 }
 
 export type OptionType = "keyword" | "function" | "procedure" | "package" | "table" | "view" | "column" | "schema" | "catalog" | "alias";
@@ -170,6 +172,89 @@ export function tableRefs(stmt: string): TableRef[] {
     }
   }
   return out;
+}
+
+/** Words that end an expression but never name it (`CASE … END`, `x IS NULL`). */
+const NOT_A_NAME = new Set(["end", "null", "true", "false", "asc", "desc", "and", "or", "not", "distinct", "all"]);
+/** Words after which the next one is an operand, not a name (`a AND b`; `AT TIME ZONE x` apart). */
+const OPERAND_AFTER = new Set(["and", "or", "not", "is", "in", "like", "ilike", "between", "when", "then", "else", "case", "interval", "distinct"]);
+
+/** Clause words that end a select list or a FROM list at the top level. */
+const CLAUSE = /\b(select|from|where|group|order|limit|union|intersect|except|having|qualify|window|into|fetch|offset)\b/gi;
+
+/**
+ * The columns a query gives, read from its text (a combined query's part):
+ * the names in its top-level select list (an alias, else a column's last
+ * name; an expression without a name is left out), or, for `SELECT * FROM
+ * t`, the table it reads (`star`). `null` when neither can be told.
+ */
+export function selectListColumns(sql: string, kind: ConnectorKind): { columns: string[] } | { star: string[] } | null {
+  const clean = blankLiterals(sql, lexOptionsFor(kind));
+  // Quoted names hidden too, for finding the structure (`"order"` is no ORDER BY).
+  const bare = clean.replace(/"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]/g, (m) => "x".repeat(m.length));
+  // Top-level clause words, in order.
+  const words: { at: number; end: number; word: string }[] = [];
+  let depth = 0;
+  for (const m of bare.matchAll(new RegExp(`[()]|${CLAUSE.source}`, "gi"))) {
+    if (m[0] === "(") depth++;
+    else if (m[0] === ")") depth--;
+    else if (depth === 0) words.push({ at: m.index, end: m.index + m[0].length, word: m[0].toLowerCase() });
+  }
+  const sel = words.findIndex((w) => w.word === "select");
+  if (sel < 0) return null;
+  const from = words[sel].end;
+  const next = words[sel + 1];
+  const to = next?.at ?? clean.length;
+  const fromList = next?.word === "from" ? [next.end, words[sel + 2]?.at ?? clean.length] : null;
+  // The list's items, split at its top-level commas.
+  const items: [number, number][] = [];
+  let d = 0;
+  let at = from;
+  for (let i = from; i < to; i++) {
+    const c = bare[i];
+    if (c === "(") d++;
+    else if (c === ")") d--;
+    else if (c === "," && d === 0) {
+      items.push([at, i]);
+      at = i + 1;
+    }
+  }
+  items.push([at, to]);
+  const path = new RegExp(`^${IDENT}(?:\\s*\\.\\s*${IDENT})*(?:\\s*::\\s*[\\w ]+(?:\\([\\d,\\s]*\\))?)?$`);
+  const named = new RegExp(`(?:\\bas\\s+|[\\w)\\]"\`]\\s+)(${IDENT})$`, "i");
+  const columns: string[] = [];
+  for (const [a, b] of items) {
+    let t = clean.slice(a, b).trim();
+    if (a === from) t = t.replace(/^(?:distinct\s+on\s*\([^)]*\)|distinct|all)\s+/i, "").replace(/^top\s+\d+(?:\s+percent)?\s+/i, "");
+    if (!t) continue;
+    if (t === "*") {
+      if (items.length > 1 || !fromList) return null;
+      const list = clean.slice(fromList[0], fromList[1]);
+      const refs = tableRefs(`from ${list}`);
+      return refs.length === 1 && !/\bjoin\b|,/i.test(bare.slice(fromList[0], fromList[1])) ? { star: refs[0].parts } : null;
+    }
+    if (/\.\s*\*$/.test(t)) return null;
+    // `… AS name`: always its name (a cast before it too: `x::int AS y`).
+    const as = new RegExp(`\\bas\\s+(${IDENT})$`, "i").exec(t);
+    if (as) {
+      columns.push(unquote(as[1]));
+      continue;
+    }
+    if (path.test(t)) {
+      // `t.col` or `col::type`: the column's own name.
+      const ps = splitPath(t.replace(/\s*::.*$/, "").replace(/\s*\.\s*/g, "."));
+      columns.push(unquote(ps[ps.length - 1]));
+      continue;
+    }
+    const m = named.exec(t);
+    if (!m || NOT_A_NAME.has(m[1].toLowerCase())) continue;
+    // `a AND b`, `x AT TIME ZONE z`: an operand, not a name (`AS b` always is one).
+    const before = t.slice(0, m.index + m[0].length - m[1].length).trimEnd();
+    const word = /(\w+)$/.exec(before)?.[1]?.toLowerCase();
+    if ((word && OPERAND_AFTER.has(word)) || /\bat\s+time$/i.test(before)) continue;
+    columns.push(unquote(m[1]));
+  }
+  return columns.length ? { columns } : null;
 }
 
 /** Names defined as CTEs (`WITH name AS (`). */
@@ -316,6 +401,10 @@ async function columnsFor(
   p: MetaProvider,
   parts: string[],
 ): Promise<{ table: string; columns: string[]; roles?: Record<string, string>; comments?: Record<string, string> } | undefined> {
+  if (parts.length === 1 && p.cteColumns) {
+    const cte = await p.cteColumns(parts[0]);
+    if (cte) return { table: parts[0], columns: cte };
+  }
   const virt = p.virtualTables?.() ?? [];
   const last = parts[parts.length - 1].toLowerCase();
   const v = virt.find((t) => t.name.toLowerCase() === last && (parts.length === 1 || parts[parts.length - 2].toLowerCase() === t.schema.toLowerCase()));
