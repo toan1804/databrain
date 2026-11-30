@@ -22,7 +22,7 @@ import { addRow, editCount, removeNewRow, revertRows, setCell, setNewCell, toggl
 import { pageRange, toggleSort, upsertFilter } from "../lib/util";
 import { columnTypeInfo, engineName } from "../lib/columnType";
 import { useStore } from "../store";
-import { MenuItem, MenuSeparator, Popover } from "./ui";
+import { MenuItem, MenuSeparator, Popover, SubMenu } from "./ui";
 import type { FocusedCell } from "./ValuePanel";
 import { kbd } from "../lib/platform";
 
@@ -670,132 +670,138 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
       )}
       {menu && (
         <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-60">
-          <MenuItem
-            icon={<Copy size={13} />}
-            label="Copy"
-            hint={kbd("⌘C")}
-            onClick={() => {
-              setMenu(null);
-              void copy("tsv", false);
-            }}
-          />
-          <MenuItem
-            icon={<Copy size={13} />}
-            label="Copy with headers"
-            hint={kbd("⇧⌘C")}
-            onClick={() => {
-              setMenu(null);
-              void copy("tsv", true);
-            }}
-          />
-          <MenuItem icon={<Copy size={13} />} label="Copy as CSV" onClick={() => { setMenu(null); void copy("csv", true); }} />
-          <MenuItem icon={<Copy size={13} />} label="Copy as JSON" onClick={() => { setMenu(null); void copy("json", false); }} />
-          <MenuItem icon={<Copy size={13} />} label="Copy as Markdown" onClick={() => { setMenu(null); void copy("markdown", true); }} />
-          <MenuItem icon={<Copy size={13} />} label="Copy as SQL INSERT" onClick={() => { setMenu(null); void copy("sql_insert", false); }} />
-          {onViewValue && (
-            <MenuItem icon={<Braces size={13} />} label="View value" hint={kbd("⇧Space")} onClick={() => { setMenu(null); onViewValue(); }} />
-          )}
-          {onTranspose && (
+          <div role="group" aria-label="Cell actions">
             <MenuItem
-              icon={<Rows3 size={13} />}
-              label="Transpose selected rows"
+              icon={<Copy size={13} />}
+              label="Copy"
+              hint={kbd("⌘C")}
               onClick={() => {
                 setMenu(null);
-                const r = selectedRange();
-                if (rowsApart()) toast("The selection is not one block (rows apart, or several blocks): select one block to transpose", "error");
-                else if (r) onTranspose({ cols: r.cols, offset: r.offset, limit: r.limit });
+                void copy("tsv", false);
               }}
             />
-          )}
-          {edit && (
-            <>
-              <MenuSeparator />
-              {edit.target.columns[menu.cell[0]] != null && (
-                <MenuItem
-                  icon={<Ban size={13} />}
-                  label="Set to NULL"
-                  onClick={() => {
-                    setMenu(null);
-                    editCell(menu.cell[0], menu.cell[1], null);
-                  }}
-                />
-              )}
-              {menu.cell[1] >= rows ? (
-                <MenuItem
-                  icon={<Trash2 size={13} />}
-                  label="Remove new row"
-                  onClick={() => {
-                    setMenu(null);
-                    edit.onEdits(removeNewRow(edit.edits, menu.cell[1] - rows));
-                  }}
-                />
-              ) : (
-                <>
+            <MenuItem
+              icon={<Copy size={13} />}
+              label="Copy with headers"
+              hint={kbd("⇧⌘C")}
+              onClick={() => {
+                setMenu(null);
+                void copy("tsv", true);
+              }}
+            />
+            <SubMenu icon={<Copy size={13} />} label="Copy as">
+              <MenuItem label="CSV" onClick={() => { setMenu(null); void copy("csv", true); }} />
+              <MenuItem label="JSON" onClick={() => { setMenu(null); void copy("json", false); }} />
+              <MenuItem label="Markdown" onClick={() => { setMenu(null); void copy("markdown", true); }} />
+              <MenuItem label="SQL INSERT" onClick={() => { setMenu(null); void copy("sql_insert", false); }} />
+            </SubMenu>
+            {onViewValue && (
+              <MenuItem icon={<Braces size={13} />} label="View value" hint={kbd("⇧Space")} onClick={() => { setMenu(null); onViewValue(); }} />
+            )}
+            {onTranspose && (
+              <MenuItem
+                icon={<Rows3 size={13} />}
+                label="Transpose selected rows"
+                onClick={() => {
+                  setMenu(null);
+                  const r = selectedRange();
+                  if (rowsApart()) toast("The selection is not one block (rows apart, or several blocks): select one block to transpose", "error");
+                  else if (r) onTranspose({ cols: r.cols, offset: r.offset, limit: r.limit });
+                }}
+              />
+            )}
+            {edit && (
+              <>
+                <MenuSeparator />
+                {edit.target.columns[menu.cell[0]] != null && (
+                  <MenuItem
+                    icon={<Ban size={13} />}
+                    label="Set to NULL"
+                    onClick={() => {
+                      setMenu(null);
+                      editCell(menu.cell[0], menu.cell[1], null);
+                    }}
+                  />
+                )}
+                {menu.cell[1] >= rows ? (
                   <MenuItem
                     icon={<Trash2 size={13} />}
-                    label="Delete / undelete row(s)"
+                    label="Remove new row"
                     onClick={() => {
                       setMenu(null);
-                      const who = rowsToChange("delete");
-                      if (who) edit.onEdits(toggleDelete(edit.edits, who));
+                      edit.onEdits(removeNewRow(edit.edits, menu.cell[1] - rows));
                     }}
                   />
-                  <MenuItem
-                    icon={<Undo2 size={13} />}
-                    label="Revert row changes"
-                    onClick={() => {
-                      setMenu(null);
-                      const who = rowsToChange("revert");
-                      if (who) edit.onEdits(revertRows(edit.edits, who.map((x) => x.id)));
-                    }}
-                  />
-                </>
-              )}
-            </>
-          )}
-          {onOpenRelated && links && links.length > 0 && (
-            <>
-              <MenuSeparator />
-              {[...links]
-                // Keys through the clicked column first.
-                .sort((a, b) => Number(b.columns.includes(menu.cell[0])) - Number(a.columns.includes(menu.cell[0])))
-                .slice(0, 10)
-                .map((l, i) => (
-                  <MenuItem
-                    key={i}
-                    icon={l.direction === "parent" ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
-                    label={l.direction === "parent" ? `Open referenced ${l.table}` : `Rows in ${l.table} referencing this`}
-                    hint={l.direction === "parent" ? info.columns.filter((_, c) => l.columns.includes(c)).map((c) => c.name).join(", ") : l.target_columns.join(", ")}
-                    onClick={() => {
-                      setMenu(null);
-                      const vals = selectedRows()
-                        .filter((r) => r < rows)
-                        .map((r) => pages.current.get(Math.floor(r / PAGE))?.[r % PAGE])
-                        .filter((r): r is (string | null)[] => !!r)
-                        .map((r) => l.columns.map((c) => r[c] ?? null));
-                      onOpenRelated(l, vals);
-                    }}
-                  />
-                ))}
-            </>
-          )}
-          <MenuSeparator />
-          <MenuItem icon={<Filter size={13} />} label="Filter: equals this value" onClick={() => { setMenu(null); filterBy(menu.cell, "equals"); }} />
-          <MenuItem icon={<FilterX size={13} />} label="Filter: not this value" onClick={() => { setMenu(null); filterBy(menu.cell, "not_equals"); }} />
-          <MenuItem icon={<Ban size={13} />} label="Filter: is NULL" onClick={() => { setMenu(null); filterBy(menu.cell, "is_null"); }} />
-          <MenuSeparator />
-          <MenuItem icon={<ArrowUp size={13} />} label="Sort ascending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: false }] }); }} />
-          <MenuItem icon={<ArrowDown size={13} />} label="Sort descending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: true }] }); }} />
-          {(view.sort.length > 0 || view.filters.length > 0) && (
-            <MenuItem
-              icon={<X size={13} />}
-              label="Clear sort & filters"
-              onClick={() => {
-                setMenu(null);
-                onViewChange({ ...view, sort: [], filters: [] });
-              }}
-            />
-          )}
+                ) : (
+                  <>
+                    <MenuItem
+                      icon={<Trash2 size={13} />}
+                      label="Delete / undelete row(s)"
+                      onClick={() => {
+                        setMenu(null);
+                        const who = rowsToChange("delete");
+                        if (who) edit.onEdits(toggleDelete(edit.edits, who));
+                      }}
+                    />
+                    <MenuItem
+                      icon={<Undo2 size={13} />}
+                      label="Revert row changes"
+                      onClick={() => {
+                        setMenu(null);
+                        const who = rowsToChange("revert");
+                        if (who) edit.onEdits(revertRows(edit.edits, who.map((x) => x.id)));
+                      }}
+                    />
+                  </>
+                )}
+              </>
+            )}
+            {onOpenRelated && links && links.length > 0 && (
+              <>
+                <MenuSeparator />
+                <SubMenu icon={<ArrowUpRight size={13} />} label="Related rows">
+                  {[...links]
+                    // Keys through the clicked column first.
+                    .sort((a, b) => Number(b.columns.includes(menu.cell[0])) - Number(a.columns.includes(menu.cell[0])))
+                    .slice(0, 10)
+                    .map((l, i) => (
+                      <MenuItem
+                        key={i}
+                        icon={l.direction === "parent" ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
+                        label={l.direction === "parent" ? `Open referenced ${l.table}` : `Rows in ${l.table} referencing this`}
+                        hint={l.direction === "parent" ? info.columns.filter((_, c) => l.columns.includes(c)).map((c) => c.name).join(", ") : l.target_columns.join(", ")}
+                        onClick={() => {
+                          setMenu(null);
+                          const vals = selectedRows()
+                            .filter((r) => r < rows)
+                            .map((r) => pages.current.get(Math.floor(r / PAGE))?.[r % PAGE])
+                            .filter((r): r is (string | null)[] => !!r)
+                            .map((r) => l.columns.map((c) => r[c] ?? null));
+                          onOpenRelated(l, vals);
+                        }}
+                      />
+                    ))}
+                </SubMenu>
+              </>
+            )}
+            <MenuSeparator />
+            <MenuItem icon={<Filter size={13} />} label="Filter: equals this value" onClick={() => { setMenu(null); filterBy(menu.cell, "equals"); }} />
+            <MenuItem icon={<FilterX size={13} />} label="Filter: not this value" onClick={() => { setMenu(null); filterBy(menu.cell, "not_equals"); }} />
+            <MenuItem icon={<Ban size={13} />} label="Filter: is NULL" onClick={() => { setMenu(null); filterBy(menu.cell, "is_null"); }} />
+            <MenuSeparator />
+            <MenuItem icon={<ArrowUp size={13} />} label="Sort ascending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: false }] }); }} />
+            <MenuItem icon={<ArrowDown size={13} />} label="Sort descending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: true }] }); }} />
+            {(view.sort.length > 0 || view.filters.length > 0) && (
+              <MenuItem
+                icon={<X size={13} />}
+                label="Clear sort & filters"
+                onClick={() => {
+                  setMenu(null);
+                  onViewChange({ ...view, sort: [], filters: [] });
+                }}
+              />
+            )}
+          </div>
         </Popover>
       )}
     </div>
