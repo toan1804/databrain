@@ -1269,17 +1269,22 @@ mod tests {
             summary: NodeRunSummary { status: "success".into(), rows: Some(1), ..Default::default() },
         }];
         let id = j.id.clone();
+        // Busy past the timeout (two handles writing back to back starve
+        // SQLite's polling on a slow disk, as on Windows CI): tried again, at
+        // most 20 times, so a lock never let go still fails. What's checked
+        // is that no save is undone, which busy can't cause.
+        fn retried<T>(mut f: impl FnMut() -> crate::Result<T>) -> T {
+            for _ in 0..20 {
+                match f() {
+                    Err(crate::Error::Db(rusqlite::Error::SqliteFailure(e, _))) if e.code == rusqlite::ErrorCode::DatabaseBusy => continue,
+                    r => return r.unwrap(),
+                }
+            }
+            panic!("busy 20 times in a row");
+        }
         let writer = std::thread::spawn(move || {
             for _ in 0..300 {
-                // Busy past its timeout (the saves back to back starve its
-                // backoff on a slow disk, as on Windows CI): tried again;
-                // what's checked is that no save is undone.
-                loop {
-                    match b.set_job_node_results(&id, &rec) {
-                        Err(crate::Error::Db(rusqlite::Error::SqliteFailure(e, _))) if e.code == rusqlite::ErrorCode::DatabaseBusy => continue,
-                        r => break r.unwrap(),
-                    }
-                }
+                retried(|| b.set_job_node_results(&id, &rec));
             }
         });
         let mut last = String::new();
@@ -1287,7 +1292,7 @@ mod tests {
             let mut now = a.get_job(&j.id).unwrap();
             last = format!("select {i}");
             now.nodes[0].sql = last.clone();
-            a.save_job(now).unwrap();
+            retried(|| a.save_job(now.clone()));
             assert_eq!(a.get_job(&j.id).unwrap().nodes[0].sql, last, "save {i} was undone");
         }
         writer.join().unwrap();

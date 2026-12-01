@@ -2115,9 +2115,16 @@ async fn a_waiter_sees_the_reason_on_statements_not_run() {
     let mut r = req(&f, &format!("{SLOW}; select 2"));
     (r.row_limit, r.confirmed, r.tab_id) = (None, true, "ai:chat".into());
     let token = CancellationToken::new();
-    let t = token.clone();
+    let (t, engine, sink) = (token.clone(), f.engine.clone(), f.sink.clone());
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Once its statement runs: a stop before it fails none.
+        for _ in 0..500 {
+            if let Some(run) = engine.running().into_iter().next() {
+                until_started(&sink, &run.id).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         t.cancel();
     });
     let out = f.engine.run_and_wait(&hub, r, Some(token)).await.unwrap();
@@ -2145,7 +2152,7 @@ async fn another_process_lists_and_stops_a_run() {
         (engine, ws, sink)
     };
     let (app, app_ws, app_sink) = open("app");
-    let (mcp, _mcp_ws, _) = open("mcp");
+    let (mcp, _mcp_ws, mcp_sink) = open("mcp");
     assert!(app.owner().starts_with("app:") && mcp.owner().starts_with("mcp:"));
     let conn = app_ws
         .save_connection(ConnectionProfile {
@@ -2192,6 +2199,7 @@ async fn another_process_lists_and_stops_a_run() {
     r.tab_id = "ai:mcp".into();
     let job = started(mcp.run(r).unwrap());
     let seen = until_listed(&app, &job).await;
+    until_started(&mcp_sink, &job).await;
     assert!(seen.owner.starts_with("mcp:") && seen.place == databrain_workspace::RunPlace::Mcp, "{seen:?}");
     // The app asks; the MCP server's next publish stops it with the reason.
     assert!(app_ws.running_ask_stop(&job, "Stopped by the user in DataBrain (History)", now_ms()).unwrap());

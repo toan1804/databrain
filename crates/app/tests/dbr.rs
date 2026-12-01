@@ -174,6 +174,18 @@ async fn dbr_reads_data_files_and_folders() {
         dbr(&st, &["-i", "--json", "select 1 as id, 2 as id, 0.1000000000000000055::decimal(38,19) as d, 123456789012345678901234::hugeint as h"], false).await;
     assert_eq!(code, 0);
     assert_eq!(out, "{\"id\":1,\"id_2\":2,\"d\":\"0.1000000000000000055\",\"h\":\"123456789012345678901234\"}\n");
+
+    // Ctrl-C before anything ran: no statement runs, nothing printed (130),
+    // for SQL on the local DuckDB (no -c) and for a data file alike.
+    let n = |st: &AppState| st.workspace.list_history(&Default::default()).unwrap().len();
+    let before = n(&st);
+    for args in [vec!["-i", "--csv", "select 1 as x"], vec!["-i", "--csv", rel.as_str()]] {
+        let stop = databrain_connector_core::CancellationToken::new();
+        stop.cancel();
+        let (code, out, _) = dbr_full(&st, &args, false, Answer::No, stop).await;
+        assert_eq!((code, out.as_str()), (130, ""), "{args:?}");
+    }
+    assert_eq!(n(&st), before, "nothing ran, so nothing is in the history");
 }
 
 /// Every format dbr reads, typed as a user types it (relative, any case,
