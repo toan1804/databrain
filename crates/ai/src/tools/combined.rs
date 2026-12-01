@@ -318,7 +318,9 @@ impl ToolContext {
             summary.push_str(&format!(" Purpose (from the agent): {}", plain(purpose)));
         }
         // No part (the parser never gives one): nobody stands in.
-        let approvers = McpApprovers { client_approves: !prep.parts.is_empty() && help_for.is_empty(), help_for: &help_for };
+        let client_approves = !prep.parts.is_empty() && help_for.is_empty();
+        let guide = move || help_for.clone();
+        let approvers = McpApprovers { client_approves, help_for: &guide };
         self.gate_as("run_query", &prep.results.id, Decision::Ask("Run a query over several connections".into()), &summary, detail, &approvers).await
     }
 
@@ -363,23 +365,14 @@ impl ToolContext {
     }
 }
 
-/// Text the model wrote, for DataBrain's question: on one line, without
-/// quotes, backticks, invisible characters or ones that turn the text
-/// around, at most 200 characters (`…` where it was cut).
+/// Text the model wrote, for DataBrain's question, on one line: letters and
+/// digits of any script, spaces and ASCII punctuation other than double
+/// quotes and backticks (DataBrain's list uses them); anything else (quotes of every kind, invisible characters,
+/// ones that turn the text around, marks) is a space. At most 200
+/// characters (`…` where it was cut).
 fn plain(text: &str) -> String {
-    let t: String = text
-        .chars()
-        .map(|c| {
-            if c.is_control()
-                || invisible(c)
-                || matches!(c, '`' | '"' | '“' | '”' | '„' | '«' | '»' | '‘' | '’' | '‚' | '‛' | '‟' | '‹' | '›' | '″' | '〝' | '〞' | '＂' | '＇' | '｀')
-            {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
+    let keep = |c: char| (c.is_alphanumeric() && !invisible(c)) || (c.is_ascii_punctuation() && !matches!(c, '"' | '`'));
+    let t: String = text.chars().map(|c| if keep(c) { c } else { ' ' }).collect();
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.chars().count() > 200 { format!("{}…", t.chars().take(200).collect::<String>()) } else { t }
 }
@@ -388,30 +381,14 @@ fn plain(text: &str) -> String {
 /// and `$` (anything else is `_`), so a quoted CTE name can't read as more
 /// of the list.
 fn name_word(name: &str) -> String {
-    let w: String = name.chars().take(64).map(|c| if c.is_alphanumeric() || c == '_' || c == '$' { c } else { '_' }).collect();
+    let w: String = name.chars().take(64).map(|c| if (c.is_alphanumeric() && !invisible(c)) || c == '_' || c == '$' { c } else { '_' }).collect();
     if w.is_empty() { "_".into() } else { w }
 }
 
-/// Characters that show nothing or change the direction of what follows.
+/// Letters that show nothing (Hangul fillers), which `is_alphanumeric`
+/// counts as letters.
 fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{3164}'
-            | '\u{FFA0}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}'
-    )
+    matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
 
 /// The environment a question names, none when the connection has none.

@@ -1726,6 +1726,15 @@ async fn mcp_combined_query_is_asked_once_through_the_client() {
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("returned 1 rows") && text.contains("two"), "{text}");
 
+    // Another tool's SQL isn't said to run: saving a query only saves it.
+    write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "save_query", "arguments": {"connection": "beta", "name": "v", "sql": "select v from u"}}})).await;
+    let q = next(&mut lines).await;
+    assert_eq!(q["method"], "elicitation/create", "{q}");
+    let message = q["params"]["message"].as_str().unwrap();
+    assert!(message.contains("\n\nSQL:\nselect v from u") && !message.contains("runs as written"), "{message}");
+    write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": q["id"].clone(), "result": {"action": "decline"}})).await;
+    assert_eq!(next(&mut lines).await["id"], 4);
+
     drop(client_tx);
     tokio::time::timeout(Duration::from_secs(10), srv).await.expect("server stops at EOF").unwrap().unwrap();
 }

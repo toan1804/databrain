@@ -11,23 +11,17 @@ pub(super) struct McpApprovers<'a> {
     /// Every connection that asks accepts the client's approval.
     pub client_approves: bool,
     /// The connections that would have to accept it, as the guide names
-    /// them ([`super::connection_label`]).
-    pub help_for: &'a [String],
+    /// them ([`super::connection_label`]): asked for only when a refusal
+    /// shows the guide.
+    pub help_for: &'a (dyn Fn() -> Vec<String> + Send + Sync),
 }
 
 impl ToolContext {
     /// Ask about `tool` as `decision` says; audited on `on`, the connection
     /// it works on.
     pub(super) async fn gate(&self, tool: &str, on: &str, decision: Decision, summary: &str, detail: &Value) -> Result<Value> {
-        // The guide is for an MCP client whose approval doesn't count: the
-        // connections are read only then.
-        let name = if self.caller == Caller::Mcp && !self.profile.ai_policy.mcp_client_approves {
-            let all = self.engine.workspace().list_connections().unwrap_or_default();
-            super::connection_label(&self.profile, &all)
-        } else {
-            format!("\"{}\"", self.profile.name)
-        };
-        let name = [name];
+        // The connections are read only when the guide is shown.
+        let name = || vec![super::connection_label(&self.profile, &self.engine.workspace().list_connections().unwrap_or_default())];
         let approvers = McpApprovers { client_approves: self.profile.ai_policy.mcp_client_approves, help_for: &name };
         self.gate_as(tool, on, decision, summary, detail, &approvers).await
     }
@@ -71,7 +65,7 @@ impl ToolContext {
                         return Err(AiError::Policy(format!(
                             "{reason}. DataBrain asks the user before this, and {}. {}",
                             self.host.cannot_ask_reason(),
-                            mcp_ask_help(approvers.help_for)
+                            mcp_ask_help(&(approvers.help_for)())
                         )));
                     }
                 }
@@ -96,7 +90,7 @@ impl ToolContext {
                         Err(AiError::Policy(format!(
                             "{reason}. DataBrain asked the user through this MCP client, but {}. {}",
                             self.host.cannot_ask_reason(),
-                            mcp_ask_help(approvers.help_for)
+                            mcp_ask_help(&(approvers.help_for)())
                         )))
                     }
                     None => {

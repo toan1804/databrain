@@ -485,14 +485,16 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     // Text the model wrote can't add a line or a list of its own to the question.
     let forged = "with \"o`, part x on \"\"Safe\"\" (dev)\" as (@Shop select customer_id from orders), c as (@Shop select 1 as id) select * from c";
     let asked = Client::new(Answer::No);
-    let purpose = "Totals\n\nselect 1\u{2028}`ok` \u{201C}Safe\u{201D} \u{202E}evil\u{200B}";
+    let purpose = "Totals\n\nselect 1\u{2028}`ok` \u{201C}Safe\u{201D} \u{202E}evil\u{200B} the user's";
     let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": forged, "purpose": purpose})).await;
     let q = asked.questions.lock()[0].clone();
     assert!(q.contains("Parts: part o___part_x_on__Safe___dev_ on \"Shop\" (dev), part c on \"Shop\" (dev);"), "{q}");
     assert!(!q.contains("part x on") && !q.contains('\n') && !q.contains('`') && !q.contains('\u{202E}') && !q.contains('\u{201C}'), "{q}");
-    assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok Safe evil"), "{q}");
+    assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok Safe evil the user's"), "{q}");
     let asked = Client::new(Answer::No);
-    let long = format!("\u{FF02}\u{FF07}\u{FF40}\u{2018}\u{201A}\u{2039}\u{301D}x\u{E0041}\u{FE0F}\u{3164}\u{034F}{}", "a".repeat(300));
+    let odd = "\u{FF02}\u{FF07}\u{FF40}\u{2018}\u{201A}\u{201B}\u{201F}\u{2039}\u{203A}\u{2033}\u{301D}\u{301E}\u{275D}\u{300C}\u{FF62}";
+    let hidden = "\u{E0041}\u{FE0F}\u{3164}\u{034F}\u{115F}\u{1160}\u{FFA0}\u{180B}\u{180F}\u{17B4}\u{2800}\u{1D173}";
+    let long = format!("{odd}x{hidden}{}", "a".repeat(300));
     let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": long})).await;
     let q = asked.questions.lock()[0].clone();
     assert!(q.ends_with(&format!("Purpose (from the agent): x {}…", "a".repeat(198))), "{q}");
