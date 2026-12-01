@@ -491,6 +491,11 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     assert!(q.contains("Parts: part o___part_x_on__Safe___dev_ on \"Shop\" (dev), part c on \"Shop\" (dev);"), "{q}");
     assert!(!q.contains("part x on") && !q.contains('\n') && !q.contains('`') && !q.contains('\u{202E}') && !q.contains('\u{201C}'), "{q}");
     assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok Safe evil"), "{q}");
+    let asked = Client::new(Answer::No);
+    let long = format!("{}\u{FF02}\u{2018}x\u{E0041}", "a".repeat(300));
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": long})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.ends_with(&format!("Purpose (from the agent): {}…", "a".repeat(200))), "{q}");
     // A connection of the same name outside the query: told apart too, in a
     // plain run_query's guide as well.
     let other = fx.crm("Shop twin", mcp_open());

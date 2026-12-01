@@ -367,8 +367,16 @@ impl ToolContext {
 /// quotes, backticks, invisible characters or ones that turn the text
 /// around, at most 200 characters (`…` where it was cut).
 fn plain(text: &str) -> String {
-    let t: String =
-        text.chars().map(|c| if c.is_control() || invisible(c) || matches!(c, '`' | '"' | '“' | '”' | '„' | '«' | '»') { ' ' } else { c }).collect();
+    let t: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || invisible(c) || matches!(c, '`' | '"' | '“' | '”' | '„' | '«' | '»' | '‘' | '’' | '＂' | '＇' | '｀') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.chars().count() > 200 { format!("{}…", t.chars().take(200).collect::<String>()) } else { t }
 }
@@ -383,7 +391,19 @@ fn name_word(name: &str) -> String {
 
 /// Characters that show nothing or change the direction of what follows.
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// The environment a question names, none when the connection has none.

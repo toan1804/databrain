@@ -19,8 +19,9 @@ impl ToolContext {
     /// Ask about `tool` as `decision` says; audited on `on`, the connection
     /// it works on.
     pub(super) async fn gate(&self, tool: &str, on: &str, decision: Decision, summary: &str, detail: &Value) -> Result<Value> {
-        // The guide is for an MCP client only: the connections are read then.
-        let name = if self.caller == Caller::Mcp {
+        // The guide is for an MCP client whose approval doesn't count: the
+        // connections are read only then.
+        let name = if self.caller == Caller::Mcp && !self.profile.ai_policy.mcp_client_approves {
             let all = self.engine.workspace().list_connections().unwrap_or_default();
             super::connection_label(&self.profile, &all)
         } else {
