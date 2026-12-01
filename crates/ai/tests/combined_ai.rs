@@ -765,3 +765,51 @@ async fn an_earlier_parts_rows_are_out_of_reach_of_the_next_query() {
         assert!(!o.contains("Binh") && !o.contains("Chi") && !o.contains(&format!("{part}\t")), "{probe}: {o}");
     }
 }
+
+/// Over MCP a combined query is one query: it holds MCP's one running
+/// query while its parts run (each on a session of its own, up to four at
+/// once), so another `run_query` meanwhile, plain or combined, is refused
+/// as busy and names it; Running now lists it once; stopping it stops its
+/// parts, and the next query then runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_mcp_a_combined_query_counts_as_one_running_query() {
+    let fx = Fx::new(mcp_open());
+    let _crm = fx.crm("CRM", mcp_open());
+    let slow = "with o as (@Shop with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) as n from c), \
+                k as (@CRM select id from customers) select o.n, k.id from o, k";
+    let first = {
+        let ctx = fx.mcp(Client::new(Answer::Yes));
+        tokio::spawn(async move { ctx.call("run_query", &json!({"sql": slow})).await.content })
+    };
+    let mut running = Vec::new();
+    for _ in 0..500 {
+        running = fx.engine.running();
+        if !running.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(running.len(), 1, "one query, whatever its parts: {running:?}");
+    let id = running[0].id.clone();
+    // Its parts are running (the slow one never ends by itself).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(fx.engine.running().len(), 1, "parts aren't listed as queries of their own");
+
+    let plain = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": "select 1 as x"})).await.content;
+    assert!(plain.contains("still running") && plain.contains(&format!("stop_query {{\"id\": \"{id}\"}}")), "{plain}");
+    let combined = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(combined.contains("still running") && combined.contains(&id), "{combined}");
+
+    fx.engine.cancel(&id);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(20), first).await.expect("stopping it stops its parts").unwrap();
+    assert!(first.contains("The query failed: Query cancelled"), "{first}");
+    for _ in 0..500 {
+        if fx.engine.running().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(fx.engine.running().is_empty());
+    let next = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(next.contains("returned 3 rows"), "{next}");
+}
