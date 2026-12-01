@@ -370,7 +370,10 @@ fn plain(text: &str) -> String {
     let t: String = text
         .chars()
         .map(|c| {
-            if c.is_control() || invisible(c) || matches!(c, '`' | '"' | '“' | '”' | '„' | '«' | '»' | '‘' | '’' | '＂' | '＇' | '｀') {
+            if c.is_control()
+                || invisible(c)
+                || matches!(c, '`' | '"' | '“' | '”' | '„' | '«' | '»' | '‘' | '’' | '‚' | '‛' | '‟' | '‹' | '›' | '″' | '〝' | '〞' | '＂' | '＇' | '｀')
+            {
                 ' '
             } else {
                 c
@@ -394,7 +397,12 @@ fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
