@@ -72,7 +72,8 @@ pub(crate) fn refuse_file_writes(sql: &str) -> Result<()> {
 /// comments included (`query('select * from results.x')` counts), and
 /// `query` / `query_table` (which can build the name) count as well: a
 /// statement that merely mentions them is refused too, which errs on the
-/// safe side. `CREATE TEMP VIEW` stays: only this session sees it.
+/// safe side. `CREATE TEMP VIEW` stays: only this session sees it (in a
+/// sealed instance its output goes when a statement doesn't name it).
 pub(crate) fn refuse_shared_views(sql: &str) -> Result<()> {
     let code: Vec<String> = databrain_connector_core::sql::code_text(sql, databrain_connector_core::ConnectorKind::Duckdb)
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -105,7 +106,7 @@ pub(crate) fn refuse_shared_views(sql: &str) -> Result<()> {
         return Ok(());
     }
     Err(databrain_connector_core::ConnectorError::query(
-        "A view or macro over DataBrain outputs (results.<name>) is not kept in a database file other chats use: they would read the output through it. Make it temporary (CREATE TEMP VIEW …), which only this chat sees.",
+        "A view or macro over DataBrain outputs (results.<name>) is not kept in a database file other chats use: they would read the output through it. Name results.<name> in each statement that reads it, or copy it into a temporary table (CREATE TEMP TABLE … AS), which only this chat sees; a temporary view over it is dropped with the output when a statement doesn't name it.",
     ))
 }
 
@@ -294,7 +295,7 @@ mod tests {
             "alter view v rename to results",
         ] {
             let e = refuse_shared_views(sql).expect_err(sql);
-            assert!(e.message.contains("CREATE TEMP VIEW"), "{sql}: {}", e.message);
+            assert!(e.message.contains("CREATE TEMP TABLE"), "{sql}: {}", e.message);
         }
     }
 
@@ -312,7 +313,7 @@ mod tests {
         let a = session(cfg.clone()).await;
         let b = session(cfg).await;
         let e = q_err(&*a, "create view leak as select 1 as results").await;
-        assert!(e.message.contains("CREATE TEMP VIEW"), "{}", e.message);
+        assert!(e.message.contains("CREATE TEMP TABLE"), "{}", e.message);
         q(&*a, "create view plain as select * from t").await;
         q(&*a, "create temp view mine as select 1 as results").await;
         assert_eq!(q(&*a, "select * from mine").await.num_rows(), 1);

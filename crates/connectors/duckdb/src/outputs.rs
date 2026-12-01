@@ -68,9 +68,10 @@ pub(crate) fn load_outputs(
         // result it may no longer read) would be readable without being
         // named, through DuckDB's catalog and storage functions, or a view
         // kept in the file. A sealed (sandboxed) instance is shared only by
-        // the assistant's and MCP's sessions, so it is cleared there too; in
-        // a database file the user's tabs share, what is loaded may be
-        // theirs and is kept (docs/TODO.md).
+        // sessions of `Origin::Ai` and `Origin::Mcp` (chats, MCP clients, the
+        // assistant's job steps), so it is cleared there too; in a database
+        // file the user's tabs share, what is loaded may be theirs and is
+        // kept (docs/TODO.md).
         if !shared || sandboxed {
             evict_unnamed(conn, &names)?;
         }
@@ -595,6 +596,14 @@ mod tests {
         // A's next statements still run, and it reloads what it names.
         assert!(run(a, "select 1", checked()).await.is_ok());
         assert_eq!(rows(&run(a, "select * from results.sales", checked()).await.unwrap()), 4);
+        // A temporary view over an output is dropped with it, so a later
+        // statement that doesn't name the output fails (never other rows);
+        // a temporary copy, which the sandbox's refusal advises, stays.
+        run(a, "create temp view tv as select * from results.sales", checked()).await.unwrap();
+        run(a, "create temp table tc as select * from results.sales", checked()).await.unwrap();
+        assert!(run(a, "select * from tv", none()).await.is_err());
+        assert_eq!(rows(&run(a, "select * from tc", none()).await.unwrap()), 4);
+        assert!(run(b, "select * from tc", none()).await.is_err(), "only A sees its copy");
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
