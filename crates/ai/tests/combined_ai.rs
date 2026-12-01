@@ -308,7 +308,7 @@ async fn rows_of_the_join_are_shared_only_when_every_part_shares() {
     let pivot = "with o as (@Shop select customer_id, amount from orders), c as (@CRM select id, name from customers) \
                  pivot (select c.name, o.amount from o join c on c.id = o.customer_id) on name using sum(amount)";
     let p = ctx.call("run_query", &json!({"sql": pivot})).await.content;
-    assert!(p.starts_with("ERROR") && !p.contains("Binh") && !p.contains("Chi"), "{p}");
+    assert!(p.starts_with("ERROR") && p.contains("the query around the parts") && !p.contains("Binh") && !p.contains("Chi"), "{p}");
     assert!(!o.contains("Chi") && !o.contains("x.io"), "{o}");
     let rid = o.split("result_id=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap().to_string();
     let q = ctx.call("query_result", &json!({"result_id": rid, "sql": "select name from result"})).await.content;

@@ -11,7 +11,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
-- The assistant's DuckDB SQL (`query_outputs`, `run_query` on a DuckDB connection) can no longer build SQL from text with `query('…')` or `query_table('…')`, nor reach an output loaded by an earlier statement through DuckDB's catalog and storage functions (`duckdb_tables()`, `pragma_storage_info`): what it read there escaped the check of the outputs it names and their PII masks. Its DuckDB session now holds only the outputs the statement names.
+- The assistant's DuckDB SQL (`query_outputs`, `run_query` on a DuckDB connection) can no longer build SQL from text with `query('…')` or `query_table('…')`, nor reach an output loaded by an earlier statement through DuckDB's catalog and storage functions (`duckdb_tables()`, `pragma_storage_info`): what it read there escaped the check of the outputs it names and their PII masks. Its own DuckDB sessions (Results, in-memory files) now hold only the outputs the statement names.
 - The assistant's audit log (Settings → AI → Audit) records the connection a tool call used: another connection named in the call (`run_query` and the schema tools, with their approval, refusal and errors), and Results for `query_outputs`, not always the conversation's. A connection the call may not use (unknown, not shared, another provider's) is still recorded as the conversation's, and what the model writes in a call can't choose it.
 
 ## 0.5.4 - 2026-12-01

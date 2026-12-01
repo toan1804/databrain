@@ -13,7 +13,7 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 - Not over MCP yet (PR 3: every part's connection must take the client's approval).
 - No pushdown and a 100,000-row part cap for the assistant (§5); a view whose definition can't be read masks its part whole.
 - A combined query must be the only statement of the assistant's SQL.
-- A DuckDB file other sessions use: the assistant's statement is refused while `results` there holds another session's outputs, but one loaded between that check and the statement isn't seen (the instance is shared).
+- A DuckDB file other sessions use (one instance, one `results` catalog): an output the user's tab loaded there stays readable to the assistant's SQL on that file through DuckDB's catalog and storage functions (`pragma_storage_info('results.x')`), unnamed and so unchecked, as before phase 4. It isn't dropped (the user's) and can't be told from the assistant's own loads. Fix: give the session the versions the assistant may read and refuse while any other is loaded. Combined queries don't run there (their outer query runs on Results, in memory).
 - A copy of checked, masked rows the assistant made with the user's approval (`CREATE TEMP TABLE … AS`, on Results) keeps its values if the source connection stops sharing rows later.
 - The assistant's masked DuckDB session drops the outputs a statement doesn't name, so `query_outputs` calls alternating between outputs load each again every time.
 

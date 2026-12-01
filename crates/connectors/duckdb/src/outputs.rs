@@ -66,10 +66,12 @@ pub(crate) fn load_outputs(
         // Only what this statement names, checked and masked for it, is in
         // `results`: an output an earlier statement loaded (another part, a
         // result it may no longer read) would be readable without being
-        // named, through DuckDB's catalog and storage functions. In a
-        // database file other sessions use, what they loaded is theirs:
-        // refused while it is there, never dropped.
-        evict_unnamed(conn, &names, shared)?;
+        // named, through DuckDB's catalog and storage functions. Not in a
+        // database file other sessions use: what is loaded there may be the
+        // user's, and can't be told from the assistant's own (docs/TODO.md).
+        if !shared {
+            evict_unnamed(conn, &names)?;
+        }
     }
     if names.is_empty() {
         return Ok(vec![]);
@@ -272,10 +274,8 @@ fn object_kind(conn: &duckdb::Connection, name: &str) -> Result<Option<String>> 
     .map_err(map_err)
 }
 
-/// Drop every table and view of `results` that `names` doesn't name; in a
-/// database file other sessions use (`shared`), refuse instead while any is
-/// there (another session's outputs aren't the assistant's to drop).
-fn evict_unnamed(conn: &duckdb::Connection, names: &[String], shared: bool) -> Result<()> {
+/// Drop every table and view of `results` that `names` doesn't name.
+fn evict_unnamed(conn: &duckdb::Connection, names: &[String]) -> Result<()> {
     let attached: bool = conn.query_row("SELECT count(*) > 0 FROM duckdb_databases() WHERE database_name = 'results'", [], |r| r.get(0)).map_err(map_err)?;
     if !attached {
         return Ok(());
@@ -285,20 +285,14 @@ fn evict_unnamed(conn: &duckdb::Connection, names: &[String], shared: bool) -> R
         .map_err(map_err)?;
     let loaded: Vec<(String, String)> =
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(map_err)?.collect::<std::result::Result<_, _>>().map_err(map_err)?;
-    let keep = |n: &str| names.iter().any(|k| k.eq_ignore_ascii_case(n));
-    let unnamed: Vec<&(String, String)> = loaded.iter().filter(|(n, _)| !keep(n)).collect();
-    if unnamed.is_empty() {
+    let drops: String = loaded
+        .iter()
+        .filter(|(n, _)| !names.iter().any(|k| k.eq_ignore_ascii_case(n)))
+        .map(|(n, k)| format!("DROP {k} IF EXISTS {RESULTS_SCHEMA}.main.{};", quote_ident(ConnectorKind::Duckdb, n)))
+        .collect();
+    if drops.is_empty() {
         return Ok(());
     }
-    if shared {
-        return Err(ConnectorError {
-            code: Some(databrain_connector_core::REFUSED_FOR_AI.into()),
-            ..ConnectorError::query(
-                "This database file holds DataBrain outputs another session loaded (results.<name>), which the assistant's SQL could read unchecked: run it on the Results connection (query_outputs) instead",
-            )
-        });
-    }
-    let drops: String = unnamed.iter().map(|(n, k)| format!("DROP {k} IF EXISTS {RESULTS_SCHEMA}.main.{};", quote_ident(ConnectorKind::Duckdb, n))).collect();
     conn.execute_batch(&drops).map_err(map_err)
 }
 
@@ -532,25 +526,20 @@ mod tests {
             .unwrap();
         assert_eq!(r.batches[0].column(0).as_string::<i32>().value(0), "***");
 
-        // A database file other sessions use: what the user loaded there is
-        // theirs. The assistant's statement is refused while it is there, and
-        // nothing of the user's is dropped.
+        // A database file other sessions use: what is loaded there may be the
+        // user's (the instance is shared): never dropped, and the assistant's
+        // statements there still run, one after another.
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
         cfg.file_path = Some(dir.path().join("shared.duckdb").to_string_lossy().into_owned());
         let user = conn.connect(&cfg, creds()).await.unwrap();
         let ai = conn.connect(&cfg, creds()).await.unwrap();
         let _ = q(user.as_ref(), "select count(*) from results.sales").await;
-        let none = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
-        let e = ai.execute(databrain_connector_core::Statement::internal("select 1"), none).await.unwrap().collect().await.unwrap_err();
-        assert_eq!(e.code.as_deref(), Some(databrain_connector_core::REFUSED_FOR_AI), "{}", e.message);
+        for sql in ["select 1", "select 42"] {
+            let none = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+            assert!(ai.execute(databrain_connector_core::Statement::internal(sql), none).await.unwrap().collect().await.is_ok(), "{sql}");
+        }
         assert_eq!(n(&q(user.as_ref(), tables).await.batches[0]), 1, "the user's output stays");
-        // Nothing loaded there: the assistant's statement runs.
-        let dir2 = tempfile::tempdir().unwrap();
-        cfg.file_path = Some(dir2.path().join("empty.duckdb").to_string_lossy().into_owned());
-        let ai2 = conn.connect(&cfg, creds()).await.unwrap();
-        let none = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
-        assert!(ai2.execute(databrain_connector_core::Statement::internal("select 1"), none).await.unwrap().collect().await.is_ok());
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
