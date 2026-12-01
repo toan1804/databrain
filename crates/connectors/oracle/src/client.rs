@@ -204,6 +204,9 @@ pub struct ClientStatus {
     /// DataBrain loads only a folder the user chose or it installed.
     pub found: Option<String>,
     pub message: Option<String>,
+    /// The folder has Instant Client, but it doesn't load (`message` says
+    /// why): installing it again wouldn't help.
+    pub broken: bool,
     pub platform: Platform,
 }
 
@@ -356,10 +359,11 @@ pub fn status(dir: Option<&str>, extra: &[PathBuf]) -> ClientStatus {
     // Found elsewhere: shown, not loaded (the user chooses it).
     let found = || if lib_dir.is_none() { candidate_dirs(&[]).first().map(|p| p.to_string_lossy().into_owned()) } else { None };
     match init_client(lib_dir.as_deref(), extra).and_then(|_| oracle::Version::client().map_err(|e| InitError::Load(e.to_string()))) {
-        Ok(v) => ClientStatus { installed: true, version: Some(v.to_string()), lib_dir, found: None, message: None, platform },
+        Ok(v) => ClientStatus { installed: true, version: Some(v.to_string()), lib_dir, found: None, message: None, broken: false, platform },
         Err(e) => {
             let found = found();
             let missing = matches!(&e, InitError::Load(m) if m.contains("DPI-1047") || m.contains("Cannot locate"));
+            let broken = matches!(e, InitError::Broken(_));
             let e = e.to_string();
             ClientStatus {
                 installed: false,
@@ -371,6 +375,7 @@ pub fn status(dir: Option<&str>, extra: &[PathBuf]) -> ClientStatus {
                 }),
                 lib_dir,
                 found,
+                broken,
                 platform,
             }
         }
@@ -700,9 +705,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&other);
     }
 
-    /// The saved folder is read again before each attempt to load (a
-    /// process that outlives a change made in the app): the folder saved
-    /// since is the one tried, and checked against its saved manifest.
     /// Clears the reload, folder and manifest when a test ends, even by a panic.
     pub(crate) struct Reset;
     impl Drop for Reset {
@@ -713,6 +715,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// The saved folder is read again before each attempt to load (a
+    /// process that outlives a change made in the app): the folder saved
+    /// since is the one tried, and checked against its saved manifest.
     #[test]
     fn reads_the_saved_folder_again_before_each_load() {
         let _g = globals();
@@ -776,6 +781,29 @@ pub(crate) mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), 4);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// The Driver section's check: a folder whose library doesn't load is
+    /// told as such (not as missing, no reinstall); one without it is missing.
+    #[test]
+    fn status_tells_a_broken_folder_from_a_missing_one() {
+        let _g = globals();
+        let _reset = Reset;
+        if loaded() {
+            return; // a live test loaded a real Instant Client
+        }
+        let dir = std::env::temp_dir().join(format!("dbtest-ic-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fake_client(&dir);
+        let st = status(Some(&dir.to_string_lossy()), &[]);
+        assert!(!st.installed && st.broken, "{st:?}");
+        assert!(st.message.as_deref().is_some_and(|m| m.contains("could not be loaded") && m.contains(&*dir.to_string_lossy())), "{st:?}");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let st = status(Some(&empty.to_string_lossy()), &[]);
+        assert!(!st.installed && !st.broken, "{st:?}");
+        assert_eq!(st.message.as_deref(), Some("Oracle Instant Client was not found on this computer."));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

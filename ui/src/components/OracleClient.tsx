@@ -82,12 +82,14 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
       <div className="flex items-start gap-2">
         <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warning" />
         <div className="min-w-0 flex-1">
-          <div className="font-medium">Oracle Instant Client is required</div>
+          <div className="font-medium">{st.broken ? "Oracle Instant Client doesn't load" : "Oracle Instant Client is required"}</div>
           {!compact && (
             <div className="text-[12px] text-muted">
-              {st.found
-                ? `Oracle connections use Oracle's client library. One is in ${st.found}; DataBrain loads it only if you choose it (its code runs inside the app).`
-                : `Oracle connections use Oracle's client library. It was not found on this computer${st.lib_dir ? ` (checked ${st.lib_dir})` : ""}.`}
+              {st.broken
+                ? <span className="whitespace-pre-wrap break-words">{st.message}</span>
+                : st.found
+                  ? `Oracle connections use Oracle's client library. One is in ${st.found}; DataBrain loads it only if you choose it (its code runs inside the app).`
+                  : `Oracle connections use Oracle's client library. It was not found on this computer${st.lib_dir ? ` (checked ${st.lib_dir})` : ""}.`}
             </div>
           )}
         </div>
@@ -102,7 +104,7 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
             <FolderOpen size={12} /> Use the one found
           </button>
         )}
-        {st.platform.auto_install && (
+        {st.platform.auto_install && !st.broken && (
           <button className="btn-primary py-1" onClick={() => void install()} disabled={!!busy}>
             {busy === "install" ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
             Install Instant Client
