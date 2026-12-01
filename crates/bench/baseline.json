@@ -8,7 +8,7 @@
     "engine/run_script_200": 15889417,
     "engine/run_select_1": 150834,
     "engine/run_select_100k_rows": 26218500,
-    "engine/run_writes_200": 57453958,
+    "engine/run_writes_200": 5205000,
     "export/csv_100k_rows": 33488958,
     "export/json_100k_rows": 66230209,
     "export/markdown_100k_rows": 70255041,
