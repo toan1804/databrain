@@ -8,17 +8,29 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request replaces its run. On main each merge has a
+# group of its own, so no merge cancels (or holds back) another's run: the
+# three systems' tests report and save their caches.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
+# Line tables only in debug builds: backtraces keep file and line, the
+# target folders (cached) are a fraction of the size and linking is faster,
+# most of all on Windows (PDB files). The 10 GB Actions cache held no Windows
+# or macOS Rust cache, so those jobs built everything every time (about 2 h).
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
 jobs:
   test:
     name: test (${{ matrix.os }})
-    # The longest jobs (about 1-2 h): after the merge, on main, not on each pull request.
+    # The longest jobs (about 1 h, 2 h on Windows without its cache): after
+    # the merge, on main, not on each pull request.
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -48,7 +60,14 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # Saved by main's runs only (pull requests restore main's), one per
+      # system; the live job on Linux reads this one too. Saved after a
+      # failing test as well, once the tests are built (CACHE_ON_FAILURE
+      # below), never with half a build.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Rust format
         if: runner.os == 'Linux'
@@ -74,6 +93,13 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets
+
+      - name: Build the Rust tests
+        run: cargo test --workspace --no-run
+
+      - name: The build is complete (its cache is saved even if a test fails)
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
       - name: Rust tests
         run: cargo test --workspace --no-fail-fast
@@ -124,6 +150,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The app embeds ui/dist; a placeholder page is enough to check it compiles.
       - run: mkdir -p ui/dist && echo '<!doctype html>' > ui/dist/index.html && cargo check --workspace --all-targets
 
@@ -143,6 +171,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo run --release -p databrain-bench -- --check --quick
 
   # The UI in Chromium against a mocked backend (ui/e2e): the explorer, the
@@ -184,6 +214,9 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       CARGO_TERM_COLOR: always
+      # As in the Linux test job, whose cache this one reads: a different
+      # value rebuilds aws-lc-sys and everything above it.
+      AWS_LC_SYS_PREBUILT_NASM: "0"
       DATABRAIN_PG_HOST: 127.0.0.1
       DATABRAIN_PG_PORT: 5432
       DATABRAIN_PG_PASSWORD: pw
@@ -253,7 +286,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # The Linux test job's cache (the same debug build of these crates),
+      # never saved here: one copy of it, not two.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
 
       # The app embeds ui/dist at compile time.
       - name: UI build

@@ -2076,6 +2076,8 @@ async fn a_plain_stop_has_no_reason() {
     let f = fixture(EnvTag::None);
     let job = started(f.engine.run(req(&f, SLOW)).unwrap());
     until_listed(&f.engine, &job).await;
+    // Started: a stop before it fails no statement and writes no history.
+    until_started(&f.sink, &job).await;
     assert!(f.engine.cancel(&job));
     let evs = wait_job(&f, &job).await;
     assert!(matches!(evs.last(), Some(JobEvent::JobFinished { status: RunStatus::Cancelled, stop_reason: None, .. })), "{:?}", evs.last());
@@ -2113,9 +2115,16 @@ async fn a_waiter_sees_the_reason_on_statements_not_run() {
     let mut r = req(&f, &format!("{SLOW}; select 2"));
     (r.row_limit, r.confirmed, r.tab_id) = (None, true, "ai:chat".into());
     let token = CancellationToken::new();
-    let t = token.clone();
+    let (t, engine, sink) = (token.clone(), f.engine.clone(), f.sink.clone());
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Once its statement runs: a stop before it fails none.
+        for _ in 0..500 {
+            if let Some(run) = engine.running().into_iter().next() {
+                until_started(&sink, &run.id).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         t.cancel();
     });
     let out = f.engine.run_and_wait(&hub, r, Some(token)).await.unwrap();
