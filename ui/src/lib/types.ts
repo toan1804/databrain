@@ -576,6 +576,8 @@ export interface OracleClientStatus {
   /** Found on the computer but not loaded: the user chooses it. */
   found: string | null;
   message: string | null;
+  /** The folder has Instant Client, but it doesn't load (`message` says why): reinstalling wouldn't help. */
+  broken: boolean;
   platform: { os: string; arch: string; download_page: string; download_url: string | null; auto_install: boolean; note: string | null };
 }
 
