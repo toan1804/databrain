@@ -308,8 +308,8 @@ impl ToolContext {
             .map(|p| {
                 let on = super::connection_label(&p.profile, &all);
                 match env_word(p.profile.env) {
-                    Some(env) => format!("part {} on {on} ({env})", plain(&p.name)),
-                    None => format!("part {} on {on}", plain(&p.name)),
+                    Some(env) => format!("part {} on {on} ({env})", name_word(&p.name)),
+                    None => format!("part {} on {on}", name_word(&p.name)),
                 }
             })
             .collect();
@@ -363,11 +363,27 @@ impl ToolContext {
     }
 }
 
-/// Text the model wrote, for DataBrain's question: on one line, without the
-/// quotes and backticks DataBrain's own list uses, at most 200 characters.
+/// Text the model wrote, for DataBrain's question: on one line, without
+/// quotes, backticks, invisible characters or ones that turn the text
+/// around, at most 200 characters (`…` where it was cut).
 fn plain(text: &str) -> String {
-    let t: String = text.chars().map(|c| if c.is_control() || matches!(c, '`' | '"' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).take(200).collect();
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
+    let t: String =
+        text.chars().map(|c| if c.is_control() || invisible(c) || matches!(c, '`' | '"' | '“' | '”' | '„' | '«' | '»') { ' ' } else { c }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > 200 { format!("{}…", t.chars().take(200).collect::<String>()) } else { t }
+}
+
+/// A part's name in DataBrain's question: one word of letters, digits, `_`
+/// and `$` (anything else is `_`), so a quoted CTE name can't read as more
+/// of the list.
+fn name_word(name: &str) -> String {
+    let w: String = name.chars().take(64).map(|c| if c.is_alphanumeric() || c == '_' || c == '$' { c } else { '_' }).collect();
+    if w.is_empty() { "_".into() } else { w }
+}
+
+/// Characters that show nothing or change the direction of what follows.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
 }
 
 /// The environment a question names, none when the connection has none.

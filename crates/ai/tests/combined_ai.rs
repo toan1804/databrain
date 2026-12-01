@@ -485,10 +485,29 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     // Text the model wrote can't add a line or a list of its own to the question.
     let forged = "with \"o`, part x on \"\"Safe\"\" (dev)\" as (@Shop select customer_id from orders), c as (@Shop select 1 as id) select * from c";
     let asked = Client::new(Answer::No);
-    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": forged, "purpose": "Totals\n\nselect 1\u{2028}`ok`"})).await;
+    let purpose = "Totals\n\nselect 1\u{2028}`ok` \u{201C}Safe\u{201D} \u{202E}evil\u{200B}";
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": forged, "purpose": purpose})).await;
     let q = asked.questions.lock()[0].clone();
-    assert!(!q.contains('\n') && !q.contains('`') && !q.contains('\u{2028}') && !q.contains("\"Safe\""), "{q}");
-    assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok"), "{q}");
+    assert!(q.contains("Parts: part o___part_x_on__Safe___dev_ on \"Shop\" (dev), part c on \"Shop\" (dev);"), "{q}");
+    assert!(!q.contains("part x on") && !q.contains('\n') && !q.contains('`') && !q.contains('\u{202E}') && !q.contains('\u{201C}'), "{q}");
+    assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok Safe evil"), "{q}");
+    // A connection of the same name outside the query: told apart too, in a
+    // plain run_query's guide as well.
+    let other = fx.crm("Shop twin", mcp_open());
+    let mut t = fx.ws.get_connection(&other.id).unwrap();
+    t.name = "Shop".into();
+    fx.ws.save_connection(t).unwrap();
+    let asked = Client::new(Answer::No);
+    let _ = fx
+        .mcp(asked.clone())
+        .call("run_query", &json!({"sql": JOIN.replace("@Shop", &format!("@id:{}", fx.shop.id)).replace("@CRM", &format!("@id:{}", crm.id))}))
+        .await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.contains(&format!("part o on \"Shop\" (id {}) (dev)", fx.shop.id)), "{q}");
+    fx.set_policy(&twin.id, |p| p.run_query = RunQueryPolicy::Ask);
+    let plain = ToolContext { profile: fx.ws.get_connection(&twin.id).unwrap(), ..fx.mcp(mute.clone()) };
+    let o = plain.call("run_query", &json!({"sql": "select 1"})).await.content;
+    assert!(o.contains(&format!("the connection \"CRM\" (id {}) →", twin.id)), "{o}");
 }
 
 /// Over MCP the parts' rules hold as for the assistant, and a part only the

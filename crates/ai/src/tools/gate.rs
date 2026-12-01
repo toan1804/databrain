@@ -19,7 +19,14 @@ impl ToolContext {
     /// Ask about `tool` as `decision` says; audited on `on`, the connection
     /// it works on.
     pub(super) async fn gate(&self, tool: &str, on: &str, decision: Decision, summary: &str, detail: &Value) -> Result<Value> {
-        let name = [format!("\"{}\"", self.profile.name)];
+        // The guide is for an MCP client only: the connections are read then.
+        let name = if self.caller == Caller::Mcp {
+            let all = self.engine.workspace().list_connections().unwrap_or_default();
+            super::connection_label(&self.profile, &all)
+        } else {
+            format!("\"{}\"", self.profile.name)
+        };
+        let name = [name];
         let approvers = McpApprovers { client_approves: self.profile.ai_policy.mcp_client_approves, help_for: &name };
         self.gate_as(tool, on, decision, summary, detail, &approvers).await
     }
