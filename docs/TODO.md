@@ -29,6 +29,7 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 - Rows read so far are not shown, and Running now can't open the tab, notebook or job a query runs in.
 - Another process's query shows only once it has run about 2 s, and stays up to 2 s after it ends (it publishes every 2 s, with no wake-up); one whose process crashed (or was killed) stays up to 10 s.
 - After a statement fails, the statements a waiting caller's run didn't get to still read as done (`run_and_watch` marks them only for a run stopped for a reason).
+- `run_and_watch` handed a token that is already cancelled still starts the run, and a quick statement can finish before the stop reaches it. `dbr` checks its token first; the assistant, MCP and job steps don't (they only stop a little late).
 - The chat can stop only queries of assistant chats in the app; MCP's queries are stopped from History.
 
 ## Connector core (review of 2026-11-12; see [CONNECTOR_CORE.md](CONNECTOR_CORE.md))
