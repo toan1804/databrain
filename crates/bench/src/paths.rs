@@ -565,10 +565,14 @@ fn engine(s: &mut Suite) {
     });
     // Writes: the run marks its database written at its first write and
     // when it ends (a combined query's parts read before or meanwhile
-    // aren't reused).
+    // aren't reused). In one transaction, so the time is DataBrain's and
+    // not 200 syncs of the runner's disk (which put CI over the budget).
     run("create table w (id integer)");
     let writes = (0..200).map(|i| format!("insert into w values ({i})")).collect::<Vec<_>>().join(";\n");
-    s.add("run_writes_200", "a script of 200 inserts runs (one write mark for the run)", 400, Some((200.0, "statements")), move || run(&writes));
+    let writes = format!("begin;\n{writes};\ncommit");
+    s.add("run_writes_200", "a script of 200 inserts runs in one transaction (one write mark for the run)", 100, Some((202.0, "statements")), move || {
+        run(&writes)
+    });
     for suffix in ["", "-wal", "-shm", "-journal"] {
         s.temp_files.push(std::path::PathBuf::from(format!("{}{suffix}", path.display())));
     }

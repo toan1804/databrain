@@ -34,6 +34,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- `dbr -i` stopped (Ctrl-C) before a statement started no longer runs it and prints its rows; it exits with 130 at once.
 - An MCP client that disconnects stops the queries of its calls in progress (5 s after its input ends); they ran on for nobody and made its next query wait as "already running". The MCP server's sample rows are recorded as MCP's, not the assistant's.
 - A query stopped between statements no longer reports the statements it didn't get to as done (to the assistant, "Statement N OK"; to `dbr`, "done") when it was stopped for a reason (from History, by the assistant).
 - The result grid's right-click menu is no longer cut off at the bottom of the window. Menus are placed again when entries arrive after they open (the foreign-key entries) and scroll when taller than the window; the grid's menu is shorter, with the copy formats under "Copy as" and the foreign keys under "Related rows".
