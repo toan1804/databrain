@@ -70,7 +70,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      # Not saved: a weekly instrumented build would push CI's caches out of
+      # the 10 GB.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - run: cargo install cargo-llvm-cov --locked
       - name: UI build (embedded by the app)
         working-directory: ui

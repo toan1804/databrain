@@ -92,9 +92,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Restored, never saved: a tag's cache can't be read by the next tag,
+      # and five of them pushed main's CI caches out of the 10 GB.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}-${{ matrix.script }}
+          save-if: false
 
       - name: UI dependencies
         working-directory: ui

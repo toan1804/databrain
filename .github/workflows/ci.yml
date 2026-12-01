@@ -8,10 +8,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request replaces its run. On main each merge has a
+# group of its own, so no merge cancels (or holds back) another's run: the
+# three systems' tests report and save their caches.
 concurrency:
-  group: ci-${{ github.ref }}
-  # A new push to a pull request replaces its run; on main every merge's run
-  # finishes, so the three systems' tests report and save their caches.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -60,13 +61,13 @@ jobs:
           components: clippy, rustfmt
 
       # Saved by main's runs only (pull requests restore main's), one per
-      # system, also when a test failed (the build is the slow part); the
-      # live job on Linux reads this one too.
+      # system; the live job on Linux reads this one too. Saved after a
+      # failing test as well, once the tests are built (CACHE_ON_FAILURE
+      # below), never with half a build.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
 
       - name: Rust format
         if: runner.os == 'Linux'
@@ -92,6 +93,13 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets
+
+      - name: Build the Rust tests
+        run: cargo test --workspace --no-run
+
+      - name: The build is complete (its cache is saved even if a test fails)
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
       - name: Rust tests
         run: cargo test --workspace --no-fail-fast
@@ -206,6 +214,9 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       CARGO_TERM_COLOR: always
+      # As in the Linux test job, whose cache this one reads: a different
+      # value rebuilds aws-lc-sys and everything above it.
+      AWS_LC_SYS_PREBUILT_NASM: "0"
       DATABRAIN_PG_HOST: 127.0.0.1
       DATABRAIN_PG_PORT: 5432
       DATABRAIN_PG_PASSWORD: pw
