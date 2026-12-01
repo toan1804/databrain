@@ -8,6 +8,12 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 - If an MCP client kills `databrain-mcp.exe` without closing its stdin, the child `databrain.exe mcp` may keep running (no job object ties them).
 - `databrain-jobs run` / `list` output in a terminal goes through the GUI-subsystem launcher's console attach; check it prints in cmd and PowerShell.
 
+## The assistant's combined queries (docs/design/combined-phase4.md)
+
+- Not over MCP yet (PR 3: every part's connection must take the client's approval).
+- No pushdown and a 100,000-row part cap for the assistant (§5); a view whose definition can't be read masks its part whole.
+- A combined query must be the only statement of the assistant's SQL.
+
 ## AI audit log
 
 - A tool call refused after a long approval wait (`call()`'s error entry) looks its `connection` up again: renamed, or closed to the provider meanwhile, the entry goes to the conversation's connection (the approval's own entry stays right).

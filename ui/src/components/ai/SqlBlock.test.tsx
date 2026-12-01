@@ -114,3 +114,35 @@ describe("Run in tab", () => {
     expect(runTab).not.toHaveBeenCalled();
   });
 });
+
+describe("the approval of a query over several connections", () => {
+  it("lists each part on its connection, production marked, and says Auto-approve doesn't answer it", async () => {
+    const { ChatItemView } = await import("./ChatItems");
+    const detail = {
+      sql: "with o as (@id:p1 select 1), c as (@id:p2 select 2) select * from o, c",
+      combined: true,
+      connection: "Results (DuckDB)",
+      connection_id: "results",
+      kind: "read",
+      parts: [
+        { name: "o", connection: "Sales PG", connection_id: "p1", env: "prod", sql: "select 1" },
+        { name: "c", connection: "CRM", connection_id: "p2", env: "dev", sql: "select 2" },
+      ],
+    };
+    render(<ChatItemView item={{ id: "a1", kind: "approval", requestId: "r1", tool: "run_query", summary: "Revenue", detail, state: "pending" }} />);
+    const parts = screen.getAllByRole("listitem");
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toHaveTextContent("o");
+    expect(parts[0]).toHaveTextContent("on “Sales PG”");
+    expect(parts[0]).toHaveTextContent("PRODUCTION");
+    expect(parts[1]).toHaveTextContent("on “CRM”");
+    expect(parts[1]).not.toHaveTextContent("PRODUCTION");
+    expect(screen.getByText(/Auto-approve doesn't answer this/)).toBeInTheDocument();
+  });
+
+  it("lists no parts for a query on one connection", async () => {
+    const { ChatItemView } = await import("./ChatItems");
+    render(<ChatItemView item={{ id: "a2", kind: "approval", requestId: "r2", tool: "run_query", summary: "", detail: { sql: "select 1", connection_id: "chat-conn" }, state: "pending" }} />);
+    expect(screen.queryByRole("list", { name: "Parts" })).not.toBeInTheDocument();
+  });
+});

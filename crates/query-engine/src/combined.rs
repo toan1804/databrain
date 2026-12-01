@@ -102,6 +102,37 @@ pub(crate) struct PartRun {
     pub job_share: Option<usize>,
 }
 
+/// The masks the outer query of the assistant's combined statement reads
+/// with: `given` (the outputs it names besides its parts), and each part's
+/// output's from `ai.masks`. Fails closed: a part whose masks can't be
+/// worked out (an error, a panic) stops the statement, naming the part.
+fn part_masks(
+    ai: &crate::AiParts,
+    plan: &CombinedPlan,
+    outs: &[OutputInfo],
+    given: Option<&databrain_connector_core::external::OutputMasks>,
+) -> Result<databrain_connector_core::external::OutputMasks> {
+    let mut masks = given.map(|m| m.0.clone()).unwrap_or_default();
+    for (p, o) in plan.parts.iter().zip(outs) {
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ai.masks)(o))).unwrap_or_else(|_| Err("it stopped unexpectedly".into()));
+        match got {
+            Ok(cols) => {
+                masks.insert(o.result_id.clone(), cols);
+            }
+            Err(why) => {
+                return Err(EngineError::new(
+                    "invalid",
+                    format!(
+                        "Part `{}` (on \"{}\"): its sensitive columns couldn't be worked out ({why}), so nothing was read through it",
+                        p.name, p.connection_name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(databrain_connector_core::external::OutputMasks(masks))
+}
+
 /// 1-based character position of byte `at` of `text` (an error's position).
 fn position_at(text: &str, at: usize) -> u32 {
     text.get(..at).map_or(0, |t| t.chars().count()) as u32 + 1
@@ -125,6 +156,7 @@ impl QueryEngine {
         params: &HashMap<String, databrain_connector_core::sql::ParamValue>,
         origin: Origin,
         session_key: &str,
+        scope: Option<&[String]>,
     ) -> Result<Option<CombinedPlan>> {
         if !looks_combined(text) {
             return Ok(None);
@@ -133,8 +165,12 @@ impl QueryEngine {
         // refusal names none (the assistant sees no connection's name).
         // A job's steps are its user's (who owns its connections), as `dbr`'s;
         // a notebook's cells too. A dashboard's chart pins one connection.
+        // The assistant's own (docs/design/combined-phase4.md §2): with a
+        // scope, only parts naming an id in it (it resolved and checked
+        // them), anything else refused as without one.
         let elsewhere = match origin {
             Origin::User | Origin::Cli | Origin::Job => session_key.starts_with("dash:").then_some("a dashboard"),
+            Origin::Ai if scope.is_some() => None,
             o => Some(o.as_str()),
         };
         // A stand-in for every name, so the answer never depends on which
@@ -148,6 +184,23 @@ impl QueryEngine {
                     format!("A query with parts on other connections (@connection) runs from a query tab, a notebook, a job or `dbr` for now, not from {from}"),
                 )),
             };
+        }
+        // The assistant's: every part an id in its scope, checked before any
+        // lookup (a name or another id is refused as without a scope).
+        if let Some(scope) = scope {
+            let mut outside = false;
+            let shape = parse_combined(text, &mut |r| {
+                if !matches!(r, ConnectionRef::Id(id) if scope.contains(id)) {
+                    outside = true;
+                }
+                Ok(ConnectorKind::Postgres)
+            });
+            if outside || shape.is_err() {
+                return Err(EngineError::new(
+                    "unsupported",
+                    "The assistant's query over several connections names each part's connection by an id it may use (@id:…)",
+                ));
+            }
         }
         let all = self.workspace.list_connections()?;
         let mut found: HashMap<ConnectionRef, ConnectionProfile> = HashMap::new();
@@ -509,7 +562,7 @@ impl QueryEngine {
                 limit_with_where = false;
             }
             let mut plan = self
-                .plan_combined(text, &req.params, req.origin, req.session_key())?
+                .plan_combined(text, &req.params, req.origin, req.session_key(), req.ai_scope())?
                 .ok_or_else(|| EngineError::new("internal", "the statement is no longer a combined query"))?;
             let mut from_cache = vec![false; plan.parts.len()];
             if self.pushdown_on(req) {
@@ -579,6 +632,17 @@ impl QueryEngine {
             };
             let mut on_results = req.clone();
             on_results.connection_id = results.id.clone();
+            // The assistant's: each part's output masked as its own
+            // connection's rules say, with what the outer query reads besides.
+            if let Some(ai) = &req.ai_parts {
+                match part_masks(ai, &plan, &outs, req.output_masks.as_deref()) {
+                    Ok(m) => on_results.output_masks = Some(Arc::new(m)),
+                    Err(e) => {
+                        emit(held);
+                        return Err(e);
+                    }
+                }
+            }
             let ran = outer.sql().to_string();
             let outer_stmt = PlannedStatement { index: stmt.index, start: stmt.start, end: stmt.end, checked: outer, combined: false };
             let o = match self.run_statement(job_id, &on_results, &outer_stmt, limit, cancel.clone(), waiter, None).await {
@@ -858,7 +922,7 @@ impl QueryEngine {
     ) -> Result<StatementOutcome> {
         let text = &req.sql[stmt.start..stmt.end];
         let plan = self
-            .plan_combined(text, &req.params, req.origin, req.session_key())?
+            .plan_combined(text, &req.params, req.origin, req.session_key(), req.ai_scope())?
             .ok_or_else(|| EngineError::new("internal", "the statement is no longer a combined query"))?;
         let p = plan
             .parts
@@ -1137,6 +1201,7 @@ mod tests {
             pushdown: None,
             only_part: None,
             reuse_parts: false,
+            ai_parts: None,
         };
         let owner = |r: &RunRequest| match SessionRole::parse(&part_session(r, "o")) {
             SessionRole::Part { tab, name } => {

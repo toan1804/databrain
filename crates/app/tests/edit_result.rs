@@ -43,6 +43,7 @@ async fn run(st: &AppState, conn: &str, sql: &str) -> databrain_query_engine::St
                 pushdown: None,
                 only_part: None,
                 reuse_parts: false,
+                ai_parts: None,
             },
             None,
         )

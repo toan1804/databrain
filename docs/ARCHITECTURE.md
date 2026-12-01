@@ -381,7 +381,7 @@ Defined once in `specs()` in `crates/ai/src/tools.rs`, with hand-written JSON Sc
 | `find_join_path` | Shortest chains of joins between two tables over declared foreign keys and learned joins | `share_metadata`; tables the AI may not read are never on a path |
 | `index_tables` | Add tables the index is missing (structure only) | approval |
 | `get_sample_rows` | A few rows of a table | `share_sample_values` or `share_result_rows` |
-| `run_query` | Run SQL on the current or another connection; reads capped at 1,000 rows | `review_sql` (13.4) |
+| `run_query` | Run SQL on the current or another connection; reads capped at 1,000 rows. A query over several connections runs with each part on its connection (`tools/combined.rs`) | `review_sql` (13.4); for a combined query, per part, one approval always |
 | `query_result` | SQLite SQL over one stored result (`result` table), up to 200 rows back | results of this conversation, or `share_result_rows` of the source connection |
 | `list_outputs`, `query_outputs` | List outputs; DuckDB SQL over `results.<name>` | the source connection's policy |
 | `result_summary` | Columns, row count, column stats; rows (up to `max_rows_to_model`) only with `share_result_rows` | |

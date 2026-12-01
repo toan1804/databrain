@@ -352,7 +352,9 @@ export async function leaveOutClosedParts(
  * jobs wait for a click.
  */
 export function autoApprovable(chatConnection: string | null, tool: string, detail: Record<string, unknown>): boolean {
-  if (detail.only_user === true || NEVER_AUTO.has(tool)) return false;
+  // A query over several connections is always the user's to approve
+  // (docs/design/combined-phase4.md §2.2): it reads several connections' worth at once.
+  if (detail.only_user === true || detail.combined === true || NEVER_AUTO.has(tool)) return false;
   if (typeof detail.connection_id === "string") return detail.connection_id === chatConnection;
   if (typeof detail.connection === "string") return useStore.getState().connections.find((c) => c.id === chatConnection)?.name === detail.connection;
   return true;

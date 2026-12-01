@@ -1682,6 +1682,7 @@ async fn run_sql(
                 pushdown: None,
                 only_part: None,
                 reuse_parts: false,
+                ai_parts: None,
             },
             Some(cancel.clone()),
             &reading,
@@ -2624,6 +2625,7 @@ pub async fn dry_run(ctx: &JobCtx, job: &Job, node_id: &str) -> Result<LoadDryRu
                 pushdown: None,
                 only_part: None,
                 reuse_parts: false,
+                ai_parts: None,
             };
             match ctx.engine.run_and_wait(&ctx.hub, req, Some(cancel.clone())).await {
                 Err(e) => (None, Some(e.message)),

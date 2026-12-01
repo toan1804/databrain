@@ -200,6 +200,10 @@ describe("aiStore: what Auto-approve may answer", () => {
     expect(autoApprovable("dev", "run_query", { sql: "delete from orders", connection: "Prod" })).toBe(false);
     for (const tool of ["create_job", "update_job", "run_job"]) expect(autoApprovable("dev", tool, { connection_id: "dev" })).toBe(false);
     expect(autoApprovable("dev", "run_query", { sql: "select dbo.f()", connection_id: "dev", only_user: true })).toBe(false);
+ 
+    // A query over several connections, even on the conversation's own connection: always the user's.
+    expect(autoApprovable("dev", "run_query", { sql: "with a as (@id:dev select 1) select * from a", connection_id: "dev", combined: true })).toBe(false);
+    expect(autoApprovable("dev", "run_query", { sql: "with a as (select 1) select * from a", connection_id: "dev", combined: false })).toBe(true);
   });
 });
 

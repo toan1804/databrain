@@ -23,6 +23,9 @@ pub struct SqlReview {
     pub statements: Vec<Classification>,
     /// Highest-risk classification across statements.
     pub kind: StatementKind,
+    /// A read that could write: it calls functions DataBrain doesn't know
+    /// only read (asked, or confirmed by the user only).
+    pub could_write: bool,
 }
 
 /// Review SQL the AI wants to execute on a connection.
@@ -35,18 +38,28 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
     let stmts: Vec<Classification> = pieces.iter().map(|p| p.classification().clone()).collect();
     let worst = stmts.iter().map(|c| c.kind).max().unwrap_or(StatementKind::Unknown);
     let mut decision = decide(profile, policy, &stmts, worst);
+    let mut writes_through = false;
     if profile.config.read_only && !matches!(decision, Decision::Deny(_)) {
-        decision = read_only_decision(profile, &pieces).unwrap_or(decision);
+        if let Some(d) = read_only_decision(profile, &pieces) {
+            writes_through = matches!(d, Decision::Confirm(_));
+            decision = d;
+        }
     } else if !matches!(decision, Decision::Deny(_)) {
         match write_denied(profile) {
             // The AI may not write here (writes off, production…): a "read"
             // calling a user function can still write through it.
-            Some(why) => decision = function_writes(profile, &pieces, &why).unwrap_or(decision),
+            Some(why) => {
+                if let Some(d) = function_writes(profile, &pieces, &why) {
+                    writes_through = true;
+                    decision = d;
+                }
+            }
             // It may: writes always ask, so a "read" that could write
             // (unknown functions, SQL that can't be parsed) asks too.
             None if decision == Decision::Allow => {
                 let fns = could_write(&pieces);
                 if !fns.is_empty() {
+                    writes_through = true;
                     decision = Decision::Ask(format!("This query calls {}, which could write", fns.join(", ")));
                 }
             }
@@ -60,7 +73,7 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
     {
         decision = Decision::Deny(reason);
     }
-    SqlReview { decision, statements: stmts, kind: worst }
+    SqlReview { decision, statements: stmts, kind: worst, could_write: writes_through }
 }
 
 fn decide(profile: &ConnectionProfile, policy: &AiPolicy, stmts: &[Classification], worst: StatementKind) -> Decision {

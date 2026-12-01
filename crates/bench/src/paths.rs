@@ -536,6 +536,7 @@ fn engine(s: &mut Suite) {
                 pushdown: None,
                 only_part: None,
                 reuse_parts: false,
+                ai_parts: None,
             };
             match engine.run(req).expect("run") {
                 RunResponse::Started { statements, .. } => {

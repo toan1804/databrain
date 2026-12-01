@@ -942,6 +942,7 @@ pub async fn run_with(state: &AppState, opts: Opts, io: Io<'_>, terminal: Termin
             pushdown: None,
             only_part: None,
             reuse_parts: false,
+            ai_parts: None,
         };
         let mut res = with_rows(state.engine.run_and_wait(&state.hub, req(false), Some(cancel.clone())), rows_rx.as_mut(), |b| {
             if !printer.print(out, &b) {

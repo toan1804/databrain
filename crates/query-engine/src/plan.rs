@@ -219,7 +219,7 @@ impl QueryEngine {
         }
         // Not a combined query (a `@` that is a parameter or in a string):
         // the caller estimates it as any statement.
-        let Some(plan) = self.plan_combined(text, params, databrain_workspace::Origin::User, session_key)? else { return Ok(None) };
+        let Some(plan) = self.plan_combined(text, params, databrain_workspace::Origin::User, session_key, None)? else { return Ok(None) };
         let names: Vec<(String, String)> = plan.parts.iter().map(|p| (p.name.clone(), p.connection_name.clone())).collect();
         let meta = crate::meta_tab();
         let four = Arc::new(tokio::sync::Semaphore::new(4));

@@ -167,6 +167,7 @@ pub async fn compare_outputs(state: &AppState, spec: CompareSpec, tab_id: &str) 
             pushdown: None,
             only_part: None,
             reuse_parts: false,
+            ai_parts: None,
         };
         async move {
             let out = st.run_and_wait(&hub, req, None).await?;
@@ -257,6 +258,7 @@ pub async fn compare_load_source(state: &AppState, source: CompareSource, tab_id
                 pushdown: None,
                 only_part: None,
                 reuse_parts: false,
+                ai_parts: None,
             },
             None,
         )
@@ -321,6 +323,7 @@ pub async fn compare_suggest_keys(state: &AppState, before: &str, after: &str, m
                 pushdown: None,
                 only_part: None,
                 reuse_parts: false,
+                ai_parts: None,
             },
             None,
         )

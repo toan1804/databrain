@@ -273,9 +273,12 @@ pub fn system_prompt(profile: &ConnectionProfile, server: Option<&str>, mode: Mo
          Check each part's tables with search_schema / describe_table (connection argument). Each part must be one read (not on Neo4j; on MongoDB a part is \
          db.<collection>.find(…), aggregate(…) without $out or $merge, countDocuments(…) or distinct(…), without :name parameters, \
          and its nested values arrive as JSON text for DuckDB's JSON functions); \
-         it is read whole (by default it fails past 1,000,000 rows: setting combined_part_rows), so keep parts filtered and narrow (only the columns and rows needed) and \
+         it is read whole, so keep parts filtered and narrow (only the columns and rows needed) and \
          do the joins and comparisons in the outer query. For a comparison, a FULL OUTER JOIN on the key with a status column \
-         (only_in_a, only_in_b, different) works well. You cannot run a combined query yourself: the user runs it from a query \
+         (only_in_a, only_in_b, different) works well. Run it with run_query (one statement, nothing else in the SQL): each part \
+         is checked against its connection's rules, you ask the user once, parts are read whole (at most 100,000 rows each for \
+         you: setting ai_combined_part_rows) and you get at most 1,000 rows of the join. A part that may write (an unknown \
+         function), a DuckDB part or one on a connection you may not use is refused: then the user runs it from a query \
          tab or a notebook cell, whatever its connection (not from a dashboard): \"Run in tab\" under your SQL block opens it \
          in a new tab and runs it (it waits for the user's Run when a part is on a production connection), so say so; once it \
          ran, its result is an output you can read with list_outputs and query_outputs. For a quick look you may still run_query each connection and compare the outputs with \
@@ -901,7 +904,9 @@ mod tests {
             "write one combined query",
             "start with @connection",
             "Always write a part's connection as @\"Name\"",
-            "combined_part_rows",
+            "Run it with run_query",
+            "at most 100,000 rows each",
+            "you ask the user once",
             "the user runs it from a query",
             "\"Run in tab\" under your SQL block",
             "read with list_outputs and query_outputs",
