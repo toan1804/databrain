@@ -66,10 +66,12 @@ pub(crate) fn load_outputs(
         // Only what this statement names, checked and masked for it, is in
         // `results`: an output an earlier statement loaded (another part, a
         // result it may no longer read) would be readable without being
-        // named, through DuckDB's catalog and storage functions. Not in a
-        // database file other sessions use: what is loaded there may be the
-        // user's, and can't be told from the assistant's own (docs/TODO.md).
-        if !shared {
+        // named, through DuckDB's catalog and storage functions, or a view
+        // kept in the file. A sealed (sandboxed) instance is shared only by
+        // the assistant's and MCP's sessions, so it is cleared there too; in
+        // a database file the user's tabs share, what is loaded may be
+        // theirs and is kept (docs/TODO.md).
+        if !shared || sandboxed {
             evict_unnamed(conn, &names)?;
         }
     }
@@ -540,6 +542,59 @@ mod tests {
             assert!(ai.execute(databrain_connector_core::Statement::internal(sql), none).await.unwrap().collect().await.is_ok(), "{sql}");
         }
         assert_eq!(n(&q(user.as_ref(), tables).await.batches[0]), 1, "the user's output stays");
+    }
+
+    /// A sealed (sandboxed) file instance is shared only by the assistant's
+    /// and MCP's sessions: what one of them loaded is gone for the next
+    /// statement of another that doesn't name it, through a view kept in the
+    /// file, the catalog or the storage functions; the first one's next
+    /// statements still run and reload what they name.
+    #[tokio::test]
+    async fn chats_sharing_a_sealed_file_see_only_the_outputs_they_name() {
+        use databrain_connector_core::external::OutputMasks;
+        let slot = ExternalTablesSlot::new();
+        slot.set(Arc::new(FakeOutputs(std::sync::Mutex::new(("v1".into(), 4)))));
+        let conn = DuckdbConnector::with_outputs(slot);
+        let creds = || Arc::new(InlineCredentialSource::new(AuthMethod::None, None));
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        cfg.file_path = Some(dir.path().join("sealed.duckdb").to_string_lossy().into_owned());
+        // The user once kept a view over an output in the file, then closed it.
+        {
+            let user = conn.connect(&cfg, creds()).await.unwrap();
+            let _ = q(user.as_ref(), "select count(*) from results.sales").await;
+            q(user.as_ref(), "create view v as select * from results.sales").await;
+        }
+        cfg.options.insert(databrain_connector_core::SANDBOX_OPTION.into(), "1".into());
+        let a = conn.connect(&cfg, creds()).await.unwrap();
+        let b = conn.connect(&cfg, creds()).await.unwrap();
+        let checked = || ExecOptions { output_masks: Some(Arc::new(OutputMasks([("v1".to_string(), vec![])].into()))), ..Default::default() };
+        let none = || ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+        async fn run(s: &dyn databrain_connector_core::Session, sql: &str, o: ExecOptions) -> Result<databrain_connector_core::Collected> {
+            s.execute(databrain_connector_core::Statement::internal(sql), o).await?.collect().await
+        }
+        let rows = |r: &databrain_connector_core::Collected| r.batches.iter().map(|b| b.num_rows()).sum::<usize>();
+        let (a, b) = (a.as_ref(), b.as_ref());
+        // Chat A reads the output it was checked for.
+        assert_eq!(rows(&run(a, "select * from results.sales", checked()).await.unwrap()), 4);
+        // Chat B (or an MCP client) names none: nothing of A's load to read.
+        for sql in [
+            "select * from v",
+            "select * from pragma_storage_info('results.sales')",
+            "select column_name from duckdb_columns() where database_name = 'results'",
+            "select count(*) filter (where database_name = 'results') from duckdb_tables()",
+        ] {
+            match run(b, sql, none()).await {
+                Ok(r) if sql.starts_with("select count") => {
+                    assert_eq!(r.batches[0].column(0).as_primitive::<Int64Type>().value(0), 0, "{sql}")
+                }
+                Ok(r) => assert_eq!(rows(&r), 0, "{sql}"),
+                Err(e) => assert!(!e.message.contains("EU") && !e.message.contains("US"), "{sql}: {}", e.message),
+            }
+        }
+        // A's next statements still run, and it reloads what it names.
+        assert!(run(a, "select 1", checked()).await.is_ok());
+        assert_eq!(rows(&run(a, "select * from results.sales", checked()).await.unwrap()), 4);
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
