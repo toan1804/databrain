@@ -31,6 +31,9 @@ const PARALLEL_PARTS: usize = 4;
 pub const PUSHDOWN_SETTING: &str = "combined_pushdown";
 /// [`EngineError::code`] of a part with more rows than the limit.
 pub const PART_TOO_LARGE: &str = "part_too_large";
+/// [`EngineError::code`] of the assistant's combined statement whose query
+/// around the parts failed in DuckDB (its message may quote the parts' rows).
+pub const OUTER_FAILED: &str = "outer_failed";
 
 /// What one part asks its server.
 #[derive(Debug, Clone)]
@@ -658,6 +661,12 @@ impl QueryEngine {
                         continue;
                     }
                     emit(held);
+                    // The assistant's: said apart from a part's own failure,
+                    // whatever DuckDB's message says.
+                    // DataBrain's own refusal (a code no SQL can set) stays as it is.
+                    if req.ai_parts.is_some() && e.kind != "cancelled" && e.code.as_deref() != Some(databrain_connector_core::REFUSED_FOR_AI) {
+                        return Err(EngineError { code: Some(OUTER_FAILED.into()), ..e });
+                    }
                     return Err(e);
                 }
             };

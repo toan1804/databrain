@@ -31,7 +31,7 @@ pub mod schema_diff;
 mod sessions;
 pub mod testdata;
 
-pub use combined::{PART_ROWS_DEFAULT, PART_ROWS_SETTING, PART_TOO_LARGE, PUSHDOWN_SETTING};
+pub use combined::{OUTER_FAILED, PART_ROWS_DEFAULT, PART_ROWS_SETTING, PART_TOO_LARGE, PUSHDOWN_SETTING};
 pub use error::*;
 pub use events::*;
 use guard::{Guarded, Hold, Intent};

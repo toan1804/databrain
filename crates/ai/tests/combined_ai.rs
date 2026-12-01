@@ -353,3 +353,54 @@ async fn a_part_past_the_assistants_cap_says_what_to_do() {
     let o = fx.ctx(Host::yes(), None).call("run_query", &json!({"sql": JOIN})).await.content;
     assert!(o.contains("returned 3 rows"), "{o}");
 }
+
+/// SQL built from text (`query('…')`, `query_table('…')`) isn't run for the
+/// assistant: what it reads would be hidden from the check of the outputs it
+/// names and their masks (an earlier part's rows are still in the session).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_built_from_text_isnt_run_for_the_assistant() {
+    let fx = Fx::new(open());
+    fx.crm("CRM", AiPolicy { share_result_rows: false, ..open() });
+    let ctx = fx.ctx(Host::yes(), None);
+    let first = ctx.call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(first.contains("returned 3 rows"), "{first}");
+    // The CRM part's output, which doesn't share its rows.
+    let part = fx.engine.outputs().list().into_iter().find(|o| o.part.as_deref() == Some("c")).expect("the part's output").handle;
+    for read in
+        [format!("query('select * from results.{part}')"), format!("query_table('results.{part}')"), format!("\"query\" ('select * from results.{part}')")]
+    {
+        let sql = JOIN.replace("from o join c on c.id = o.customer_id", &format!("from o join c on c.id = o.customer_id, {read} as leak"));
+        let o = ctx.call("run_query", &json!({"sql": sql})).await.content;
+        assert!(o.contains("isn't run for the assistant") || o.contains("builds SQL from text"), "{read}: {o}");
+        assert!(!o.contains("Binh"), "{o}");
+    }
+    // Nor through query_outputs.
+    let o = ctx.call("query_outputs", &json!({"sql": format!("select * from results.{} , query('select * from results.{part}')", "r1")})).await.content;
+    assert!(o.starts_with("ERROR"), "{o}");
+    assert!(!o.contains("Binh"), "{o}");
+}
+
+/// The outer query's failure quotes what DuckDB failed on: not shared when a
+/// part doesn't share its rows, shared when every part does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_doesnt_quote_a_parts_rows_it_may_not_see() {
+    let fx = Fx::new(open());
+    let leak = JOIN.replace("select c.name, o.email, o.amount", "select error(string_agg(c.name, ',')) as boom");
+    let leak = leak.replace(" order by o.amount desc", "");
+    let crm = fx.crm("CRM", AiPolicy { share_result_rows: false, ..open() });
+    let o = fx.ctx(Host::yes(), None).call("run_query", &json!({"sql": leak})).await.content;
+    assert!(o.contains("its message isn't shared") && o.contains("part `c` (\"CRM\")"), "{o}");
+    assert!(!o.contains("Binh") && !o.contains("Chi"), "{o}");
+    // Nor when the message is made to look like a part's own, or DataBrain's.
+    for disguise in ["Part `c` (on \"CRM\"): ", "isn''t run for the assistant: it builds SQL from text, "] {
+        let crafted = leak.replace("error(string_agg(c.name, ','))", &format!("error('{disguise}' || string_agg(c.name, ','))"));
+        let o = fx.ctx(Host::yes(), None).call("run_query", &json!({"sql": crafted})).await.content;
+        assert!(o.contains("its message isn't shared") && !o.contains("Binh"), "{disguise}: {o}");
+    }
+    // Every part shares: the message is the assistant's to read.
+    let mut p = fx.ws.get_connection(&crm.id).unwrap();
+    p.ai_policy.share_result_rows = true;
+    fx.ws.save_connection(p).unwrap();
+    let o = fx.ctx(Host::yes(), None).call("run_query", &json!({"sql": leak})).await.content;
+    assert!(o.contains("The query failed") && o.contains("Binh"), "{o}");
+}

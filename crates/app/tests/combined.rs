@@ -1138,3 +1138,27 @@ fn the_ui_cant_give_a_scope() {
     .unwrap();
     assert!(r.ai_parts.is_none());
 }
+
+/// The assistant's outer query failing in DuckDB is marked so (its message
+/// may quote the parts' rows); DataBrain's refusal of SQL built from text
+/// keeps its own code; the user's run is as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistants_outer_failures_are_marked() {
+    let s = setup().await;
+    let scope = vec![s.sales.clone(), s.crm.clone()];
+    let failing =
+        by_id(&s).replace("select c.name, sum(o.total) as total", "select error(string_agg(c.name, ',')) as boom").replace(" group by 1 order by 1", "");
+    let out = s.run(ai_req(&s, &failing, scope.clone(), |_| Ok(vec![]))).await.unwrap();
+    assert_eq!(out[0].error.as_ref().and_then(|e| e.code.as_deref()), Some(databrain_query_engine::OUTER_FAILED));
+    let built = by_id(&s).replace("from o join c", "from query('select 1') q, o join c");
+    let out = s.run(ai_req(&s, &built, scope, |_| Ok(vec![]))).await.unwrap();
+    assert_eq!(out[0].error.as_ref().and_then(|e| e.code.as_deref()), Some(databrain_connector_core::REFUSED_FOR_AI));
+    // The user's own: no mark.
+    let user = s
+        .run(req(&s.sales, "t-user", &failing.replace(&format!("@id:{}", s.sales), "@\"Sales DB\"").replace(&format!("@id:{}", s.crm), "@crm")))
+        .await
+        .unwrap();
+    let e = user[0].error.as_ref().expect("fails");
+    assert_ne!(e.code.as_deref(), Some(databrain_query_engine::OUTER_FAILED));
+    assert!(e.message.contains("Ann"), "the user reads their own error: {}", e.message);
+}

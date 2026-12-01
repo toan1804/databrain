@@ -61,6 +61,7 @@ pub(crate) fn load_outputs(
     // loaded, by anyone: refused, as is switching to it.
     if masks.is_some() {
         refuse_results_as_default(conn, sql)?;
+        refuse_built_queries(sql)?;
     }
     let names = referenced_results(sql);
     if names.is_empty() {
@@ -185,6 +186,49 @@ pub(crate) fn load_outputs(
 
 /// See [`load_outputs`]: for the assistant's runs, `results` is never the
 /// default catalog and never on the search path.
+/// The assistant's SQL may not build SQL from text (`query('…')`,
+/// `query_table('…')`): what it reads would be hidden in a string, past the
+/// check of the outputs it names and their masks (an output loaded earlier
+/// in the session is still there to read).
+fn refuse_built_queries(sql: &str) -> Result<()> {
+    // Read as code (comments and strings blanked: `query /* x */ (`), and as
+    // written without quotes (`"query"('…')`): either finds the call. Text
+    // that only mentions one in a string is refused too, erring on the safe side.
+    let code = databrain_connector_core::sql::code_text(sql, ConnectorKind::Duckdb).to_ascii_lowercase();
+    find_built_query(&code)?;
+    find_built_query(&sql.replace(['"', '`'], "").to_ascii_lowercase())
+}
+
+fn find_built_query(code: &str) -> Result<()> {
+    let b = code.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && word(b[i]) {
+            i += 1;
+        }
+        let w = &code[start..i];
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if matches!(w, "query" | "query_table" | "json_execute_serialized_sql") && b.get(j) == Some(&b'(') {
+            return Err(ConnectorError {
+                code: Some(databrain_connector_core::REFUSED_FOR_AI.into()),
+                ..ConnectorError::query(format!(
+                    "{w}() isn't run for the assistant: it builds SQL from text, which DataBrain can't check; read outputs as results.<name>"
+                ))
+            });
+        }
+    }
+    Ok(())
+}
+
 fn refuse_results_as_default(conn: &duckdb::Connection, sql: &str) -> Result<()> {
     let names_results = |text: &str| text.to_ascii_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == RESULTS_SCHEMA);
     let keyword = databrain_connector_core::sql::leading_keyword(sql);
@@ -341,6 +385,28 @@ pub(crate) fn to_arrow58(b: &Batch59) -> Result<arrow58::record_batch::RecordBat
 
 #[cfg(test)]
 mod tests {
+    /// The assistant's SQL may not build SQL from text, however the call is
+    /// written; a CTE, a column or a word in a comment named `query` is fine.
+    #[test]
+    fn sql_built_from_text_is_refused() {
+        for bad in [
+            "select * from query('select * from results.x')",
+            "select * from QUERY_TABLE('results.x')",
+            "select * from query /* hidden */ ('select 1')",
+            "select * from \"query\"('select 1')",
+            "select json_execute_serialized_sql('x')",
+            // Only mentioned, in a comment or a string: refused too (the safe side).
+            "select 1 -- query('x')",
+            "select 'query(' as s",
+        ] {
+            let e = refuse_built_queries(bad).unwrap_err();
+            assert_eq!(e.code.as_deref(), Some(databrain_connector_core::REFUSED_FOR_AI), "{bad}");
+        }
+        for ok in ["with query as (select 1 as x) select x from query", "select query from t", "select * from results.sales"] {
+            assert!(refuse_built_queries(ok).is_ok(), "{ok}");
+        }
+    }
+
     use super::*;
     use crate::DuckdbConnector;
     use crate::test_util::*;

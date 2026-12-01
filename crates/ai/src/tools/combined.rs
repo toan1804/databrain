@@ -232,9 +232,23 @@ impl ToolContext {
             .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Query))?;
         let mut text = String::new();
         let mut display = Vec::new();
+        // A part whose rows aren't shared: the outer query's failure isn't
+        // either (DuckDB's message may quote the values it failed on).
+        let closed: Vec<String> =
+            prep.parts.iter().filter(|p| !p.profile.ai_policy.share_result_rows).map(|p| format!("part `{}` (\"{}\")", p.name, p.profile.name)).collect();
         for o in &outcomes {
             if let Some(e) = &o.error {
-                let message = if e.code.as_deref() == Some(PART_TOO_LARGE) {
+                // The query around the parts failed in DuckDB (marked so by the
+                // engine): its message may quote a part's rows. DataBrain's own
+                // refusal quotes none. A part's own failure is its connection's,
+                // as when run there.
+                let outer = e.code.as_deref() == Some(databrain_query_engine::OUTER_FAILED);
+                let message = if !closed.is_empty() && outer {
+                    format!(
+                        "the query around the parts failed in DuckDB; its message isn't shared, as {} doesn't share result rows with the assistant: check the query (column names, types)",
+                        closed.join(", ")
+                    )
+                } else if e.code.as_deref() == Some(PART_TOO_LARGE) {
                     let part = e.message.split_once("): ").map_or(e.message.as_str(), |(p, _)| p);
                     format!("{part}): a part is read whole, up to {} rows for the assistant: filter it in the part, or {IN_A_TAB}", group_digits(part_rows))
                 } else {
@@ -288,11 +302,7 @@ impl ToolContext {
         if !closed.is_empty() {
             let rs = self.engine.results().get(result_id).map_err(|e| AiError::Internal(e.to_string()))?;
             let cols: Vec<String> = rs.lock().info().columns.iter().map(|c| c.name.clone()).collect();
-            return Ok(format!(
-                "Columns: {}.\n(Rows aren't shared: {} doesn't share result rows with the assistant; use query_result to aggregate locally.)\n",
-                cols.join(", "),
-                closed.join(", ")
-            ));
+            return Ok(format!("Columns: {}.\n(Rows aren't shared: {} doesn't share result rows with the assistant.)\n", cols.join(", "), closed.join(", ")));
         }
         let strictest = AiPolicy {
             share_result_rows: true,

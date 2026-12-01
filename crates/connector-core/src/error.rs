@@ -81,6 +81,10 @@ impl ConnectorError {
 /// [`ConnectorError::code`] of a stop that ended the session.
 pub const SESSION_ENDED: &str = "session_ended";
 
+/// [`ConnectorError::code`] of SQL refused for the assistant before it ran
+/// (DataBrain's own message, quoting none of its data).
+pub const REFUSED_FOR_AI: &str = "refused_for_ai";
+
 /// Whether a driver's `code` and `message` say the password expired:
 /// Oracle ORA-28001; MySQL 1862 (refused at sign-in) and 1820 (signed in,
 /// but only ALTER USER allowed); SQL Server 18487 (expired) and 18488

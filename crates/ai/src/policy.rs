@@ -297,6 +297,34 @@ pub fn same_table(a: &[String], b: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// `could_write`: a read calling a function DataBrain doesn't know only
+    /// reads, asked (writes allowed) or confirmed (not); a plain read isn't.
+    #[test]
+    fn a_read_that_could_write_says_so() {
+        let mut p = databrain_workspace::ConnectionProfile {
+            id: "c".into(),
+            name: "c".into(),
+            config: databrain_connector_core::ConnectionConfig::new(ConnectorKind::Postgres, databrain_auth::AuthMethod::None),
+            color: None,
+            env: EnvTag::Dev,
+            folder_id: None,
+            has_secret: false,
+            ai_policy: AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() },
+            created_at: 0,
+            updated_at: 0,
+        };
+        let plain = review_sql(&p, "select id from orders");
+        assert!(!plain.could_write && plain.decision == Decision::Allow);
+        let confirmed = review_sql(&p, "select mystery(id) from orders");
+        assert!(confirmed.could_write && matches!(confirmed.decision, Decision::Confirm(_)), "{:?}", confirmed.decision);
+        p.ai_policy.allow_write = true;
+        let asked = review_sql(&p, "select mystery(id) from orders");
+        assert!(asked.could_write && matches!(asked.decision, Decision::Ask(_)), "{:?}", asked.decision);
+        // A write is no read that could write: denied or asked as a write.
+        assert!(!review_sql(&p, "delete from orders where id = 1").could_write);
+    }
+
     use super::*;
     use databrain_auth::AuthMethod;
     use databrain_connector_core::ConnectionConfig;
