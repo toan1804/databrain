@@ -9,7 +9,7 @@ use std::sync::Arc;
 use databrain_connector_core::ConnectorKind;
 use databrain_connector_core::sql::{ConnectionRef, looks_combined, parse_combined, split_statements_with_parts};
 use databrain_query_engine::{AiParts, PART_TOO_LARGE, RunRequest};
-use databrain_workspace::{AiPolicy, ConnectionProfile, Origin, find_connection};
+use databrain_workspace::{AiPolicy, ConnectionProfile, EnvTag, Origin, find_connection};
 use serde_json::{Value, json};
 
 use super::gate::McpApprovers;
@@ -37,9 +37,6 @@ struct Part {
     name: String,
     profile: ConnectionProfile,
     sql: String,
-    /// Why its connection asks before this read (its "AI may run queries"
-    /// mode), `None` when it reads without asking: over MCP, who approves.
-    asks: Option<String>,
 }
 
 /// A combined statement the assistant may run, as it will run.
@@ -129,11 +126,7 @@ impl ToolContext {
                 }
                 _ => {}
             }
-            let asks = match review.decision {
-                Decision::Ask(r) => Some(r),
-                _ => None,
-            };
-            parts.push(Part { name: p.name.clone(), profile: c, sql: p.sql.clone(), asks });
+            parts.push(Part { name: p.name.clone(), profile: c, sql: p.sql.clone() });
         }
         let outer = parsed.outer_sql(text, |_| "(SELECT NULL)".into());
         let review = policy::review_sql(&results, &outer);
@@ -157,8 +150,9 @@ impl ToolContext {
         }
         let Some(prep) = self.prepare_combined(sql).await? else { return Ok(None) };
         let purpose = args.get("purpose").and_then(|p| p.as_str()).unwrap_or("");
-        // One card, always: an assistant allowed to read alone could never
-        // read several connections' worth at once before.
+        // One approval, always (an MCP client's too): an assistant allowed
+        // to read alone could never read several connections' worth at
+        // once before (a part is read whole, a plain read is capped).
         let detail = |p: &Prepared| {
             json!({
                 "sql": p.sql,
@@ -174,7 +168,7 @@ impl ToolContext {
         let names: Vec<String> = prep.parts.iter().map(|p| format!("\"{}\"", p.profile.name)).collect();
         let summary = format!("{purpose} (parts on {})", names.join(", "));
         let approved = if self.caller == Caller::Mcp {
-            self.gate_parts_over_mcp(&prep, &summary, &detail(&prep)).await?
+            self.gate_parts_over_mcp(&prep, purpose, &detail(&prep)).await?
         } else {
             self.gate("run_query", &prep.results.id, Decision::Ask("Run a query over several connections".into()), &summary, &detail(&prep)).await?
         };
@@ -289,38 +283,39 @@ impl ToolContext {
         Ok(Some(out(text, json!({"sql": prep.sql, "statements": display, "connection_id": prep.results.id, "combined": true}))))
     }
 
+    /// Over MCP (§3), the one approval of §2: the client's own tool approval
+    /// stands in only where every part's connection accepts it
+    /// (`mcp_client_approves`; the call's own connection plays no part),
+    /// else the user through the client (elicitation), else it is refused,
+    /// naming the connections that would have to accept it. The question
+    /// names each part's connection and environment (the SQL it shows names
+    /// them by id). A part only the user may approve was refused already.
+    async fn gate_parts_over_mcp(&self, prep: &Prepared, purpose: &str, detail: &Value) -> Result<Value> {
+        let mut help_for: Vec<&str> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for p in prep.parts.iter().filter(|p| !p.profile.ai_policy.mcp_client_approves) {
+            if !seen.contains(&p.profile.id.as_str()) {
+                seen.push(&p.profile.id);
+                help_for.push(&p.profile.name);
+            }
+        }
+        let parts: Vec<String> = prep
+            .parts
+            .iter()
+            .map(|p| match env_word(p.profile.env) {
+                Some(env) => format!("`{}` on \"{}\" ({env})", p.name, p.profile.name),
+                None => format!("`{}` on \"{}\"", p.name, p.profile.name),
+            })
+            .collect();
+        let summary = format!("{purpose} (parts: {}; each read whole)", parts.join(", "));
+        let approvers = McpApprovers { client_approves: help_for.is_empty(), help_for: &help_for };
+        self.gate_as("run_query", &prep.results.id, Decision::Ask("Run a query over several connections".into()), &summary, detail, &approvers).await
+    }
+
     /// What the assistant is told of the join `result_id`: its rows only when
     /// every part's connection shares result rows (or the user mentioned
     /// that part's output), under the strictest part's policy; otherwise its
     /// columns and row count.
-    /// Over MCP (§3): the client could read each connection on its own as
-    /// its rules allow and join the rows itself, so only a part whose
-    /// connection asks before this read asks: the client's own tool
-    /// approval answers where every such connection accepts it, else the
-    /// user through the client (elicitation), else it is refused, naming
-    /// the connections that would have to accept it. A part only the user
-    /// may approve was refused already.
-    async fn gate_parts_over_mcp(&self, prep: &Prepared, summary: &str, detail: &Value) -> Result<Value> {
-        let asking: Vec<&Part> = prep.parts.iter().filter(|p| p.asks.is_some()).collect();
-        if asking.is_empty() {
-            return self.gate("run_query", &prep.results.id, Decision::Allow, summary, detail).await;
-        }
-        let mut help_for: Vec<&str> = Vec::new();
-        for p in asking.iter().filter(|p| !p.profile.ai_policy.mcp_client_approves) {
-            if !help_for.contains(&p.profile.name.as_str()) {
-                help_for.push(&p.profile.name);
-            }
-        }
-        let which: Vec<String> = asking.iter().map(|p| format!("part `{}` (on \"{}\")", p.name, p.profile.name)).collect();
-        let reason = format!(
-            "Run a query over several connections: {} asks before reading ({})",
-            which.join(", "),
-            asking.iter().filter_map(|p| p.asks.as_deref()).collect::<Vec<_>>().join("; ")
-        );
-        let approvers = McpApprovers { client_approves: help_for.is_empty(), help_for: &help_for };
-        self.gate_as("run_query", &prep.results.id, Decision::Ask(reason), summary, detail, &approvers).await
-    }
-
     fn join_summary(&self, result_id: &str, prep: &Prepared) -> Result<String> {
         let parts: Vec<databrain_query_engine::OutputInfo> =
             self.engine.outputs().by_result(result_id).map(|j| self.engine.outputs().referenced(&j.sql)).unwrap_or_default();
@@ -355,6 +350,16 @@ impl ToolContext {
         // and the other outputs' it reads, given to DuckDB, which refuses an
         // input it has none for): not traced through the join again.
         self.summarize_as(result_id, &strictest, true)
+    }
+}
+
+/// The environment a question names, none when the connection has none.
+fn env_word(env: EnvTag) -> Option<&'static str> {
+    match env {
+        EnvTag::None => None,
+        EnvTag::Dev => Some("dev"),
+        EnvTag::Staging => Some("staging"),
+        EnvTag::Prod => Some("production"),
     }
 }
 

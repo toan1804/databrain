@@ -1634,13 +1634,13 @@ async fn mcp_two_connections_ask_through_elicitation() {
 }
 
 /// A combined query over MCP (phase 4 §3), one part on a connection that
-/// reads without asking and one on a connection that asks: the question
-/// goes to the client once, for the whole statement, naming the part that
-/// asks; accepted, the join comes back; declined, nothing runs. A client
-/// without elicitation is told which connection would have to accept its
-/// approval.
+/// accepts the client's approval and one on a connection that doesn't: the
+/// question goes to the client once, for the whole statement, naming each
+/// part's connection; accepted, the join comes back; declined, nothing
+/// runs. A client without elicitation is told which connection would have
+/// to accept its approval (not the one that does).
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_combined_query_asks_for_the_part_that_asks() {
+async fn mcp_combined_query_is_asked_once_through_the_client() {
     use databrain_ai::mcp::McpServer;
     use databrain_workspace::RunQueryPolicy;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1662,6 +1662,7 @@ async fn mcp_combined_query_asks_for_the_part_that_asks() {
     a.ai_policy.mcp_enabled = true;
     a.ai_policy.run_query = RunQueryPolicy::AutoRead;
     a.ai_policy.share_result_rows = true;
+    a.ai_policy.mcp_client_approves = true;
     save_profile_update(&st, a);
     let mut b = save_profile(&st, "beta", cfg("b.db"), None);
     exec(&st, &b.id, "create table u(id int, v text); insert into u values (2, 'two')").await;
@@ -1682,7 +1683,7 @@ async fn mcp_combined_query_asks_for_the_part_that_asks() {
         .unwrap();
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(r["result"]["isError"], true, "{r}");
-    assert!(text.contains("part `b` (on \"beta\") asks before reading") && text.contains("the connection \"beta\""), "{text}");
+    assert!(text.contains("Run a query over several connections") && text.contains("the connection \"beta\" →"), "{text}");
     assert!(!text.contains("\"alpha\" →"), "{text}");
 
     let (client_rx, server_tx) = tokio::io::duplex(1 << 16);
@@ -1709,12 +1710,12 @@ async fn mcp_combined_query_asks_for_the_part_that_asks() {
     assert_eq!((r["id"].as_u64(), r["result"]["isError"].as_bool()), (Some(2), Some(true)), "{r}");
     assert!(st.engine.outputs().list().is_empty(), "nothing ran");
 
-    // Accepted: one question for the whole statement, naming the part that asks.
+    // Accepted: one question for the whole statement, naming each part's connection.
     write(&mut client_tx, call(3)).await;
     let q = next(&mut lines).await;
     assert_eq!(q["method"], "elicitation/create", "{q}");
     let message = q["params"]["message"].as_str().unwrap();
-    assert!(message.contains("part `b` (on \"beta\") asks before reading") && message.contains("@id:"), "{message}");
+    assert!(message.contains("join (parts: `a` on \"alpha\" (dev), `b` on \"beta\" (dev); each read whole)") && message.contains("@id:"), "{message}");
     write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": q["id"].clone(), "result": {"action": "accept", "content": {"approve": true}}})).await;
     let r = next(&mut lines).await;
     assert_eq!((r["id"].as_u64(), r["result"]["isError"].as_bool()), (Some(3), Some(false)), "{r}");
