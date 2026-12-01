@@ -8,6 +8,10 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 - If an MCP client kills `databrain-mcp.exe` without closing its stdin, the child `databrain.exe mcp` may keep running (no job object ties them).
 - `databrain-jobs run` / `list` output in a terminal goes through the GUI-subsystem launcher's console attach; check it prints in cmd and PowerShell.
 
+## AI audit log
+
+- A tool call refused after a long approval wait (`call()`'s error entry) looks its `connection` up again: renamed, or closed to the provider meanwhile, the entry goes to the conversation's connection (the approval's own entry stays right).
+
 ## Running queries (docs/design/running-queries.md)
 
 - Not listed: catalog calls (listing, describe, completion), full exports, "Load into…" loads, EXPLAIN ANALYZE and connection tests (none goes through `QueryEngine::start`; exports and loads have Stop in the activity bar).

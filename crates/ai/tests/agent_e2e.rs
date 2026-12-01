@@ -744,6 +744,10 @@ async fn ai_tools_use_output_handles_with_source_policies() {
         .call("query_outputs", &json!({"sql": "select a.country, a.total from results.by_country a join results.r1 b using (country) order by 2 desc"}))
         .await;
     assert!(o.content.contains("2 rows") && o.content.contains("Vietnam\t300"), "{}", o.content);
+    // Audited on Results, where it ran, not on the chat's connection.
+    let audit = f.ws.list_audit(20).unwrap();
+    let ran = audit.iter().find(|a| a.tool == "query_outputs" && a.decision == "executed").expect("audited");
+    assert_eq!(ran.connection_id.as_deref(), Some(engine.results_connection().unwrap().id.as_str()));
     let o = ctx.call("query_outputs", &json!({"sql": "create table x as select 1"})).await;
     assert!(o.content.starts_with("ERROR"), "{}", o.content);
     // run_query on the current (SQLite) connection with results.<name> runs on Results (DuckDB) instead.
@@ -2525,8 +2529,20 @@ fn start_slow(f: &Fixture, conn: &str, key: &str, origin: Origin, sql: &str) -> 
     }
 }
 
+/// Stops every run of the engine when the test ends, passed or failed: an
+/// endless query left running would keep the test's runtime from ending
+/// (and hide the failure).
+struct StopAll(Arc<QueryEngine>);
+impl Drop for StopAll {
+    fn drop(&mut self) {
+        for r in self.0.running() {
+            self.0.cancel(&r.id);
+        }
+    }
+}
+
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         if ok() {
             return;
         }
@@ -2556,10 +2572,48 @@ async fn the_assistant_sees_and_stops_running_queries() {
     let port = mock_openai(requests).await;
     // Customers may not be read by the assistant.
     let f = fixture(port, AiPolicy { mcp_enabled: true, read_deny: vec!["customers".into()], ..Default::default() }).await;
+    let _stop = StopAll(f.engine.clone());
     let secret = other_connection(&f, "Secret", AiPolicy { ai_enabled: false, ..Default::default() });
     let internal = other_connection(&f, "Internal", AiPolicy { mcp_enabled: false, ..Default::default() });
     let user = start_slow(&f, &f.conn, "tab-1", Origin::User, &format!("{SLOW} -- the user's literal 'a@x.io'"));
-    let mcp = start_slow(&f, &f.conn, "ai:mcp", Origin::Mcp, SLOW);
+    // MCP's own, waited on as its tool call would: once its statement has
+    // started, the stop's reason is its outcome and its history row's error.
+    let mut events = f.hub.subscribe();
+    let mcp_run = {
+        let (engine, hub, conn) = (f.engine.clone(), f.hub.clone(), f.conn.clone());
+        tokio::spawn(async move {
+            let req = RunRequest {
+                connection_id: conn,
+                tab_id: "ai:mcp".into(),
+                sql: SLOW.into(),
+                base_offset: 0,
+                row_limit: None,
+                confirmed: true,
+                origin: Origin::Mcp,
+                session_key: None,
+                output_name: None,
+                params: Default::default(),
+                output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+            };
+            engine.run_and_wait(&hub, req, None).await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok(JobEvent::StatementStarted { tab_id, .. }) = events.recv().await
+                && tab_id == "ai:mcp"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("MCP's statement started");
+    let mcp = f.engine.running().into_iter().find(|r| r.run_key == "ai:mcp").unwrap().id;
     let chat = start_slow(&f, &f.conn, "ai:chat-1", Origin::Ai, &format!("{SLOW}, customers"));
     let step = start_slow(&f, &f.conn, "job:j1:n1", Origin::Ai, SLOW);
     let off = start_slow(&f, &secret, "tab-2", Origin::User, SLOW);
@@ -2601,7 +2655,8 @@ async fn the_assistant_sees_and_stops_running_queries() {
     assert!(f.engine.is_running(&user) && f.engine.is_running(&step) && f.engine.is_running(&off));
     // Allowed: its own, with the reason in history and the audit.
     assert!(stop(&over_mcp, &mcp).starts_with("Stopped query"));
-    until("stopped", || !f.engine.is_running(&mcp)).await;
+    let out = mcp_run.await.unwrap().unwrap();
+    assert_eq!(out[0].error.as_ref().map(|e| e.message.as_str()), Some("Stopped by the assistant"));
     let h = f.ws.list_history(&HistoryQuery::default()).unwrap();
     assert!(h.iter().any(|e| e.error.as_deref() == Some("Stopped by the assistant")), "{h:?}");
     let audit = f.ws.list_audit(10).unwrap();
@@ -2622,6 +2677,7 @@ async fn mcp_busy_names_the_running_query_and_a_stop_says_not_to_rerun() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let port = mock_openai(requests).await;
     let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let _stop = StopAll(f.engine.clone());
     let mcp = databrain_ai::ToolContext {
         engine: f.engine.clone(),
         hub: f.hub.clone(),
@@ -2695,6 +2751,7 @@ async fn running_queries_refused_cases() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let port = mock_openai(requests).await;
     let f = fixture(port, AiPolicy { mcp_enabled: true, ..Default::default() }).await;
+    let _stop = StopAll(f.engine.clone());
     let local_only = other_connection(&f, "Local only", AiPolicy { mcp_enabled: true, allowed_providers: vec!["local".into()], ..Default::default() });
     other_connection(&f, "Internal", AiPolicy { mcp_enabled: false, ..Default::default() });
     let lake = {
@@ -2816,4 +2873,224 @@ async fn running_queries_refused_cases() {
 
     f.engine.cancel(&mine);
     until("all stopped", || f.engine.running().is_empty()).await;
+}
+
+/// The audit log records the connection a call used: another connection
+/// named by `connection` (run_query's approval and run, the schema tools, a
+/// refusal there), the conversation's own without it, and the conversation's
+/// when the name doesn't resolve.
+#[tokio::test]
+async fn audit_entries_name_the_connection_used() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let other = other_connection(&f, "Other", AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() });
+    let ctx = databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: Some("s".into()),
+        caller: databrain_ai::Caller::Agent,
+        host: Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+    };
+    // Entries since `from`, oldest first: (tool, decision, connection).
+    let since = |from: i64| {
+        let mut v: Vec<_> =
+            f.ws.list_audit(100).unwrap().into_iter().filter(|a| a.id > from).map(|a| (a.tool, a.decision, a.connection_id.unwrap_or_default())).collect();
+        v.reverse();
+        v
+    };
+    let last = || f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
+
+    let from = last();
+    let o = ctx.call("run_query", &json!({"sql": "select count(*) from t", "connection": "Other"})).await;
+    assert!(o.content.contains("returned 1 rows"), "{}", o.content);
+    let got = since(from);
+    assert!(!got.is_empty() && got.iter().all(|(_, _, c)| *c == other), "on Other: {got:?}");
+    assert!(got.iter().any(|(t, d, _)| t == "run_query" && d == "executed"));
+
+    let from = last();
+    ctx.call("run_query", &json!({"sql": "select count(*) from orders"})).await;
+    let got = since(from);
+    assert!(!got.is_empty() && got.iter().all(|(_, _, c)| *c == f.conn), "on the chat's own: {got:?}");
+
+    let from = last();
+    ctx.call("list_tables", &json!({"connection": "Other"})).await;
+    ctx.call("describe_table", &json!({"table": "t", "connection": "Other"})).await;
+    let got = since(from);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|(_, _, c)| *c == other), "{got:?}");
+
+    // Refused on Other (a write): blocked, on Other.
+    let from = last();
+    let o = ctx.call("run_query", &json!({"sql": "delete from t", "connection": "Other"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let got = since(from);
+    assert!(got.iter().any(|(t, d, c)| t == "run_query" && d == "blocked" && *c == other), "{got:?}");
+
+    // A name that doesn't resolve: the conversation's connection.
+    let from = last();
+    let o = ctx.call("list_tables", &json!({"connection": "Nope"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let got = since(from);
+    assert!(!got.is_empty() && got.iter().all(|(_, _, c)| *c == f.conn), "{got:?}");
+}
+
+/// Approves with the SQL changed (the user edited it in the card).
+struct EditingHost;
+#[async_trait::async_trait]
+impl ToolHost for EditingHost {
+    async fn approve(&self, _tool: &str, _summary: &str, detail: &Value) -> Option<Value> {
+        let mut v = detail.clone();
+        v["sql"] = json!("select 2 from t");
+        // What a host might send back: it can't move the audit.
+        v["connection_id"] = json!("forged");
+        Some(v)
+    }
+}
+
+/// What the model writes can't choose the audit's connection, and the
+/// refusals and answers of every path are recorded where the call worked.
+#[tokio::test]
+async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, ..Default::default() }).await;
+    // Ask before every query (the default), and only the "local" provider.
+    let other = other_connection(&f, "Other", AiPolicy { mcp_enabled: true, ..Default::default() });
+    let local_only = other_connection(&f, "Local only", AiPolicy { allowed_providers: vec!["local".into()], ..Default::default() });
+    let results = f.engine.results_connection().unwrap().id;
+    let ctx = |host: Arc<dyn ToolHost>, caller: databrain_ai::Caller, provider: Option<&str>| databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: Some("s".into()),
+        caller,
+        host,
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: provider.map(str::to_string),
+    };
+    let yes = || -> Arc<dyn ToolHost> { Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }) };
+    let no = || -> Arc<dyn ToolHost> { Arc::new(Host { approvals: AtomicUsize::new(0), approve: false }) };
+    let agent = databrain_ai::Caller::Agent;
+    let last = || f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
+    let since = |from: i64| {
+        let mut v: Vec<(String, String, String)> =
+            f.ws.list_audit(100).unwrap().into_iter().filter(|a| a.id > from).map(|a| (a.tool, a.decision, a.connection_id.unwrap_or_default())).collect();
+        v.reverse();
+        v
+    };
+    let on = |from: i64, want: &str| {
+        let got = since(from);
+        assert!(!got.is_empty() && got.iter().all(|(_, _, c)| c == want), "want {want}: {got:?}");
+        got
+    };
+
+    // A forged `connection_id`: ignored, whatever it names.
+    let from = last();
+    ctx(yes(), agent, None).call("list_tables", &json!({"connection_id": "forged"})).await;
+    on(from, &f.conn);
+    let from = last();
+    ctx(yes(), agent, None).call("list_tables", &json!({"connection": "Other", "connection_id": f.conn})).await;
+    on(from, &other);
+    let from = last();
+    ctx(yes(), agent, None).call("save_query", &json!({"name": "q", "sql": "select 1", "connection_id": "forged"})).await;
+    on(from, &f.conn);
+    // `connection` given to a tool that doesn't take it.
+    let from = last();
+    ctx(yes(), agent, None).call("list_outputs", &json!({"connection": "Other"})).await;
+    on(from, &f.conn);
+    // A refused query over outputs: on Results, where it would run.
+    let from = last();
+    let o = ctx(yes(), agent, None).call("query_outputs", &json!({"sql": "create table x as select 1"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    on(from, &results);
+    // A connection this provider may not use: refused, on the conversation's.
+    let from = last();
+    let o = ctx(yes(), agent, Some("cloud")).call("list_tables", &json!({"connection": "Local only"})).await;
+    assert!(o.content.contains("doesn't allow this conversation's AI provider"), "{}", o.content);
+    on(from, &f.conn);
+    let _ = local_only;
+    // Declined by the user on Other: denied, on Other.
+    let from = last();
+    let o = ctx(no(), agent, None).call("run_query", &json!({"sql": "select 1 from t", "connection": "Other"})).await;
+    assert!(o.content.contains("declined"), "{}", o.content);
+    let got = on(from, &other);
+    assert!(got.iter().any(|(t, d, _)| t == "run_query" && d == "denied"));
+    // Approved with the SQL edited (and a host's own connection_id): on Other.
+    let from = last();
+    let o = ctx(Arc::new(EditingHost), agent, None).call("run_query", &json!({"sql": "select 1 from t", "connection": "Other"})).await;
+    assert!(o.content.contains("Ran (on \"Other\")") && o.display["sql"] == "select 2 from t", "{}", o.content);
+    let got = on(from, &other);
+    assert!(got.iter().any(|(t, d, _)| t == "run_query" && d == "approved") && got.iter().any(|(t, d, _)| t == "run_query" && d == "executed"));
+    // index_tables on Other: asked, approved, recorded there.
+    let from = last();
+    ctx(yes(), agent, None).call("index_tables", &json!({"tables": ["t"], "connection": "Other"})).await;
+    let got = on(from, &other);
+    assert!(got.iter().any(|(t, d, _)| t == "index_tables" && d == "approved"), "{got:?}");
+
+    // SQL over an output on a connection that isn't DuckDB runs on Results:
+    // its refusal is recorded there.
+    f.engine
+        .run_and_wait(
+            &f.hub,
+            RunRequest {
+                connection_id: f.conn.clone(),
+                tab_id: "tab-out".into(),
+                sql: "select 1 as x".into(),
+                base_offset: 0,
+                row_limit: None,
+                confirmed: true,
+                origin: Origin::User,
+                session_key: None,
+                output_name: Some("kept".into()),
+                params: Default::default(),
+                output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let from = last();
+    let o = ctx(yes(), agent, None).call("run_query", &json!({"sql": "create table y as select * from results.kept"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    on(from, &results);
+    // `connection` naming Results: on Results.
+    let from = last();
+    ctx(yes(), agent, None).call("list_tables", &json!({"connection": "Results (DuckDB)"})).await;
+    on(from, &results);
+    // find_join_path refused on Other, search_schema there: on Other.
+    let from = last();
+    let o = ctx(yes(), agent, None).call("find_join_path", &json!({"from": "t", "to": "nowhere", "connection": "Other"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let got = on(from, &other);
+    assert!(got.iter().any(|(t, d, _)| t == "find_join_path" && d == "refused"), "{got:?}");
+    // run_query naming Results: on Results.
+    let from = last();
+    ctx(yes(), agent, None).call("run_query", &json!({"sql": "select 1", "connection": "Results (DuckDB)"})).await;
+    on(from, &results);
+    let from = last();
+    ctx(yes(), agent, None).call("search_schema", &json!({"query": "t", "connection": "Other"})).await;
+    on(from, &other);
+
+    // MCP: the call's connection is the context's; its client's approval and a block are recorded there.
+    let mut trusting = f.ws.get_connection(&other).unwrap();
+    trusting.ai_policy.mcp_client_approves = true;
+    f.ws.save_connection(trusting.clone()).unwrap();
+    let mcp = |p: ConnectionProfile| databrain_ai::ToolContext { profile: p, session_id: None, ..ctx(no(), databrain_ai::Caller::Mcp, None) };
+    let from = last();
+    mcp(f.ws.get_connection(&other).unwrap()).call("run_query", &json!({"sql": "select 1 from t"})).await;
+    assert!(on(from, &other).iter().any(|(_, d, _)| d == "approved by MCP client"));
+    let from = last();
+    let o = mcp(f.ws.get_connection(&other).unwrap()).call("run_query", &json!({"sql": "delete from t"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    assert!(on(from, &other).iter().any(|(_, d, _)| d == "blocked"));
 }

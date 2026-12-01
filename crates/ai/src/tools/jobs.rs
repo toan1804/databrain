@@ -190,7 +190,7 @@ impl ToolContext {
             refused.iter().map(|r| format!(" {r}.")).collect::<String>(),
             crate::jobs::describe(&job, &refs)
         );
-        self.gate("run_job", decision, &format!("\"{}\" ({scope})", job.name), &json!({"preview": preview, "name": job.name})).await?;
+        self.gate("run_job", &self.profile.id, decision, &format!("\"{}\" ({scope})", job.name), &json!({"preview": preview, "name": job.name})).await?;
         let run_id = self.host.start_job(&job.id, (!only_ids.is_empty()).then_some(only_ids)).await.map_err(AiError::Policy)?;
         let wait = args.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(300).clamp(10, 1800);
         let ws = self.engine.workspace();
@@ -261,7 +261,14 @@ impl ToolContext {
             changes.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n"),
             crate::jobs::describe(&job, &refs)
         );
-        self.gate("update_job", decision, &format!("\"{}\": {}", old.name, changes.join("; ")), &json!({"preview": preview, "name": old.name})).await?;
+        self.gate(
+            "update_job",
+            &self.profile.id,
+            decision,
+            &format!("\"{}\": {}", old.name, changes.join("; ")),
+            &json!({"preview": preview, "name": old.name}),
+        )
+        .await?;
         // Saved over the version the user approved the change of: when the
         // job was changed meanwhile (the user edited it while the approval
         // waited), this change would undo theirs, so it is asked again.
@@ -297,7 +304,14 @@ impl ToolContext {
         self.learn_job_defaults(&job).await;
         let decision = self.review_job(&job, &[], "Create a job")?;
         let preview = crate::jobs::describe(&job, &refs);
-        self.gate("create_job", decision, &format!("\"{}\" with {} steps", job.name, job.nodes.len()), &json!({"preview": preview, "name": job.name})).await?;
+        self.gate(
+            "create_job",
+            &self.profile.id,
+            decision,
+            &format!("\"{}\" with {} steps", job.name, job.nodes.len()),
+            &json!({"preview": preview, "name": job.name}),
+        )
+        .await?;
         let saved = ws.save_job(job)?;
         let mut text = format!(
             "Created job \"{}\" (id {}). It is not run yet; the user runs it from its tab (Run) or the schedule does.\n{preview}",

@@ -37,7 +37,7 @@ impl ToolContext {
         let q = arg(args, "query")?;
         let target = self.schema_target(args)?;
         let r = knowledge::retrieve(self.engine.workspace(), &target.id, q, 8, 12_000)?;
-        self.audit("search_schema", args, "allowed", Some(&format!("{} tables", r.tables.len())));
+        self.audit_on(&target.id, "search_schema", args, "allowed", Some(&format!("{} tables", r.tables.len())));
         if r.tables.is_empty() {
             let hint = if AiTables::with_profile(self.engine.workspace(), &target).count()? == 0 {
                 "No table is available to the AI on this connection yet. Use index_tables for the tables the question names (it asks the user to allow them; don't ask the user for their columns); for broad questions, suggest allowing schemas (AI panel → Knowledge → Index)."
@@ -109,7 +109,7 @@ impl ToolContext {
             .collect();
         // "Share metadata" off: the name only, as in the prompt (no columns, keys or notes).
         if !target.ai_policy.share_metadata {
-            self.audit("describe_table", args, "allowed", Some("name only: metadata sharing is off"));
+            self.audit_on(&target.id, "describe_table", args, "allowed", Some("name only: metadata sharing is off"));
             return Ok(out(knowledge::render_object(&o, &target.ai_policy, &[]), json!({"table": full})));
         }
         let mut text = knowledge::render_object(&o, &target.ai_policy, &notes);
@@ -136,7 +136,7 @@ impl ToolContext {
             text.push('\n');
             text.push_str(&l);
         }
-        self.audit("describe_table", args, "allowed", None);
+        self.audit_on(&target.id, "describe_table", args, "allowed", None);
         Ok(out(text, json!({"table": full})))
     }
 
@@ -150,11 +150,11 @@ impl ToolContext {
         let paths = match knowledge::join_paths(self.engine.workspace(), &target, from, to, hops) {
             Ok(p) => p,
             Err(e) => {
-                self.audit("find_join_path", args, "refused", Some(&e.to_string()));
+                self.audit_on(&target.id, "find_join_path", args, "refused", Some(&e.to_string()));
                 return Err(e);
             }
         };
-        self.audit("find_join_path", args, "allowed", Some(&format!("{} paths", paths.len())));
+        self.audit_on(&target.id, "find_join_path", args, "allowed", Some(&format!("{} paths", paths.len())));
         if paths.is_empty() {
             return Ok(out(
                 format!(
@@ -200,7 +200,7 @@ impl ToolContext {
             if reason.is_empty() { String::new() } else { format!(" ({reason})") }
         );
         let detail = json!({"tables": tables, "connection": target.name, "connection_id": target.id});
-        self.gate("index_tables", Decision::Ask("Index tables".into()), &summary, &detail).await?;
+        self.gate("index_tables", &target.id, Decision::Ask("Index tables".into()), &summary, &detail).await?;
         let results = knowledge::index_tables(&self.engine, &target.id, &tables, &self.cancel).await?;
         let tables = AiTables::with_profile(self.engine.workspace(), &target);
         let mut text = String::new();
@@ -225,7 +225,7 @@ impl ToolContext {
                 }
             }
         }
-        self.audit("index_tables", args, "approved", Some(&format!("{} indexed, {} failed", ok.len(), failed.len())));
+        self.audit_on(&target.id, "index_tables", args, "approved", Some(&format!("{} indexed, {} failed", ok.len(), failed.len())));
         Ok(out(format!("Indexed {} of {} tables.\n{text}", ok.len(), results.len()), json!({"indexed": ok, "failed": failed, "connection": target.name})))
     }
 
@@ -245,7 +245,7 @@ impl ToolContext {
                 None => n,
             })
             .collect();
-        self.audit("list_tables", args, "allowed", Some(&format!("{} tables", names.len())));
+        self.audit_on(&target.id, "list_tables", args, "allowed", Some(&format!("{} tables", names.len())));
         Ok(out(if names.is_empty() { "No tables are available to the AI on this connection.".into() } else { names.join("\n") }, json!({"count": names.len()})))
     }
 }

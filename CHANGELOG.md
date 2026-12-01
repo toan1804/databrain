@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- The assistant's audit log (Settings → AI → Audit) records the connection a tool call used: another connection named in the call (`run_query` and the schema tools, with their approval, refusal and errors), and Results for `query_outputs`, not always the conversation's. A connection the call may not use (unknown, not shared, another provider's) is still recorded as the conversation's, and what the model writes in a call can't choose it.
+
 ## 0.5.4 - 2026-12-01
 
 ### Added
