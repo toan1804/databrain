@@ -19,6 +19,10 @@ masked DuckDB sessions refuse SQL built from text (`refuse_built_queries`)
 and drop the `results` tables a statement doesn't name (`evict_unnamed`),
 except in a file instance the user's tabs share (AI external access on),
 where the user's loads are kept (docs/TODO.md).
+PR 3 (2026-12-01): over MCP a combined query with no part whose
+connection asks runs without a question (the client could read each part
+alone and join them); the refusal advises DataBrain's query tab (MCP has
+no Run in tab); `run_query`'s tool description says how to write one.
 Parent: [cross-connection-queries.md](cross-connection-queries.md)
 §6, §9, §11. Phase 3: [combined-phase3.md](combined-phase3.md).
 

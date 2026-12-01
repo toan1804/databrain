@@ -1087,7 +1087,7 @@ async fn the_assistants_parts_run_within_its_scope_masked() {
 
 /// Refused before any lookup: a part named by name, or by an id outside the
 /// scope (the same answer, naming no connection); without a scope, refused
-/// as before.
+/// as before. MCP's origin the same, and with a scope it runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_assistants_parts_outside_its_scope_are_refused() {
     let s = setup().await;
@@ -1101,10 +1101,22 @@ async fn the_assistants_parts_outside_its_scope_are_refused() {
     let mut plain = req(&s.st.engine.results_connection().unwrap().id, "ai:chat-1", &by_id(&s));
     plain.origin = databrain_workspace::Origin::Ai;
     assert!(s.run(plain).await.unwrap_err().message.contains("not from ai"));
-    // MCP with a scope: not yet (phase 4 §3).
-    let mut mcp = ai_req(&s, &by_id(&s), vec![s.sales.clone(), s.crm.clone()], |_| Ok(vec![]));
+    // MCP (phase 4 §3): the same, refused without a scope and outside it …
+    let mut plain = req(&s.st.engine.results_connection().unwrap().id, "ai:mcp", &by_id(&s));
+    plain.origin = databrain_workspace::Origin::Mcp;
+    assert!(s.run(plain).await.unwrap_err().message.contains("not from mcp"));
+    for (sql, scope) in [(JOIN.to_string(), vec![s.sales.clone(), s.crm.clone()]), (by_id(&s), vec![s.sales.clone()])] {
+        let mut mcp = ai_req(&s, &sql, scope, |_| Ok(vec![]));
+        mcp.origin = databrain_workspace::Origin::Mcp;
+        assert_eq!(s.run(mcp).await.unwrap_err().message, named.message);
+    }
+    // … and run within it, masked.
+    let mut mcp =
+        ai_req(&s, &by_id(&s), vec![s.sales.clone(), s.crm.clone()], |o| Ok(if o.part.as_deref() == Some("c") { vec!["name".into()] } else { vec![] }));
     mcp.origin = databrain_workspace::Origin::Mcp;
-    assert!(s.run(mcp).await.unwrap_err().message.contains("not from mcp"));
+    let out = s.run(mcp).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    assert_eq!(s.rows(&out[0]), vec!["***|17.0"]);
 }
 
 /// The masks fail closed: an error or a panic for a part's output stops the

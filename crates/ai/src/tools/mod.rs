@@ -39,10 +39,16 @@ pub enum Caller {
 }
 
 /// What to do when an MCP client can't carry DataBrain's question: a guide
-/// for the agent to pass on to the user.
-pub(crate) fn mcp_ask_help(connection: &str) -> String {
+/// for the agent to pass on to the user, for the connections that would
+/// have to accept the client's approval (one, or each part's of a combined
+/// query).
+pub(crate) fn mcp_ask_help(connections: &[&str]) -> String {
+    let which = match connections {
+        [one] => format!("the connection \"{one}\""),
+        many => format!("each of the connections {}", many.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")),
+    };
     format!(
-        "Tell the user how to allow it: in DataBrain, right-click the connection \"{connection}\" → Edit connection → AI, tick \"Accept the MCP client's approval\" \
+        "Tell the user how to allow it: in DataBrain, right-click {which} → Edit connection → AI, tick \"Accept the MCP client's approval\" \
          (under \"Allow external agents (MCP)\"), save, then try again. With it on, this client's own tool approval counts and DataBrain doesn't ask again. \
          Or run it from DataBrain's assistant"
     )

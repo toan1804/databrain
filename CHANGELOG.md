@@ -7,6 +7,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 ### Added
 
 - **The assistant runs combined queries:** `run_query` takes a query over several connections; each part is checked against its own connection's AI rules (only connections the assistant may use, table rules, providers; a part that may write or a DuckDB part is refused), you approve it once on a card listing every part (Auto-approve never answers it), each part is read whole up to 100,000 rows (`ai_combined_part_rows`) with its sensitive columns masked in the join, and the join's rows reach the model only when every part's connection shares result rows.
+- **Combined queries over MCP:** an MCP client's `run_query` takes one too, on the connections shared with MCP and under the same rules. Only a part whose connection would ask before the read asks: the client's own approval counts where that connection accepts it ("Accept the MCP client's approval"), otherwise DataBrain asks you once through the client, and a client that can't ask is told which connections to change.
 - **Run in tab** on a combined query the assistant writes: the chat's SQL block opens it in a new query tab and runs it there (each part read whole on its connection), at once unless a part is on a production connection or the block holds other SQL; the assistant then reads its result as an output.
 
 ### Fixed

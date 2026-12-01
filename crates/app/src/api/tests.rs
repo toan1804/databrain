@@ -1633,6 +1633,98 @@ async fn mcp_two_connections_ask_through_elicitation() {
     tokio::time::timeout(Duration::from_secs(10), srv).await.expect("server stops at EOF").unwrap().unwrap();
 }
 
+/// A combined query over MCP (phase 4 §3), one part on a connection that
+/// reads without asking and one on a connection that asks: the question
+/// goes to the client once, for the whole statement, naming the part that
+/// asks; accepted, the join comes back; declined, nothing runs. A client
+/// without elicitation is told which connection would have to accept its
+/// approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_combined_query_asks_for_the_part_that_asks() {
+    use databrain_ai::mcp::McpServer;
+    use databrain_workspace::RunQueryPolicy;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (st, _sink, dir) = state();
+    let cfg = |file: &str| ConnectionConfig {
+        kind: ConnectorKind::Sqlite,
+        host: None,
+        port: None,
+        database: None,
+        file_path: Some(dir.path().join(file).to_string_lossy().into()),
+        auth: AuthMethod::None,
+        ssl_mode: Default::default(),
+        read_only: false,
+        options: Default::default(),
+        ssh: None,
+    };
+    let mut a = save_profile(&st, "alpha", cfg("a.db"), None);
+    exec(&st, &a.id, "create table t(id int); insert into t values (1), (2)").await;
+    a.ai_policy.mcp_enabled = true;
+    a.ai_policy.run_query = RunQueryPolicy::AutoRead;
+    a.ai_policy.share_result_rows = true;
+    save_profile_update(&st, a);
+    let mut b = save_profile(&st, "beta", cfg("b.db"), None);
+    exec(&st, &b.id, "create table u(id int, v text); insert into u values (2, 'two')").await;
+    b.ai_policy.mcp_enabled = true;
+    b.ai_policy.share_result_rows = true;
+    save_profile_update(&st, b);
+    let sql = "with a as (@alpha select id from t), b as (@beta select id, v from u) select b.v from a join b on a.id = b.id";
+
+    let server = Arc::new(McpServer { engine: st.engine.clone(), hub: st.hub.clone() });
+    // The client learns how to write one from the tool's description.
+    let tools = server.handle(&serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"})).await.unwrap();
+    let run_query = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run_query").unwrap();
+    assert!(run_query["description"].as_str().unwrap().contains("parts start with @\"Connection name\""), "{run_query}");
+    // No way to ask (a client without elicitation): refused, with the guide.
+    let r = server
+        .handle(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "alpha", "sql": sql}}}))
+        .await
+        .unwrap();
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(text.contains("part `b` (on \"beta\") asks before reading") && text.contains("the connection \"beta\""), "{text}");
+    assert!(!text.contains("\"alpha\" →"), "{text}");
+
+    let (client_rx, server_tx) = tokio::io::duplex(1 << 16);
+    let (server_rx, mut client_tx) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move { server.serve(BufReader::new(server_rx), server_tx).await });
+    let mut lines = BufReader::new(client_rx).lines();
+    async fn next(lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>) -> serde_json::Value {
+        let l = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.expect("server answered in time").unwrap().expect("server still open");
+        serde_json::from_str::<serde_json::Value>(&l).unwrap()
+    }
+    async fn write(w: &mut tokio::io::DuplexStream, v: serde_json::Value) {
+        w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+    }
+    let call = |id: u64| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "alpha", "sql": sql, "purpose": "join"}}});
+    write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {"elicitation": {}}, "clientInfo": {"name": "t", "version": "0"}}})).await;
+    assert_eq!(next(&mut lines).await["id"], 1);
+
+    // Declined: refused, nothing run.
+    write(&mut client_tx, call(2)).await;
+    let q = next(&mut lines).await;
+    assert_eq!(q["method"], "elicitation/create", "{q}");
+    write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": q["id"].clone(), "result": {"action": "decline"}})).await;
+    let r = next(&mut lines).await;
+    assert_eq!((r["id"].as_u64(), r["result"]["isError"].as_bool()), (Some(2), Some(true)), "{r}");
+    assert!(st.engine.outputs().list().is_empty(), "nothing ran");
+
+    // Accepted: one question for the whole statement, naming the part that asks.
+    write(&mut client_tx, call(3)).await;
+    let q = next(&mut lines).await;
+    assert_eq!(q["method"], "elicitation/create", "{q}");
+    let message = q["params"]["message"].as_str().unwrap();
+    assert!(message.contains("part `b` (on \"beta\") asks before reading") && message.contains("@id:"), "{message}");
+    write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": q["id"].clone(), "result": {"action": "accept", "content": {"approve": true}}})).await;
+    let r = next(&mut lines).await;
+    assert_eq!((r["id"].as_u64(), r["result"]["isError"].as_bool()), (Some(3), Some(false)), "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("returned 1 rows") && text.contains("two"), "{text}");
+
+    drop(client_tx);
+    tokio::time::timeout(Duration::from_secs(10), srv).await.expect("server stops at EOF").unwrap().unwrap();
+}
+
 /// A client that declares elicitation but never answers (it doesn't show
 /// prompts in its mode): the call ends with the wait's message instead of
 /// hanging, the client was told it was waiting (progress), and the next
