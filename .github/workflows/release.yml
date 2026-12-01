@@ -92,8 +92,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # Restored, never saved: a tag's cache can't be read by the next tag,
-      # and five of them pushed main's CI caches out of the 10 GB.
+      # Not saved: a tag's cache can't be read by the next tag, and five of
+      # them pushed main's CI caches out of the 10 GB (so a release builds
+      # without one).
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}-${{ matrix.script }}
