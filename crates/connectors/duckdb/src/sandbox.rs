@@ -63,41 +63,46 @@ pub(crate) fn refuse_file_writes(sql: &str) -> Result<()> {
     )))
 }
 
-/// For a sealed instance on a database file other chats share: no view or
-/// macro is kept in the file (nor anywhere but this session's `temp`) that
-/// could read DataBrain's outputs. `results.<name>` holds what was loaded
+/// For a sealed instance on a database file other chats share: nothing is
+/// kept in the file (nor anywhere but this session's `temp`) that could hold
+/// or read DataBrain's outputs. `results.<name>` holds what was loaded
 /// last, by any chat, and only a statement that names `results.<name>` is
-/// checked: a kept view over it would let another chat read an output it
-/// was never given. Read on the words of the whole text, strings and
-/// comments included (`query('select * from results.x')` counts), and
-/// `query` / `query_table` (which can build the name) count as well: a
-/// statement that merely mentions them is refused too, which errs on the
-/// safe side. `CREATE TEMP VIEW` stays: only this session sees it (in a
-/// sealed instance its output goes when a statement doesn't name it).
+/// checked: a kept view over it, or a table or rows copied from it
+/// (`CREATE TABLE … AS`, `INSERT … SELECT`, a temporary table, whose rows
+/// a later statement could copy into the file without naming the output),
+/// would let another chat read an output it was never given. Every
+/// statement but a read, a session or transaction statement and a
+/// temporary view, macro or function counts as keeping something.
+/// Read on the words of the whole text, strings and comments included
+/// (`query('select * from results.x')` counts), and `query` /
+/// `query_table` (which can build the name) count as well: a statement
+/// that merely mentions them is refused too, which errs on the safe side.
+/// A temporary view or macro stays: only this session sees it, it holds no
+/// rows, and it reads an output only in a statement that names it (in a
+/// sealed instance the output goes when a statement doesn't), which this
+/// refuses unless it is a read.
 pub(crate) fn refuse_shared_views(sql: &str) -> Result<()> {
+    use databrain_connector_core::sql::StatementKind;
     let code: Vec<String> = databrain_connector_core::sql::code_text(sql, databrain_connector_core::ConnectorKind::Duckdb)
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase)
         .collect();
-    // CREATE [OR REPLACE] [TEMP | TEMPORARY] {VIEW | MACRO | FUNCTION}, or ALTER VIEW.
+    if code.is_empty() {
+        return Ok(());
+    }
+    // CREATE [OR REPLACE] {TEMP | TEMPORARY} {VIEW | MACRO | FUNCTION}.
     let mut w = code.iter().map(String::as_str);
-    let kept = match w.next() {
-        Some("CREATE") => {
-            let mut rest: Vec<&str> = w.take(4).collect();
-            if rest.first() == Some(&"OR") {
-                rest.drain(..rest.len().min(2));
-            }
-            match rest.first() {
-                Some(&("TEMP" | "TEMPORARY")) => false,
-                Some(&("VIEW" | "MACRO" | "FUNCTION")) => true,
-                _ => false,
-            }
-        }
-        Some("ALTER") => w.next() == Some("VIEW"),
-        _ => false,
+    let first = w.next();
+    let temp_view = first == Some("CREATE") && {
+        let rest: Vec<&str> = w.take(4).collect();
+        let rest = if rest.first() == Some(&"OR") { &rest[rest.len().min(2)..] } else { &rest[..] };
+        matches!(rest, ["TEMP" | "TEMPORARY", "VIEW" | "MACRO" | "FUNCTION", ..])
     };
-    if !kept {
+    // DuckDB's own reads the classifier doesn't call reads (it asks for them).
+    let duckdb_read = matches!(first, Some("SUMMARIZE" | "PIVOT" | "PIVOT_WIDER" | "UNPIVOT" | "PIVOT_LONGER" | "TABLE"));
+    let kind = databrain_connector_core::sql::classify(sql, databrain_connector_core::ConnectorKind::Duckdb).kind;
+    if temp_view || duckdb_read || matches!(kind, StatementKind::Read | StatementKind::Session | StatementKind::Transaction) {
         return Ok(());
     }
     let lower = sql.to_ascii_lowercase();
@@ -106,7 +111,7 @@ pub(crate) fn refuse_shared_views(sql: &str) -> Result<()> {
         return Ok(());
     }
     Err(databrain_connector_core::ConnectorError::query(
-        "A view or macro over DataBrain outputs (results.<name>) is not kept in a database file other chats use: they would read the output through it. Name results.<name> in each statement that reads it, or copy it into a temporary table (CREATE TEMP TABLE … AS), which only this chat sees; a temporary view over it is dropped with the output when a statement doesn't name it.",
+        "Nothing over DataBrain outputs (results.<name>) is kept in a database file other chats use: no view or macro over one, and no table or rows copied from one (temporary tables too), since other chats would read the output through it. Name results.<name> in each read that uses it; a temporary view or macro over it (CREATE TEMP VIEW …) reads it only in a statement that also names results.<name>.",
     ))
 }
 
@@ -265,7 +270,8 @@ mod tests {
     }
 
     /// What a sealed session on a shared file may keep: views and macros
-    /// that can't read `results`, and temporary ones of any kind.
+    /// that can't read `results`, temporary views and macros, and anything
+    /// that doesn't write; never a table or rows copied from an output.
     #[test]
     fn kept_views_over_outputs_are_refused() {
         for sql in [
@@ -274,10 +280,19 @@ mod tests {
             "create temp macro m() as table select * from results.sales",
             "create view v as select * from t",
             "create table t2 as select * from t",
+            "insert into t select * from t2",
             "select * from results.sales",
+            "with c as (select * from results.sales) select * from c",
+            "summarize results.sales",
+            "pivot results.sales on region using sum(amount)",
+            "unpivot results.sales on columns(*) into name k value v",
+            "table results.sales",
+            "describe results.sales",
+            "pragma table_info('results.sales')",
+            "begin",
             "create macro twice(x) as x * 2",
-            // All of it a comment in DuckDB (comments nest): nothing is kept.
-            "/* a /* b */ create view v as select * from results.sales */ select 1",
+            // A table or column whose name only starts with the word.
+            "create table results_log as select 1 as results_count",
         ] {
             assert!(refuse_shared_views(sql).is_ok(), "{sql}");
         }
@@ -293,9 +308,23 @@ mod tests {
             // A nested comment's first `*/` doesn't end it, and what follows it runs.
             "/* a /* b */ c */ create view v as select * from results.sales",
             "alter view v rename to results",
+            // Rows copied from an output, kept in the file or in a temporary
+            // table a later statement could copy into the file unnamed.
+            "create table c as select * from results.sales",
+            "CREATE OR REPLACE TABLE c AS FROM results.sales",
+            "create temp table c as select * from results.sales",
+            "create or replace temporary table c as select * from results.sales",
+            "insert into t select * from results.sales",
+            "insert into t select * from query_table('results.sales')",
+            "update t set a = (select max(amount) from results.sales)",
+            "with r as (select * from results.sales) insert into t select * from r",
+            "explain analyze insert into t select * from results.sales",
+            // All of it a comment in DuckDB (comments nest), but the
+            // classifier reads a CREATE VIEW: refused, the safe side.
+            "/* a /* b */ create view v as select * from results.sales */ select 1",
         ] {
             let e = refuse_shared_views(sql).expect_err(sql);
-            assert!(e.message.contains("CREATE TEMP TABLE"), "{sql}: {}", e.message);
+            assert!(e.message.contains("copied from one"), "{sql}: {}", e.message);
         }
     }
 
@@ -313,7 +342,7 @@ mod tests {
         let a = session(cfg.clone()).await;
         let b = session(cfg).await;
         let e = q_err(&*a, "create view leak as select 1 as results").await;
-        assert!(e.message.contains("CREATE TEMP TABLE"), "{}", e.message);
+        assert!(e.message.contains("copied from one"), "{}", e.message);
         q(&*a, "create view plain as select * from t").await;
         q(&*a, "create temp view mine as select 1 as results").await;
         assert_eq!(q(&*a, "select * from mine").await.num_rows(), 1);

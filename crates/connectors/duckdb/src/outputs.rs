@@ -596,14 +596,28 @@ mod tests {
         // A's next statements still run, and it reloads what it names.
         assert!(run(a, "select 1", checked()).await.is_ok());
         assert_eq!(rows(&run(a, "select * from results.sales", checked()).await.unwrap()), 4);
-        // A temporary view over an output is dropped with it, so a later
-        // statement that doesn't name the output fails (never other rows);
-        // a temporary copy, which the sandbox's refusal advises, stays.
+        // A temporary view over an output reads it only in a statement that
+        // also names it (the output is dropped by one that doesn't: an
+        // error, never other rows); a copy of its rows, kept in the file or
+        // in a temporary table, is refused.
         run(a, "create temp view tv as select * from results.sales", checked()).await.unwrap();
-        run(a, "create temp table tc as select * from results.sales", checked()).await.unwrap();
         assert!(run(a, "select * from tv", none()).await.is_err());
-        assert_eq!(rows(&run(a, "select * from tc", none()).await.unwrap()), 4);
-        assert!(run(b, "select * from tc", none()).await.is_err(), "only A sees its copy");
+        let both = "select count(*) from tv, (select 1 from results.sales limit 1)";
+        assert_eq!(run(a, both, checked()).await.unwrap().batches[0].column(0).as_primitive::<Int64Type>().value(0), 4);
+        for sql in ["create temp table tc as select * from results.sales", "create table pc as select * from results.sales"] {
+            let e = run(a, sql, checked()).await.unwrap_err();
+            assert!(e.message.contains("copied from one"), "{sql}: {}", e.message);
+        }
+        let kept = "select count(*) from duckdb_tables() where table_name in ('tc', 'pc')";
+        for s in [a, b] {
+            assert_eq!(run(s, kept, none()).await.unwrap().batches[0].column(0).as_primitive::<Int64Type>().value(0), 0);
+        }
+        // A job step the assistant wrote shares the instance without masks:
+        // it loads what it names, and a chat's statement doesn't break its
+        // next one that names it again.
+        assert_eq!(rows(&run(b, "select * from results.sales", ExecOptions::default()).await.unwrap()), 4);
+        run(a, "select 1", none()).await.unwrap();
+        assert_eq!(rows(&run(b, "select * from results.sales", ExecOptions::default()).await.unwrap()), 4);
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
