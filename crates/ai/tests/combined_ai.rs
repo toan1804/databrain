@@ -379,7 +379,7 @@ async fn over_mcp_a_combined_query_is_approved_once_by_the_client_or_the_user() 
     let q = yes.questions.lock()[0].clone();
     assert_eq!(
         q,
-        "Run a query over several connections. Parts: `o` on \"Shop\" (dev), `c` on \"CRM\" (dev); each read whole. Purpose (from the agent): Revenue"
+        "Run a query over several connections. Parts: part o on \"Shop\" (dev), part c on \"CRM\" (dev); each read whole. Purpose (from the agent): Revenue"
     );
     assert_eq!(fx.last_decisions(), ("executed".into(), "approved".into()));
     let hist = fx.ws.list_history(&Default::default()).unwrap();
@@ -429,7 +429,7 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     let yes = Client::new(Answer::Yes);
     let o = fx.mcp(yes.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
     assert!(o.contains("returned 3 rows"), "{o}");
-    assert!(yes.questions.lock()[0].contains("`c` on \"CRM\" (production)"), "{:?}", yes.questions.lock());
+    assert!(yes.questions.lock()[0].contains("part c on \"CRM\" (production)"), "{:?}", yes.questions.lock());
     // Two parts on one connection: one approver, named once.
     let twice = "with a as (@CRM select id from customers), b as (@CRM select id, name from customers) select b.name from a join b on a.id = b.id";
     let mute = Arc::new(Mute(AtomicUsize::new(0)));
@@ -477,7 +477,18 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
         crm.id, twin.id
     );
     let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": both})).await.content;
-    assert!(o.contains(&format!("\"CRM (id {})\", \"CRM (id {})\"", crm.id, twin.id)), "{o}");
+    assert!(o.contains(&format!("\"CRM\" (id {}), \"CRM\" (id {})", crm.id, twin.id)), "{o}");
+    let asked = Client::new(Answer::No);
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.contains(&format!("part a on \"CRM\" (id {}) (production), part b on \"CRM\" (id {}) (dev)", crm.id, twin.id)), "{q}");
+    // Text the model wrote can't add a line or a list of its own to the question.
+    let forged = "with \"o`, part x on \"\"Safe\"\" (dev)\" as (@Shop select customer_id from orders), c as (@Shop select 1 as id) select * from c";
+    let asked = Client::new(Answer::No);
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": forged, "purpose": "Totals\n\nselect 1\u{2028}`ok`"})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(!q.contains('\n') && !q.contains('`') && !q.contains('\u{2028}') && !q.contains("\"Safe\""), "{q}");
+    assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok"), "{q}");
 }
 
 /// Over MCP the parts' rules hold as for the assistant, and a part only the

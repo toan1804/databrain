@@ -10,16 +10,17 @@ use crate::types::{AiError, Result};
 pub(super) struct McpApprovers<'a> {
     /// Every connection that asks accepts the client's approval.
     pub client_approves: bool,
-    /// The connections that would have to accept it (named in the guide).
-    pub help_for: &'a [&'a str],
+    /// The connections that would have to accept it, as the guide names
+    /// them ([`super::connection_label`]).
+    pub help_for: &'a [String],
 }
 
 impl ToolContext {
     /// Ask about `tool` as `decision` says; audited on `on`, the connection
     /// it works on.
     pub(super) async fn gate(&self, tool: &str, on: &str, decision: Decision, summary: &str, detail: &Value) -> Result<Value> {
-        let name = self.profile.name.as_str();
-        let approvers = McpApprovers { client_approves: self.profile.ai_policy.mcp_client_approves, help_for: &[name] };
+        let name = [format!("\"{}\"", self.profile.name)];
+        let approvers = McpApprovers { client_approves: self.profile.ai_policy.mcp_client_approves, help_for: &name };
         self.gate_as(tool, on, decision, summary, detail, &approvers).await
     }
 

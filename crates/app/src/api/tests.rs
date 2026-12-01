@@ -1716,7 +1716,8 @@ async fn mcp_combined_query_is_asked_once_through_the_client() {
     assert_eq!(q["method"], "elicitation/create", "{q}");
     let message = q["params"]["message"].as_str().unwrap();
     assert!(
-        message.contains("Parts: `a` on \"alpha\" (dev), `b` on \"beta\" (dev); each read whole. Purpose (from the agent): join") && message.contains("@id:"),
+        message.contains("Parts: part a on \"alpha\" (dev), part b on \"beta\" (dev); each read whole. Purpose (from the agent): join")
+            && message.contains("@id:"),
         "{message}"
     );
     write(&mut client_tx, serde_json::json!({"jsonrpc": "2.0", "id": q["id"].clone(), "result": {"action": "accept", "content": {"approve": true}}})).await;

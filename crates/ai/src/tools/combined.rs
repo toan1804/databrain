@@ -287,37 +287,35 @@ impl ToolContext {
     /// stands in only where every part's connection accepts it
     /// (`mcp_client_approves`; the call's own connection counts only as a
     /// part's), else the user through the client (elicitation), else it is
-    /// refused, naming the connections that would have to accept it (by id
-    /// too where two share a name). The question names each part's
-    /// connection and environment (the SQL it shows names them by id) before
-    /// the purpose the model wrote. A part only the user may approve was
-    /// refused already.
+    /// refused, naming the connections that would have to accept it. The
+    /// question lists each part's connection (with its id where another
+    /// connection has its name) and environment, the SQL naming them by id,
+    /// then the purpose the model wrote, on one line; part names and the
+    /// purpose lose what could forge another line or list (newlines, quotes,
+    /// backticks). A part only the user may approve was refused already.
     async fn gate_parts_over_mcp(&self, prep: &Prepared, purpose: &str, detail: &Value) -> Result<Value> {
+        let all = self.engine.workspace().list_connections()?;
         let mut refusing: Vec<&ConnectionProfile> = Vec::new();
         for p in prep.parts.iter().filter(|p| !p.profile.ai_policy.mcp_client_approves) {
             if !refusing.iter().any(|c| c.id == p.profile.id) {
                 refusing.push(&p.profile);
             }
         }
-        let help_for: Vec<String> = refusing
-            .iter()
-            .map(|c| {
-                let twin = prep.parts.iter().any(|p| p.profile.id != c.id && p.profile.name.eq_ignore_ascii_case(&c.name));
-                if twin { format!("{} (id {})", c.name, c.id) } else { c.name.clone() }
-            })
-            .collect();
-        let help_for: Vec<&str> = help_for.iter().map(String::as_str).collect();
+        let help_for: Vec<String> = refusing.iter().map(|c| super::connection_label(c, &all)).collect();
         let parts: Vec<String> = prep
             .parts
             .iter()
-            .map(|p| match env_word(p.profile.env) {
-                Some(env) => format!("`{}` on \"{}\" ({env})", p.name, p.profile.name),
-                None => format!("`{}` on \"{}\"", p.name, p.profile.name),
+            .map(|p| {
+                let on = super::connection_label(&p.profile, &all);
+                match env_word(p.profile.env) {
+                    Some(env) => format!("part {} on {on} ({env})", plain(&p.name)),
+                    None => format!("part {} on {on}", plain(&p.name)),
+                }
             })
             .collect();
         let mut summary = format!("Parts: {}; each read whole.", parts.join(", "));
         if !purpose.trim().is_empty() {
-            summary.push_str(&format!(" Purpose (from the agent): {purpose}"));
+            summary.push_str(&format!(" Purpose (from the agent): {}", plain(purpose)));
         }
         // No part (the parser never gives one): nobody stands in.
         let approvers = McpApprovers { client_approves: !prep.parts.is_empty() && help_for.is_empty(), help_for: &help_for };
@@ -363,6 +361,13 @@ impl ToolContext {
         // input it has none for): not traced through the join again.
         self.summarize_as(result_id, &strictest, true)
     }
+}
+
+/// Text the model wrote, for DataBrain's question: on one line, without the
+/// quotes and backticks DataBrain's own list uses, at most 200 characters.
+fn plain(text: &str) -> String {
+    let t: String = text.chars().map(|c| if c.is_control() || matches!(c, '`' | '"' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).take(200).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The environment a question names, none when the connection has none.
