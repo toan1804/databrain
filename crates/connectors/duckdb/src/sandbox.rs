@@ -78,9 +78,9 @@ pub(crate) fn refuse_file_writes(sql: &str) -> Result<()> {
 /// `query_table` (which can build the name) count as well: a statement
 /// that merely mentions them is refused too, which errs on the safe side.
 /// A temporary view or macro stays: only this session sees it, it holds no
-/// rows, and it reads an output only in a statement that names it (in a
-/// sealed instance the output goes when a statement doesn't), which this
-/// refuses unless it is a read.
+/// rows, and every session in a sealed shared instance drops the outputs a
+/// statement doesn't name (`load_outputs`), so it reads an output only in a
+/// statement that names it, which this refuses unless it is a read.
 pub(crate) fn refuse_shared_views(sql: &str) -> Result<()> {
     use databrain_connector_core::sql::StatementKind;
     let code: Vec<String> = databrain_connector_core::sql::code_text(sql, databrain_connector_core::ConnectorKind::Duckdb)

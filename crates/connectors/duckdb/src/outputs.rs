@@ -63,18 +63,21 @@ pub(crate) fn load_outputs(
     if masks.is_some() {
         refuse_results_as_default(conn, sql)?;
         refuse_built_queries(sql)?;
-        // Only what this statement names, checked and masked for it, is in
-        // `results`: an output an earlier statement loaded (another part, a
-        // result it may no longer read) would be readable without being
-        // named, through DuckDB's catalog and storage functions, or a view
-        // kept in the file. A sealed (sandboxed) instance is shared only by
-        // sessions of `Origin::Ai` and `Origin::Mcp` (chats, MCP clients, the
-        // assistant's job steps), so it is cleared there too; in a database
-        // file the user's tabs share, what is loaded may be theirs and is
-        // kept (docs/TODO.md).
-        if !shared || sandboxed {
-            evict_unnamed(conn, &names)?;
-        }
+    }
+    // Only what this statement names, checked and masked for it, is in
+    // `results`: an output an earlier statement loaded (another part, a
+    // result it may no longer read) would be readable without being named,
+    // through DuckDB's catalog and storage functions, a view kept in the
+    // file, or a temporary view or macro over it. So the assistant's
+    // sessions clear it before each statement. A sealed (sandboxed) file
+    // instance is shared only by sessions of `Origin::Ai` and `Origin::Mcp`
+    // (chats, MCP clients, the assistant's job steps, which have no masks),
+    // so every session there clears it: with `refuse_shared_views`, which
+    // lets only a read name an output there, no statement can copy one's
+    // rows into the file. In a database file the user's tabs share, what
+    // is loaded may be theirs and is kept (docs/TODO.md).
+    if (masks.is_some() && !shared) || (shared && sandboxed) {
+        evict_unnamed(conn, &names)?;
     }
     if names.is_empty() {
         return Ok(vec![]);
@@ -618,6 +621,21 @@ mod tests {
         assert_eq!(rows(&run(b, "select * from results.sales", ExecOptions::default()).await.unwrap()), 4);
         run(a, "select 1", none()).await.unwrap();
         assert_eq!(rows(&run(b, "select * from results.sales", ExecOptions::default()).await.unwrap()), 4);
+        // It clears `results` too, so a temporary macro or view over an
+        // output can't carry the rows into a statement that doesn't name it
+        // (and so isn't refused as a copy), masked session or not.
+        run(b, "create table leaked2 (region varchar, amount bigint)", ExecOptions::default()).await.unwrap();
+        for (s, o) in [(b, ExecOptions::default as fn() -> ExecOptions), (a, checked)] {
+            run(s, "create or replace temp macro m() as table select * from results.sales", o()).await.unwrap();
+            run(s, "create or replace temp view w as select * from results.sales", o()).await.unwrap();
+            for sql in ["create table leaked as from m()", "create table leaked as select * from w", "insert into leaked2 select * from m()"] {
+                let e = run(s, sql, o()).await.unwrap_err();
+                assert!(e.message.contains("does not exist"), "{sql}: {}", e.message);
+            }
+        }
+        let leaked = "select (select count(*) from duckdb_tables() where table_name = 'leaked'), (select count(*) from leaked2)";
+        let r = run(a, leaked, none()).await.unwrap();
+        assert_eq!((r.batches[0].column(0).as_primitive::<Int64Type>().value(0), r.batches[0].column(1).as_primitive::<Int64Type>().value(0)), (0, 0));
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
