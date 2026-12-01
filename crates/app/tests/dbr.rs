@@ -189,9 +189,11 @@ async fn dbr_reads_data_files_and_folders() {
         assert_eq!((code, out.as_str()), (130, ""), "{args:?}");
     }
     // The run tells its waiter before the hub: a moment for a late one.
+    // (Only a stopped one counts: the --json query above may still end on
+    // the hub; a stopped run that finished its statement writes history.)
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     while let Ok(ev) = events.try_recv() {
-        assert!(!matches!(ev, JobEvent::JobFinished { .. }), "a run started: {ev:?}");
+        assert!(!matches!(ev, JobEvent::JobFinished { status: databrain_workspace::RunStatus::Cancelled, .. }), "a run started: {ev:?}");
     }
     assert_eq!(n(&st), before, "nothing ran, so nothing is in the history");
 }
