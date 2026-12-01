@@ -909,12 +909,14 @@ pub async fn run_with(state: &AppState, opts: Opts, io: Io<'_>, terminal: Termin
                 continue;
             }
             if !opened {
+                // Biased: a stop already asked for wins over a quick open.
                 let open = tokio::select! {
-                    r = state.engine.open_session(&conn.id, &tab_id, Origin::Cli) => r,
+                    biased;
                     _ = cancel.cancelled() => {
                         say!("dbr: stopped");
                         return STOPPED;
                     }
+                    r = state.engine.open_session(&conn.id, &tab_id, Origin::Cli) => r,
                 };
                 if let Err(e) = open {
                     say!("dbr: couldn't connect to \"{}\": {}", conn.name, e.message);
@@ -943,6 +945,12 @@ pub async fn run_with(state: &AppState, opts: Opts, io: Io<'_>, terminal: Termin
             only_part: None,
             reuse_parts: false,
         };
+        // Stopped before this one started: it isn't started (a quick read
+        // would print rows before the stop reaches it).
+        if cancel.is_cancelled() {
+            say!("dbr: stopped");
+            return STOPPED;
+        }
         let mut res = with_rows(state.engine.run_and_wait(&state.hub, req(false), Some(cancel.clone())), rows_rx.as_mut(), |b| {
             if !printer.print(out, &b) {
                 // The reader went away (`| head`): stop the query.
