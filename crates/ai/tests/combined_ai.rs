@@ -508,6 +508,11 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": words})).await;
     let q = asked.questions.lock()[0].clone();
     assert!(q.ends_with("Purpose (from the agent): हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় ကျော် မျှော် ကြွေး T\u{1ED5}ng \u{00E1}\u{0302}\u{0303}\u{0304}b"), "{q}");
+    // At most 8 marks on a letter, whatever their class.
+    let asked = Client::new(Answer::No);
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": format!("a{}b", "\u{0489}".repeat(9))})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.ends_with(&format!("Purpose (from the agent): a{}b", "\u{0489}".repeat(8))), "{q}");
     // A part's name: one word of at most 64 characters.
     let long_name = format!("with \"{}\" as (@Shop select 1 as id), c as (@Shop select 1 as id) select * from c", "n".repeat(100));
     let asked = Client::new(Answer::No);

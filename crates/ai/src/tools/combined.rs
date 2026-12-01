@@ -389,7 +389,7 @@ fn name_word(name: &str) -> String {
 /// digits (not [`look_alike`]), the combining marks after one, and what
 /// `also` allows; anything else is `other`. A letter keeps at most 3 marks
 /// that stack (a nonzero combining class: accents) and 8 in all (Burmese
-/// puts 4 or 5 of class 0 on one consonant); a mark past that, or after
+/// puts 4 of class 0 on one consonant); a mark past that, or after
 /// anything else, is dropped.
 fn clean(text: &str, also: impl Fn(char) -> bool, other: char) -> String {
     use unicode_normalization::UnicodeNormalization;
