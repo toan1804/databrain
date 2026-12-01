@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Run in tab** on a combined query the assistant writes: the chat's SQL block opens it in a new query tab and runs it there (each part read whole on its connection), at once unless a part is on a production connection or the block holds other SQL; the assistant then reads its result as an output.
+
 ### Fixed
 
 - The assistant's audit log (Settings → AI → Audit) records the connection a tool call used: another connection named in the call (`run_query` and the schema tools, with their approval, refusal and errors), and Results for `query_outputs`, not always the conversation's. A connection the call may not use (unknown, not shared, another provider's) is still recorded as the conversation's, and what the model writes in a call can't choose it.
