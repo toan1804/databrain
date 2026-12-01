@@ -2,6 +2,7 @@
 
 use crate::agent;
 use crate::client;
+use crate::error::client_missing;
 use crate::error::map_err;
 use crate::exec::blocking;
 use crate::session::Backend;
@@ -17,13 +18,17 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 pub(crate) fn init_client(lib_dir: Option<&str>) -> Result<()> {
-    // Retries on every connect until the library loads (e.g. right after
-    // installing Instant Client), using the folder found automatically.
-    // A checked folder whose libraries changed is refused outright: the
-    // driver would otherwise load Instant Client from the search path.
+    // Tried again on every connect until the library loads (e.g. right
+    // after installing Instant Client). Until then nothing connects: the
+    // driver would load Instant Client from the library search path (and,
+    // on macOS, the current folder), which DataBrain never chooses.
     match client::init_client(lib_dir, &[]) {
+        Ok(()) => Ok(()),
         Err(client::InitError::Changed(m)) => Err(ConnectorError::config(m)),
-        _ => Ok(()),
+        Err(client::InitError::Load(m)) if m.contains("DPI-1047") => Err(client_missing(&m)),
+        Err(client::InitError::Load(m)) => Err(ConnectorError::connection(format!("Oracle Instant Client could not be loaded: {m}"))),
+        // Found but not loadable: installing it again wouldn't help.
+        Err(client::InitError::Broken(m)) => Err(ConnectorError::connection(m)),
     }
 }
 
@@ -145,5 +150,51 @@ mod tests {
         assert_eq!(connect_string(&c), "db:1521/ORCLPDB1");
         c.options.insert("connect_string".into(), "prod_tns".into());
         assert_eq!(connect_string(&c), "prod_tns");
+    }
+
+    /// Instant Client that can't be loaded stops the connect before the
+    /// driver looks on the library search path (or in the current folder):
+    /// told as missing, with the install offered; a checked folder whose
+    /// libraries changed is refused as such.
+    #[test]
+    fn nothing_connects_until_instant_client_loads() {
+        let _g = crate::client::tests::globals();
+        let _reset = crate::client::tests::Reset;
+        if oracle::InitParams::is_initialized() {
+            return; // a live test loaded a real Instant Client: nothing is tried again
+        }
+        client::set_reload(None);
+        client::set_default_dir(None);
+        client::set_trusted(None);
+        let e = init_client(None).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("oracle_client_missing"), "{e:?}");
+        assert!(e.message.contains("choose its folder or install it"), "{}", e.message);
+        assert!(!oracle::InitParams::is_initialized(), "nothing was loaded");
+
+        let dir = std::env::temp_dir().join(format!("dbtest-ic-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(client::library_name()), b"not a library").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        // The library is there but doesn't load: told so, not as missing.
+        let e = init_client(Some(&d)).unwrap_err();
+        assert_eq!((e.kind, e.code.as_deref()), (databrain_connector_core::ErrorKind::Connection, None), "{e:?}");
+        assert!(e.message.starts_with(&format!("Oracle Instant Client in {d} could not be loaded.")), "{}", e.message);
+        assert!(!oracle::InitParams::is_initialized());
+
+        // A folder without it: missing, with the folder tried.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let e = init_client(Some(&empty.to_string_lossy())).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("oracle_client_missing"), "{e:?}");
+        assert!(e.message.contains(&*empty.to_string_lossy()), "{}", e.message);
+        assert!(!oracle::InitParams::is_initialized());
+
+        client::set_trusted(Some((d.clone(), client::manifest(&dir).unwrap())));
+        std::fs::write(dir.join(client::library_name()), b"replaced").unwrap();
+        let e = init_client(Some(&d)).unwrap_err();
+        assert_eq!(e.kind, databrain_connector_core::ErrorKind::Config, "{e:?}");
+        assert!(e.message.contains("changed since DataBrain checked it"), "{}", e.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
