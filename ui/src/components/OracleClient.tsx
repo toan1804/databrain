@@ -119,12 +119,14 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
           </button>
         )}
       </div>
-      <p className="text-[11px] text-muted">
-        {st.platform.auto_install
-          ? "Downloads Oracle's Basic package (~85–145 MB), checks it against the SHA-256 Oracle publishes, and installs it into DataBrain's app-data folder."
-          : "Download the Basic package for your system and choose its folder."}
-        {st.platform.note ? ` ${st.platform.note}` : ""} By installing you accept Oracle's license terms for Instant Client.
-      </p>
+      {!st.broken && (
+        <p className="text-[11px] text-muted">
+          {st.platform.auto_install
+            ? "Downloads Oracle's Basic package (~85–145 MB), checks it against the SHA-256 Oracle publishes, and installs it into DataBrain's app-data folder."
+            : "Download the Basic package for your system and choose its folder."}
+          {st.platform.note ? ` ${st.platform.note}` : ""} By installing you accept Oracle's license terms for Instant Client.
+        </p>
+      )}
     </div>
   );
 }
@@ -176,11 +178,12 @@ function InstallProgressBar({ p, onCancel }: { p: OracleInstallProgress | null; 
 /** App-wide prompt (opened at startup or after a DPI-1047 connect error). */
 export function OracleClientDialog() {
   const open = useStore((s) => s.oracleClientPrompt);
-  const close = () => useStore.setState({ oracleClientPrompt: false });
+  const dir = useStore((s) => s.oracleClientPromptDir);
+  const close = () => useStore.setState({ oracleClientPrompt: false, oracleClientPromptDir: null });
   if (!open) return null;
   return (
     <Modal title="Oracle Instant Client" onClose={close} width={520} footer={<button className="btn-ghost" onClick={close}>Close</button>}>
-      <OracleClientPanel />
+      <OracleClientPanel libDir={dir} />
     </Modal>
   );
 }
@@ -194,7 +197,8 @@ export async function checkOracleClientAtStartup() {
   try {
     const dir = thick.map((c) => c.config.options?.client_lib_dir).find(Boolean) ?? null;
     const r = await api.oracleClientStatus(dir);
-    if (!r.installed) useStore.setState({ oracleClientPrompt: true });
+    // The folder checked is the one the prompt shows (a connection's own is tried before the default).
+    if (!r.installed) useStore.setState({ oracleClientPrompt: true, oracleClientPromptDir: dir });
   } catch {
     /* Oracle not enabled in this build */
   }

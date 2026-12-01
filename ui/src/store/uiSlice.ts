@@ -51,6 +51,8 @@ export interface UiSlice {
   paletteOpen: boolean;
   /** Show the Oracle Instant Client install prompt. */
   oracleClientPrompt: boolean;
+  /** The folder the prompt checks (a connection's "Instant Client directory"; null: the default one). */
+  oracleClientPromptDir: string | null;
   /** An SSH server whose key the user is asked to check and trust. */
   sshHostKey: SshHostKeyPrompt | null;
   /** A connection whose password expired: the change-password dialog is open for it. */
@@ -102,6 +104,7 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   quickFilters: {},
   sidebarPanel: "connections",
   oracleClientPrompt: false,
+  oracleClientPromptDir: null,
   sshHostKey: null,
   expiredPassword: null,
   expiredDismissed: [],
