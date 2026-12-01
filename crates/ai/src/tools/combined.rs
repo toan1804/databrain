@@ -366,8 +366,8 @@ impl ToolContext {
 }
 
 /// Text the model wrote, for DataBrain's question, on one line: letters and
-/// digits of any script (with up to 3 combining marks each, as Hindi, Thai
-/// or Vietnamese need, after NFC), spaces and ASCII punctuation other than
+/// digits of any script (with their combining marks, after NFC: see
+/// [`clean`]), spaces and ASCII punctuation other than
 /// double quotes and backticks (DataBrain's list uses them); anything else
 /// (quotes of every kind, invisible characters, ones that turn the text
 /// around) is a space. At most 200 characters (`…` where it was cut).
@@ -386,23 +386,28 @@ fn name_word(name: &str) -> String {
 }
 
 /// `text` in NFC with what [`plain`] and [`name_word`] keep: letters and
-/// digits (not [`look_alike`]), up to 3 combining marks after one, and what
-/// `also` allows; anything else is `other`, an extra mark nothing.
+/// digits (not [`look_alike`]), the combining marks after one, and what
+/// `also` allows; anything else is `other`. A letter keeps at most 3 marks
+/// that stack (a nonzero combining class: accents) and 8 in all (Burmese
+/// puts 4 or 5 of class 0 on one consonant); a mark past that, or after
+/// anything else, is dropped.
 fn clean(text: &str, also: impl Fn(char) -> bool, other: char) -> String {
     use unicode_normalization::UnicodeNormalization;
-    use unicode_normalization::char::is_combining_mark;
+    use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
     let mut out = String::new();
-    let (mut letter, mut marks) = (false, 0);
+    let (mut letter, mut stacked, mut marks) = (false, 0, 0);
     for c in text.nfc() {
         if is_combining_mark(c) && !look_alike(c) {
-            if letter && marks < 3 {
+            let stacks = canonical_combining_class(c) != 0;
+            if letter && marks < 8 && !(stacks && stacked >= 3) {
                 out.push(c);
                 marks += 1;
+                stacked += usize::from(stacks);
             }
             continue;
         }
         letter = c.is_alphanumeric() && !look_alike(c);
-        marks = 0;
+        (stacked, marks) = (0, 0);
         out.push(if letter || also(c) { c } else { other });
     }
     out

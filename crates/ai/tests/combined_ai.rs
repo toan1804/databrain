@@ -494,18 +494,20 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     let asked = Client::new(Answer::No);
     let odd = "\u{FF02}\u{FF07}\u{FF40}\u{2018}\u{201A}\u{201B}\u{201F}\u{2039}\u{203A}\u{2033}\u{301D}\u{301E}\u{275D}\u{300C}\u{FF62}";
     let odd = format!("{odd}\u{2036}\u{275E}\u{2E42}\u{02BA}\u{02DD}\u{02EE}\u{2032}\u{02CB}\u{05F2}");
-    let hidden = "\u{E0041}\u{FE0F}\u{3164}\u{034F}\u{115F}\u{1160}\u{FFA0}\u{180B}\u{180C}\u{180D}\u{180F}\u{17B4}\u{2800}\u{1D173}";
+    // Each right after a letter, so a mark kept there would show.
+    let hidden = "\u{E0041}x\u{FE0F}x\u{3164}x\u{034F}x\u{115F}x\u{1160}x\u{FFA0}x\u{180B}x\u{180C}x\u{180D}x\u{180F}x\u{17B4}x\u{2800}x\u{1D173}x\u{E0100}";
     let long = format!("{odd}x{hidden}{}", "a".repeat(300));
     let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": long})).await;
     let q = asked.questions.lock()[0].clone();
-    assert!(q.ends_with(&format!("Purpose (from the agent): x {}…", "a".repeat(198))), "{q}");
+    let xs = "x x x x x x x x x x x x x x";
+    assert!(q.ends_with(&format!("Purpose (from the agent): x {xs} {}…", "a".repeat(200 - xs.len() - 3))), "{q}");
     // Words of any script keep their marks (decomposed text is composed);
     // a stack of marks keeps three.
     let asked = Client::new(Answer::No);
-    let words = "हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় To\u{0302}\u{0309}ng a\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}b";
+    let words = "हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় ကျော် မျှော် ကြွေး To\u{0302}\u{0309}ng a\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}b";
     let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": words})).await;
     let q = asked.questions.lock()[0].clone();
-    assert!(q.ends_with("Purpose (from the agent): हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় Tổng \u{00E1}\u{0302}\u{0303}\u{0304}b"), "{q}");
+    assert!(q.ends_with("Purpose (from the agent): हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় ကျော် မျှော် ကြွေး T\u{1ED5}ng \u{00E1}\u{0302}\u{0303}\u{0304}b"), "{q}");
     // A part's name: one word of at most 64 characters.
     let long_name = format!("with \"{}\" as (@Shop select 1 as id), c as (@Shop select 1 as id) select * from c", "n".repeat(100));
     let asked = Client::new(Answer::No);
