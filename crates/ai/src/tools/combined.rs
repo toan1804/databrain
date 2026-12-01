@@ -366,29 +366,69 @@ impl ToolContext {
 }
 
 /// Text the model wrote, for DataBrain's question, on one line: letters and
-/// digits of any script, spaces and ASCII punctuation other than double
-/// quotes and backticks (DataBrain's list uses them); anything else (quotes of every kind, invisible characters,
-/// ones that turn the text around, marks) is a space. At most 200
-/// characters (`…` where it was cut).
+/// digits of any script (with up to 3 combining marks each, as Hindi, Thai
+/// or Vietnamese need, after NFC), spaces and ASCII punctuation other than
+/// double quotes and backticks (DataBrain's list uses them); anything else
+/// (quotes of every kind, invisible characters, ones that turn the text
+/// around) is a space. At most 200 characters (`…` where it was cut).
 fn plain(text: &str) -> String {
-    let keep = |c: char| (c.is_alphanumeric() && !invisible(c)) || (c.is_ascii_punctuation() && !matches!(c, '"' | '`'));
-    let t: String = text.chars().map(|c| if keep(c) { c } else { ' ' }).collect();
+    let t = clean(text, |c| c.is_ascii_punctuation() && !matches!(c, '"' | '`'), ' ');
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.chars().count() > 200 { format!("{}…", t.chars().take(200).collect::<String>()) } else { t }
 }
 
-/// A part's name in DataBrain's question: one word of letters, digits, `_`
-/// and `$` (anything else is `_`), so a quoted CTE name can't read as more
-/// of the list.
+/// A part's name in DataBrain's question: one word of letters (with their
+/// marks), digits, `_` and `$` (anything else is `_`), at most 64
+/// characters, so a quoted CTE name can't read as more of the list.
 fn name_word(name: &str) -> String {
-    let w: String = name.chars().take(64).map(|c| if (c.is_alphanumeric() && !invisible(c)) || c == '_' || c == '$' { c } else { '_' }).collect();
+    let w: String = clean(name, |c| matches!(c, '_' | '$'), '_').chars().take(64).collect();
     if w.is_empty() { "_".into() } else { w }
 }
 
-/// Letters that show nothing (Hangul fillers), which `is_alphanumeric`
-/// counts as letters.
-fn invisible(c: char) -> bool {
-    matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
+/// `text` in NFC with what [`plain`] and [`name_word`] keep: letters and
+/// digits (not [`look_alike`]), up to 3 combining marks after one, and what
+/// `also` allows; anything else is `other`, an extra mark nothing.
+fn clean(text: &str, also: impl Fn(char) -> bool, other: char) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+    let mut out = String::new();
+    let (mut letter, mut marks) = (false, 0);
+    for c in text.nfc() {
+        if is_combining_mark(c) && !look_alike(c) {
+            if letter && marks < 3 {
+                out.push(c);
+                marks += 1;
+            }
+            continue;
+        }
+        letter = c.is_alphanumeric() && !look_alike(c);
+        marks = 0;
+        out.push(if letter || also(c) { c } else { other });
+    }
+    out
+}
+
+/// Characters `is_alphanumeric` or `is_combining_mark` accept that show
+/// nothing (Hangul fillers, variation selectors, Mongolian free variation
+/// selectors, the combining grapheme joiner) or read as a quote or a
+/// backtick (ʺ ˮ ײ ˋ).
+fn look_alike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{02BA}'
+            | '\u{02CB}'
+            | '\u{02EE}'
+            | '\u{05F2}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFA0}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// The environment a question names, none when the connection has none.
