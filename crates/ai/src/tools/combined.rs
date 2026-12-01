@@ -285,20 +285,28 @@ impl ToolContext {
 
     /// Over MCP (§3), the one approval of §2: the client's own tool approval
     /// stands in only where every part's connection accepts it
-    /// (`mcp_client_approves`; the call's own connection plays no part),
-    /// else the user through the client (elicitation), else it is refused,
-    /// naming the connections that would have to accept it. The question
-    /// names each part's connection and environment (the SQL it shows names
-    /// them by id). A part only the user may approve was refused already.
+    /// (`mcp_client_approves`; the call's own connection counts only as a
+    /// part's), else the user through the client (elicitation), else it is
+    /// refused, naming the connections that would have to accept it (by id
+    /// too where two share a name). The question names each part's
+    /// connection and environment (the SQL it shows names them by id) before
+    /// the purpose the model wrote. A part only the user may approve was
+    /// refused already.
     async fn gate_parts_over_mcp(&self, prep: &Prepared, purpose: &str, detail: &Value) -> Result<Value> {
-        let mut help_for: Vec<&str> = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
+        let mut refusing: Vec<&ConnectionProfile> = Vec::new();
         for p in prep.parts.iter().filter(|p| !p.profile.ai_policy.mcp_client_approves) {
-            if !seen.contains(&p.profile.id.as_str()) {
-                seen.push(&p.profile.id);
-                help_for.push(&p.profile.name);
+            if !refusing.iter().any(|c| c.id == p.profile.id) {
+                refusing.push(&p.profile);
             }
         }
+        let help_for: Vec<String> = refusing
+            .iter()
+            .map(|c| {
+                let twin = prep.parts.iter().any(|p| p.profile.id != c.id && p.profile.name.eq_ignore_ascii_case(&c.name));
+                if twin { format!("{} (id {})", c.name, c.id) } else { c.name.clone() }
+            })
+            .collect();
+        let help_for: Vec<&str> = help_for.iter().map(String::as_str).collect();
         let parts: Vec<String> = prep
             .parts
             .iter()
@@ -307,8 +315,12 @@ impl ToolContext {
                 None => format!("`{}` on \"{}\"", p.name, p.profile.name),
             })
             .collect();
-        let summary = format!("{purpose} (parts: {}; each read whole)", parts.join(", "));
-        let approvers = McpApprovers { client_approves: help_for.is_empty(), help_for: &help_for };
+        let mut summary = format!("Parts: {}; each read whole.", parts.join(", "));
+        if !purpose.trim().is_empty() {
+            summary.push_str(&format!(" Purpose (from the agent): {purpose}"));
+        }
+        // No part (the parser never gives one): nobody stands in.
+        let approvers = McpApprovers { client_approves: !prep.parts.is_empty() && help_for.is_empty(), help_for: &help_for };
         self.gate_as("run_query", &prep.results.id, Decision::Ask("Run a query over several connections".into()), &summary, detail, &approvers).await
     }
 

@@ -377,7 +377,10 @@ async fn over_mcp_a_combined_query_is_approved_once_by_the_client_or_the_user() 
     assert!(o.contains("returned 3 rows") && o.contains("Chi\tc@x.io\t150"), "{o}");
     assert_eq!(yes.asked(), 1, "asked once for the whole");
     let q = yes.questions.lock()[0].clone();
-    assert!(q.contains("Revenue (parts: `o` on \"Shop\" (dev), `c` on \"CRM\" (dev); each read whole)"), "{q}");
+    assert_eq!(
+        q,
+        "Run a query over several connections. Parts: `o` on \"Shop\" (dev), `c` on \"CRM\" (dev); each read whole. Purpose (from the agent): Revenue"
+    );
     assert_eq!(fx.last_decisions(), ("executed".into(), "approved".into()));
     let hist = fx.ws.list_history(&Default::default()).unwrap();
     let part = hist.iter().find(|h| h.connection_id.as_deref() == Some(crm.id.as_str())).expect("the CRM part's history");
@@ -398,6 +401,8 @@ async fn over_mcp_a_combined_query_is_approved_once_by_the_client_or_the_user() 
     fx.set_policy(&crm.id, |p| p.run_query = RunQueryPolicy::Ask);
     let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
     assert!(o.contains("returned 3 rows"), "{o}");
+    assert_eq!(fx.last_decisions(), ("executed".into(), "approved by MCP client".into()));
+    assert_eq!(mute.0.load(Ordering::SeqCst), 0);
     // A connection the client isn't given, by name or id: as one that doesn't exist.
     fx.crm("Not shared", open());
     let not_shared = fx.mcp(mute.clone()).call("run_query", &json!({"sql": JOIN.replace("@CRM", "@\"Not shared\"")})).await.content;
@@ -442,9 +447,16 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     assert_eq!(fx.last_decisions(), ("blocked".into(), "denied".into()));
     // Stopped while the question waits: the call ends, nothing runs.
     let stop = tokio_util::sync::CancellationToken::new();
-    let waiting = ToolContext { cancel: stop.clone(), ..fx.mcp(Client::new(Answer::Wait)) };
+    let waits = Client::new(Answer::Wait);
+    let waiting = ToolContext { cancel: stop.clone(), ..fx.mcp(waits.clone()) };
     let call = tokio::spawn(async move { waiting.call("run_query", &json!({"sql": JOIN})).await.content });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for _ in 0..200 {
+        if waits.asked() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(waits.asked(), 1, "the question is out before the stop");
     stop.cancel();
     let o = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the call ends").unwrap();
     assert!(o.starts_with("ERROR"), "{o}");
@@ -455,6 +467,17 @@ async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
     fx.ws.set_setting(databrain_ai::tools::AI_PART_ROWS_SETTING, &json!(2)).unwrap();
     let o = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
     assert!(o.contains("up to 2 rows for the assistant") && o.contains("query tab in DataBrain") && !o.contains("Run in tab"), "{o}");
+    // Two connections of one name, neither accepting: the guide tells them apart.
+    let twin = fx.crm("CRM twin", mcp_open());
+    let mut t = fx.ws.get_connection(&twin.id).unwrap();
+    t.name = "CRM".into();
+    fx.ws.save_connection(t).unwrap();
+    let both = format!(
+        "with a as (@id:{} select id from customers), b as (@id:{} select id, name from customers) select b.name from a join b on a.id = b.id",
+        crm.id, twin.id
+    );
+    let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": both})).await.content;
+    assert!(o.contains(&format!("\"CRM (id {})\", \"CRM (id {})\"", crm.id, twin.id)), "{o}");
 }
 
 /// Over MCP the parts' rules hold as for the assistant, and a part only the
