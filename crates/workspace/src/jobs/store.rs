@@ -1271,7 +1271,15 @@ mod tests {
         let id = j.id.clone();
         let writer = std::thread::spawn(move || {
             for _ in 0..300 {
-                b.set_job_node_results(&id, &rec).unwrap();
+                // Busy past its timeout (the saves back to back starve its
+                // backoff on a slow disk, as on Windows CI): tried again;
+                // what's checked is that no save is undone.
+                loop {
+                    match b.set_job_node_results(&id, &rec) {
+                        Err(crate::Error::Db(rusqlite::Error::SqliteFailure(e, _))) if e.code == rusqlite::ErrorCode::DatabaseBusy => continue,
+                        r => break r.unwrap(),
+                    }
+                }
             }
         });
         let mut last = String::new();

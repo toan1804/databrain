@@ -2000,6 +2000,17 @@ fn only_the_users_runs_split_parts_by_their_connection() {
 
 const SLOW: &str = "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c";
 
+/// Until `job`'s statement has started (a stop before it fails no statement).
+async fn until_started(sink: &CollectingSink, job: &str) {
+    for _ in 0..500 {
+        if sink.0.lock().iter().any(|e| matches!(e, JobEvent::StatementStarted { job_id, .. } if job_id == job)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{job} never started");
+}
+
 async fn until_listed(engine: &QueryEngine, job: &str) -> databrain_workspace::RunningQuery {
     for _ in 0..500 {
         if let Some(r) = engine.running_everywhere().into_iter().find(|r| r.id == job) {
@@ -2031,6 +2042,7 @@ async fn a_run_is_listed_and_stopped_for_a_reason() {
     let job = started(f.engine.run(r).unwrap());
     let listed = until_listed(&f.engine, &job).await;
     assert_eq!((listed.statement, listed.statements), (1, 2));
+    until_started(&f.sink, &job).await;
     assert_eq!(listed.place, databrain_workspace::RunPlace::Tab { tab: "tab1".into() });
     assert!(listed.sql.starts_with("with recursive") && !listed.stopping, "{listed:?}");
     assert_eq!(f.engine.running().len(), 1, "the edit's claim isn't a running query");
@@ -2064,6 +2076,8 @@ async fn a_plain_stop_has_no_reason() {
     let f = fixture(EnvTag::None);
     let job = started(f.engine.run(req(&f, SLOW)).unwrap());
     until_listed(&f.engine, &job).await;
+    // Started: a stop before it fails no statement and writes no history.
+    until_started(&f.sink, &job).await;
     assert!(f.engine.cancel(&job));
     let evs = wait_job(&f, &job).await;
     assert!(matches!(evs.last(), Some(JobEvent::JobFinished { status: RunStatus::Cancelled, stop_reason: None, .. })), "{:?}", evs.last());
