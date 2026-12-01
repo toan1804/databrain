@@ -300,9 +300,15 @@ impl ToolContext {
             .map(|o| format!("part `{}` (\"{}\")", o.part.clone().unwrap_or_default(), o.connection_name))
             .collect();
         if !closed.is_empty() {
+            // Not even its columns' names: a query can name columns after
+            // the values it read (PIVOT … ON name).
             let rs = self.engine.results().get(result_id).map_err(|e| AiError::Internal(e.to_string()))?;
-            let cols: Vec<String> = rs.lock().info().columns.iter().map(|c| c.name.clone()).collect();
-            return Ok(format!("Columns: {}.\n(Rows aren't shared: {} doesn't share result rows with the assistant.)\n", cols.join(", "), closed.join(", ")));
+            let n = rs.lock().info().columns.len();
+            return Ok(format!(
+                "{n} column{}. (Rows and column names aren't shared: {} doesn't share result rows with the assistant.)\n",
+                if n == 1 { "" } else { "s" },
+                closed.join(", ")
+            ));
         }
         let strictest = AiPolicy {
             share_result_rows: true,

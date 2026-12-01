@@ -300,7 +300,12 @@ async fn rows_of_the_join_are_shared_only_when_every_part_shares() {
     fx.crm("CRM", AiPolicy { share_result_rows: false, ..open() });
     let ctx = fx.ctx(Host::yes(), None);
     let o = ctx.call("run_query", &json!({"sql": JOIN})).await.content;
-    assert!(o.contains("returned 3 rows") && o.contains("Rows aren't shared") && o.contains("part `c` (\"CRM\")"), "{o}");
+    assert!(o.contains("returned 3 rows") && o.contains("Rows and column names aren't shared") && o.contains("part `c` (\"CRM\")"), "{o}");
+    // Column names named after the values (PIVOT): not shared either.
+    let pivot = "with o as (@Shop select customer_id, amount from orders), c as (@CRM select id, name from customers) \
+                 pivot (select c.name, o.amount from o join c on c.id = o.customer_id) on name using sum(amount)";
+    let p = ctx.call("run_query", &json!({"sql": pivot})).await.content;
+    assert!(!p.contains("Binh") && !p.contains("Chi"), "{p}");
     assert!(!o.contains("Chi") && !o.contains("x.io"), "{o}");
     let rid = o.split("result_id=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap().to_string();
     let q = ctx.call("query_result", &json!({"result_id": rid, "sql": "select name from result"})).await.content;
@@ -403,4 +408,29 @@ async fn a_failure_doesnt_quote_a_parts_rows_it_may_not_see() {
     fx.ws.save_connection(p).unwrap();
     let o = fx.ctx(Host::yes(), None).call("run_query", &json!({"sql": leak})).await.content;
     assert!(o.contains("The query failed") && o.contains("Binh"), "{o}");
+}
+
+/// What an earlier statement loaded stays out of the next one: a part that
+/// doesn't share its rows can't be read by a later query through DuckDB's
+/// catalog or storage functions (which take the name as text), nor quoted
+/// in an error, though that query's own parts all share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_parts_rows_are_out_of_reach_of_the_next_query() {
+    let fx = Fx::new(open());
+    fx.crm("CRM", AiPolicy { share_result_rows: false, ..open() });
+    let ctx = fx.ctx(Host::yes(), None);
+    assert!(ctx.call("run_query", &json!({"sql": JOIN})).await.content.contains("returned 3 rows"));
+    let part = fx.engine.outputs().list().into_iter().find(|o| o.part.as_deref() == Some("c")).expect("the CRM part").handle;
+    // Only Shop's parts, which share: anything of the CRM part it reaches would be shown.
+    let only_shop = |tail: &str| format!("with o as (@Shop select customer_id, email, amount from orders), o2 as (@Shop select 1 as one) {tail}");
+    for probe in [
+        format!("select * from pragma_storage_info('results.{part}')"),
+        format!("select * from pragma_table_info('results.{part}')"),
+        "select table_name, sql from duckdb_tables() where database_name = 'results'".to_string(),
+        "select table_name, column_name from duckdb_columns() where database_name = 'results'".to_string(),
+        format!("select error((select string_agg(stats, ',') from pragma_storage_info('results.{part}'))) from o, o2"),
+    ] {
+        let o = ctx.call("run_query", &json!({"sql": only_shop(&probe)})).await.content;
+        assert!(!o.contains("Binh") && !o.contains("Chi") && !o.contains(&format!("{part}\t")), "{probe}: {o}");
+    }
 }

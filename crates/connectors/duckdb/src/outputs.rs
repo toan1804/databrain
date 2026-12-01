@@ -59,11 +59,16 @@ pub(crate) fn load_outputs(
     // it is checked and masked. With `results` as the default catalog (or
     // on the search path) a bare `sales` would be the output as it was last
     // loaded, by anyone: refused, as is switching to it.
+    let names = referenced_results(sql);
     if masks.is_some() {
         refuse_results_as_default(conn, sql)?;
         refuse_built_queries(sql)?;
+        // Only what this statement names, checked and masked for it, is in
+        // `results`: an output an earlier statement loaded (another part, a
+        // result it may no longer read) would be readable without being
+        // named, through DuckDB's catalog and storage functions.
+        evict_unnamed(conn, &names)?;
     }
-    let names = referenced_results(sql);
     if names.is_empty() {
         return Ok(vec![]);
     }
@@ -267,6 +272,29 @@ fn object_kind(conn: &duckdb::Connection, name: &str) -> Result<Option<String>> 
 
 /// SQL that drops what `results.<name>` is now (a table, or a view over an
 /// output's files): DuckDB refuses `DROP VIEW` of a table, even `IF EXISTS`.
+/// Drop every table and view of `results` that `names` doesn't name.
+fn evict_unnamed(conn: &duckdb::Connection, names: &[String]) -> Result<()> {
+    let attached: bool = conn.query_row("SELECT count(*) > 0 FROM duckdb_databases() WHERE database_name = 'results'", [], |r| r.get(0)).map_err(map_err)?;
+    if !attached {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare("SELECT view_name, 'VIEW' FROM duckdb_views() WHERE database_name = 'results' AND NOT internal UNION ALL SELECT table_name, 'TABLE' FROM duckdb_tables() WHERE database_name = 'results'")
+        .map_err(map_err)?;
+    let loaded: Vec<(String, String)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(map_err)?.collect::<std::result::Result<_, _>>().map_err(map_err)?;
+    let keep = |n: &str| names.iter().any(|k| k.eq_ignore_ascii_case(n));
+    let drops: String = loaded
+        .iter()
+        .filter(|(n, _)| !keep(n))
+        .map(|(n, k)| format!("DROP {k} IF EXISTS {RESULTS_SCHEMA}.main.{};", quote_ident(ConnectorKind::Duckdb, n)))
+        .collect();
+    if !drops.is_empty() {
+        conn.execute_batch(&drops).map_err(map_err)?;
+    }
+    Ok(())
+}
+
 fn drop_existing(conn: &duckdb::Connection, name: &str) -> Result<String> {
     Ok(object_kind(conn, name)?.map_or_else(String::new, |k| format!("DROP {k} {RESULTS_SCHEMA}.main.{};", quote_ident(ConnectorKind::Duckdb, name))))
 }
@@ -454,6 +482,46 @@ mod tests {
                 comment: Some("output r1".into()),
             }]
         }
+    }
+
+    /// For the assistant, `results` holds only what its statement names: an
+    /// output loaded before (by the user, or an earlier statement) is gone
+    /// from the catalog and storage functions; the user's runs keep theirs.
+    #[tokio::test]
+    async fn the_assistant_sees_only_the_outputs_it_names() {
+        use databrain_connector_core::external::OutputMasks;
+        let slot = ExternalTablesSlot::new();
+        slot.set(Arc::new(FakeOutputs(std::sync::Mutex::new(("v1".into(), 4)))));
+        let conn = DuckdbConnector::with_outputs(slot);
+        let creds = || Arc::new(InlineCredentialSource::new(AuthMethod::None, None));
+        let mem = conn.connect(&ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None), creds()).await.unwrap();
+        // The user's run loads it; a later run of theirs still finds it by name.
+        let _ = q(mem.as_ref(), "select count(*) from results.sales").await;
+        let tables = "select count(*) from duckdb_tables() where database_name = 'results'";
+        let n = |r: &databrain_connector_core::arrow::array::RecordBatch| r.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(n(&q(mem.as_ref(), tables).await.batches[0]), 1);
+        // The assistant's statement naming no output: nothing of it is left to read.
+        let masked = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+        let r = mem.execute(databrain_connector_core::Statement::internal(tables), masked).await.unwrap().collect().await.unwrap();
+        assert_eq!(n(&r.batches[0]), 0);
+        let storage = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+        let e = mem
+            .execute(databrain_connector_core::Statement::internal("select * from pragma_storage_info('results.sales')"), storage)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(e.is_err() || e.unwrap().batches.iter().all(|b| b.num_rows() == 0));
+        // Named (and checked): loaded for it, masked.
+        let named = ExecOptions { output_masks: Some(Arc::new(OutputMasks([("v1".to_string(), vec!["region".to_string()])].into()))), ..Default::default() };
+        let r = mem
+            .execute(databrain_connector_core::Statement::internal("select string_agg(distinct region, ',') from results.sales"), named)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(r.batches[0].column(0).as_string::<i32>().value(0), "***");
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
