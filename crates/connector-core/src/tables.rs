@@ -84,6 +84,14 @@ fn literal_name(args: &[FunctionArg]) -> Option<TableName> {
     split_name(s)
 }
 
+/// Snowflake's `FROM TABLE('a.b')`, the table function sqlparser reads
+/// (`expr`): the table it names, when it is a string literal.
+pub fn table_literal(expr: &Expr, kind: ConnectorKind) -> Option<TableName> {
+    let Expr::Value(v) = expr else { return None };
+    let (Value::SingleQuotedString(s) | Value::DoubleQuotedString(s)) = &v.value else { return None };
+    (kind == ConnectorKind::Snowflake).then(|| split_name(s)).flatten()
+}
+
 /// Databricks' `FROM IDENTIFIER('a.b')`, a table function to sqlparser
 /// (`name` and `args`): the table it names, when it is a literal.
 pub fn identifier_call(name: &ObjectName, args: &[FunctionArg], kind: ConnectorKind) -> Option<TableName> {
@@ -170,12 +178,13 @@ fn reads_through_text(name: &ObjectName, kind: ConnectorKind) -> bool {
         }
         ConnectorKind::Clickhouse => {
             f.starts_with("dictget")
-                || matches!(f, "merge" | "loop" | "joinget" | "joingetornull" | "cluster" | "clusterallreplicas" | "remote" | "remotesecure")
+                || matches!(f, "merge" | "loop" | "joinget" | "joingetornull" | "cluster" | "clusterallreplicas" | "remote" | "remotesecure" | "dictionary")
         }
         ConnectorKind::Oracle => name.0.iter().map(part).any(|p| matches!(p.as_str(), "dbms_xmlgen" | "dbms_sql")),
         ConnectorKind::Mssql => matches!(f, "openquery" | "openrowset" | "opendatasource"),
         ConnectorKind::Bigquery => f == "external_query",
-        ConnectorKind::Databricks => f == "remote_query",
+        // `table_changes('hr.pay', 0)`: the change feed of the table it names.
+        ConnectorKind::Databricks => matches!(f, "remote_query" | "table_changes"),
         _ => false,
     }
 }
@@ -219,33 +228,92 @@ pub(crate) fn collect_statement(p: &ParsedStatement, out: &mut TableRefs) {
         out.opaque.push(keyword);
         return;
     }
-    match p.statements() {
+    // `TABLE t`, `FROM ONLY t`: as the engine reads them.
+    let rewritten = parser_text(text, p.kind())
+        .map(|t| sqlparser::parser::Parser::parse_sql(crate::sql::dialect_for(p.kind()).as_ref(), &t).ok().filter(|s| !s.is_empty()));
+    let stmts = match &rewritten {
+        Some(parsed) => parsed.as_deref(),
+        None => p.statements(),
+    };
+    match stmts {
         Some(stmts) if !stmts.is_empty() => {
             for s in stmts {
                 collect(s, p.kind(), out);
             }
         }
-        _ => match table_statement(text, p.kind()) {
-            // `TABLE t`, which sqlparser reads only as a query's body.
-            Some(stmts) => {
-                for s in &stmts {
-                    collect(s, p.kind(), out);
-                }
-            }
-            None => out.opaque.push(keyword),
-        },
+        _ => out.opaque.push(keyword),
     }
 }
 
-/// A statement `TABLE t` (Postgres, MySQL, DuckDB: `SELECT * FROM t`), read
-/// as the parenthesized query `(TABLE t)`, the form sqlparser knows.
-fn table_statement(text: &str, kind: ConnectorKind) -> Option<Vec<Statement>> {
-    if leading_keyword(text) != "TABLE" {
+/// `sql` written so that sqlparser reads it as the engine does; `None`
+/// when nothing needs it. The table rules and PII masking read this text.
+///
+/// - A `TABLE t` query (Postgres, MySQL, DuckDB) becomes the `SELECT * FROM
+///   t` those engines define it to be. sqlparser reads `TABLE` only as a
+///   query's body and always takes three tokens for its name: `TABLE only
+///   users` would be a table `only`, and `(TABLE t)` loses its `)`. A
+///   `TABLE` starts a query at the start of a statement, after `(` or `;`,
+///   after `UNION`/`INTERSECT`/`EXCEPT` (`ALL`, `DISTINCT`), and (Postgres,
+///   MySQL) after `AS` (`CREATE VIEW v AS TABLE t`).
+/// - Postgres `ONLY` (`FROM ONLY t`, `UPDATE ONLY t`, `TABLE ONLY t`) is
+///   dropped: sqlparser reads `FROM ONLY t` as a table `only` named `t`.
+///   `ONLY` is reserved in Postgres, so an unquoted one is never a name;
+///   only `ROWS ONLY` / `ROW ONLY` (`FETCH FIRST`) and `READ ONLY` keep it.
+///   Dropping it elsewhere at worst makes the text fail to parse (opaque).
+/// - Built-in Postgres operators sqlparser can't read (`*=`, `//`) become
+///   ones it can, as classification reads them.
+pub fn parser_text(sql: &str, kind: ConnectorKind) -> Option<String> {
+    let words = keywords_as_read(sql, kind);
+    // And the built-in operators sqlparser can't read (`*=`), as classification reads them.
+    let ops = if kind == ConnectorKind::Postgres { crate::sql::pg_parsable_operators(words.as_deref().unwrap_or(sql)) } else { None };
+    ops.or(words)
+}
+
+/// [`parser_text`]'s `TABLE` and `ONLY`.
+fn keywords_as_read(sql: &str, kind: ConnectorKind) -> Option<String> {
+    // `w` (lower case) anywhere in the text, any case: one compare a byte.
+    let has = |w: &[u8]| {
+        let b = sql.as_bytes();
+        (0..b.len().saturating_sub(w.len() - 1)).any(|i| b[i] | 0x20 == w[0] && b[i..i + w.len()].eq_ignore_ascii_case(w))
+    };
+    let tables = matches!(kind, ConnectorKind::Postgres | ConnectorKind::Mysql | ConnectorKind::Duckdb) && has(b"table");
+    let only = kind == ConnectorKind::Postgres && has(b"only");
+    if !tables && !only {
         return None;
     }
-    let body = text.trim().trim_end_matches(';');
-    let stmts = sqlparser::parser::Parser::parse_sql(crate::sql::dialect_for(kind).as_ref(), &format!("({body}\n)")).ok()?;
-    (stmts.len() == 1 && matches!(&stmts[0], Statement::Query(_))).then_some(stmts)
+    let tokens = crate::sql::code_tokens(sql, kind);
+    let word = |i: usize| tokens.get(i).map_or("", |&(s, e)| &sql[s..e]);
+    let is = |w: &str, k: &[&str]| k.iter().any(|k| w.eq_ignore_ascii_case(k));
+    const SET_OPS: &[&str] = &["union", "intersect", "except"];
+    let mut out = String::new();
+    let mut last = 0;
+    for (i, &(s, e)) in tokens.iter().enumerate() {
+        let w = &sql[s..e];
+        let prev = i.checked_sub(1).map(word);
+        let with = if tables && w.eq_ignore_ascii_case("table") {
+            let starts_query = match prev {
+                None | Some("(" | ";") => true,
+                Some(p) if is(p, SET_OPS) => true,
+                Some(p) if is(p, &["all", "distinct"]) => i >= 2 && is(word(i - 2), SET_OPS),
+                Some(p) => p.eq_ignore_ascii_case("as") && kind != ConnectorKind::Duckdb,
+            };
+            starts_query.then_some("SELECT * FROM")
+        } else if only && w.eq_ignore_ascii_case("only") {
+            (!prev.is_some_and(|p| is(p, &["rows", "row", "read"]))).then_some(" ")
+        } else {
+            None
+        };
+        if let Some(with) = with {
+            out.push_str(&sql[last..s]);
+            out.push_str(with);
+            last = e;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(&sql[last..]);
+    Some(out)
 }
 
 /// `other` added to `into`: tables once each, opaque statements all.
@@ -308,6 +376,12 @@ impl Collector<'_> {
     fn table_bodies(&mut self, e: &SetExpr) {
         match e {
             SetExpr::Table(t) => {
+                // sqlparser takes three tokens for the name: one part read
+                // as `only` was `TABLE ONLY x` (Postgres), whose table it lost.
+                if t.schema_name.is_none() && t.table_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("only")) {
+                    self.hidden.push("TABLE ONLY".into());
+                    return;
+                }
                 let name: TableName = t.schema_name.iter().chain(&t.table_name).cloned().collect();
                 self.reads.push(name);
             }
@@ -392,6 +466,16 @@ impl Visitor for Collector<'_> {
         match t {
             TableFactor::Table { name, args: Some(a), .. } if identifier_word(name, self.kind) => self.pending = Some(literal_name(&a.args)),
             TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => self.function(name),
+            // Snowflake `TABLE('hr.pay')` names a table as `IDENTIFIER` does;
+            // `TABLE($t)`, `TABLE(:t)`, `TABLE(?)` at run time. A function's
+            // table (`TABLE(flatten(…))`) is the function's.
+            TableFactor::TableFunction { expr, .. } if self.kind == ConnectorKind::Snowflake && !matches!(expr, Expr::Function(_)) => {
+                match table_literal(expr, self.kind) {
+                    Some(name) if self.writes_at.last() == Some(&self.depth) => self.writes.push(name),
+                    Some(name) => self.reads.push(name),
+                    None => self.hidden.push("TABLE()".into()),
+                }
+            }
             _ => {}
         }
         ControlFlow::Continue(())
@@ -498,6 +582,63 @@ mod tests {
         assert!(!table_refs("insert into s.dst table hr.pay", ConnectorKind::Postgres).opaque.is_empty());
         // A CTE read with TABLE is no table.
         assert_eq!(refs("with x as (select * from a.t) table x").0, ["a.t"]);
+        // One-part names, which sqlparser's TABLE reads three tokens for.
+        assert_eq!(refs("table orders"), (vec!["orders".into()], vec![]));
+        assert_eq!(refs("TABLE orders;"), (vec!["orders".into()], vec![]));
+        assert_eq!(refs("with x as (table pay) select * from x").0, ["pay"]);
+        assert_eq!(refs("select * from a.t union all (table pay) order by 1").0, ["a.t", "pay"]);
+        assert_eq!(refs("select 1 union all table pay").0, ["pay"]);
+        assert_eq!(refs("create view s.v as table pay"), (vec!["pay".into()], vec!["s.v".into()]));
+        for kind in [ConnectorKind::Mysql, ConnectorKind::Duckdb] {
+            assert_eq!(names(&table_refs("table orders", kind).reads), ["orders"], "{kind:?}");
+            assert_eq!(names(&table_refs("select 1 union table pay", kind).reads), ["pay"], "{kind:?}");
+        }
+        // Words that aren't a TABLE query stay as they are.
+        assert_eq!(refs("select 'table x' as t, \"table\" from my_table").0, ["my_table"]);
+        assert_eq!(refs("create table s.n (a int)").1, ["s.n"]);
+        assert_eq!(refs("lock table s.a").1, ["s.a"]);
+    }
+
+    /// Postgres `ONLY` (no inherited tables): sqlparser reads `FROM ONLY t`
+    /// as a table `only` named `t`, and `TABLE ONLY t` as a table `only`.
+    /// The table is `t`; what can't be read right is hidden.
+    #[test]
+    fn only_names_its_table() {
+        assert_eq!(refs("table only users").0, ["users"]);
+        assert_eq!(refs("select 1 union table only users").0, ["users"]);
+        assert_eq!(refs("select 1 as id union all table only hr.pay").0, ["hr.pay"]);
+        assert_eq!(refs("select * from only users u join only hr.pay p using (id)").0, ["users", "hr.pay"]);
+        assert_eq!(refs("select * from a.t, only pay").0, ["a.t", "pay"]);
+        assert_eq!(refs("update only hr.pay set a = 1").1, ["hr.pay"]);
+        assert_eq!(refs("delete from only pay where id = 1").1, ["pay"]);
+        // `ONLY` that isn't about tables stays.
+        assert_eq!(refs("select * from s.t fetch first 5 rows only").0, ["s.t"]);
+        assert!(table_refs("start transaction read only", ConnectorKind::Postgres).reads.is_empty());
+        // MySQL has no ONLY: a table may be named `only`.
+        assert_eq!(names(&table_refs("select * from only", ConnectorKind::Mysql).reads), ["only"]);
+        // Where TABLE isn't rewritten, a one-part `only` is a table sqlparser lost: hidden.
+        let r = table_refs("select 1 union table only users", ConnectorKind::Snowflake);
+        assert!(r.hidden && r.opaque.contains(&"TABLE ONLY".to_string()), "{r:?}");
+        let r = table_refs("select 1 union table hr.pay", ConnectorKind::Snowflake);
+        assert!(!r.hidden && names(&r.reads) == ["hr.pay"], "{r:?}");
+    }
+
+    /// Snowflake's table literal `TABLE('hr.pay')`, `IDENTIFIER`'s sibling:
+    /// a string names that table; a variable or bind can't be told.
+    #[test]
+    fn snowflake_table_literals_are_read_or_hidden() {
+        let sf = ConnectorKind::Snowflake;
+        let r = table_refs("select $3 as x from table('hr.pay')", sf);
+        assert_eq!(names(&r.reads), ["hr.pay"]);
+        assert!(!r.hidden && r.opaque.is_empty(), "{r:?}");
+        assert_eq!(names(&table_refs(r#"select * from table('"Hr"."Pay"') p join s.t using (id)"#, sf).reads), ["Hr.Pay", "s.t"]);
+        for sql in ["select * from table($t)", "select * from table(:t)", "select * from table(?)", "select * from table('hr.' || 'pay')"] {
+            let r = table_refs(sql, sf);
+            assert!(r.hidden && r.opaque.contains(&"TABLE()".to_string()), "{sql}: {r:?}");
+        }
+        // A table function's table is the function's.
+        let r = table_refs("select * from table(flatten(input => parse_json('[1]')))", sf);
+        assert!(!r.hidden && r.opaque.is_empty(), "{r:?}");
     }
 
     /// Snowflake and Databricks `IDENTIFIER('…')`: a literal name is that
@@ -553,10 +694,27 @@ mod tests {
             (Clickhouse, "select joinGet('hr.pay_join', 'ssn', 1)"),
             (Clickhouse, "select dictGet('hr.pay_dict', 'ssn', toUInt64(1))"),
             (Oracle, "select dbms_xmlgen.getxml('select * from hr.pay') from dual"),
+            (Oracle, "select sys.dbms_sql.open_cursor() from dual"),
+            (Mssql, "select * from openquery(srv, 'select * from hr.pay')"),
+            (Mssql, "select * from openrowset('MSOLEDBSQL', 'Server=x;', 'select * from hr.pay') as t"),
+            (Bigquery, "select * from external_query('proj.us.conn', 'select * from hr.pay')"),
+            (Databricks, "select * from remote_query('pg', database => 'hr', query => 'select * from pay')"),
+            (Databricks, "select * from table_changes('hr.pay', 0)"),
+            (Clickhouse, "select * from cluster('c', 'hr', 'pay')"),
+            (Clickhouse, "select * from clusterAllReplicas('c', hr.pay)"),
+            (Clickhouse, "select * from remote('host:9000', 'hr', 'pay')"),
+            (Clickhouse, "select * from remoteSecure('host:9440', 'hr.pay', 'u', 'p')"),
+            (Clickhouse, "select * from loop('hr', 'pay') limit 10"),
+            (Clickhouse, "select joinGetOrNull('hr.pay_join', 'ssn', 1)"),
+            (Clickhouse, "select * from dictionary('hr.pay_dict')"),
+            (Duckdb, "select * from postgres_query('pg', 'select * from hr.pay')"),
+            (Duckdb, "select * from mysql_query('my', 'select * from hr.pay')"),
         ] {
             let r = table_refs(sql, kind);
             assert!(r.hidden && !r.opaque.is_empty(), "{kind:?}: {sql}: {r:?}");
         }
+        // sqlparser can't read SQL Server's `opendatasource(…).db.schema.t`: opaque, so refused too.
+        assert!(!table_refs("select * from opendatasource('MSOLEDBSQL', 'Data Source=x').hr.dbo.pay", Mssql).opaque.is_empty());
         // Their names elsewhere, and other functions, hide nothing.
         for (kind, sql) in [
             (Postgres, "select xpath('/a', x) from hr.docs"),
@@ -565,6 +723,14 @@ mod tests {
             (Mysql, "select query from s.t"),
             (Snowflake, "select * from table(flatten(input => parse_json('[1]')))"),
             (Clickhouse, "select * from hr.pay"),
+            (Clickhouse, "select * from numbers(10)"),
+            (Duckdb, "select * from read_csv('a.csv')"),
+            (Duckdb, "select query from s.t"),
+            (Oracle, "select upper(name) from hr.dept"),
+            (Mssql, "select top 5 name from dbo.t"),
+            (Bigquery, "select * from `proj.ds.t`"),
+            (Databricks, "select * from cat.hr.pay_changes"),
+            (Databricks, "select * from range(10)"),
         ] {
             let r = table_refs(sql, kind);
             assert!(!r.hidden && r.opaque.is_empty(), "{kind:?}: {sql}: {r:?}");

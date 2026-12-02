@@ -152,6 +152,14 @@ impl<'a> Builder<'a> {
                 }
                 n
             }
+            // sqlparser takes three tokens for a `TABLE` name: one part read
+            // as `only` was `TABLE ONLY x`, whose table it lost.
+            SetExpr::Table(t) if t.schema_name.is_none() && t.table_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("only")) => {
+                let n = self.node(NodeKind::Subquery, "TABLE ONLY".into(), None);
+                self.g.partial = true;
+                self.warn("TABLE ONLY is not traced; write SELECT * FROM ONLY instead".into(), None);
+                n
+            }
             SetExpr::Table(t) => {
                 let name = ObjectName::from(t.schema_name.iter().chain(t.table_name.iter()).map(|s| Ident::new(s.clone())).collect::<Vec<_>>());
                 let n = self.table_node(&name);

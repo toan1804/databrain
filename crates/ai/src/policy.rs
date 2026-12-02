@@ -528,8 +528,20 @@ mod tests {
             Decision::Confirm(r) => assert!(r.contains("operator ###"), "{r}"),
             d => panic!("custom operator: {d:?}"),
         }
-        for sql in ["select a + b, a || b, j ->> 'k', a @> b from t", "select 1 +++ 2"] {
+        for sql in [
+            "select a + b, a || b, j ->> 'k', a @> b from t",
+            "select 1 +++ 2",
+            "select a from t where a ~<~ 'm' and a ~>=~ 'b'",
+            "select r *= s, r *<> s from t",
+            "select a operator(pg_catalog.~~) 'x%' from t",
+            "select 7 // 2 from t",
+        ] {
             assert_eq!(review_sql(&on(Postgres, false, auto_read()), sql).decision, Decision::Allow, "{sql}");
+        }
+        // Extensions' operators (pgvector, pg_trgm) call their functions: asked where the AI may not write.
+        for sql in ["select id from items order by embedding <=> '[1,2]' limit 5", "select a <#> b from t", "select name from t where name <% 'jon'"] {
+            assert!(matches!(review_sql(&on(Postgres, false, auto_read()), sql).decision, Decision::Confirm(_)), "{sql}");
+            assert_eq!(review_sql(&on(Postgres, true, auto_read()), sql).decision, Decision::Allow, "read-only session: {sql}");
         }
         assert_eq!(review_sql(&on(Postgres, true, auto_read()), "select 1 ### 2").decision, Decision::Allow, "stopped by the read-only session");
         // Functions that read a table named in text: refused while table
@@ -559,6 +571,8 @@ mod tests {
             (Postgres, "select pg_stat_file('postgresql.conf')"),
             (Postgres, "select * from pg_ls_logdir()"),
             (Postgres, "select * from pg_ls_waldir()"),
+            (Postgres, "select pg_current_logfile()"),
+            (Postgres, "select pg_read_file(pg_current_logfile('csvlog'))"),
         ] {
             match review_sql(&on(kind, true, auto_read()), sql).decision {
                 Decision::Confirm(r) => assert!(r.contains("outside"), "{kind:?} {sql}: {r}"),
@@ -566,6 +580,7 @@ mod tests {
             }
         }
         assert_eq!(review_sql(&on(Mysql, true, auto_read()), "select lower(name), length(name) from t").decision, Decision::Allow);
+        assert_eq!(review_sql(&on(Postgres, true, auto_read()), "select current_setting('log_directory'), now()").decision, Decision::Allow);
         // Engines without a read-only session: any such call needs the user or is refused.
         for (kind, sql) in [
             (Mssql, "select * from openrowset(bulk 'C:\\x.txt', single_clob) as f"),

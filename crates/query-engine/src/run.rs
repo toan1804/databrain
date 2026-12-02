@@ -1084,6 +1084,18 @@ fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorK
     }
 }
 
+/// Whether running `sql` on a connection set up as `config` may change
+/// data: a statement that isn't a read, or a read that may write through a
+/// function it calls ([`read_may_write`]). Runs, exports and EXPLAIN
+/// ANALYZE mark writes by the same rule; a job's run approval says so.
+pub fn may_change_data(config: &databrain_connector_core::ConnectionConfig, sql: &str) -> bool {
+    let guarded = server_guards(config);
+    split_statements(sql, config.kind).into_iter().any(|s| {
+        let stmt = PlannedStatement { index: 0, start: s.start, end: s.end, checked: Checked::new(s.sql, config.kind), combined: false };
+        may_write(&stmt, config.kind, guarded)
+    })
+}
+
 /// The server keeps this connection's session from writing, also through
 /// functions: set to read-only on a server that enforces it
 /// ([`ConnectionConfig::server_read_only`](databrain_connector_core::ConnectionConfig::server_read_only):

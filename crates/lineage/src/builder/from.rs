@@ -133,6 +133,15 @@ impl<'a> Builder<'a> {
                 }
                 sources.push(Source { alias: alias_of(alias).unwrap_or_else(|| "unnest".into()), node: m });
             }
+            // Snowflake's `TABLE('hr.pay')`: that table.
+            TableFactor::TableFunction { expr, alias } if databrain_connector_core::tables::table_literal(expr, self.kind).is_some() => {
+                let parts = databrain_connector_core::tables::table_literal(expr, self.kind).unwrap_or_default();
+                let name = ObjectName::from(parts.iter().cloned().map(Ident::new).collect::<Vec<_>>());
+                let t = self.table_node(&name);
+                self.expand_view(t, &parts);
+                let a = alias_of(alias).unwrap_or_else(|| parts.last().cloned().unwrap_or_default().to_lowercase());
+                sources.push(Source { alias: a, node: t });
+            }
             other => {
                 // Table functions, PIVOT, JSON_TABLE…: a node without known columns.
                 let m = self.node(NodeKind::Table, short(other.to_string()), self.range(other.span()));

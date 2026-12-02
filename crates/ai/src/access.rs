@@ -255,7 +255,7 @@ fn check_refs(profile: &ConnectionProfile, r: TableRefs) -> Result<(), String> {
         );
     }
     if r.hidden {
-        let what = r.opaque.iter().filter(|k| k.ends_with("()") || *k == "IDENTIFIER").cloned().collect::<Vec<_>>().join(", ");
+        let what = r.opaque.iter().filter(|k| k.ends_with("()") || matches!(k.as_str(), "IDENTIFIER" | "TABLE ONLY")).cloned().collect::<Vec<_>>().join(", ");
         return Err(format!(
             "table access rules are set on this connection, and the tables this query reads through {what} can't be checked (they are named in text, at run time, or in another query's results); name the tables in the query instead"
         ));
@@ -446,6 +446,65 @@ mod tests {
         }
         // No rules: nothing to check.
         assert!(check_sql(&profile(ConnectorKind::Snowflake, None, AiPolicy::default()), "select * from identifier($t)").is_ok());
+    }
+
+    /// One-part `TABLE t` and Postgres `ONLY`, which sqlparser reads wrong
+    /// (`TABLE only pay` as a table `only`, `FROM ONLY pay` as a table
+    /// `only` named `pay`): checked as the table they name.
+    #[test]
+    fn one_part_table_and_only_are_checked() {
+        let deny = AiPolicy { read_deny: parse_patterns("%.public.pay, %.hr.%"), ..Default::default() };
+        let pg = profile(ConnectorKind::Postgres, Some("app"), deny);
+        for sql in [
+            "table pay",
+            "with x as (table pay) select * from x",
+            "select * from a.t union all (table pay)",
+            "select 1 union table only pay",
+            "select 1 as id union all table only hr.pay",
+            "table only pay",
+            "select * from only pay",
+            "select * from s.orders o join only pay p using (id)",
+        ] {
+            assert!(check_sql(&pg, sql).unwrap_err().contains("pay"), "{sql}");
+        }
+        for sql in ["table orders", "with x as (table orders) select * from x", "select 1 union table only orders", "select * from only orders"] {
+            assert!(check_sql(&pg, sql).is_ok(), "{sql}: {:?}", check_sql(&pg, sql));
+        }
+    }
+
+    /// Snowflake `TABLE('…')`, and functions that return a table named in
+    /// text on other engines (Databricks `table_changes`, ClickHouse
+    /// `dictionary`, SQL Server `openquery`, …).
+    #[test]
+    fn table_literals_and_text_reading_functions_are_checked() {
+        let deny = AiPolicy { read_deny: parse_patterns("%.hr.%"), ..Default::default() };
+        let sf = profile(ConnectorKind::Snowflake, Some("app"), deny.clone());
+        assert!(check_sql(&sf, "select $3 as x from table('main.hr.pay')").unwrap_err().contains("deny"));
+        assert!(check_sql(&sf, "select $3 as x from table('main.sales.orders')").is_ok());
+        for sql in ["select * from table($t)", "select * from table(:t)", "select * from table(?)"] {
+            assert!(check_sql(&sf, sql).unwrap_err().contains("can't be checked"), "{sql}");
+        }
+        for (kind, sql) in [
+            (ConnectorKind::Databricks, "select * from table_changes('hr.pay', 0)"),
+            (ConnectorKind::Databricks, "select * from remote_query('pg', database => 'hr', query => 'select * from pay')"),
+            (ConnectorKind::Clickhouse, "select * from dictionary('hr.pay_dict')"),
+            (ConnectorKind::Clickhouse, "select * from remote('host:9000', 'hr', 'pay')"),
+            (ConnectorKind::Mssql, "select * from openquery(srv, 'select * from hr.pay')"),
+            (ConnectorKind::Bigquery, "select * from external_query('proj.us.conn', 'select * from hr.pay')"),
+            (ConnectorKind::Duckdb, "select * from postgres_query('pg', 'select * from hr.pay')"),
+            (ConnectorKind::Oracle, "select dbms_xmlgen.getxml('select * from hr.pay') from dual"),
+        ] {
+            let p = profile(kind, Some("app"), deny.clone());
+            assert!(check_sql(&p, sql).unwrap_err().contains("can't be checked"), "{kind:?}: {sql}");
+        }
+        for (kind, sql) in [
+            (ConnectorKind::Databricks, "select * from main.sales.orders"),
+            (ConnectorKind::Clickhouse, "select * from sales.orders"),
+            (ConnectorKind::Mssql, "select * from app.sales.orders"),
+            (ConnectorKind::Duckdb, "select * from app.sales.orders"),
+        ] {
+            assert!(check_sql(&profile(kind, Some("app"), deny.clone()), sql).is_ok(), "{kind:?}: {sql}");
+        }
     }
 
     #[test]

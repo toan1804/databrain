@@ -36,8 +36,11 @@ impl Parse {
         }
     }
 
+    /// Postgres text with built-in operators sqlparser can't read
+    /// (`*=`, `//`) is read with ones it can in their place.
     pub(crate) fn of(sql: &str, kind: ConnectorKind) -> Self {
-        Self::new(sql, dialect_for(kind).as_ref())
+        let readable = if kind == ConnectorKind::Postgres { read_only::pg_parsable_operators(sql) } else { None };
+        Self::new(readable.as_deref().unwrap_or(sql), dialect_for(kind).as_ref())
     }
 }
 

@@ -349,6 +349,10 @@ impl<'a> Builder<'a> {
             if !after || trigger(words.get(i)) {
                 continue;
             }
+            // `FROM ONLY t`, `TABLE ONLY t` (Postgres): the table follows.
+            if matches!(words.get(i), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("only")) {
+                i += 1;
+            }
             let mut parts: Vec<Ident> = Vec::new();
             while let Some(Token::Word(w)) = words.get(i) {
                 parts.push(Ident { value: w.value.clone(), quote_style: w.quote_style, span: Span::empty() });

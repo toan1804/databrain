@@ -45,7 +45,12 @@ pub fn masked_columns(sql: &str, kind: ConnectorKind, columns: &[String], rule_c
     if databrain_connector_core::tables::table_refs(sql, kind).hidden {
         return vec![true; columns.len()];
     }
-    let mentions = mentions_any(sql, rule_columns);
+    // Snowflake `$3` names a column by its place: any column may be it.
+    let positional = positional_columns(sql, kind);
+    // `TABLE t` (`SELECT * FROM t`), `FROM ONLY t`: traced as the engine reads them.
+    let parsed = databrain_connector_core::tables::parser_text(sql, kind);
+    let sql = parsed.as_deref().unwrap_or(sql);
+    let mentions = positional || mentions_any(sql, rule_columns);
     let g = analyze(sql, kind, views.catalog);
     let tables: Vec<&str> = g.nodes.iter().filter(|n| n.kind == NodeKind::Table).map(|n| n.name.as_str()).collect();
     // A view read whose definition isn't known: what comes from it is masked.
@@ -85,7 +90,12 @@ pub fn masked_columns(sql: &str, kind: ConnectorKind, columns: &[String], rule_c
                 return mentions || row_used || !opaque.is_empty() || through_view;
             }
             sources.iter().any(|(t, col)| {
-                opaque.contains(&t.as_str()) || if col == "*" { is_pii(Some(t), c) } else { is_pii(Some(t), col) || is_pii(None, col) || whole_row(t, col) }
+                opaque.contains(&t.as_str())
+                    || match col.as_str() {
+                        "*" => is_pii(Some(t), c),
+                        "?" => ruled(t),
+                        _ => is_pii(Some(t), col) || is_pii(None, col) || whole_row(t, col),
+                    }
             })
         })
         .collect()
@@ -226,14 +236,17 @@ fn unescaped(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// `(table, column)` pairs whose values reach `column` of node `id`
 /// (copied, computed or aggregated; not filters or joins). `*`: the whole
-/// table, column by column.
+/// table, column by column. `?`: a column of the table that can't be
+/// told: a `*` of columns that aren't known taken by place (`select 1 as
+/// id union all select * from users`: `id` is users' first column).
 fn sources(g: &Lineage, id: &str, column: &str) -> Vec<(String, String)> {
     let nodes: HashMap<&str, &databrain_lineage::Node> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut todo = vec![(id.to_string(), column.to_ascii_lowercase())];
-    while let Some((node, col)) = todo.pop() {
-        if !seen.insert((node.clone(), col.clone())) {
+    // (node, column, any column of it)
+    let mut todo = vec![(id.to_string(), column.to_ascii_lowercase(), false)];
+    while let Some((node, col, any)) = todo.pop() {
+        if !seen.insert((node.clone(), col.clone(), any)) {
             continue;
         }
         for e in &g.edges {
@@ -241,22 +254,38 @@ fn sources(g: &Lineage, id: &str, column: &str) -> Vec<(String, String)> {
                 continue;
             }
             // An edge into the whole node (`*`) feeds every column.
-            if e.to_column.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(&col) && !t.ends_with('*')) {
+            if !any && e.to_column.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(&col) && !t.ends_with('*')) {
                 continue;
             }
+            let star = e.from_column.as_deref().is_some_and(|c| c.ends_with('*'));
+            let any = any || (star && e.to_column.as_deref().is_some_and(|t| !t.ends_with('*')));
             let from_col = e.from_column.clone().map(|c| c.to_ascii_lowercase()).filter(|c| !c.ends_with('*')).unwrap_or_else(|| col.clone());
             match nodes.get(e.from.as_str()) {
                 // A view the lineage expanded: on to the tables it reads.
-                Some(n) if n.kind == NodeKind::Table && n.view => todo.push((e.from.clone(), from_col)),
-                Some(n) if n.kind == NodeKind::Table => {
-                    out.push((n.name.clone(), if e.from_column.as_deref().is_none_or(|c| c.ends_with('*')) { "*".into() } else { from_col }))
-                }
-                Some(_) => todo.push((e.from.clone(), from_col)),
+                Some(n) if n.kind == NodeKind::Table && n.view => todo.push((e.from.clone(), from_col, any)),
+                Some(n) if n.kind == NodeKind::Table => out.push((
+                    n.name.clone(),
+                    if any {
+                        "?".into()
+                    } else if e.from_column.as_deref().is_none_or(|c| c.ends_with('*')) {
+                        "*".into()
+                    } else {
+                        from_col
+                    },
+                )),
+                Some(_) => todo.push((e.from.clone(), from_col, any)),
                 None => {}
             }
         }
     }
     out
+}
+
+/// Snowflake SQL that names a column by its place (`select $3 from t`).
+fn positional_columns(sql: &str, kind: ConnectorKind) -> bool {
+    kind == ConnectorKind::Snowflake
+        && sql.contains('$')
+        && databrain_connector_core::sql::code_text(sql, kind).as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit())
 }
 
 /// Whether `sql` names any of `names` as a word (case-insensitive).
@@ -377,6 +406,50 @@ mod tests {
         assert_eq!(masked(ConnectorKind::Snowflake, pay, "select $1 as a from table(result_scan(last_query_id()))", &["a"]), [true]);
         assert_eq!(masked(ConnectorKind::Snowflake, pay, "select query_text from table(information_schema.query_history())", &["query_text"]), [true]);
         assert_eq!(masked(ConnectorKind::Snowflake, pay, "select id from sales.orders", &["id"]), [false]);
+    }
+
+    /// Postgres `ONLY` and one-part `TABLE t`, which sqlparser reads wrong
+    /// (`TABLE only users` as a table `only`), are traced to their table.
+    #[test]
+    fn only_and_one_part_table_bodies_are_masked() {
+        let users = &["users.email"];
+        // A union takes `users`' columns by place, which aren't known here: any may be the email.
+        assert_eq!(pg(users, "select 1 as id, 'x' as contact union all table only users", &["id", "contact"]), [true, true]);
+        assert_eq!(pg(users, "select 1 as id, 'x' as contact union all table users", &["id", "contact"]), [true, true]);
+        assert_eq!(pg(users, "table only users", &["id", "email"]), [false, true]);
+        assert_eq!(pg(users, "select * from only users", &["id", "email", "name"]), [false, true, false]);
+        assert_eq!(pg(users, "select u.email as c from only public.users u", &["c"]), [true]);
+        assert_eq!(pg(users, "with x as (table users) select email as c from x", &["c"]), [true]);
+        // A union takes columns by place: users' first or second may be the email.
+        assert_eq!(pg(users, "select 1 as x, 'y' as id union all select * from users", &["x", "id"]), [true, true]);
+        assert_eq!(pg(users, "select 1 as x, 'y' as id union all select * from (select * from users) s", &["x", "id"]), [true, true]);
+        // `x` is leads' first column, which has no rule; `id` isn't traced past the `*` (masked, as `*` may be anything).
+        assert_eq!(pg(users, "select 1 as x, 'y' as id union all select * from leads", &["x", "id"]), [false, true]);
+        // What doesn't come from the ruled column keeps its values.
+        assert_eq!(pg(users, "select name from only users", &["name"]), [false]);
+        assert_eq!(pg(users, "select id, name from only users union all select id, name from leads", &["id", "name"]), [false, false]);
+        assert_eq!(pg(users, "table only leads", &["id", "email"]), [false, false]);
+    }
+
+    /// Snowflake's `TABLE('hr.pay')` is that table; a variable there could
+    /// be any; `$3` is a column by its place, which can't be traced.
+    /// Databricks `table_changes` and ClickHouse `dictionary` read a table
+    /// named in text: all they return is masked.
+    #[test]
+    fn table_literals_positions_and_text_named_tables_are_masked() {
+        let pay = &["hr.pay.ssn"];
+        let sf = |sql: &str, cols: &[&str]| masked(ConnectorKind::Snowflake, pay, sql, cols);
+        assert_eq!(sf("select ssn from table('hr.pay')", &["ssn"]), [true]);
+        assert_eq!(sf("select ssn as x, id from table('hr.pay')", &["x", "id"]), [true, false]);
+        assert_eq!(sf("select $3 as x from table('hr.pay')", &["x"]), [true]);
+        assert_eq!(sf("select $3 as x from hr.pay", &["x"]), [true]);
+        assert_eq!(sf("select $1 as a, $2 as b from table($t)", &["a", "b"]), [true, true]);
+        assert_eq!(sf("select ssn as x from table('sales.orders')", &["x"]), [false]);
+        assert_eq!(sf("select id, '$3' as s from sales.orders", &["id", "s"]), [false, false], "a string, not a position");
+        let all = |kind, sql: &str| masked(kind, pay, sql, &["a", "b"]);
+        assert_eq!(all(ConnectorKind::Databricks, "select id as a, name as b from table_changes('hr.pay', 0)"), [true, true]);
+        assert_eq!(all(ConnectorKind::Clickhouse, "select id as a, name as b from dictionary('hr.pay_dict')"), [true, true]);
+        assert_eq!(all(ConnectorKind::Databricks, "select id as a, name as b from sales.orders"), [false, false]);
     }
 
     /// MongoDB: the shell reads escapes in strings and names (`"$\u0065mail"`
