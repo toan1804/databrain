@@ -5,17 +5,8 @@
 // (`nb:{notebook}`), so temp tables and session settings carry across cells.
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LABELS_THEN_NAMES, useEvent, useLabelsFit } from "../../lib/hooks";
-import {
-  Code2,
-  FileText,
-  Loader2,
-  PlayCircle,
-  Plus,
-  Square,
-  Type,
-  Workflow,
-} from "lucide-react";
+import { useEvent } from "../../lib/hooks";
+import { Loader2, Plus } from "lucide-react";
 import { api, isTauri, toError } from "../../lib/api";
 import type {
   CellKind,
@@ -28,11 +19,11 @@ import { useJobs } from "../../jobsStore";
 import { editorBridge } from "../../editorBridge";
 import { ParamBar } from "../ParamBar";
 import { paramNames, textualNames } from "../paramsExt";
-import { ConnDot, EnvBadge } from "../ui";
 import { OutputQueryTarget } from "../OutputChip";
 import { resultsConnection } from "../../outputs";
 import { cellDeps, type CellDeps } from "../../lib/dataflow";
 import { Cell } from "./Cell";
+import { NotebookToolbar } from "./NotebookToolbar";
 import { cellKey, readsOutputsOutsideParts, waitForRun } from "./shared";
 
 const SAVE_DELAY = 700;
@@ -57,8 +48,6 @@ export function NotebookView({
   const connections = useStore((s) => s.connections);
   const updateTab = useStore((s) => s.updateTab);
   const toast = useStore((s) => s.toast);
-  // Labels show only while they fit; then the name and connection narrow; past that the row scrolls.
-  const bar = useLabelsFit<HTMLDivElement>(LABELS_THEN_NAMES);
   // Subscribed (not read once) so Run all / Stop always reflects the cells' state.
   const anyRunning = useStore((s) =>
     Object.entries(s.runs).some(
@@ -386,6 +375,16 @@ export function NotebookView({
     updateTab(tabId, { title: name.trim() });
   };
 
+  // The toolbar's handlers keep their identity, so typing in a cell doesn't render (and measure) it.
+  const onRename = useEvent(rename);
+  const onConnection = useEvent(setConnection);
+  const onRunAll = useEvent(() => void runAll());
+  const onStop = useEvent(stop);
+  const onAddCell = useEvent((kind: CellKind) => void addCell(kind, focused ?? undefined));
+  const onCreateJob = useEvent(() => {
+    if (latest.current) void useJobs.getState().createFromNotebook(latest.current, tabId);
+  });
+
   if (error)
     return (
       <div
@@ -410,87 +409,22 @@ export function NotebookView({
       className="flex h-full min-h-0 flex-col"
       style={{ display: visible ? "flex" : "none" }}
     >
-      <div
-        ref={bar}
-        className={`group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b px-2 [&>*]:shrink-0 [&_button]:whitespace-nowrap ${conn?.env === "prod" ? "border-danger/50 bg-danger/5" : "border-line"}`}
-      >
-        <FileText size={14} className="text-muted" />
-        <input
-          className="w-44 rounded bg-transparent px-1 text-[13px] font-medium outline-none hover:bg-hover focus:bg-panel-2 group-data-tight:w-24"
-          defaultValue={nb.name}
-          key={nb.id}
-          aria-label="Notebook name"
-          onBlur={(e) => rename(e.target.value)}
-          onKeyDown={(e) =>
-            e.key === "Enter" && (e.target as HTMLInputElement).blur()
-          }
-        />
-        <div className="flex items-center gap-1.5 rounded-md border border-line bg-panel-2 pl-2">
-          <ConnDot color={conn?.color} connected={conn?.connected} />
-          <select
-            className="h-7 max-w-[200px] bg-transparent pr-1 text-[12.5px] outline-none group-data-tight:max-w-[110px]"
-            aria-label="Notebook connection"
-            value={connId ?? ""}
-            onChange={(e) => setConnection(e.target.value || null)}
-          >
-            <option value="">No connection</option>
-            {connections.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </div>
-        {conn && <EnvBadge env={conn.env} />}
-        <div className="mx-1 h-5 w-px bg-line" />
-        {runningAll || anyRunning ? (
-          <button className="btn-danger py-1" onClick={stop} title="Stop" aria-label="Stop">
-            <Square size={12} fill="currentColor" /> <span className="group-data-compact:hidden">Stop</span>
-          </button>
-        ) : (
-          <button
-            className="btn-primary py-1"
-            onClick={() => void runAll()}
-            disabled={!conn}
-            title="Run all cells in order (stops at the first error)"
-            aria-label="Run all"
-          >
-            <PlayCircle size={14} /> <span className="group-data-compact:hidden">Run all</span>
-          </button>
-        )}
-        <button
-          className="btn-ghost py-1"
-          onClick={() => addCell("sql", focused ?? undefined)}
-          title="Add a SQL cell"
-          aria-label="Add a SQL cell"
-        >
-          <Code2 size={13} /> <span className="group-data-compact:hidden">SQL</span>
-        </button>
-        <button
-          className="btn-ghost py-1"
-          onClick={() => addCell("markdown", focused ?? undefined)}
-          title="Add a text cell"
-          aria-label="Add a text cell"
-        >
-          <Type size={13} /> <span className="group-data-compact:hidden">Text</span>
-        </button>
-        <button
-          className="btn-ghost py-1"
-          disabled={!nb.cells.some((c) => c.kind === "sql" && c.source.trim())}
-          title="Create a job with one step per SQL cell, each running after the cell above"
-          aria-label="Create job"
-          onClick={() => latest.current && void useJobs.getState().createFromNotebook(latest.current, tabId)}
-        >
-          <Workflow size={13} /> <span className="group-data-compact:hidden">Create job</span>
-        </button>
-        <span className="ml-auto whitespace-nowrap pl-2 text-[11.5px] text-muted" aria-live="polite">
-          {saving === "saving"
-            ? "Saving…"
-            : saving === "pending"
-              ? "Edited"
-              : "Saved"}
-        </span>
-      </div>
+      <NotebookToolbar
+        notebookId={nb.id}
+        name={nb.name}
+        connections={connections}
+        connId={connId}
+        conn={conn}
+        running={runningAll || anyRunning}
+        canCreateJob={nb.cells.some((c) => c.kind === "sql" && !!c.source.trim())}
+        saving={saving}
+        onRename={onRename}
+        onConnection={onConnection}
+        onRunAll={onRunAll}
+        onStop={onStop}
+        onAddCell={onAddCell}
+        onCreateJob={onCreateJob}
+      />
       <ParamBar tabId={tabId} kind={conn?.config.kind} />
 
       <div className="min-h-0 flex-1 overflow-auto bg-bg/40 px-4 py-4">

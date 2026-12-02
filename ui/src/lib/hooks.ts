@@ -60,6 +60,10 @@ export const LABELS_THEN_NAMES = ["compact", "tight"] as const;
  * Compare made the result toolbar wider than its old one); measuring doesn't.
  * Checks again on resize and after every render (a button may have come or
  * gone). A hidden tab (display: none) measures 0 and keeps its last state.
+ * A child that changes the row on its own (its own store subscription) isn't
+ * seen: read that state in the host and pass it down. Each check lays the row
+ * out up to once per stage, so a host that renders on every keystroke keeps
+ * its toolbar in a memoized child.
  *
  * `stages` are the steps taken one after the other while the content
  * doesn't fit (by default only `compact`), each kept with those before it: `["compact",

@@ -149,4 +149,48 @@ test.describe("notebook", () => {
     // Its session and results are let go.
     expect((await calls(page, "close_tab")).map((c) => c.tabId)).toContain("nb:nb-1:c1");
   });
+
+  test("typing in a cell doesn't measure the toolbar again while the toolbar stays the same", async ({ page }) => {
+    // Narrow, with a long production name: the toolbar has dropped its labels and narrowed the name.
+    await page.setViewportSize({ width: 1000, height: 800 });
+    const prod = { ...SHOP, name: "Production data warehouse (eu-west-1, reporting replica)", env: "prod" };
+    await openApp(
+      page,
+      backend({
+        list_connections: [prod],
+        load_tabs: [{ id: "tab-1", title: "Orders", sql: "", connection_id: SHOP.id, notebook_id: NOTEBOOK.id }],
+        get_notebook: { ...NOTEBOOK, name: "Monthly revenue by region and product line" },
+      }),
+    );
+    const bar = page.getByRole("textbox", { name: "Notebook name" }).locator("xpath=..");
+    await expect(bar).toHaveAttribute("data-compact", "");
+    // Every width the toolbar reads to check its fit (each read after a stage changed is a layout).
+    await bar.evaluate((row) => {
+      const w = window as unknown as { __reads: number };
+      w.__reads = 0;
+      for (const prop of ["clientWidth", "scrollWidth"] as const) {
+        const own = Object.getOwnPropertyDescriptor(Element.prototype, prop)!;
+        Object.defineProperty(row, prop, {
+          configurable: true,
+          get() {
+            w.__reads++;
+            return own.get!.call(this);
+          },
+        });
+      }
+    });
+    const reads = () => page.evaluate(() => (window as unknown as { __reads: number }).__reads);
+    await cells(page).nth(0).locator(".cm-content").click();
+    await page.keyboard.press("End");
+    // The first key changes the toolbar ("Saved" becomes "Edited"): that one is measured.
+    await page.keyboard.type(" ");
+    await expect(bar.getByText("Edited", { exact: true })).toBeVisible();
+    const before = await reads();
+    await page.keyboard.type("as typed_after_the_first_key");
+    await expect.poll(() => sources(page)).toEqual(["select 1 as first_cell as typed_after_the_first_key", "select * from results.first"]);
+    // The last key's render and layout effects are done by the next frame.
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    expect(await reads()).toBe(before);
+    await expect(bar).toHaveAttribute("data-compact", "");
+  });
 });
