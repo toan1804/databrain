@@ -64,6 +64,33 @@ describe("History panel", () => {
   });
 });
 
+describe("History search", () => {
+  it("drops an older search's answer that arrives after the newer one's", async () => {
+    const user = userEvent.setup();
+    const held = new Map<string, (rows: HistoryEntry[]) => void>();
+    vi.spyOn(api, "listHistory").mockImplementation((q) => {
+      queries.push(q);
+      return q.search ? new Promise((r) => held.set(q.search!, r)) : Promise.resolve([entry]);
+    });
+    render(<HistoryPanel />);
+    await screen.findByText(/select count/);
+    const box = screen.getByRole("textbox", { name: "Search SQL, errors, connections" });
+
+    await user.type(box, "orders");
+    await waitFor(() => expect(held.has("orders")).toBe(true));
+    await user.clear(box);
+    await user.type(box, "customers");
+    await waitFor(() => expect(held.has("customers")).toBe(true));
+
+    await act(async () => held.get("customers")!([{ ...entry, id: 2, sql: "select * from customers" }]));
+    expect(await screen.findByText(/from customers/)).toBeTruthy();
+    // The search for "orders" answers last: its rows don't replace the newer ones.
+    await act(async () => held.get("orders")!([{ ...entry, id: 1, sql: "select * from orders" }]));
+    expect(screen.queryByText(/from orders/)).toBeNull();
+    expect(screen.getByText(/from customers/)).toBeTruthy();
+  });
+});
+
 describe("History → a combined statement", () => {
   const at = Date.now();
   const h = (id: number, sql: string, connection_id: string, connection_name: string, group_id: string | null, group_join = false): HistoryEntry => ({
