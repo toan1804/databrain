@@ -108,3 +108,16 @@ test("a page that can't be read shows the error with Retry, which reads it again
   await expect(page.getByText("3 rows", { exact: true })).toBeVisible();
   await expect(await firstRowValue(page)).toHaveText("Carol");
 });
+
+test("a large value shows in the grid, and whole in the value panel", async ({ page }) => {
+  await open(page);
+  // About 1 MB over many lines (a CLOB): the grid draws the start of it on one line.
+  const big = Array.from({ length: 20_000 }, (_, i) => `line ${i} ${"x".repeat(40)}`).join("\n");
+  await page.evaluate((rows) => {
+    (window as unknown as { __DB_MOCK__: { handlers: Record<string, unknown> } }).__DB_MOCK__.handlers.fetch_page = rows;
+  }, page0([[big], ["small"], ["Bob"]]));
+  await showResult(page);
+  const value = await firstRowValue(page);
+  await expect(value).toContainText("line 19999");
+  expect(await value.evaluate((el) => el.textContent?.length)).toBe(big.length);
+});
