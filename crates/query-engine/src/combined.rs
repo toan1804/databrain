@@ -585,8 +585,10 @@ impl QueryEngine {
             // A run that may be done again shows its parts only once it is final.
             let hold = attempt < 2 && (cached || plan.parts.iter().any(|p| p.checked_limit.is_some()));
             let (parts, held) = self.run_parts(job_id, req, stmt, &plan, &claimed, cap, &cancel, waiter, text, hold).await;
-            let emit = |held: Vec<JobEvent>| {
-                for ev in held {
+            // The attempt is final: its parts' events and history rows go out.
+            let emit = |held: Held| {
+                self.write_part_history(held.history);
+                for ev in held.events {
                     if let Some(w) = waiter {
                         let _ = w.send(ev.clone());
                     }
@@ -597,7 +599,7 @@ impl QueryEngine {
                 Ok(outs) => outs,
                 Err(e) => {
                     if hold && cached && e.kind != "cancelled" && self.types_changed(job_id, stmt.index, req, &plan, &from_cache, &cancel).await {
-                        self.drop_attempt(&outputs_of(&held), None, &claimed);
+                        self.drop_attempt(&outputs_of(&held.events), None, &claimed);
                         fresh = true;
                         notices.push(TYPES_CHANGED.into());
                         continue;
@@ -724,7 +726,7 @@ impl QueryEngine {
         waiter: Option<&Waiter>,
         text: &str,
         hold: bool,
-    ) -> (Result<Vec<OutputInfo>>, Vec<JobEvent>) {
+    ) -> (Result<Vec<OutputInfo>>, Held) {
         let stop = cancel.child_token();
         let rows = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicUsize::new(0));
@@ -740,10 +742,10 @@ impl QueryEngine {
             (None, None)
         };
         let mut outs: Vec<Option<OutputInfo>> = claimed.to_vec();
-        let mut held: Vec<JobEvent> = Vec::new();
+        let mut held = Held::default();
         let mut failure: Option<EngineError> = None;
         let mut tasks = tokio::task::JoinSet::new();
-        let finished = |i: usize, output: OutputInfo, reused: bool, held: &mut Vec<JobEvent>| {
+        let finished = |i: usize, output: OutputInfo, reused: bool, held: &mut Held| {
             let p = &plan.parts[i];
             let ev = JobEvent::PartFinished {
                 job_id: job_id.to_string(),
@@ -756,7 +758,7 @@ impl QueryEngine {
                 reused,
             };
             if hold {
-                held.push(ev);
+                held.events.push(ev);
             } else {
                 if let Some(w) = waiter {
                     let _ = w.send(ev.clone());
@@ -778,19 +780,30 @@ impl QueryEngine {
                 let (engine, part, i) = (self.clone(), plan.parts[next].clone(), next);
                 let (req, stop) = (req.clone(), stop.clone());
                 let run = PartRun { job_id: job_id.to_string(), index: stmt.index, part: i, rows: rows.clone(), bytes: bytes.clone(), job_share };
-                tasks.spawn(async move { (i, engine.run_part(&req, &part, run, cap, stop).await) });
+                tasks.spawn(async move {
+                    let (outcome, history) = engine.run_part(&req, &part, run, cap, stop).await;
+                    (i, outcome, history)
+                });
                 next += 1;
                 while next < plan.parts.len() && claimed[next].is_some() {
                     next += 1;
                 }
             }
             let Some(done) = tasks.join_next().await else { break };
+            // Its history row: kept with the attempt's events while it may run again.
+            if let Ok((_, _, history)) = &done {
+                if hold {
+                    held.history.push(history.clone());
+                } else {
+                    self.write_part_history(vec![history.clone()]);
+                }
+            }
             match done {
-                Ok((i, Ok(output))) => {
+                Ok((i, Ok(output), _)) => {
                     outs[i] = Some(output.clone());
                     finished(i, output, false, &mut held);
                 }
-                Ok((i, Err(e))) => {
+                Ok((i, Err(e), _)) => {
                     // The first real failure says why; a part stopped because
                     // of it only says "cancelled".
                     let p = &plan.parts[i];
@@ -816,10 +829,18 @@ impl QueryEngine {
     }
 
     /// One part: read whole on its connection's session for this tab
-    /// ([`SessionRole::Part`]), kept as an output of the tab, and recorded
-    /// in that connection's history. More rows than `cap` fail it, as does
-    /// anything else that would keep fewer rows than the server has.
-    async fn run_part(self: &Arc<Self>, req: &RunRequest, p: &PartPlan, run: PartRun, cap: Option<usize>, cancel: CancellationToken) -> Result<OutputInfo> {
+    /// ([`SessionRole::Part`]), kept as an output of the tab, with its
+    /// history row on that connection (written by the caller once the
+    /// attempt is final). More rows than `cap` fail it, as does anything
+    /// else that would keep fewer rows than the server has.
+    async fn run_part(
+        self: &Arc<Self>,
+        req: &RunRequest,
+        p: &PartPlan,
+        run: PartRun,
+        cap: Option<usize>,
+        cancel: CancellationToken,
+    ) -> (Result<OutputInfo>, NewHistory) {
         let key = part_session(req, &p.name);
         let mut on = req.clone();
         on.connection_id = p.connection_id.clone();
@@ -864,21 +885,33 @@ impl QueryEngine {
             Err(e) if e.kind == "cancelled" => (RunStatus::Cancelled, None, None),
             Err(e) => (RunStatus::Error, None, Some(e.message.clone())),
         };
+        let history = NewHistory {
+            origin: req.origin,
+            connection_id: Some(p.connection_id.clone()),
+            sql: p.sent.sql().to_string(),
+            started_at,
+            duration_ms: t0.elapsed().as_millis() as i64,
+            rows,
+            status: Some(status),
+            error,
+            output_handle: output.as_ref().map(|o| o.handle.clone()),
+            result_id: output.as_ref().map(|o| o.result_id.clone()),
+            group_id: Some(history_group(&run.job_id, run.index)),
+            group_join: false,
+        };
+        (outcome.map(|_| output.expect("an output for a result")), history)
+    }
+
+    /// Parts' history rows of a final attempt.
+    fn write_part_history(&self, rows: Vec<NewHistory>) {
+        if rows.is_empty() {
+            return;
+        }
         let _ = crate::blocking(|| {
-            self.workspace.add_history(NewHistory {
-                origin: req.origin,
-                connection_id: Some(p.connection_id.clone()),
-                sql: p.sent.sql().to_string(),
-                started_at,
-                duration_ms: t0.elapsed().as_millis() as i64,
-                rows,
-                status: Some(status),
-                error,
-                output_handle: output.as_ref().map(|o| o.handle.clone()),
-                result_id: output.as_ref().map(|o| o.result_id.clone()),
-            })
+            for h in rows {
+                let _ = self.workspace.add_history(h);
+            }
         });
-        outcome.map(|_| output.expect("an output for a result"))
     }
 
     /// A part's rows, read whole: more than `cap` rows fail it, as does
@@ -1084,6 +1117,21 @@ fn volatile(sql: &str) -> bool {
 /// The notice saying a part's rows left fields out, if one does.
 fn left_out(notices: &[String]) -> Option<&String> {
     notices.iter().find(|n| databrain_connector_core::documents::left_fields_out(n))
+}
+
+/// What an attempt that may run again keeps back until it is final: its
+/// parts' `PartFinished` events and history rows. A discarded attempt's
+/// go nowhere.
+#[derive(Default)]
+pub(crate) struct Held {
+    events: Vec<JobEvent>,
+    history: Vec<NewHistory>,
+}
+
+/// History's group of a combined statement: its join and its parts
+/// (`{job}:{statement index}`).
+pub(crate) fn history_group(job_id: &str, index: usize) -> String {
+    format!("{job_id}:{index}")
 }
 
 /// The outputs a held attempt's part events carry.

@@ -35,6 +35,8 @@ const entry = (id: number, sql: string, at: number, extra: Partial<HistoryEntry>
   error: null,
   output_handle: null,
   result_id: null,
+  group_id: null,
+  group_join: false,
   ...extra,
 });
 

@@ -26,6 +26,18 @@ approval, else elicitation (its question lists each part's connection and
 environment), else refused; the call's own connection counts only as a part's. The
 refusal advises DataBrain's query tab (MCP has no Run in tab);
 `run_query`'s tool description says how to write one.
+PR 4 (2026-12-02): migration v30 (v28 and v29 went to other work);
+`run_part` returns its history row, written as the part ends or, for an
+attempt that may run again, with its held events once the attempt is
+final (`Held`); a part run alone has no group. The join is marked
+(`group_join`). History folds a group only when its join is on the page,
+fetching its parts (`history_groups`: it can't tell a group is whole);
+parts without their join on the page (still running, the join deleted,
+filtered out) are listed each on its own. "Run again" opens a tab on the
+first part's connection that still exists (any tab runs one); deleting a
+join deletes the whole group (`delete_history_group`). Over MCP a combined query is one
+running query; its parts run up to four at once, as in a tab (kept on
+purpose, 2026-12-02).
 Parent: [cross-connection-queries.md](cross-connection-queries.md)
 §6, §9, §11. Phase 3: [combined-phase3.md](combined-phase3.md).
 

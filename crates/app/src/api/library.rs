@@ -32,6 +32,11 @@ pub fn list_history(state: &AppState, query: HistoryQuery) -> Result<Vec<History
     Ok(state.workspace.list_history(&query)?)
 }
 
+/// Every entry of these combined statements' groups (the join and its parts).
+pub fn history_groups(state: &AppState, group_ids: Vec<String>) -> Result<Vec<HistoryEntry>> {
+    Ok(state.workspace.history_groups(&group_ids)?)
+}
+
 /// Delete history; with `forget_learned`, also what the AI learned from it
 /// (on every connection).
 pub fn clear_history(state: &AppState, what: Option<databrain_workspace::HistoryClear>, forget_learned: bool) -> Result<usize> {
@@ -48,6 +53,13 @@ pub fn delete_history_entry(state: &AppState, id: i64) -> Result<()> {
     if let Some(rid) = state.workspace.delete_history_entry(id)? {
         drop_history_results(&state.engine, &[rid]);
     }
+    Ok(())
+}
+
+/// Delete a combined statement's history: its join and its parts, with their results.
+pub fn delete_history_group(state: &AppState, group_id: &str) -> Result<()> {
+    let ids = state.workspace.delete_history_group(group_id)?;
+    drop_history_results(&state.engine, &ids);
     Ok(())
 }
 

@@ -579,6 +579,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX running_queries_owner ON running_queries (owner);
     "#,
+    // v30: a combined statement's join and its parts are one group in
+    // History (`{job}:{statement index}`; docs/design/combined-phase4.md §4).
+    r#"
+    ALTER TABLE query_history ADD COLUMN group_id TEXT;
+    ALTER TABLE query_history ADD COLUMN group_join INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX query_history_group ON query_history (group_id) WHERE group_id IS NOT NULL;
+    "#,
 ];
 
 impl Workspace {

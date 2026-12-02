@@ -471,6 +471,9 @@ impl QueryEngine {
                     error,
                     output_handle: output.as_ref().map(|o| o.handle.clone()),
                     result_id: output.as_ref().map(|o| o.result_id.clone()),
+                    // A combined statement's join, with its parts (not a part run alone).
+                    group_id: (stmt.combined && req.only_part.is_none()).then(|| crate::combined::history_group(&job_id, stmt.index)),
+                    group_join: stmt.combined && req.only_part.is_none(),
                 })
             });
 

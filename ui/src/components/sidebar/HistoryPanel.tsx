@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertCircle, Ban, CheckCircle2, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
+import { AlertCircle, Ban, CheckCircle2, ChevronDown, ChevronRight, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
 import { api, toError } from "../../lib/api";
 import type { HistoryClear, HistoryEntry, Origin, RunningQuery, RunStatus } from "../../lib/types";
 import { useJobs } from "../../jobsStore";
 import { shownRuns, useRunning } from "../../runningStore";
 import { formatCount, formatDuration, relativeTime, sqlPreview } from "../../lib/util";
+import { foldHistory, groupRunConnection, groupsToFetch, type HistoryRow } from "../../lib/historyGroups";
 import { openOutput } from "../../outputs";
 import { useStore } from "../../store";
 import { MenuItem, MenuSeparator, Modal, Popover } from "../ui";
@@ -191,8 +192,12 @@ export function HistoryPanel() {
   // Filters: one connection, how the run ended. Remembered for the session.
   const [connFilter, setConnFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<RunStatus | "">("");
-  const [menu, setMenu] = useState<{ x: number; y: number; entry: HistoryEntry } | null>(null);
+  // `runOn`: where "Run again" opens it (a combined statement's: a tab on one of its parts' connections).
+  const [menu, setMenu] = useState<{ x: number; y: number; entry: HistoryEntry; runOn: string | null } | null>(null);
   const [items, setItems] = useState<HistoryEntry[]>([]);
+  // Every entry of the combined statements on the page (their join and parts), by group.
+  const [members, setMembers] = useState<Record<string, HistoryEntry[]>>({});
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(false);
   // AI queries (assistant, MCP) are hidden unless asked for; remembered.
   const [showAi, setShowAi] = useState(() => localStorage.getItem("db.history.showAi") === "1");
@@ -221,6 +226,7 @@ export function HistoryPanel() {
     try {
       const page = await query(null);
       if (my !== seq.current) return;
+      setMembers({});
       setItems(page);
       setMore(page.length === HISTORY_PAGE);
     } catch (e) {
@@ -258,6 +264,47 @@ export function HistoryPanel() {
     const t = setTimeout(() => void load(), 150);
     return () => clearTimeout(t);
   }, [load, version]);
+
+  // A page with only some of a combined statement's entries: the rest are fetched.
+  useEffect(() => {
+    const want = groupsToFetch(items, members);
+    if (!want.length) return;
+    let live = true;
+    Promise.all(Array.from({ length: Math.ceil(want.length / 100) }, (_, i) => api.historyGroups(want.slice(i * 100, i * 100 + 100))))
+      .then((pages) => pages.flat())
+      .then((got) => {
+        if (!live) return;
+        setMembers((cur) => {
+          const next = { ...cur };
+          for (const g of want) next[g] = got.filter((h) => h.group_id === g);
+          return next;
+        });
+      })
+      .catch(() => {
+        // Shown as the page has them.
+        if (live) setMembers((cur) => ({ ...cur, ...Object.fromEntries(want.map((g) => [g, cur[g] ?? []])) }));
+      });
+    return () => {
+      live = false;
+    };
+  }, [items, members]);
+
+  const exists = (id: string) => connections.some((c) => c.id === id);
+  const rows = foldHistory(items, members);
+  /** Where a row opens and runs again: an entry's connection, a combined statement's first part's. */
+  const runOn = (r: HistoryRow) => (r.parts.length ? groupRunConnection(r, exists) : r.entry.connection_id);
+  const open = (sql: string, connectionId: string | null) => newTab({ sql, connection_id: connectionId ?? undefined });
+  const remove = (r: HistoryRow) => {
+    // A combined statement goes with its parts (all of them, also those not fetched).
+    const g = r.parts.length || r.entry.group_join ? r.entry.group_id : null;
+    void (g ? api.deleteHistoryGroup(g) : api.deleteHistoryEntry(r.entry.id))
+      .then(() => {
+        setItems((cur) => cur.filter((x) => (g ? x.group_id !== g : x.id !== r.entry.id)));
+        if (g) setMembers((cur) => ({ ...cur, [g]: [] }));
+        void useStore.getState().refreshOutputs();
+      })
+      .catch((err) => toast(toError(err).message, "error"));
+  };
 
   return (
     <>
@@ -300,22 +347,22 @@ export function HistoryPanel() {
             label="Open in a new tab"
             onClick={() => {
               setMenu(null);
-              newTab({ sql: menu.entry.sql, connection_id: menu.entry.connection_id ?? undefined });
+              open(menu.entry.sql, menu.runOn);
             }}
           />
           <MenuItem
             icon={<Play size={13} />}
             label="Run again"
-            disabled={!menu.entry.connection_id || !connections.some((c) => c.id === menu.entry.connection_id)}
+            disabled={!menu.runOn || !exists(menu.runOn)}
             onClick={() => {
               setMenu(null);
-              runAgain(menu.entry.sql, menu.entry.connection_id);
+              runAgain(menu.entry.sql, menu.runOn);
             }}
           />
           <MenuSeparator />
           <div className="px-2 pb-0.5 pt-1 text-[11px] text-muted">Run on another connection</div>
           {connections
-            .filter((c) => c.id !== menu.entry.connection_id)
+            .filter((c) => c.id !== menu.runOn)
             .map((c) => (
               <MenuItem
                 key={c.id}
@@ -362,79 +409,126 @@ export function HistoryPanel() {
             )}
           </div>
         )}
-        {items.map((h) => (
-          <div
-            key={h.id}
-            role="button"
-            tabIndex={0}
-            title={h.error ?? h.sql}
-            onClick={() => newTab({ sql: h.sql, connection_id: h.connection_id ?? undefined })}
-            onKeyDown={(e) => e.key === "Enter" && newTab({ sql: h.sql, connection_id: h.connection_id ?? undefined })}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setMenu({ x: e.clientX, y: e.clientY, entry: h });
-            }}
-            className="group mb-0.5 cursor-pointer rounded-md px-2 py-1.5 hover:bg-hover"
-          >
-            <div className="flex items-start gap-1.5">
-              {h.status === "success" ? (
-                <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-success" />
-              ) : h.status === "error" ? (
-                <AlertCircle size={12} className="mt-0.5 shrink-0 text-danger" />
-              ) : (
-                <Ban size={12} className="mt-0.5 shrink-0 text-muted" />
-              )}
-              <span className="line-clamp-2 min-w-0 flex-1 break-all font-mono text-[11.5px]">{sqlPreview(h.sql, 140)}</span>
-              {h.connection_id && connections.some((c) => c.id === h.connection_id) && (
-                <button
-                  type="button"
-                  className="icon-btn -my-0.5 h-5 w-5 shrink-0 opacity-0 hover:text-accent focus:opacity-100 group-hover:opacity-100"
-                  aria-label="Run again"
-                  title="Run again in a new tab (right-click: run on another connection)"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    runAgain(h.sql, h.connection_id);
-                  }}
-                  onKeyDown={(e) => e.stopPropagation()}
-                >
-                  <Play size={11} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="icon-btn -my-0.5 h-5 w-5 shrink-0 opacity-0 hover:text-danger focus:opacity-100 group-hover:opacity-100"
-                aria-label="Delete this query from history"
-                title="Delete from history (and its result)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void api
-                    .deleteHistoryEntry(h.id)
-                    .then(() => {
-                      setItems((cur) => cur.filter((x) => x.id !== h.id));
-                      void useStore.getState().refreshOutputs();
-                    })
-                    .catch((err) => toast(toError(err).message, "error"));
+        {rows.map((r) => {
+          const h = r.entry;
+          const on = runOn(r);
+          const g = h.group_id;
+          const shown = !!g && !!openGroups[g];
+          return (
+            <div key={g && r.entry.group_join ? g : h.id} className="mb-0.5">
+              <div
+                role="button"
+                tabIndex={0}
+                title={h.error ?? h.sql}
+                onClick={() => open(h.sql, on)}
+                onKeyDown={(e) => e.key === "Enter" && open(h.sql, on)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setMenu({ x: e.clientX, y: e.clientY, entry: h, runOn: on });
                 }}
-                onKeyDown={(e) => e.stopPropagation()}
+                className="group cursor-pointer rounded-md px-2 py-1.5 hover:bg-hover"
               >
-                <Trash2 size={11} />
-              </button>
-            </div>
-            <div className="mt-1 flex items-center gap-2 pl-[18px] text-[10.5px] text-muted">
-              <span>{relativeTime(h.started_at)}</span>
-              <span>{formatDuration(h.duration_ms)}</span>
-              {h.rows !== null && <span>{formatCount(h.rows)} rows</span>}
-              {h.connection_name && (
-                <span className="flex min-w-0 items-center gap-1 truncate">
-                  <Plug size={10} />
-                  {h.connection_name}
-                </span>
+                <div className="flex items-start gap-1.5">
+                  <StatusIcon status={h.status} />
+                  <span className="line-clamp-2 min-w-0 flex-1 break-all font-mono text-[11.5px]">{sqlPreview(h.sql, 140)}</span>
+                  {on && exists(on) && (
+                    <button
+                      type="button"
+                      className="icon-btn -my-0.5 h-5 w-5 shrink-0 opacity-0 hover:text-accent focus:opacity-100 group-hover:opacity-100"
+                      aria-label="Run again"
+                      title="Run again in a new tab (right-click: run on another connection)"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        runAgain(h.sql, on);
+                      }}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      <Play size={11} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn -my-0.5 h-5 w-5 shrink-0 opacity-0 hover:text-danger focus:opacity-100 group-hover:opacity-100"
+                    aria-label="Delete this query from history"
+                    title={r.parts.length ? "Delete from history, with its parts (and their results)" : "Delete from history (and its result)"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      remove(r);
+                    }}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+                <div className="mt-1 flex items-center gap-2 pl-[18px] text-[10.5px] text-muted">
+                  <span>{relativeTime(h.started_at)}</span>
+                  <span>{formatDuration(h.duration_ms)}</span>
+                  {h.rows !== null && <span>{formatCount(h.rows)} rows</span>}
+                  {r.parts.length > 0 ? (
+                    <button
+                      type="button"
+                      className="flex shrink-0 items-center gap-0.5 rounded px-0.5 hover:bg-panel-2 hover:text-fg"
+                      aria-expanded={shown}
+                      aria-label={`${r.parts.length} part${r.parts.length === 1 ? "" : "s"}`}
+                      title="The parts it read, each on its connection"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenGroups((cur) => ({ ...cur, [g as string]: !cur[g as string] }));
+                      }}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      {shown ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+                      {r.parts.length} part{r.parts.length === 1 ? "" : "s"}
+                    </button>
+                  ) : (
+                    h.connection_name && (
+                      <span className="flex min-w-0 items-center gap-1 truncate">
+                        <Plug size={10} />
+                        {h.connection_name}
+                      </span>
+                    )
+                  )}
+                  <OriginBadge origin={h.origin} />
+                  {h.output_handle && <HistoryOutput handle={h.output_handle} />}
+                </div>
+              </div>
+              {shown && (
+                <div role="group" aria-label="Parts" className="ml-[18px] border-l border-line pl-1.5">
+                  {r.parts.map((p) => (
+                    <div
+                      key={p.id}
+                      role="button"
+                      tabIndex={0}
+                      title={p.error ?? p.sql}
+                      onClick={() => open(p.sql, p.connection_id)}
+                      onKeyDown={(e) => e.key === "Enter" && open(p.sql, p.connection_id)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMenu({ x: e.clientX, y: e.clientY, entry: p, runOn: p.connection_id });
+                      }}
+                      className="cursor-pointer rounded-md px-1.5 py-1 hover:bg-hover"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <StatusIcon status={p.status} />
+                        <span className="line-clamp-2 min-w-0 flex-1 break-all font-mono text-[11px]">{sqlPreview(p.sql, 120)}</span>
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-2 pl-[18px] text-[10.5px] text-muted">
+                        <span>{formatDuration(p.duration_ms)}</span>
+                        {p.rows !== null && <span>{formatCount(p.rows)} rows</span>}
+                        {p.connection_name && (
+                          <span className="flex min-w-0 items-center gap-1 truncate">
+                            <Plug size={10} />
+                            {p.connection_name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
-              <OriginBadge origin={h.origin} />
-              {h.output_handle && <HistoryOutput handle={h.output_handle} />}
             </div>
-          </div>
-        ))}
+          );
+        })}
         {items.length > 0 && (
           <div className="py-2 text-center text-[11px] text-muted">
             {more ? (loading ? "Loading…" : <button className="text-accent hover:underline" onClick={() => void loadMore()}>Show more</button>) : `${items.length.toLocaleString()} entries`}
@@ -446,6 +540,12 @@ export function HistoryPanel() {
 }
 
 const HISTORY_PAGE = 50;
+
+function StatusIcon({ status }: { status: RunStatus }) {
+  if (status === "success") return <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-success" />;
+  if (status === "error") return <AlertCircle size={12} className="mt-0.5 shrink-0 text-danger" />;
+  return <Ban size={12} className="mt-0.5 shrink-0 text-muted" />;
+}
 
 /** Clear history: AI queries (default), entries older than N days, or all.
  *  The results those entries produced are dropped too. */

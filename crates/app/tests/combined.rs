@@ -1174,3 +1174,115 @@ async fn the_assistants_outer_failures_are_marked() {
     assert_ne!(e.code.as_deref(), Some(databrain_query_engine::OUTER_FAILED));
     assert!(e.message.contains("Ann"), "the user reads their own error: {}", e.message);
 }
+
+/// History of a combined statement (docs/design/combined-phase4.md §4): its
+/// join and the parts it ran are one group (`{job}:{index}`); another
+/// statement of the script, a part run alone, an attempt that was read
+/// again and reused parts aren't in it. A connection filter keeps the whole
+/// group when one of its entries is on that connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combined_statement_is_one_group_in_history() {
+    let s = setup().await;
+    let results = s.st.engine.results_connection().unwrap().id;
+    let hist = |s: &Setup| s.st.workspace.list_history(&Default::default()).unwrap();
+    let group_of = |s: &Setup, sql: &str| hist(s).into_iter().find(|h| h.sql == sql).and_then(|h| h.group_id);
+
+    // A script: a plain statement, then the combined one (index 1).
+    let out = s.run(req(&s.sales, "g1", &format!("select 1 as one;\n{JOIN}"))).await.unwrap();
+    assert!(out.iter().all(|o| o.error.is_none()), "{:?}", out.iter().map(|o| &o.error).collect::<Vec<_>>());
+    let group = group_of(&s, JOIN).expect("the join has a group");
+    assert!(group.ends_with(":1"), "{group}");
+    assert_eq!(group_of(&s, "select 1 as one"), None, "a plain statement has none");
+    let members = s.st.workspace.history_groups(std::slice::from_ref(&group)).unwrap();
+    // Each part on its connection, with what it sent (pushdown may narrow it).
+    let on = |conn: &str| members.iter().filter(|h| h.connection_id.as_deref() == Some(conn)).map(|h| h.sql.clone()).collect::<Vec<_>>();
+    assert_eq!(members.len(), 3, "{members:?}");
+    assert!(matches!(&on(&s.sales)[..], [sql] if sql.contains("from orders")), "{members:?}");
+    assert_eq!(on(&s.crm), vec!["select id, name from customers".to_string()]);
+    assert_eq!(on(&results), vec![JOIN.to_string()]);
+    assert!(members.iter().all(|h| h.group_join == (h.sql == JOIN)), "only the join is marked as the join: {members:?}");
+    assert_eq!(members.last().map(|h| h.sql.as_str()), Some(JOIN), "the join is written after its parts");
+
+    // Filtered on crm (one part's connection): the whole group, nothing else.
+    let crm = s.st.workspace.list_history(&databrain_workspace::HistoryQuery { connection_id: Some(s.crm.clone()), ..Default::default() }).unwrap();
+    let crm_ids: Vec<i64> = crm.iter().map(|h| h.id).collect();
+    for m in &members {
+        assert!(crm_ids.contains(&m.id), "{} is kept with its group: {crm:?}", m.sql);
+    }
+    assert!(crm.iter().all(|h| h.group_id.as_deref() == Some(group.as_str()) || h.connection_id.as_deref() == Some(s.crm.as_str())), "{crm:?}");
+    assert!(!crm.iter().any(|h| h.sql == "select 1 as one"));
+    assert!(s.st.workspace.history_groups(&[]).unwrap().is_empty());
+
+    // A failing part: its row and the join's error are the group.
+    let failing = "with a as (@crm select nope from customers), b as (@\"Sales DB\" select 1 as x) select * from a, b";
+    assert!(s.run(req(&s.sales, "g2", failing)).await.unwrap()[0].error.is_some());
+    let g = group_of(&s, failing).expect("a failed join has its group");
+    let m = s.st.workspace.history_groups(std::slice::from_ref(&g)).unwrap();
+    assert!(m.iter().any(|h| h.sql == "select nope from customers" && h.error.is_some()), "{m:?}");
+    assert!(m.iter().all(|h| h.group_id.as_deref() == Some(g.as_str())));
+
+    // A part run alone is no group.
+    let mut alone = req(&s.sales, "g3", JOIN);
+    alone.only_part = Some("c".into());
+    let before = hist(&s).len();
+    assert!(s.run(alone).await.unwrap()[0].error.is_none());
+    let new: Vec<_> = hist(&s).into_iter().take(hist(&s).len() - before).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].group_id, None);
+
+    // Reused parts write nothing: the group is the join alone.
+    s.run(req(&s.sales, "g4", JOIN)).await.unwrap();
+    let mut join = req(&s.sales, "g4", JOIN);
+    join.reuse_parts = true;
+    s.run(join).await.unwrap();
+    let latest = hist(&s).into_iter().next().unwrap();
+    assert_eq!(latest.sql, JOIN);
+    let m = s.st.workspace.history_groups(&[latest.group_id.clone().unwrap()]).unwrap();
+    assert_eq!(m.len(), 1, "{m:?}");
+
+    // An attempt read again (a pushed limit DuckDB's filter emptied): only
+    // the final attempt's part is written.
+    s.ok(&s.sales, "create table people (id integer, name text collate nocase); insert into people values (1, 'Ann'), (2, 'ANN'), (3, 'ann'), (4, 'Bo')").await;
+    let q = "with p as (@\"Sales DB\" select * from people) select id from p where name = 'ann' limit 2";
+    let out = s.run(req(&s.sales, "g5", q)).await.unwrap();
+    assert!(out[0].notices.iter().any(|n| n.contains("read again without the limit")), "{:?}", out[0].notices);
+    let g = group_of(&s, q).unwrap();
+    let m = s.st.workspace.history_groups(std::slice::from_ref(&g)).unwrap();
+    assert_eq!(m.len(), 2, "the join and its final part only: {m:?}");
+    assert!(!m.iter().any(|h| h.sql.contains("LIMIT 2")), "the discarded attempt's limited read isn't written: {m:?}");
+
+    // Filtered on crm: that Sales-only group isn't kept.
+    let crm = s.st.workspace.list_history(&databrain_workspace::HistoryQuery { connection_id: Some(s.crm.clone()), ..Default::default() }).unwrap();
+    assert!(!crm.iter().any(|h| h.group_id.as_deref() == Some(g.as_str())), "{crm:?}");
+
+    // Kept part types that changed (an attempt read again): the final attempt's part only.
+    let k = "with o as (@\"Sales DB\" select * from orders) select id from o where customer_id = 10 order by id";
+    s.run(req(&s.sales, "g6", k)).await.unwrap();
+    let sess = s.st.engine.session_for_tests(&s.sales).await.unwrap();
+    for stmt in [
+        "drop table orders",
+        "create table orders (id integer, customer_id text, total real)",
+        "insert into orders values (1, '10', 5.5), (2, '10', 4.5), (3, '20', 7)",
+    ] {
+        sess.execute(databrain_connector_core::Statement::internal(stmt), Default::default()).await.unwrap().collect().await.unwrap();
+    }
+    let again = s.run(req(&s.sales, "g6", k)).await.unwrap();
+    assert!(again[0].notices.iter().any(|n| n.contains("column types had changed")), "{:?}", again[0].notices);
+    let latest = hist(&s).into_iter().find(|h| h.sql == k).unwrap();
+    let m = s.st.workspace.history_groups(&[latest.group_id.clone().unwrap()]).unwrap();
+    assert_eq!(m.len(), 2, "the join and the final attempt's part: {m:?}");
+
+    // A part run alone by a name the statement doesn't have: refused, no group.
+    let mut bad = req(&s.sales, "g7", JOIN);
+    bad.only_part = Some("nope".into());
+    let before = hist(&s).len();
+    let _ = s.run(bad).await;
+    assert!(hist(&s).iter().take(hist(&s).len() - before).all(|h| h.group_id.is_none()));
+
+    // Deleting a group deletes its join and parts, nothing else.
+    let n = hist(&s).len();
+    s.st.workspace.delete_history_group(&group).unwrap();
+    assert!(s.st.workspace.history_groups(std::slice::from_ref(&group)).unwrap().is_empty());
+    assert_eq!(hist(&s).len(), n - 3);
+    assert!(hist(&s).iter().any(|h| h.sql == "select 1 as one"));
+}

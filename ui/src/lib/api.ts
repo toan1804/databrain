@@ -574,8 +574,10 @@ export const api = {
   knImportNotes: (connectionId: string, actions: ImportAction[]) => call<number>("kn_import_notes", { connectionId, actions }),
 
   listHistory: (query: HistoryQuery) => call<HistoryEntry[]>("list_history", { query }),
+  historyGroups: (groupIds: string[]) => call<HistoryEntry[]>("history_groups", { groupIds }),
   /** Deletes the entries and the results they produced (not pinned or on-screen ones). Returns how many went. */
   deleteHistoryEntry: (id: number) => call<void>("delete_history_entry", { id }),
+  deleteHistoryGroup: (groupId: string) => call<void>("delete_history_group", { groupId }),
   clearHistory: (what: HistoryClear, forgetLearned = false) => call<number>("clear_history", { what, forgetLearned }),
 
   loadTabs: () => call<TabState[]>("load_tabs"),
