@@ -94,7 +94,12 @@ export function OutputChip({
           title={`${outputRef(o)} — click for actions${o.truncated ? "\nOnly the first rows are stored (row limit)" : ""}`}
           aria-label={`Output ${label}`}
           onClick={(e) => setMenu({ x: e.clientX, y: e.clientY + 8 })}
-          onDoubleClick={() => !readOnly && setRenaming(true)}
+          onDoubleClick={() => {
+            if (readOnly) return;
+            // The double-click's first click opened the menu: renaming closes it.
+            setMenu(null);
+            setRenaming(true);
+          }}
         >
           {o.pinned ? <Pin size={10} /> : <span className="text-muted">#</span>}
           {label}
