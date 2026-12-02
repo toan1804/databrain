@@ -274,6 +274,52 @@ test.describe("result grid", () => {
     await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
   });
 
+  test("a save on its way is sent once, even when another tab is shown meanwhile", async ({ page }) => {
+    await showResult(page);
+    // The database is slow to answer: the save waits until released.
+    await page.evaluate(() => {
+      const w = window as unknown as { __DB_MOCK__: { handlers: Record<string, unknown> }; __release?: () => void };
+      w.__DB_MOCK__.handlers.apply_edits = () => new Promise((r) => (w.__release = () => r({ rows: 1, in_open_transaction: false })));
+    });
+    await editName(page, "Alicia");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(async () => (await calls(page, "apply_edits")).length).toBe(1);
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+
+    // Another tab and back: the grid is mounted again, the save still on its way.
+    await page.getByRole("button", { name: "New tab" }).click();
+    await page.getByRole("tab", { name: /Query 1/ }).click();
+    await expect(page.getByText("· 1 change")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Discard", exact: true })).toBeDisabled();
+
+    // Saved: once, and the change is gone.
+    await page.evaluate(() => (window as unknown as { __release: () => void }).__release());
+    await expect(page.getByText("double-click a cell to change it")).toBeVisible();
+    expect(await calls(page, "apply_edits")).toHaveLength(1);
+  });
+
+  test("closing the window during the production confirmation of a save asks to quit, and Cancel gives Save back", async ({ page }) => {
+    await showResult(page, "prod");
+    await editName(page, "Alicia");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("Save 1 change on production?");
+
+    // The window's close button: the quit prompt takes the dialog's place, as its Cancel.
+    await emit(page, "tauri://close-requested", null);
+    await expect(dialog).toContainText("Quit DataBrain?");
+    await expect(dialog).toContainText("1 change in the result grid not saved to the database.");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // The save it interrupted ended unsent: Save works again.
+    expect(await calls(page, "apply_edits")).toHaveLength(0);
+    await expect(page.getByText("· 1 change")).toBeVisible();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("dialog")).toContainText("Save 1 change on production?");
+  });
+
   test("running again or closing the tab asks before unsaved changes go", async ({ page }) => {
     await showResult(page);
     await editName(page, "Alicia");

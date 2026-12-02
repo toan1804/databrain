@@ -241,7 +241,14 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   );
   // Save what's pending when the tab closes, and when the app quits.
   useEffect(() => () => void (dirty.current && persist()), [persist]);
-  useEffect(() => saveBeforeQuit(async () => void (dirty.current && (await persist()))), [persist]);
+  // A save that fails on quit is reported (quitting asks), unless its edits were given up meanwhile.
+  useEffect(
+    () =>
+      saveBeforeQuit(async () => {
+        if (dirty.current && !(await persist()) && dirty.current) throw new Error(`the job "${latest.current?.name ?? "Untitled"}"`);
+      }),
+    [persist],
+  );
 
   const updateNode = useCallback(
     (id: string, patch: Patch<JobNode>) =>

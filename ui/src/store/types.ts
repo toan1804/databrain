@@ -181,6 +181,11 @@ export interface ConfirmState {
 export interface GridEditState {
   target: EditTarget;
   edits: PendingEdits;
+  /**
+   * A save of these changes is on its way: Save and the grid wait (here,
+   * not in the grid, which a tab or result switch mounts again meanwhile).
+   */
+  saving?: boolean;
 }
 
 export type SidebarPanel = "connections" | "saved" | "notebooks" | "jobs" | "outputs" | "history";

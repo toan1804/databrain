@@ -157,6 +157,32 @@ describe("notebook saving", () => {
     await flushBeforeQuit();
     expect(saved).toHaveLength(1);
   });
+
+  it("a save that fails again on quit is reported to quitting, and closing its tab asks", async () => {
+    useStore.setState({ notSaved: {}, confirm: null });
+    await open([sql("a", "select 1")]);
+    saveFails = true;
+    rename("Sales 2");
+    await act(async () => void vi.advanceTimersByTime(700));
+    await waitFor(() => expect(screen.getByText("Not saved")).toBeInTheDocument());
+    expect(useStore.getState().notSaved).toEqual({ t: "disk full" });
+    // Closing the tab asks first.
+    useStore.getState().requestCloseTab("t");
+    expect(useStore.getState().confirm?.reasons.join(" ")).toMatch(/could not be saved \(disk full\)/);
+    useStore.setState({ confirm: null });
+
+    // Quitting tries again; failing again, it says so (quitting asks).
+    let result!: Awaited<ReturnType<typeof flushBeforeQuit>>;
+    await act(async () => void (result = await flushBeforeQuit()));
+    expect(saved).toHaveLength(2);
+    expect(result.failed).toEqual(['the notebook "Sales 2" (disk full)']);
+
+    // Saved after all: nothing to report, nothing to ask.
+    saveFails = false;
+    await act(async () => void (result = await flushBeforeQuit()));
+    expect(result).toEqual({ done: true, failed: [] });
+    expect(useStore.getState().notSaved).toEqual({});
+  });
 });
 
 describe("notebook runs", () => {

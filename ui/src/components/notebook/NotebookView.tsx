@@ -84,10 +84,11 @@ export function NotebookView({
     };
   }, [notebookId]);
 
-  const flush = useCallback(async () => {
+  /** Save now. False when it failed (shown, and tried again later). */
+  const flush = useCallback(async (): Promise<boolean> => {
     clearTimeout(saveTimer.current);
     const cur = latest.current;
-    if (!cur) return;
+    if (!cur) return true;
     unsaved.current = false;
     setSaving("saving");
     try {
@@ -97,19 +98,31 @@ export function NotebookView({
       if (newer) unsaved.current = true;
       setSaving(newer ? "pending" : "idle");
       setSaveError(null);
+      useStore.getState().setNotSaved(tabId, null);
       void useStore.getState().refreshNotebooks();
+      return true;
     } catch (e) {
       // Not "Saved": the next edit, closing the tab or quitting tries again.
       unsaved.current = true;
       const message = toError(e).message;
       setSaving("failed");
       setSaveError(message);
+      // Closing its tab asks (the store knows, not just this view).
+      useStore.getState().setNotSaved(tabId, message);
       toast(`Notebook not saved: ${message}`, "error");
+      return false;
     }
-  }, [toast]);
+  }, [toast, tabId]);
 
-  // Quitting the app saves what waits for the pause.
-  useEffect(() => saveBeforeQuit(async () => void (unsaved.current && (await flush()))), [flush]);
+  // Quitting the app saves what waits for the pause; one that fails again is
+  // reported, and quitting asks before it is lost.
+  useEffect(
+    () =>
+      saveBeforeQuit(async () => {
+        if (unsaved.current && !(await flush())) throw new Error(`the notebook "${latest.current?.name ?? "Untitled"}" (${useStore.getState().notSaved[tabId] ?? "its save failed"})`);
+      }),
+    [flush, tabId],
+  );
 
   // Tab closed: save, then release the shared session and cell results.
   useEffect(

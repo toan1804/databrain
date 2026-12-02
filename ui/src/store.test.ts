@@ -24,6 +24,8 @@ const pins: [string, boolean][] = [];
 let loadFails = false;
 /** What run_query was asked. */
 const ran: RunRequest[] = [];
+/** run_query asks for the production confirmation first while set. */
+let needsConfirm = false;
 /** How the next refresh of one result (rerun_output) ends. */
 let rerunStatus: "success" | "error" = "success";
 /** Inside the desktop app (`isTauri`): file checks, settings and transaction re-reads run. */
@@ -63,6 +65,7 @@ vi.mock("./lib/api", () => ({
     runQuery: async (req: RunRequest) => {
       ran.push(req);
       if (gate) await gate;
+      if (needsConfirm && !req.confirmed) return { status: "needs_confirmation", reasons: ["Production connection"], statements: [] };
       // A refusal before the run, of the script's second statement (after "select 1;\n").
       if (req.sql.includes("delete")) {
         const start = req.base_offset + 10;
@@ -148,7 +151,7 @@ vi.mock("./lib/api", () => ({
   },
 }));
 
-const { useStore, _earlyEventCount, restoredRun, shownStatement, RESTORED_NOTICE } = await import("./store");
+const { useStore, _earlyEventCount, gridChanges, restoredRun, shownStatement, RESTORED_NOTICE } = await import("./store");
 const { setDraft, useDrafts } = await import("./drafts");
 
 beforeEach(() => {
@@ -925,6 +928,112 @@ describe("unsaved grid edits", () => {
     st().setGridEdit("ge", "res-a", { target, edits: emptyEdits() });
     expect(await st().runSql("ge", "c1", "select 2")).toBe(true);
     expect(st().confirm).toBeNull();
+    // Its result was replaced: edit mode goes with it (no entry left behind).
+    expect(st().gridEdits.ge).toBeUndefined();
+  });
+
+  it("edits of a kept result stay through a run that replaces the others", async () => {
+    const kept = { ...shown("res-k"), handle: "o-k", kept: true };
+    useStore.setState({ runs: { ge: restoredRun("ge", [shown("res-a"), kept])! } });
+    st().setGridEdit("ge", "res-a", pending());
+    st().setGridEdit("ge", "res-k", pending());
+    const run = st().runSql("ge", "c1", "select 2");
+    await tick();
+    // Only the replaced result's change is asked about.
+    expect(st().confirm?.title).toBe("Discard 1 unsaved change in the result?");
+    st().confirm!.onConfirm();
+    expect(await run).toBe(true);
+    expect(Object.keys(st().gridEdits.ge ?? {})).toEqual(["res-k"]);
+  });
+
+  it("Discard and run keeps the changes when the production confirmation is cancelled", async () => {
+    needsConfirm = true;
+    try {
+      st().setGridEdit("ge", "res-a", pending());
+      const run = st().runSql("ge", "c1", "select 2");
+      await tick();
+      st().confirm!.onConfirm();
+      await tick();
+      expect(st().confirm?.title).toBe("Confirm execution");
+      // Not run: the result and its change are still there.
+      expect(st().gridEdits.ge?.["res-a"]).toBeDefined();
+      st().confirm!.onCancel!();
+      expect(await run).toBe(false);
+      expect(st().gridEdits.ge?.["res-a"]?.edits.updates.size).toBe(1);
+      expect(st().runs.ge.statements[0].result?.id).toBe("res-a");
+    } finally {
+      needsConfirm = false;
+    }
+  });
+
+  it("Discard and run keeps the changes when the run is refused before it starts", async () => {
+    recordToasts();
+    st().setGridEdit("ge", "res-a", pending());
+    const run = st().runSql("ge", "c1", "select 1;\ndelete from customers");
+    await tick();
+    st().confirm!.onConfirm();
+    expect(await run).toBe(false);
+    expect(st().gridEdits.ge?.["res-a"]).toBeDefined();
+  });
+
+  it("go with their result when its output is dropped, and quitting or closing doesn't count them", () => {
+    st().setGridEdit("ge", "res-a", pending());
+    st().forgetOutputs(["o-res-a"]);
+    expect(st().gridEdits.ge).toBeUndefined();
+    st().requestCloseTab("ge");
+    expect(st().confirm).toBeNull();
+  });
+
+  it("of an output tab go when its output is dropped", () => {
+    useStore.setState({ tabs: [...st().tabs, { id: "ot", title: "o-x", sql: "", output_ref: "o-x" }] });
+    st().setGridEdit("ot", "res-x", pending());
+    // Shown in the output tab (not a run): counted.
+    expect(gridChanges(st(), () => true)).toBe(1);
+    st().forgetOutputs(["o-x"]);
+    expect(st().tabs.map((t) => t.id)).not.toContain("ot");
+    expect(st().gridEdits.ot).toBeUndefined();
+    expect(gridChanges(st(), () => true)).toBe(0);
+  });
+
+  it("of a kept result go when it is let go", async () => {
+    const kept = { ...shown("res-k"), handle: "o-k", kept: true, state: "live" } as OutputInfo;
+    outputs = [kept];
+    useStore.setState({ outputs, runs: { ge: restoredRun("ge", [kept])! } });
+    st().setGridEdit("ge", "res-k", pending());
+    await st().keepResult("ge", kept, false);
+    expect(st().runs.ge.kept).toEqual([]);
+    expect(st().gridEdits.ge).toBeUndefined();
+  });
+
+  it("left behind by a result no longer shown are not asked about", () => {
+    // An entry whose result left the tab some other way.
+    useStore.setState({ gridEdits: { ge: { "res-gone": pending() } } });
+    expect(gridChanges(st(), () => true)).toBe(0);
+    st().requestCloseTab("ge");
+    expect(st().confirm).toBeNull();
+  });
+});
+
+describe("closing a notebook that failed to save", () => {
+  const st = () => useStore.getState();
+  beforeEach(() => useStore.setState({ tabs: [{ id: "nb", title: "Sales", sql: "", connection_id: null, notebook_id: "n1" }], confirm: null, notSaved: {} }));
+
+  it("asks first, and closes once confirmed", () => {
+    st().setNotSaved("nb", "disk full");
+    st().requestCloseTab("nb");
+    expect(st().tabs.map((t) => t.id)).toEqual(["nb"]);
+    expect(st().confirm?.reasons.join(" ")).toMatch(/could not be saved \(disk full\)/);
+    st().confirm!.onConfirm();
+    expect(st().tabs.map((t) => t.id)).not.toContain("nb");
+    expect(st().notSaved).toEqual({});
+  });
+
+  it("closes without asking once a save went through", () => {
+    st().setNotSaved("nb", "disk full");
+    st().setNotSaved("nb", null);
+    st().requestCloseTab("nb");
+    expect(st().confirm).toBeNull();
+    expect(st().tabs.map((t) => t.id)).not.toContain("nb");
   });
 });
 
@@ -1109,10 +1218,41 @@ describe("transactions", () => {
     expect(st().txOpen).toEqual({ tx: "c1" });
   });
 
-  it("moves at once without an open transaction", () => {
-    st().setTabConnection("tx", "c2");
+  it("moves at once without an open transaction", async () => {
+    expect(await st().setTabConnection("tx", "c2")).toBe(true);
     expect(st().confirm).toBeNull();
     expect(st().tabs[0].connection_id).toBe("c2");
+  });
+
+  it("refuses while the tab runs, as the toolbar's Commit does", async () => {
+    useStore.setState({ txOpen: { tx: "c1" }, runs: { tx: { jobId: "j", running: true, startedAt: 0, statements: [], activeIndex: null } } });
+    expect(await st().setTabConnection("tx", "c2")).toBe(false);
+    expect(st().confirm).toBeNull();
+    expect(toasts.at(-1)?.message).toMatch(/Stop the query/);
+    expect(txEnds).toEqual([]);
+    expect(st().tabs[0].connection_id).toBe("c1");
+  });
+
+  it("refuses a Commit and switch when a run started while it asked", async () => {
+    useStore.setState({ txOpen: { tx: "c1" } });
+    const moving = st().setTabConnection("tx", "c2");
+    expect(st().confirm?.confirmLabel).toBe("Commit and switch");
+    useStore.setState({ runs: { tx: { jobId: "j", running: true, startedAt: 0, statements: [], activeIndex: null } } });
+    st().confirm!.onConfirm();
+    expect(await moving).toBe(false);
+    expect(txEnds).toEqual([]);
+    expect(st().tabs[0].connection_id).toBe("c1");
+    expect(st().txOpen).toEqual({ tx: "c1" });
+  });
+
+  it("Cancel answers false", async () => {
+    useStore.setState({ txOpen: { tx: "c1" } });
+    const moving = st().setTabConnection("tx", "c2");
+    // As the dialog's Cancel: closed, then told.
+    const c = st().confirm!;
+    st().askConfirm(null);
+    c.onCancel!();
+    expect(await moving).toBe(false);
   });
 });
 

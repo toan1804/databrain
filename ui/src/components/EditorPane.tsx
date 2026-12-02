@@ -434,7 +434,7 @@ function Toolbar() {
           onChange={(e) => {
             if (e.target.value === "__new__") openConnectionDialog(null);
             // Asks first while a transaction is open on the tab's session.
-            else useStore.getState().setTabConnection(tab.id, e.target.value || null);
+            else void useStore.getState().setTabConnection(tab.id, e.target.value || null);
           }}
         >
           <option value="">No connection</option>

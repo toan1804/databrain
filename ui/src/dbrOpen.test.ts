@@ -28,6 +28,18 @@ const fake = {
   updateTab: (id: string, patch: { connection_id: string }) => {
     tabs = tabs.map((t) => (t.id === id ? { ...t, ...patch } : t));
   },
+  /** Tabs with an open transaction; moving one asks, and `txAnswer` is the user's answer (true: committed and moved). */
+  txOpen: {} as Record<string, string>,
+  txAnswer: false,
+  // As the store's: moves at once without a transaction; else asks.
+  setTabConnection: async (id: string, connection_id: string) => {
+    if (fake.txOpen[id]) {
+      calls.push(`asked to end the transaction of ${id}`);
+      if (!fake.txAnswer) return false;
+    }
+    fake.updateTab(id, { connection_id });
+    return true;
+  },
   setParam: (id: string, name: string, v: { value: string }) => void calls.push(`param ${id} ${name}=${v.value}`),
   runTab: async (id: string, mode: string, input: { doc: string }) => {
     calls.push(`run ${id} ${mode} on ${tabs.find((t) => t.id === id)?.connection_id}: ${input.doc}`);
@@ -48,6 +60,8 @@ describe("dbr opens", () => {
     calls.length = 0;
     tabs = [];
     fake.runs = {};
+    fake.txOpen = {};
+    fake.txAnswer = false;
   });
 
   it("opens data as results and runs SQL and .sql files on the connection, in order", async () => {
@@ -103,5 +117,20 @@ describe("dbr opens", () => {
     fake.runs = { t1: { running: true } };
     await applyDbrOpen({ connection_id: null, items: [{ kind: "sql_file", path: "/d/a.sql" }], params: {}, run: true });
     expect(calls).toEqual(["toast dbr: a.sql is already running"]);
+  });
+
+  it("-c on an open file with a transaction asks first: Cancel leaves it on its connection and runs nothing", async () => {
+    const { applyDbrOpen } = await import("./dbrOpen");
+    tabs = [{ id: "t1", title: "a.sql", sql: "update a set x = 1", connection_id: "local", file_path: "/d/a.sql" }];
+    fake.txOpen = { t1: "local" };
+    await applyDbrOpen({ connection_id: "pg", items: [{ kind: "sql_file", path: "/d/a.sql" }], params: {}, run: true });
+    expect(calls).toEqual(["asked to end the transaction of t1", "toast dbr: a.sql stays on its connection, and didn't run"]);
+    expect(tabs[0].connection_id).toBe("local");
+
+    // Committed (or rolled back): it moves, then runs there.
+    calls.length = 0;
+    fake.txAnswer = true;
+    await applyDbrOpen({ connection_id: "pg", items: [{ kind: "sql_file", path: "/d/a.sql" }], params: {}, run: true });
+    expect(calls).toEqual(["asked to end the transaction of t1", "toast dbr: a.sql is now on Sales PG", "run t1 all on pg: update a set x = 1"]);
   });
 });

@@ -51,8 +51,16 @@ export interface TabsSlice {
   closeTab: (id: string) => void;
   /** Close a tab as the user asked to (close button, ⌘W): asks first when it has unsaved edits, grid changes or an open transaction. */
   requestCloseTab: (id: string) => void;
-  /** Move a tab to another connection; with a transaction open on its session, asks to Commit or Roll back first. */
-  setTabConnection: (id: string, connectionId: string | null) => void;
+  /**
+   * Move a tab to another connection; with a transaction open on its
+   * session, asks to Commit or Roll back first (refused while the tab runs).
+   * True once the tab is on `connectionId`; false when it stays (Cancel, a
+   * refusal, a failed Commit or Roll back).
+   */
+  setTabConnection: (id: string, connectionId: string | null) => Promise<boolean>;
+  /** Tabs whose content failed to save (a notebook: "Not saved") → why; closing such a tab asks. */
+  notSaved: Record<string, string>;
+  setNotSaved: (tabId: string, why: string | null) => void;
   /** Tabs whose next result opens "Load into…" (importing a file). */
   loadIntoOnResult: Record<string, boolean>;
   setLoadIntoOnResult: (tabId: string, on: boolean) => void;
@@ -238,6 +246,8 @@ export const createTabsSlice: StateCreator<State, [], [], TabsSlice> = (set, get
     if (nb) for (const k of Object.keys(runs)) if (k.startsWith(`nb:${nb}:`)) delete runs[k];
     const txOpen = { ...s.txOpen };
     delete txOpen[id];
+    const notSaved = { ...s.notSaved };
+    delete notSaved[id];
     // Grid changes not saved go with their results.
     const gridEdits = { ...s.gridEdits };
     for (const k of Object.keys(gridEdits)) if (k === id || (nb && k.startsWith(`nb:${nb}:`))) delete gridEdits[k];
@@ -248,7 +258,7 @@ export const createTabsSlice: StateCreator<State, [], [], TabsSlice> = (set, get
     const closed = s.tabs[idx];
     const keep = !!(closed.sql.trim() || closed.notebook_id || closed.output_ref || closed.ddl || closed.table || closed.job_id || closed.saved_query_id);
     const closedTabs = keep ? [...s.closedTabs, { tab: closed, index: idx, params: s.params[id] }].slice(-20) : s.closedTabs;
-    set({ tabs, activeTabId, runs, params, closedTabs, txOpen, gridEdits });
+    set({ tabs, activeTabId, runs, params, closedTabs, txOpen, gridEdits, notSaved });
     persistParams(params);
     persistTabs(tabs);
   },
@@ -263,11 +273,14 @@ export const createTabsSlice: StateCreator<State, [], [], TabsSlice> = (set, get
     const cells = t.notebook_id ? `nb:${t.notebook_id}:` : null;
     const changes = gridChanges(s, (k) => k === id || (!!cells && k.startsWith(cells)));
     const tx = !!s.txOpen[id];
-    if (!t.dirty && !uses.length && !changes && !tx) return get().closeTab(id);
+    // A notebook whose last save failed: closing tries once more, without a word if that fails too.
+    const failed = s.notSaved[id];
+    if (!t.dirty && !uses.length && !changes && !tx && !failed) return get().closeTab(id);
     get().askConfirm({
       title: `Close "${t.title}"?`,
       reasons: [
         ...(t.dirty ? [t.file_path ? `This tab has changes not saved to ${t.file_path}.` : "This tab has unsaved changes to its saved query."] : []),
+        ...(failed ? [`Its last changes could not be saved (${failed}): closing it tries once more, and they are lost if that fails too.`] : []),
         ...(changes ? [`${changes} change${changes === 1 ? "" : "s"} in the result grid not saved to the database.`] : []),
         ...(tx ? ["This tab has an open transaction: closing it rolls back the uncommitted changes."] : []),
         ...(uses.length ? [`Closing it stops what runs on its connection session: ${uses.join(", ")}.`] : []),
@@ -276,27 +289,54 @@ export const createTabsSlice: StateCreator<State, [], [], TabsSlice> = (set, get
       onConfirm: () => get().closeTab(id),
     });
   },
-  setTabConnection: (id, connectionId) => {
+  setTabConnection: async (id, connectionId) => {
     const s = get();
     const t = s.tabs.find((x) => x.id === id);
-    if (!t || t.connection_id === connectionId) return;
+    if (!t) return false;
+    if (t.connection_id === connectionId) return true;
     const txConn = s.txOpen[id];
-    if (!txConn) return get().updateTab(id, { connection_id: connectionId });
+    if (!txConn) {
+      get().updateTab(id, { connection_id: connectionId });
+      return true;
+    }
+    // As the toolbar's Commit and Rollback (disabled while it runs): what
+    // runs is part of the transaction, and a commit now would end it unseen.
+    const refuseRunning = () => {
+      if (!get().runs[id]?.running) return false;
+      get().toast("Stop the query (or wait for it to finish), then switch connections: the tab's open transaction must be committed or rolled back first", "info");
+      return true;
+    };
+    if (refuseRunning()) return false;
     // The transaction is on the session of the connection the tab is on: it
     // ends there first, or its badge and Commit would act on another one.
-    const end = (commit: boolean) => async () => {
-      await get().endTransaction(id, commit);
-      if (!get().txOpen[id]) get().updateTab(id, { connection_id: connectionId });
-    };
-    const name = s.connections.find((c) => c.id === txConn)?.name ?? "the tab's connection";
-    get().askConfirm({
-      title: "Switch connections with an open transaction?",
-      reasons: [`This tab has an open transaction on ${name}. Commit or roll it back before the tab moves to ${s.connections.find((c) => c.id === connectionId)?.name ?? "no connection"}.`],
-      confirmLabel: "Commit and switch",
-      onConfirm: () => void end(true)(),
-      alt: { label: "Roll back and switch", onConfirm: () => void end(false)() },
+    const commit = await new Promise<boolean | null>((resolve) => {
+      const name = s.connections.find((c) => c.id === txConn)?.name ?? "the tab's connection";
+      get().askConfirm({
+        title: "Switch connections with an open transaction?",
+        reasons: [`This tab has an open transaction on ${name}. Commit or roll it back before the tab moves to ${s.connections.find((c) => c.id === connectionId)?.name ?? "no connection"}.`],
+        confirmLabel: "Commit and switch",
+        onConfirm: () => resolve(true),
+        onCancel: () => resolve(null),
+        alt: { label: "Roll back and switch", onConfirm: () => resolve(false) },
+      });
     });
+    // Cancel; or a run started while the dialog was up.
+    if (commit === null || refuseRunning()) return false;
+    await get().endTransaction(id, commit);
+    // Not ended (it failed), or a run started meanwhile (it may open one again on this session): it stays.
+    if (get().txOpen[id] || get().runs[id]?.running || !get().tabs.some((x) => x.id === id)) return false;
+    get().updateTab(id, { connection_id: connectionId });
+    return true;
   },
+  notSaved: {},
+  setNotSaved: (tabId, why) =>
+    set((s) => {
+      if ((s.notSaved[tabId] ?? null) === why) return {};
+      const notSaved = { ...s.notSaved };
+      if (why === null) delete notSaved[tabId];
+      else notSaved[tabId] = why;
+      return { notSaved };
+    }),
   reopenClosedTab: () => {
     flushDrafts();
     const s = get();

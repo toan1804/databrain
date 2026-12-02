@@ -1165,8 +1165,21 @@ export const useAi = create<AiState>((set, get) => {
             st.toast("Not applied: the target editor was closed", "error");
             ok = false;
           } else if (results) {
-            st.updateTab(tab.id, { connection_id: results });
-            st.toast("This query reads outputs, so the tab now runs on Results (DuckDB)", "info");
+            // As the toolbar switches it: with a transaction open on the tab,
+            // the user commits or rolls back first. Not awaited: the assistant
+            // waits for this answer, and hears it now while the user decides.
+            void st
+              .setTabConnection(tab.id, results)
+              .then((moved) =>
+                useStore
+                  .getState()
+                  .toast(
+                    moved
+                      ? "This query reads outputs, so the tab now runs on Results (DuckDB)"
+                      : "This query reads outputs (results.<name>): run it on the Results (DuckDB) connection",
+                    "info",
+                  ),
+              );
           }
         } else if (!editorBridge.apply(item.targetKey, item.proposal, item.at ?? (item.before ? { selection: item.before, doc: "" } : undefined))) {
           useStore.getState().toast(

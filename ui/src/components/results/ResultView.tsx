@@ -6,7 +6,7 @@ import { tableKey } from "../../lib/gridViews";
 import { planFind } from "../../lib/find";
 import { api, isTauri, toError } from "../../lib/api";
 import type { ChartSpec, EditStatement, EditTarget, ResultInfo, ResultLink, ViewSpec } from "../../lib/types";
-import { editCount, emptyEdits, toChanges, type PendingEdits } from "../../lib/gridEdits";
+import { editCount, emptyEdits, toChanges, withoutSaved, type PendingEdits } from "../../lib/gridEdits";
 import { emptyView, formatCount } from "../../lib/util";
 import { isQueryTab, useStore, type StatementRun } from "../../store";
 import { ResultGrid, type GridHandle } from "../ResultGrid";
@@ -121,14 +121,24 @@ export function ResultView({
     [tabId, info.id],
   );
   const [preview, setPreview] = useState<EditStatement[] | null>(null);
-  const [saving, setSaving] = useState(false);
-  /** A save is on its way: the grid takes no edits meanwhile (they would be cleared with the saved ones, unsent). */
-  const savingRef = useRef(false);
+  // A save on its way: the grid takes no edits and Save waits meanwhile.
+  // Kept with the edits, not here: switching tab or result mounts this view
+  // again during the save, and a fresh flag would send the same changes twice.
+  const saving = !!editState?.saving;
+  const savingNow = useCallback(() => !!useStore.getState().gridEdits[tabId]?.[info.id]?.saving, [tabId, info.id]);
+  const setSaving = useCallback(
+    (on: boolean) => {
+      const st = useStore.getState();
+      const cur = st.gridEdits[tabId]?.[info.id];
+      if (cur) st.setGridEdit(tabId, info.id, { ...cur, saving: on || undefined });
+    },
+    [tabId, info.id],
+  );
   const onEdits = useCallback(
     (next: PendingEdits) => {
-      if (!savingRef.current) setEdits(next);
+      if (!savingNow()) setEdits(next);
     },
-    [setEdits],
+    [setEdits, savingNow],
   );
   // The same object while nothing changed: the grid's effects depend on it.
   const gridEdit = useMemo(() => (target ? { target, edits, onEdits } : null), [target, edits, onEdits]);
@@ -149,7 +159,7 @@ export function ResultView({
     }
   };
   const stopEditing = () => {
-    if (savingRef.current) return;
+    if (savingNow()) return;
     if (changes && !window.confirm(`Discard ${changes} unsaved change${changes === 1 ? "" : "s"}?`)) return;
     setTarget(null);
   };
@@ -174,12 +184,12 @@ export function ResultView({
     }
   };
   const saveEdits = async () => {
-    if (!target || !changes || savingRef.current) return;
+    if (!target || !changes || savingNow()) return;
     // From the first moment: edits made while the statements are previewed
     // or the confirmation is open would otherwise be cleared unsent.
-    savingRef.current = true;
     setSaving(true);
-    const sent = toChanges(edits);
+    const saved = edits;
+    const sent = toChanges(saved);
     // The connection the rows are saved on is the result's (the tab may be
     // on another one since), as the server checks it.
     const resultConn = useStore.getState().connections.find((c) => c.id === (stmt.output?.connection_id ?? connId));
@@ -223,7 +233,8 @@ export function ResultView({
         r = await api.applyEdits(info.id, sent, true);
       }
       setPreview(null);
-      setEdits(emptyEdits());
+      // Only what was sent: the grid's edits may have moved on meanwhile.
+      setEdits((cur) => withoutSaved(cur, saved));
       toast(
         `${formatCount(r.rows)} row${r.rows === 1 ? "" : "s"} changed${r.in_open_transaction ? " in the open transaction — COMMIT to keep" : ""}`,
         "success",
@@ -238,7 +249,6 @@ export function ResultView({
     } catch (e) {
       toast(toError(e).message, "error");
     } finally {
-      savingRef.current = false;
       setSaving(false);
     }
   };
