@@ -86,8 +86,13 @@ const LEASE_UNRENEWED: &str =
 /// another runner holds it, `None` the workspace kept failing (a few
 /// tries; a busy or locked database is not a lost lease).
 async fn renew_lease(ws: &Workspace, job_id: &str, owner: &str) -> Option<bool> {
+    renew_with(job_id, || ws.claim_job(job_id, owner, now_ms() + LEASE_MS)).await
+}
+
+/// [`renew_lease`] with the claim given (tests make it fail).
+async fn renew_with(job_id: &str, mut claim: impl FnMut() -> databrain_workspace::Result<bool>) -> Option<bool> {
     for attempt in 0..3 {
-        match ws.claim_job(job_id, owner, now_ms() + LEASE_MS) {
+        match claim() {
             Ok(held) => return Some(held),
             Err(e) => {
                 tracing::warn!(job = job_id, attempt, error = %e, "job lease not renewed (workspace error), trying again");
@@ -2953,6 +2958,35 @@ mod tests {
         let mut p: HashMap<String, ParamValue> = [(RUN_DATE.to_string(), expr.clone())].into();
         type_run_moment(&mut p);
         assert_eq!(p[RUN_DATE], expr);
+    }
+
+    /// A busy workspace is not a lost lease: two failed claims, then one
+    /// that holds, renew it (the run goes on); a claim another runner
+    /// holds is lost at once; claims that keep failing are unrenewed only
+    /// once the lease would run out before the next try.
+    #[tokio::test]
+    async fn a_busy_workspace_twice_then_free_renews_the_lease() {
+        let busy = || databrain_workspace::Error::Invalid("database is locked".into());
+        let mut tries = 0;
+        let renewed = renew_with("j", || {
+            tries += 1;
+            if tries <= 2 { Err(busy()) } else { Ok(true) }
+        })
+        .await;
+        assert_eq!((renewed, tries), (Some(true), 3));
+        assert_eq!(beat(renewed, Duration::from_secs(60)), Beat::Held, "renewed: no stop");
+        let mut tries = 0;
+        let taken = renew_with("j", || {
+            tries += 1;
+            Ok(false)
+        })
+        .await;
+        assert_eq!((taken, tries), (Some(false), 1));
+        assert_eq!(beat(taken, Duration::ZERO), Beat::Lost);
+        let failing = renew_with("j", || Err(busy())).await;
+        assert_eq!(failing, None);
+        assert_eq!(beat(failing, Duration::ZERO), Beat::Going, "the lease still holds");
+        assert_eq!(beat(failing, Duration::from_millis(LEASE_MS as u64)), Beat::Unrenewed);
     }
 
     /// A load step's try runs again only when its load never started or said
