@@ -128,16 +128,10 @@ impl Session for PgSession {
             .await
             .map_err(|e| map_err(&e))?;
         let (user, version, encryption): (String, i32, String) = (row.get(0), row.get(1), row.get(2));
-        let hashed = if version >= 100_000 && !encryption.eq_ignore_ascii_case("md5") {
-            postgres_protocol::password::scram_sha_256(new.as_bytes())
-        } else {
-            postgres_protocol::password::md5(new.as_bytes(), &user)
-        };
         // A prepared statement takes no parameters here (utility command),
         // and simple queries are logged by tokio-postgres at debug: the
         // logging leaves `tokio_postgres` at info (crates/app logging).
-        let sql = format!("ALTER USER {} PASSWORD {}", quote(&user), databrain_connector_core::quote_literal_pg(&hashed));
-        self.client().batch_execute(&sql).await.map_err(|e| map_err(&e))
+        self.client().batch_execute(&password_sql(&user, version, &encryption, new)).await.map_err(|e| map_err(&e))
     }
 
     async fn server_version(&self) -> Result<String> {
@@ -735,3 +729,41 @@ impl Session for PgSession {
 
 #[cfg(test)]
 mod tests;
+
+/// `ALTER USER` setting `new` for `user`, hashed as the server keeps it:
+/// SCRAM-SHA-256 from PostgreSQL 10 (`version`: `server_version_num`)
+/// unless `password_encryption` is `md5`, MD5 before (and on Redshift,
+/// which passes version 0). The password itself is never in the text.
+pub(crate) fn password_sql(user: &str, version: i32, encryption: &str, new: &str) -> String {
+    let hashed = if version >= 100_000 && !encryption.eq_ignore_ascii_case("md5") {
+        postgres_protocol::password::scram_sha_256(new.as_bytes())
+    } else {
+        postgres_protocol::password::md5(new.as_bytes(), user)
+    };
+    format!("ALTER USER {} PASSWORD {}", quote(user), databrain_connector_core::quote_literal_pg(&hashed))
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    /// The hash the server's version and `password_encryption` take; the
+    /// password never in the statement (it is logged at debug); a user
+    /// name with quotes quoted.
+    #[test]
+    fn password_changes_send_the_hash_only() {
+        let new = "New'pw\\-SECRET";
+        let scram = password_sql("app", 160_000, "scram-sha-256", new);
+        assert!(scram.starts_with("ALTER USER \"app\" PASSWORD 'SCRAM-SHA-256$4096:"), "{scram}");
+        assert_ne!(scram, password_sql("app", 160_000, "scram-sha-256", new), "a new salt each time");
+        let md5 = password_sql("app", 160_000, "MD5", new);
+        assert_eq!(md5, format!("ALTER USER \"app\" PASSWORD '{}'", postgres_protocol::password::md5(new.as_bytes(), "app")));
+        assert!(password_sql("app", 90_600, "on", new).contains("PASSWORD 'md5"), "before 10: MD5");
+        assert!(password_sql("app", 0, "md5", new).contains("PASSWORD 'md5"), "Redshift");
+        let odd = password_sql("o\"brien", 160_000, "scram-sha-256", new);
+        assert!(odd.starts_with("ALTER USER \"o\"\"brien\" PASSWORD '"), "{odd}");
+        for sql in [scram, md5, odd] {
+            assert!(!sql.contains("SECRET"), "{sql}");
+        }
+    }
+}

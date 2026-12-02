@@ -63,12 +63,34 @@ pub(crate) fn parse_text(t: ColType, s: &str) -> Value {
     }
 }
 
+/// A `bytea` in either output form: hex (`\\x00ff`, the default) or escape
+/// (`bytea_output = 'escape'`, which a session may set: `a\\000\\\\`,
+/// bytes outside printable ASCII as `\\ooo`, a backslash doubled). The
+/// forms can't be confused: escape output never has `\\x`.
 pub(crate) fn decode_bytea(s: &str) -> Option<Vec<u8>> {
-    let hex = s.strip_prefix("\\x")?;
-    if hex.len() % 2 != 0 {
-        return None;
+    if let Some(hex) = s.strip_prefix("\\x") {
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        return (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
     }
-    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect()
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+        } else if b.get(i + 1) == Some(&b'\\') {
+            out.push(b'\\');
+            i += 2;
+        } else {
+            let oct = b.get(i + 1..i + 4).filter(|o| o.iter().all(|c| (b'0'..=b'7').contains(c)))?;
+            out.push(u8::try_from((oct[0] - b'0') as u32 * 64 + (oct[1] - b'0') as u32 * 8 + (oct[2] - b'0') as u32).ok()?);
+            i += 4;
+        }
+    }
+    Some(out)
 }
 
 /// Parse `YYYY-MM-DD HH:MM:SS[.f]+HH[:MM[:SS]][ BC]` into UTC microseconds
@@ -102,6 +124,50 @@ mod tests {
             Value::Date(i32::try_from(databrain_connector_core::value::days_from_civil(-43, 3, 15)).unwrap())
         );
         assert!(matches!(parse_text(ColType::Timestamp, "0044-03-15 12:00:00 BC"), Value::Timestamp(_)));
+    }
+
+    /// Floats as Postgres writes them, NaN and the infinities included.
+    #[test]
+    fn floats_with_nan_and_infinities() {
+        assert!(matches!(parse_text(ColType::Float64, "NaN"), Value::Float(f) if f.is_nan()));
+        assert_eq!(parse_text(ColType::Float64, "Infinity"), Value::Float(f64::INFINITY));
+        assert_eq!(parse_text(ColType::Float64, "-Infinity"), Value::Float(f64::NEG_INFINITY));
+        assert_eq!(parse_text(ColType::Float64, "-0"), Value::Float(-0.0));
+        assert_eq!(parse_text(ColType::Float64, "1.5e-07"), Value::Float(1.5e-7));
+        assert_eq!(parse_text(ColType::Float64, "3.4028235e+38"), Value::Float(3.4028235e38));
+        assert_eq!(parse_text(ColType::Int64, "-9223372036854775808"), Value::Int(i64::MIN));
+        assert_eq!(parse_text(ColType::Bool, "f"), Value::Bool(false));
+    }
+
+    /// Times and timestamps with fractions (to the microsecond), 24:00:00,
+    /// and the infinities kept as text.
+    #[test]
+    fn times_and_fractional_timestamps() {
+        assert_eq!(parse_text(ColType::Time, "12:34:56"), Value::Time(45_296_000_000));
+        assert_eq!(parse_text(ColType::Time, "12:34:56.5"), Value::Time(45_296_500_000));
+        assert_eq!(parse_text(ColType::Time, "00:00:00.000001"), Value::Time(1));
+        assert_eq!(parse_text(ColType::Time, "24:00:00"), Value::Time(86_400_000_000));
+        let base = parse_datetime("2024-01-02 03:04:05").unwrap();
+        assert_eq!(parse_text(ColType::Timestamp, "2024-01-02 03:04:05.123456"), Value::Timestamp(base + 123_456));
+        assert_eq!(parse_text(ColType::Timestamp, "2024-01-02 03:04:05.1"), Value::Timestamp(base + 100_000));
+        assert_eq!(parse_text(ColType::Timestamp, "1969-12-31 23:59:59.75"), Value::Timestamp(-250_000));
+        assert_eq!(parse_text(ColType::TimestampTz, "2024-01-02 05:04:05.25+02"), Value::TimestampTz(base + 250_000));
+        assert_eq!(parse_text(ColType::TimestampTz, "2024-01-01 21:34:05.000001-05:30"), Value::TimestampTz(base + 1));
+        assert_eq!(parse_text(ColType::Timestamp, "infinity"), Value::Text("infinity".into()));
+        assert_eq!(parse_text(ColType::TimestampTz, "-infinity"), Value::Text("-infinity".into()));
+    }
+
+    /// `bytea` in both output forms (a session may `SET bytea_output = 'escape'`).
+    #[test]
+    fn bytea_in_hex_and_escape_form() {
+        assert_eq!(parse_text(ColType::Binary, "\\x"), Value::Bytes(vec![]));
+        assert_eq!(parse_text(ColType::Binary, "\\xDEADbeef"), Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(parse_text(ColType::Binary, "\\x0"), Value::Text("\\x0".into()), "odd length: kept as text");
+        assert_eq!(parse_text(ColType::Binary, "\\xzz"), Value::Text("\\xzz".into()));
+        assert_eq!(parse_text(ColType::Binary, "abc\\000\\377\\\\ z"), Value::Bytes(vec![b'a', b'b', b'c', 0, 255, b'\\', b' ', b'z']));
+        assert_eq!(parse_text(ColType::Binary, ""), Value::Bytes(vec![]));
+        assert_eq!(parse_text(ColType::Binary, "\\12"), Value::Text("\\12".into()), "a cut-off escape: kept as text");
+        assert_eq!(parse_text(ColType::Binary, "\\400"), Value::Text("\\400".into()), "past a byte");
     }
 
     #[test]
