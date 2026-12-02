@@ -183,13 +183,32 @@ pub struct TypeNames {
     pub boolean: &'static str,
     pub integer: &'static str,
     pub float: &'static str,
+    /// An exact decimal whose precision and scale aren't known (Postgres
+    /// `numeric` without a type modifier, Oracle `NUMBER`): a type that
+    /// holds any such value without rounding where the database has one,
+    /// else the widest the database allows with room after the point. Never
+    /// a bare `DECIMAL`, which is `(10, 0)` on MySQL, `(18, 0)` on SQL
+    /// Server and `(18, 3)` on DuckDB.
     pub decimal: &'static str,
+    /// An exact decimal of known precision and scale (Arrow `Decimal128(p,
+    /// s)`, or a database type `numeric(12,2)`): `name(p, s)`, within the
+    /// database's limits. `None`: always [`Self::decimal`].
+    pub decimal_sized: Option<DecimalSized>,
     pub date: &'static str,
     pub timestamp: &'static str,
     pub timestamp_tz: &'static str,
     pub time: &'static str,
     pub binary: &'static str,
     pub text: &'static str,
+}
+
+/// `name(p, s)` for an exact decimal of known precision and scale, at most
+/// `max_precision` digits, `max_scale` of them after the point.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct DecimalSized {
+    pub name: &'static str,
+    pub max_precision: u16,
+    pub max_scale: u16,
 }
 
 /// Text literal style.
@@ -332,6 +351,9 @@ pub struct LoadTraits {
     /// one after the other). For a database where each INSERT waits seconds
     /// for its commit and concurrent appends don't conflict (Databricks).
     pub parallel_inserts: usize,
+    /// No column type keeps a time zone (MySQL's DATETIME): a timestamp with
+    /// one is written as its UTC time, the same instant whatever offset it had.
+    pub utc_timestamps: bool,
 }
 
 /// How "first rows of a table" is written (explorer preview, AI samples).
@@ -441,7 +463,9 @@ pub const STANDARD_TYPES: TypeNames = TypeNames {
     boolean: "BOOLEAN",
     integer: "BIGINT",
     float: "DOUBLE",
+    // Postgres: NUMERIC without a modifier keeps any value as it is.
     decimal: "NUMERIC",
+    decimal_sized: Some(DecimalSized { name: "NUMERIC", max_precision: 1000, max_scale: 1000 }),
     date: "DATE",
     timestamp: "TIMESTAMP",
     timestamp_tz: "TIMESTAMP",
@@ -474,6 +498,7 @@ pub const STANDARD_LOAD: LoadTraits = LoadTraits {
     delete_all: "DELETE FROM {}",
     insert_settings: "",
     parallel_inserts: 1,
+    utc_timestamps: false,
 };
 
 /// Starting point for a new source: standard SQL, two name levels,
@@ -517,7 +542,8 @@ pub const SQLITE: SourceTraits = SourceTraits {
     formatter: "sqlite",
     syntax: SqlSyntax { backtick: true, brackets: true, block_end: BlockEnd::EndWord, block_objects: &["TRIGGER"], ..STANDARD_SYNTAX },
     load: Some(LoadTraits {
-        types: TypeNames { integer: "INTEGER", float: "REAL", ..STANDARD_TYPES },
+        // NUMERIC affinity: a precision and scale would be ignored.
+        types: TypeNames { integer: "INTEGER", float: "REAL", decimal_sized: None, ..STANDARD_TYPES },
         // Local, in one transaction: the byte limit ends a statement first.
         default_rows: 5_000,
         default_bytes: 1_000_000,
@@ -579,7 +605,16 @@ pub const MYSQL: SourceTraits = SourceTraits {
         ..STANDARD_SYNTAX
     },
     load: Some(LoadTraits {
-        types: TypeNames { timestamp: "DATETIME(6)", timestamp_tz: "DATETIME(6)", ..STANDARD_TYPES },
+        types: TypeNames {
+            // MySQL's widest: 65 digits, 30 after the point.
+            decimal: "DECIMAL(65, 30)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 65, max_scale: 30 }),
+            timestamp: "DATETIME(6)",
+            // No type keeps an offset: the instant goes in as UTC (`utc_timestamps`).
+            timestamp_tz: "DATETIME(6)",
+            ..STANDARD_TYPES
+        },
+        utc_timestamps: true,
         // Under max_allowed_packet's smallest default (4 MB on 5.7; 64 MB on
         // 8.0): a statement past it closes the connection.
         default_rows: 5_000,
@@ -617,6 +652,8 @@ pub const MSSQL: SourceTraits = SourceTraits {
         types: TypeNames {
             boolean: "BIT",
             float: "FLOAT",
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 38 }),
             timestamp: "DATETIME2",
             timestamp_tz: "DATETIMEOFFSET",
             binary: "VARBINARY(MAX)",
@@ -671,6 +708,7 @@ pub const ORACLE: SourceTraits = SourceTraits {
             integer: "NUMBER(19)",
             float: "BINARY_DOUBLE",
             decimal: "NUMBER",
+            decimal_sized: Some(DecimalSized { name: "NUMBER", max_precision: 38, max_scale: 127 }),
             timestamp_tz: "TIMESTAMP WITH TIME ZONE",
             time: "VARCHAR2(32)",
             text: "CLOB",
@@ -715,7 +753,14 @@ pub const SNOWFLAKE: SourceTraits = SourceTraits {
         ..STANDARD_SYNTAX
     },
     load: Some(LoadTraits {
-        types: TypeNames { decimal: "DECIMAL(38, 10)", timestamp_tz: "TIMESTAMP_TZ", binary: "BINARY", text: "VARCHAR", ..STANDARD_TYPES },
+        types: TypeNames {
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 37 }),
+            timestamp_tz: "TIMESTAMP_TZ",
+            binary: "BINARY",
+            text: "VARCHAR",
+            ..STANDARD_TYPES
+        },
         // Each INSERT is a commit: as many rows as 1 MB of SQL holds.
         default_rows: 10_000,
         default_bytes: 1_000_000,
@@ -743,7 +788,13 @@ pub const DATABRICKS: SourceTraits = SourceTraits {
     formatter: "spark",
     syntax: SqlSyntax { backslash_escapes: true, backslash_in_double_quotes: true, backtick: true, raw_strings: true, ..STANDARD_SYNTAX },
     load: Some(LoadTraits {
-        types: TypeNames { decimal: "DECIMAL(38, 10)", binary: "BINARY", text: "STRING", ..STANDARD_TYPES },
+        types: TypeNames {
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 38 }),
+            binary: "BINARY",
+            text: "STRING",
+            ..STANDARD_TYPES
+        },
         // Each INSERT is a Delta commit taking seconds whatever its size:
         // few large ones load far faster than many small ones.
         default_rows: 10_000,
@@ -793,6 +844,7 @@ pub const BIGQUERY: SourceTraits = SourceTraits {
             integer: "INT64",
             float: "FLOAT64",
             decimal: "BIGNUMERIC",
+            decimal_sized: None,
             timestamp: "DATETIME",
             timestamp_tz: "TIMESTAMP",
             binary: "BYTES",
@@ -826,7 +878,12 @@ pub const DUCKDB: SourceTraits = SourceTraits {
     syntax: SqlSyntax { dollar: DollarQuotes::Tagged, escape_strings: true, nested_block_comments: true, ..STANDARD_SYNTAX },
     // Local, in one transaction: fewer, larger statements to parse.
     load: Some(LoadTraits {
-        types: TypeNames { timestamp_tz: "TIMESTAMPTZ", ..STANDARD_TYPES },
+        types: TypeNames {
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 38 }),
+            timestamp_tz: "TIMESTAMPTZ",
+            ..STANDARD_TYPES
+        },
         default_rows: 10_000,
         default_bytes: 8 * MB,
         // DuckDB reads `X'00ff'` as the text "x00ff", not bytes.
@@ -864,6 +921,7 @@ pub const CLICKHOUSE_LOAD: LoadTraits = LoadTraits {
         integer: "Int64",
         float: "Float64",
         decimal: "Decimal(38, 10)",
+        decimal_sized: Some(DecimalSized { name: "Decimal", max_precision: 76, max_scale: 76 }),
         date: "Date32",
         timestamp: "DateTime64(6)",
         timestamp_tz: "DateTime64(6, 'UTC')",

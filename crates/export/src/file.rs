@@ -180,6 +180,138 @@ mod tests {
         assert!(export_to_string(b.schema(), [&b], ExportOptions::new(ExportFormat::Xlsx)).is_err());
     }
 
+    /// The first sheet's XML of an .xlsx file.
+    fn sheet_xml(path: &std::path::Path) -> String {
+        use std::io::Read;
+        let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut xml = String::new();
+        z.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
+        xml
+    }
+
+    /// The `<c …>…</c>` element of cell `cell` (`B2`), or None for no cell.
+    fn cell<'a>(xml: &'a str, cell: &str) -> Option<&'a str> {
+        let at = xml.find(&format!("<c r=\"{cell}\""))?;
+        let rest = &xml[at..];
+        let end = if rest[..rest.find('>').unwrap()].ends_with('/') { rest.find('>').unwrap() + 1 } else { rest.find("</c>").unwrap() + 4 };
+        Some(&rest[..end])
+    }
+
+    /// Cells keep their kind: an integer of more digits than Excel keeps
+    /// stays text, a decimal and a boolean become a number and a boolean, a
+    /// NULL is no cell at all; text past a cell's 32,767 characters (UTF-16
+    /// units) is cut, ending with `…`.
+    #[test]
+    fn xlsx_cells_keep_their_kind() {
+        use databrain_connector_core::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
+        let long = "x".repeat(40_000);
+        let emoji = "😀".repeat(20_000); // 40,000 UTF-16 units
+        let b = RecordBatch::try_from_iter([
+            ("big", std::sync::Arc::new(Int64Array::from(vec![Some(12345678901234567), None, Some(42)])) as ArrayRef),
+            ("x", std::sync::Arc::new(Float64Array::from(vec![Some(2.5), Some(-0.125), None])) as ArrayRef),
+            ("ok", std::sync::Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])) as ArrayRef),
+            ("t", std::sync::Arc::new(StringArray::from(vec![Some(long.as_str()), Some(emoji.as_str()), Some("ünï 😀 <&>")])) as ArrayRef),
+        ])
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cells.xlsx");
+        assert_eq!(export_file(&p, b.schema(), std::slice::from_ref(&b), ExportOptions::new(ExportFormat::Xlsx)).unwrap(), 3);
+        let xml = sheet_xml(&p);
+        let a2 = cell(&xml, "A2").unwrap();
+        assert!(a2.contains("t=\"inlineStr\"") && a2.contains("<t>12345678901234567</t>"), "{a2}");
+        assert_eq!(cell(&xml, "A3"), None, "NULL: no cell");
+        assert!(cell(&xml, "A4").unwrap().contains("<v>42</v>"));
+        let b2 = cell(&xml, "B2").unwrap();
+        assert!(!b2.contains("t=") && b2.contains("<v>2.5</v>"), "{b2}");
+        assert!(cell(&xml, "B3").unwrap().contains("<v>-0.125</v>"));
+        assert!(cell(&xml, "C2").unwrap().contains("t=\"b\"") && cell(&xml, "C2").unwrap().contains("<v>1</v>"));
+        assert!(cell(&xml, "C3").unwrap().contains("<v>0</v>"));
+        assert_eq!(cell(&xml, "C4"), None);
+        let text = |c: &str| {
+            let x = cell(&xml, c).unwrap();
+            let start = x.find("<t>").or_else(|| x.find("<t xml:space=\"preserve\">")).unwrap();
+            let start = start + x[start..].find('>').unwrap() + 1;
+            x[start..x.rfind("</t>").unwrap()].to_string()
+        };
+        let cut = text("D2");
+        assert_eq!(cut.encode_utf16().count(), 32_767);
+        assert!(cut.ends_with('…') && cut.starts_with("xxx"));
+        let cut = text("D3");
+        assert_eq!(cut.encode_utf16().count(), 32_767, "emoji count twice");
+        assert!(cut.ends_with("😀…"));
+        assert_eq!(text("D4"), "ünï 😀 &lt;&amp;&gt;");
+        // Short text is kept as it is.
+        assert_eq!(crate::xlsx::cell_text("abc".into()), "abc");
+        assert_eq!(crate::xlsx::cell_text("😀".repeat(16_383)).encode_utf16().count(), 32_766, "under the limit: whole");
+    }
+
+    /// More rows than an Excel sheet holds are refused with a clear error
+    /// before anything is written (checked on rows that cost no memory).
+    #[test]
+    fn xlsx_refuses_more_rows_than_a_sheet_holds() {
+        use databrain_connector_core::arrow::array::{ArrayRef, NullArray};
+        let rows = |n: usize| RecordBatch::try_from_iter([("n", std::sync::Arc::new(NullArray::new(n)) as ArrayRef)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("big.xlsx");
+        let mut w = FileWriter::create(&dest, rows(0).schema(), ExportOptions::new(ExportFormat::Xlsx)).unwrap();
+        w.write(&rows(XLSX_MAX_ROWS - 1)).unwrap();
+        let e = w.write(&rows(1)).unwrap_err().to_string();
+        assert!(e.contains("Excel supports at most 1048575 rows") && e.contains("Use CSV or Parquet"), "{e}");
+        drop(w);
+        let mut w = FileWriter::create(&dest, rows(0).schema(), ExportOptions::new(ExportFormat::Xlsx)).unwrap();
+        assert!(w.write(&rows(XLSX_MAX_ROWS)).is_err(), "one batch past the limit");
+        drop(w);
+        assert!(!dest.exists());
+        let e = export_file(&dest, rows(0).schema(), &[rows(XLSX_MAX_ROWS)], ExportOptions::new(ExportFormat::Xlsx)).unwrap_err().to_string();
+        assert!(e.contains("at most 1048575 rows"), "{e}");
+    }
+
+    /// No rows: a file that opens, with the columns. Parquet keeps the
+    /// columns' types and metadata (exact decimals as text with their
+    /// database type, timestamps with their time zone), with or without rows.
+    #[test]
+    fn empty_exports_keep_the_columns() {
+        use databrain_connector_core::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
+        use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use databrain_connector_core::value::META_DB_TYPE;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let md = std::collections::HashMap::from([(META_DB_TYPE.to_string(), "numeric(12,2)".to_string())]);
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("amount", DataType::Utf8, true).with_metadata(md),
+            Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into())), true),
+        ]));
+        let dir = tempfile::tempdir().unwrap();
+        let one = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["12.50"])) as ArrayRef,
+                std::sync::Arc::new(TimestampMicrosecondArray::from(vec![1_767_225_600_000_000]).with_timezone("+02:00")) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        for (name, batches) in [("empty.parquet", vec![]), ("one.parquet", vec![one.clone()])] {
+            let p = dir.path().join(name);
+            assert_eq!(export_file(&p, schema.clone(), &batches, ExportOptions::new(ExportFormat::Parquet)).unwrap(), batches.len() as u64);
+            let r = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&p).unwrap()).unwrap();
+            let read = r.schema().clone();
+            assert_eq!(read.fields().len(), 2, "{name}");
+            assert_eq!(read.field(0).data_type(), &DataType::Utf8);
+            assert_eq!(read.field(0).metadata().get(META_DB_TYPE).map(String::as_str), Some("numeric(12,2)"), "{name}");
+            assert_eq!(read.field(1).data_type(), &DataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into())), "{name}");
+            let got: Vec<RecordBatch> = r.build().unwrap().collect::<std::result::Result<_, _>>().unwrap();
+            assert_eq!(got.iter().map(|b| b.num_rows()).sum::<usize>(), batches.len(), "{name}");
+            if let Some(b) = got.first() {
+                assert_eq!(b.column(0), one.column(0));
+                assert_eq!(b.column(1), one.column(1));
+            }
+        }
+        let p = dir.path().join("empty.xlsx");
+        assert_eq!(export_file(&p, schema.clone(), &[], ExportOptions::new(ExportFormat::Xlsx)).unwrap(), 0);
+        let xml = sheet_xml(&p);
+        assert!(cell(&xml, "A1").unwrap().contains("<t>amount</t>") && cell(&xml, "B1").unwrap().contains("<t>at</t>"), "{xml}");
+        assert_eq!(cell(&xml, "A2"), None);
+    }
+
     /// The destination is replaced only by a finished export: a dropped or
     /// failed writer leaves it whole, a link there is replaced (not written
     /// through), and no temporary file is left behind.

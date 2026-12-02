@@ -154,3 +154,75 @@ async fn export_reads_through_the_open_transaction() {
     let after = run(&st, &conn, "select count(*) from t", None).await;
     assert_eq!(after.result.unwrap().total_rows, 1);
 }
+
+/// Stop a long full export into a file that exists: it fails as cancelled,
+/// the file is left as it was, no temporary file stays behind, and the
+/// tab's open transaction (the export ran on its session) is still usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_export_leaves_the_file_and_the_transaction() {
+    use databrain_auth::AuthMethod;
+    use databrain_connector_core::{ConnectionConfig, ConnectorKind};
+    use databrain_workspace::{ConnectionProfile, EnvTag};
+    let ui = Arc::new(Ui::default());
+    let st = Arc::new(AppState::new(Arc::new(Workspace::open_in_memory().unwrap()), Arc::new(MemoryStore::default()), Arc::new(Quiet), ui.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None);
+    c.file_path = Some(dir.path().join("tx.db").to_string_lossy().into_owned());
+    let profile = ConnectionProfile {
+        id: String::new(),
+        name: "tx".into(),
+        config: c,
+        color: None,
+        env: EnvTag::None,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: Default::default(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let conn = api::save_connection(&st, api::SaveConnectionArgs { profile, secret: None, clear_secret: false, extra_secrets: Default::default() }).unwrap().id;
+    run(&st, &conn, "create table t (a int)", None).await;
+    run(&st, &conn, "begin", None).await;
+    run(&st, &conn, "insert into t values (1), (2)", None).await;
+    // Minutes of rows if nothing stops it.
+    let r = run(
+        &st,
+        &conn,
+        "with recursive n(i) as (select 1 union all select i + 1 from n where i < 500000000) select i, (select count(*) from t) as seen from n",
+        Some(10),
+    )
+    .await;
+    let info = r.result.unwrap_or_else(|| panic!("{:?}", r.error));
+    assert!(info.truncated);
+    let path = dir.path().join("out.csv");
+    std::fs::write(&path, "old contents\n").unwrap();
+    let export = {
+        let (st, id, path) = (st.clone(), info.id.clone(), path.to_string_lossy().into_owned());
+        tokio::spawn(async move { api::export_full_result(&st, &id, ExportOptions::new(ExportFormat::Csv), path, "long").await })
+    };
+    // Once rows are being written.
+    let writing = || ui.0.lock().iter().any(|(c, v)| c == api::EXPORT_EVENT && v["phase"] == "writing" && v["rows"].as_u64().is_some_and(|n| n > 0));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !writing() {
+        assert!(std::time::Instant::now() < end, "the export never wrote rows");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(st.engine.cancel_export("long"), "an export to stop");
+    let e = tokio::time::timeout(std::time::Duration::from_secs(20), export).await.expect("stopped in time").unwrap().unwrap_err();
+    assert_eq!(e.kind, "cancelled", "{e:?}");
+    assert!(!st.engine.cancel_export("long"), "nothing left to stop");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old contents\n", "the file is as it was");
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().ends_with(".partial")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(st.engine.exported_file("long").is_none());
+    // The transaction goes on: its rows are there, a statement runs, and rollback undoes them.
+    let seen = run(&st, &conn, "select count(*) from t", None).await;
+    let page = api::fetch_page(&st, seen.result.unwrap().id, Default::default(), 0, 1).await.unwrap();
+    assert_eq!(page.rows[0][0].as_deref(), Some("2"), "the uncommitted rows are still there");
+    let ins = run(&st, &conn, "insert into t values (3)", None).await;
+    assert!(ins.error.is_none(), "{:?}", ins.error);
+    run(&st, &conn, "rollback", None).await;
+    let after = run(&st, &conn, "select count(*) from t", None).await;
+    let page = api::fetch_page(&st, after.result.unwrap().id, Default::default(), 0, 1).await.unwrap();
+    assert_eq!(page.rows[0][0].as_deref(), Some("0"), "rolled back");
+}

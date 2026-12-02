@@ -886,6 +886,7 @@ mod tests {
             batch_rows: None,
             batch_kb: None,
             load_insert_only: false,
+            load_empty_clears: false,
             export_folder: None,
             export_file: None,
             export_format: FileFormat::Csv,
@@ -894,6 +895,64 @@ mod tests {
             incremental_column: None,
             incremental_start: None,
             last_run: None,
+        }
+    }
+
+    /// Two processes (each its own Workspace on the file) ask a run stop and
+    /// a step stop at the same moment: the request holds both. And with a
+    /// third taking requests meanwhile (a runner's heartbeat), every ask is
+    /// in what was taken or what is left: none is lost.
+    #[test]
+    fn stop_requests_from_two_processes_lose_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws.db");
+        drop(Workspace::open(&path).unwrap());
+        let (a, b, runner) = (Workspace::open(&path).unwrap(), Workspace::open(&path).unwrap(), Workspace::open(&path).unwrap());
+        for i in 0..40 {
+            let job = format!("job{i}");
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    both.wait();
+                    a.request_job_stop(&job, 7, "terminal").unwrap();
+                });
+                s.spawn(|| {
+                    both.wait();
+                    b.request_job_step_stop(&job, 7, "n2", "app").unwrap();
+                });
+            });
+            let ask = runner.job_stop_ask(&job).unwrap().expect("asked");
+            assert!(ask.run_id == 7 && ask.whole && ask.steps == ["n2"], "{i}: {ask:?}");
+            assert_eq!(runner.take_job_stop(&job).unwrap(), Some(ask));
+            assert_eq!(runner.job_stop_ask(&job).unwrap(), None, "taken");
+
+            // A take between (or around) them: what it took and what is left hold both.
+            let job = format!("taken{i}");
+            let three = std::sync::Barrier::new(3);
+            let taken = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    three.wait();
+                    a.request_job_stop(&job, 7, "terminal").unwrap();
+                });
+                s.spawn(|| {
+                    three.wait();
+                    b.request_job_step_stop(&job, 7, "n2", "app").unwrap();
+                });
+                s.spawn(|| {
+                    three.wait();
+                    for _ in 0..3 {
+                        if let Some(t) = runner.take_job_stop(&job).unwrap() {
+                            taken.lock().unwrap().push(t);
+                        }
+                    }
+                });
+            });
+            let mut seen = taken.into_inner().unwrap();
+            seen.extend(runner.take_job_stop(&job).unwrap());
+            assert!(seen.iter().any(|t| t.whole), "{i}: the run stop was lost: {seen:?}");
+            assert!(seen.iter().any(|t| t.steps.iter().any(|s| s == "n2")), "{i}: the step stop was lost: {seen:?}");
+            assert!(seen.iter().all(|t| t.run_id == 7));
         }
     }
 

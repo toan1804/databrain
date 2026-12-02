@@ -46,6 +46,12 @@ batch_kb?: number | null,
  */
 load_insert_only?: boolean, 
 /**
+ * Load (Delete rows then insert, Replace table, Sync): a run with no
+ * rows empties the table. Off (the default), such a run is refused, as
+ * no rows is almost always an upstream mistake.
+ */
+load_empty_clears?: boolean, 
+/**
  * Export: folder of the file (empty = Downloads).
  */
 export_folder?: string | null, 

@@ -855,6 +855,59 @@ async fn failed_loads_say_whether_they_kept_nothing() {
     assert!(sent.is_empty());
 }
 
+/// Stop right after a load's first INSERT (a hook on its progress, so not
+/// a matter of timing): it fails as cancelled, says it kept nothing (the
+/// job's retry and incremental mark go by it), and the table keeps the rows
+/// it had; the same while a Merge stages its rows.
+#[tokio::test]
+async fn a_load_stopped_after_its_first_batch_keeps_nothing() {
+    use databrain_connector_core::arrow::array::{Int64Array, StringArray};
+    use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+    struct StopAfterFirst {
+        cancel: databrain_connector_core::CancellationToken,
+        failed: parking_lot::Mutex<Vec<bool>>,
+        batches: parking_lot::Mutex<u64>,
+    }
+    impl crate::load::LoadObserver for StopAfterFirst {
+        fn event(&self, e: crate::load::LoadEvent) {
+            match e {
+                crate::load::LoadEvent::Progress { done, .. } if done > 0 => {
+                    *self.batches.lock() += 1;
+                    self.cancel.cancel();
+                }
+                crate::load::LoadEvent::Failed { kept_nothing } => self.failed.lock().push(kept_nothing),
+                _ => {}
+            }
+        }
+    }
+    let f = fixture(EnvTag::Dev);
+    let s = f.engine.session_for_tests(&f.conn_id).await.unwrap();
+    s.execute(databrain_connector_core::Statement::internal("create table t (id integer, v text)"), Default::default()).await.unwrap().collect().await.unwrap();
+    s.execute(databrain_connector_core::Statement::internal("insert into t values (1, 'kept')"), Default::default()).await.unwrap().collect().await.unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("v", DataType::Utf8, true)]));
+    let n = 1000i64;
+    let batch = databrain_connector_core::arrow::record_batch::RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(10..10 + n)), Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("new {i}"))))],
+    )
+    .unwrap();
+    let rows = crate::load::LoadRows { schema, batches: vec![batch] };
+    use databrain_workspace::LoadMode;
+    for mode in [LoadMode::Append, LoadMode::Truncate, LoadMode::Merge] {
+        let obs = StopAfterFirst { cancel: Default::default(), failed: Default::default(), batches: Default::default() };
+        let spec = crate::load::LoadSpec { table: "t".into(), mode, key_columns: vec!["id".into()], batch_rows: Some(1), ..Default::default() };
+        let e = f.engine.load_rows(&rows, &f.conn_id, "l", &spec, &obs.cancel, &obs).await.unwrap_err();
+        assert_eq!(e.kind, "cancelled", "{mode:?}: {e:?}");
+        assert_eq!(*obs.batches.lock(), 1, "{mode:?}: stopped after the first batch");
+        assert_eq!(*obs.failed.lock(), [true], "{mode:?}: kept nothing");
+        let s = f.engine.session_for_tests(&f.conn_id).await.unwrap();
+        let left = databrain_connector_core::query_text(&*s, "select count(*), max(v) from t").await.unwrap();
+        assert_eq!(left, vec![vec![Some("1".to_string()), Some("kept".to_string())]], "{mode:?}");
+        let stages = databrain_connector_core::query_text(&*s, "select count(*) from sqlite_master where name like 'databrain_stage%'").await.unwrap();
+        assert_eq!(stages[0][0].as_deref(), Some("0"), "{mode:?}");
+    }
+}
+
 /// A load into a production connection asks first, like a run: unconfirmed
 /// it writes nothing (code `needs_confirmation`); a dry run doesn't ask;
 /// confirmed, it loads. A non-production connection doesn't ask.
