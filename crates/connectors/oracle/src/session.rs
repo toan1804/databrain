@@ -751,7 +751,9 @@ mod tests {
         if let Ok(q) = s.execute(databrain_connector_core::Statement::internal("drop table db_xml purge"), ExecOptions::default()).await {
             let _ = q.collect().await;
         }
-        run(&s, "create table db_xml (id number primary key, doc xmltype)").await;
+        // In USERS: XMLTYPE is kept in a SecureFiles LOB, which SYSTEM (the
+        // system user's default tablespace) can't hold (ORA-43853).
+        run(&s, "create table db_xml (id number primary key, doc xmltype) tablespace users").await;
         for (id, len) in [(1, 10), (2, 3_000), (3, 40_000), (4, 100_000)] {
             // A CLOB built in PL/SQL: past 4000 characters a string can't be concatenated.
             run(
@@ -1098,10 +1100,31 @@ mod tests {
         assert_eq!((f(10).as_str(), types[10].as_str()), ("42", "Int64"));
         assert_eq!(types[9], "Float64");
 
+        // Dates before 1970 and before year 1, a zone west of UTC, BOOLEAN (23ai).
+        let r = run("select timestamp '1969-12-31 23:59:59.250000' as a, date '-0044-03-15' as b, \
+                     timestamp '2024-01-02 03:04:05 -05:30' as c, true as d, to_char(date '-0044-03-15', 'SYYYY-MM-DD') as e from dual")
+        .await
+        .unwrap();
+        let b = &r.batches[0];
+        let f = |i: usize| {
+            databrain_connector_core::arrow::util::display::ArrayFormatter::try_new(b.column(i).as_ref(), &Default::default()).unwrap().value(0).to_string()
+        };
+        let types: Vec<String> = b.schema().fields().iter().map(|f| f.data_type().to_string()).collect();
+        assert_eq!(f(0), "1969-12-31T23:59:59.250", "{driver}");
+        // Oracle's own year label (it has no year 0: -44 is 44 BC), as Oracle shows it (docs/TODO.md).
+        assert_eq!((f(1).as_str(), f(4).as_str()), ("-0044-03-15T00:00:00", "-0044-03-15"), "{driver}");
+        assert_eq!((f(2).as_str(), types[2].as_str()), ("2024-01-02T08:34:05Z", "Timestamp(µs, \"UTC\")"), "{driver}");
+        // The thin driver's protocol level gets BOOLEAN as NUMBER from the server (docs/TODO.md).
+        let want = if driver == "thin" { ("1", "Utf8") } else { ("true", "Boolean") };
+        assert_eq!((f(3).as_str(), types[3].as_str()), want, "{driver}");
+
         // XMLTYPE table columns (stored as CLOB or binary XML): go-ora fails
         // on them ("invalid size for GetInt64"); the helper reads them as text.
         let _ = run("drop table kb_xml purge").await;
-        run("create table kb_xml (id number, x sys.xmltype, y xmltype) xmltype column x store as clob xmltype column y store as binary xml").await.unwrap();
+        // In USERS: SecureFiles LOBs can't be kept in SYSTEM (ORA-43853).
+        run("create table kb_xml (id number, x sys.xmltype, y xmltype) xmltype column x store as clob xmltype column y store as binary xml tablespace users")
+            .await
+            .unwrap();
         run("insert into kb_xml values (1, xmltype('<a>1</a>'), xmltype('<b>2</b>'))").await.unwrap();
         run("insert into kb_xml values (2, null, null)").await.unwrap();
         let x = run("select id, x, y from kb_xml order by id").await.unwrap();
