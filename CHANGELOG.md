@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- **Result toolbar cut off Export in a smaller window:** its buttons dropped their labels only when the result pane was under 768 px wide (in practice, when the AI panel was open), but with Keep and Compare with… the labels need about 1,010 px, so a window of roughly 1,070–1,310 px cut Export in half. The labels now drop whenever they don't fit, and come back when they do; if even the icons don't fit, the toolbar scrolls sideways.
+
 ## 0.5.4 - 2026-12-02
 
 ### Added

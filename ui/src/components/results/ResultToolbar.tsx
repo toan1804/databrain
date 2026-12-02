@@ -9,6 +9,7 @@ import type { EditTarget, OutputInfo, ResultInfo, ViewSpec } from "../../lib/typ
 import { filterLabel } from "../../lib/util";
 import { useStore, type StatementRun } from "../../store";
 import { kbd } from "../../lib/platform";
+import { useLabelsFit } from "../../lib/hooks";
 
 /** The result's toolbar: view mode, row filters, sort, find, value panel, AI, edit, load and export. */
 export function ResultToolbar({
@@ -61,8 +62,10 @@ export function ResultToolbar({
   /** No Edit and no Keep (another tab's result, added here). */
   readOnly?: boolean;
 }) {
+  // Labels show only while they fit; past that the row scrolls (no scrollbar) so Export stays reachable.
+  const toolbar = useLabelsFit<HTMLDivElement>();
   return (
-    <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-2">
+    <div ref={toolbar} className="group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto border-b border-line px-2">
       {stmt.output && <OutputChip output={stmt.output} readOnly={readOnly} />}
       {stmt.output && !readOnly && <KeepButton tabId={tabId} output={stmt.output} />}
       {readOnly && (
@@ -165,7 +168,7 @@ export function ResultToolbar({
           });
         }}
       >
-        <Sparkles size={13} /> <span className="hidden @3xl:inline">Ask AI</span>
+        <Sparkles size={13} /> <span className="group-data-compact:hidden">Ask AI</span>
       </button>
       {!readOnly && <button
         className={`btn-ghost shrink-0 whitespace-nowrap border py-1 ${target ? "border-accent text-accent" : "border-line"}`}
@@ -176,7 +179,7 @@ export function ResultToolbar({
         onClick={() => (target ? stopEditing() : void startEditing())}
         title="Edit cells, add and delete rows of the table this result comes from (needs a primary key)"
       >
-        {checkingEdit ? <Loader2 size={13} className="animate-spin" /> : <Pencil size={13} />} <span className="hidden @3xl:inline">Edit</span>
+        {checkingEdit ? <Loader2 size={13} className="animate-spin" /> : <Pencil size={13} />} <span className="group-data-compact:hidden">Edit</span>
       </button>}
       <button
         className="btn-ghost shrink-0 whitespace-nowrap border border-line py-1"
@@ -184,7 +187,7 @@ export function ResultToolbar({
         onClick={() => setLoadOpen(true)}
         title="Copy these rows into a table of any connection (insert, replace, update or merge by key)"
       >
-        <Upload size={13} /> <span className="hidden @3xl:inline">Load into…</span>
+        <Upload size={13} /> <span className="group-data-compact:hidden">Load into…</span>
       </button>
       {stmt.output && (
         <button
@@ -193,7 +196,7 @@ export function ResultToolbar({
           title="Compare this result with another result, a table or a file"
           onClick={() => stmt.output && useStore.getState().openCompareDialog({ initial: stmt.output })}
         >
-          <GitCompare size={13} /> <span className="hidden @3xl:inline">Compare with…</span>
+          <GitCompare size={13} /> <span className="group-data-compact:hidden">Compare with…</span>
         </button>
       )}
       <button
@@ -202,7 +205,7 @@ export function ResultToolbar({
         title="Export"
         onClick={() => setExportOpen(true)}
       >
-        <Download size={13} /> <span className="hidden @3xl:inline">Export</span>
+        <Download size={13} /> <span className="group-data-compact:hidden">Export</span>
       </button>
     </div>
   );
@@ -223,7 +226,7 @@ function KeepButton({ tabId, output }: { tabId: string; output: OutputInfo }) {
       }
       onClick={() => void keepResult(tabId, output, !output.kept)}
     >
-      <Pin size={13} /> <span className="hidden @3xl:inline">{output.kept ? "Kept" : "Keep"}</span>
+      <Pin size={13} /> <span className="group-data-compact:hidden">{output.kept ? "Kept" : "Keep"}</span>
     </button>
   );
 }

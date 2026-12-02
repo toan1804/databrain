@@ -50,7 +50,7 @@ export function GridViewsMenu({ info, view, sourceKey, onApply }: { info: Result
         title="Saved views: filters, sort and quick filter, by column name"
         onClick={(e) => setAt({ x: e.clientX, y: e.clientY + 10 })}
       >
-        <Bookmark size={13} /> <span className="hidden @3xl:inline">Views</span>
+        <Bookmark size={13} /> <span className="group-data-compact:hidden">Views</span>
         {offered.length > 0 && <span className="text-[10.5px] text-muted">{offered.length}</span>}
         <ChevronDown size={11} />
       </button>
