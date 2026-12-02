@@ -128,7 +128,7 @@ Outputs of any connection are Arrow and can be joined in the Results connection 
   - `keyed: false` when the database has no row-level UPDATE/MERGE (hides Update, Merge and Sync by key);
   - `transactions: None` when the load can't run in one transaction (each statement commits; the run says so). `ddl_commits: true` when DDL commits implicitly.
 - **Names in load problems and DDL hints:** `catalog_word`, `schema_word`, `create_catalog_sql` and `create_schema_sql` in `crates/query-engine/src/load.rs`.
-- **Tables a step reads and writes** (job dependencies, AI table rules): `table_refs` in `crates/connector-core/src/tables.rs` (SQL via the parser; non-SQL languages are `opaque` unless you add an analyzer, as MongoDB does with `set_mongo_analyzer`).
+- **Tables a step reads and writes** (job dependencies, AI table rules, PII masking): `table_refs` in `crates/connector-core/src/tables.rs` (SQL via the parser; non-SQL languages are `opaque` unless you add an analyzer, as MongoDB does with `set_mongo_analyzer`). Add the engine's functions that read a table named in a string, run SQL from text (here or on another server), or return another query's rows to `reads_through_text`, with a refused test for each in `tables_read_through_text_are_hidden` and an allowed case for the engine: otherwise such a function is reported as a read of a table named after it, which no rule matches. A way of naming a table that sqlparser reads wrong for the engine is fixed in `parser_text`.
 - **Text escaping** of `:name` values and loads: `quote_string` in `crates/connector-core/src/sql/params.rs`. Add an arm if the database reads `\` in strings or doesn't take `''`.
 
 ### 3.10 AI assistant

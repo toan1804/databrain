@@ -524,6 +524,39 @@ pub(crate) fn code_text_values(sql: &str, kind: crate::types::ConnectorKind) -> 
     code_text_with(sql, kind, true)
 }
 
+/// The byte ranges of `sql`'s tokens as code, read like [`code_text`]:
+/// words (letters, digits, `_`, `$`), each other character on its own,
+/// and quoted text whole (a `'…'` string, a `"…"` name); comments and
+/// whitespace are no tokens.
+pub(crate) fn code_tokens(sql: &str, kind: crate::types::ConnectorKind) -> Vec<(usize, usize)> {
+    let syntax = kind.traits().syntax;
+    let b = sql.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some((end, what)) = skip_token(sql, i, &syntax) {
+            let end = end.max(i + 1).min(b.len());
+            if what != Skipped::Comment {
+                out.push((i, end));
+            }
+            i = end;
+        } else if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if word(b[i]) {
+            let s = i;
+            while i < b.len() && word(b[i]) && skip_token(sql, i, &syntax).is_none() {
+                i += 1;
+            }
+            out.push((s, i));
+        } else {
+            out.push((i, i + 1));
+            i += 1;
+        }
+    }
+    out
+}
+
 fn code_text_with(sql: &str, kind: crate::types::ConnectorKind, values: bool) -> String {
     let syntax = kind.traits().syntax;
     let mut code = String::with_capacity(sql.len());
