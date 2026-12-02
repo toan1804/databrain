@@ -57,6 +57,17 @@ pub(crate) fn store_connection(state: &AppState, mut args: SaveConnectionArgs) -
             args.clear_secret = false;
         }
     }
+    // Nothing else that holds a secret is kept in workspace.db: options
+    // named for one (`token`, `client_secret`: no connector reads such an
+    // option, the keychain slots hold them) and a password in any other
+    // option's URL (`scheme://user:pass@…`; one whose password has a `/`,
+    // `?` or `@` in it, which only the redaction reads whole, keeps `***`).
+    args.profile.config = crate::conn_io::shareable(args.profile.config);
+    for v in args.profile.config.options.values_mut() {
+        if v.contains("://") {
+            *v = databrain_connector_core::sql::redact_url_passwords(v);
+        }
+    }
     let mut profile = args.profile;
     let before = if profile.id.is_empty() { None } else { state.workspace.get_connection(&profile.id).ok() };
     // Saved with another server, user or encryption setting and no new
