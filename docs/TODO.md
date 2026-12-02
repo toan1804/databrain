@@ -64,6 +64,7 @@ The review's privacy gaps and bugs were fixed on 2026-11-15 (a connection's rule
   - Postgres operators from extensions (pgvector `<=>`, `<#>`; pg_trgm `<%`, `%>`) count as unknown functions, so where the AI may not write on a connection that isn't read-only, a query using them needs the user's confirmation. A list of trusted extensions' operators per connection would let them run.
   - CockroachDB connects as Postgres and isn't told apart, so its `//` counts as built-in on every Postgres connection (Postgres has no `//`; one made with `CREATE OPERATOR` there wouldn't ask).
   - MongoDB: a field reached as a subdocument (`{x: "$profile"}` where a rule names `profile.email`) comes back as one JSON cell, masked only when the rule's column name appears in the command.
+- **Providers' time limits are untested**: the connect timeout (20 s) and the idle limit (`IDLE_TIMEOUT`, 300 s) of the one shared HTTP client (`providers::http`). A test would need the client built per provider or the limits passed in; the redirect refusal and the error mapping are tested against a local server.
 - **Providers**: the OpenAI-compatible stream is still read as complete when it ends without `[DONE]` or a finish reason (some local servers end that way); Gemini's `thoughtSignature` is not kept with a tool call (newer models may want it back; not confirmed); inline completions cancelled before the first byte are counted as zero tokens.
 
 ## Connectors (review of 2026-11-15)
