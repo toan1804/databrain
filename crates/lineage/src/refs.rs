@@ -149,6 +149,12 @@ pub(crate) fn is_plain(e: &Expr) -> bool {
 }
 
 pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
+    // `IDENTIFIER('hr.pay')` (Snowflake, Databricks) names `hr.pay`.
+    if n.0.iter().any(|p| matches!(p, ObjectNamePart::Function(_)))
+        && let Some(parts) = databrain_connector_core::tables::name_of(n)
+    {
+        return parts;
+    }
     n.0.iter()
         .map(|p| match p {
             ObjectNamePart::Identifier(i) => i.value.clone(),

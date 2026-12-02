@@ -6,6 +6,14 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- **The assistant's table rules and sensitive-column masking saw more ways of reading a table:** `TABLE hr.pay` (alone, after `UNION`, in a `WITH`), Snowflake and Databricks `IDENTIFIER('hr.pay')`, Postgres functions that read a table named in a string or run SQL text (`table_to_xml`, `query_to_xml`, `cursor_to_xml`, `ts_stat`, `crosstab`, `dblink`…), DuckDB `query()`/`query_table()`, ClickHouse `merge()`, `joinGet()`, `dictGet()`, Oracle `dbms_xmlgen`, and Snowflake `result_scan()` and `query_history()`. A table they name is checked and masked like any other; where the table can't be told before the query runs (`IDENTIFIER($t)`, SQL in a string), the query is refused while table rules are set and all its columns are masked while sensitive-column rules are.
+- **MongoDB masking reads escapes:** a field written with escapes (`"$\u0065mail"`) is masked like `"$email"`, and a field named at run time (`$getField` of a computed name, `$objectToArray`, `$function`) masks every column of a collection with rules.
+- **Advisory and named locks are no longer reads:** `pg_advisory_lock`, `pg_try_advisory_xact_lock` and the rest (Postgres), `get_lock` and `release_lock` (MySQL) hold a lock past the statement, so they get the production prompt and are refused on read-only connections. So is Databricks `remote_query`, which runs SQL on another database.
+- **Server files on read-only connections:** the assistant needs your confirmation for MySQL `load_file()` and Postgres `pg_stat_file()` and `pg_ls_*dir()` there, as for `pg_read_file()`.
+- **Postgres operators made with `CREATE OPERATOR`** (`a ### b`) count as the function they call: the assistant asks before running them where it may not write, and "Run the join only" doesn't reuse parts read after one ran.
+- **Read-only Redshift connections:** a user function called from a `SELECT` there now counts as a possible write for "Run the join only", exports and EXPLAIN ANALYZE, as it already did for the assistant (Redshift's read-only session isn't known to hold).
+- **A job step calling a function that could write** (`select archive_orders()`) no longer makes the assistant say the job "only reads data".
+- **Passwords in ClickHouse `redis()` and tokens in `ytsaurus()`** are hidden in history, job logs and the AI audit log.
 - **Result toolbar cut off Export in a smaller window:** its buttons dropped their labels only when the result pane was under 768 px wide (in practice, when the AI panel was open), but with Keep and Compare with… the labels need about 1,010 px, so a window of roughly 1,070–1,310 px cut Export in half. The labels now drop whenever they don't fit, and come back when they do; if even the icons don't fit, the toolbar scrolls sideways.
 
 ## 0.5.4 - 2026-12-02

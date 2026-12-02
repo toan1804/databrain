@@ -37,10 +37,15 @@ pub fn masked_columns(sql: &str, kind: ConnectorKind, columns: &[String], rule_c
     if rule_columns.is_empty() {
         return vec![false; columns.len()];
     }
-    let mentions = mentions_any(sql, rule_columns);
     if !kind.traits().language.is_sql() {
-        return non_sql_masks(sql, kind, columns, rule_columns, is_pii, mentions);
+        return non_sql_masks(sql, kind, columns, rule_columns, is_pii);
     }
+    // A table read where the SQL doesn't name it (`table_to_xml('users')`,
+    // `IDENTIFIER($t)`, Snowflake's `result_scan`): any column may be from it.
+    if databrain_connector_core::tables::table_refs(sql, kind).hidden {
+        return vec![true; columns.len()];
+    }
+    let mentions = mentions_any(sql, rule_columns);
     let g = analyze(sql, kind, views.catalog);
     let tables: Vec<&str> = g.nodes.iter().filter(|n| n.kind == NodeKind::Table).map(|n| n.name.as_str()).collect();
     // A view read whose definition isn't known: what comes from it is masked.
@@ -129,16 +134,23 @@ fn names_in(sql: &str, kind: ConnectorKind) -> Names {
 /// `users.email` masks `email` of `db.users.find({})`). When the
 /// collections can't be told, a column named like any rule's column is
 /// masked (fail closed). Dotted names (`profile.email`) match by their last
-/// part too.
-fn non_sql_masks(sql: &str, kind: ConnectorKind, columns: &[String], rule_columns: &[String], is_pii: &IsPii, mentions: bool) -> Vec<bool> {
+/// part too. The text is read with its escapes decoded, as the shell reads
+/// it (`"$\u0065mail"` is `$email`).
+fn non_sql_masks(sql: &str, kind: ConnectorKind, columns: &[String], rule_columns: &[String], is_pii: &IsPii) -> Vec<bool> {
     let refs = databrain_connector_core::tables::table_refs(sql, kind);
     let tables: Vec<String> = refs.reads.iter().chain(&refs.writes).map(|t| t.join(".")).collect();
     let known = refs.opaque.is_empty() && !tables.is_empty();
+    let text = unescaped(sql);
+    let mentions = mentions_any(sql, rule_columns) || mentions_any(&text, rule_columns);
     // Whole documents under a new name (`$lookup … as: 'u'`, `{x: '$$ROOT'}`,
     // `$push: '$$ROOT'`, `$facet: {all: []}`) come back as one JSON cell that
-    // matches no rule by name: when a collection read has a rule, every
-    // column is masked.
-    let whole_doc = ["$$ROOT", "$$CURRENT", "$lookup", "$graphLookup", "$facet"].iter().any(|op| sql.contains(op));
+    // matches no rule by name, and a field named at run time (`$getField`
+    // of a computed name, `$objectToArray` turning names into values,
+    // JavaScript) can be any field: when a collection read has a rule,
+    // every column is masked.
+    let whole_doc = ["$$ROOT", "$$CURRENT", "$lookup", "$graphLookup", "$facet", "$getField", "$objectToArray", "$function", "$accumulator"]
+        .iter()
+        .any(|op| text.contains(op));
     if whole_doc && (!known || tables.iter().any(|t| rule_columns.iter().any(|r| is_pii(Some(t), r)))) {
         return vec![true; columns.len()];
     }
@@ -157,6 +169,59 @@ fn non_sql_masks(sql: &str, kind: ConnectorKind, columns: &[String], rule_column
             }
         })
         .collect()
+}
+
+/// `text` with the escapes a MongoDB shell command may hold decoded:
+/// `\uXXXX`, `\u{X…}`, `\xHH`, and `\c` for any other character `c`
+/// (a line continuation drops the line break). Unchanged without a backslash.
+fn unescaped(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\\') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let hex = |chars: &mut std::iter::Peekable<std::str::Chars>, n: usize| -> Option<char> {
+            let digits: String = chars.clone().take(n).collect();
+            let v = (digits.len() == n).then(|| u32::from_str_radix(&digits, 16).ok()).flatten()?;
+            chars.nth(n - 1);
+            char::from_u32(v)
+        };
+        match chars.peek().copied() {
+            Some('u') => {
+                chars.next();
+                if chars.peek() == Some(&'{') {
+                    let digits: String = chars.clone().skip(1).take_while(|c| *c != '}').collect();
+                    match u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+                        Some(ch) => {
+                            chars.nth(digits.chars().count() + 1);
+                            out.push(ch);
+                        }
+                        None => out.push('u'),
+                    }
+                } else {
+                    out.push(hex(&mut chars, 4).unwrap_or('u'));
+                }
+            }
+            Some('x') => {
+                chars.next();
+                out.push(hex(&mut chars, 2).unwrap_or('x'));
+            }
+            Some('\n' | '\r') => {
+                chars.next();
+            }
+            Some(other) => {
+                chars.next();
+                out.push(other);
+            }
+            None => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// `(table, column)` pairs whose values reach `column` of node `id`
@@ -274,6 +339,63 @@ mod tests {
         // Not SQL (MongoDB): by name, or masked when the query mentions a sensitive column.
         assert_eq!(masked(ConnectorKind::Mongodb, users, "db.users.find({}, {email: 1})", &["_id", "email"]), [true, true]);
         assert_eq!(masked(ConnectorKind::Mongodb, &["ssn"], "db.people.find({})", &["_id", "ssn"]), [false, true]);
+    }
+
+    /// Tables read where the SQL doesn't name them as tables: `TABLE t`,
+    /// `IDENTIFIER('…')`, functions that read a table named in a string or
+    /// run SQL from text, another query's results. Masked by the table they
+    /// name, or all of it when that can't be told; other SQL keeps its columns.
+    #[test]
+    fn tables_named_outside_the_from_clause_are_masked() {
+        let users = &["users.email"];
+        assert_eq!(pg(users, "table users", &["id", "email"]), [false, true]);
+        assert_eq!(pg(users, "table public.users", &["id", "email"]), [false, true]);
+        assert!(pg(users, "select id, email from leads union table users", &["id", "email"])[1]);
+        assert!(pg(users, "with x as (table users) select * from x", &["id", "email"])[1]);
+        assert_eq!(pg(users, "table leads", &["id", "email"]), [false, false], "another table");
+        // Postgres functions that read tables by name or run SQL text.
+        for sql in [
+            "select table_to_xml('users', true, false, '') as x",
+            "select table_to_xml_and_xmlschema('public.users', true, false, '') as x",
+            "select query_to_xml('select * from users', true, false, '') as x",
+            "select cursor_to_xml('c', 10, true, false, '') as x",
+            "select database_to_xml(true, false, '') as x",
+            "select * from ts_stat('select tsv from users') as x",
+        ] {
+            assert_eq!(pg(users, sql, &["x"]), [true], "{sql}");
+        }
+        assert_eq!(pg(users, "select xmlelement(name a, id) as x from leads", &["x"]), [false]);
+        // Snowflake and Databricks IDENTIFIER: the table it names, or everything.
+        let pay = &["hr.pay.ssn"];
+        for kind in [ConnectorKind::Snowflake, ConnectorKind::Databricks] {
+            assert_eq!(masked(kind, pay, "select ssn from identifier('hr.pay')", &["ssn"]), [true], "{kind:?}");
+            assert_eq!(masked(kind, pay, "select ssn as x, id from identifier('hr.pay')", &["x", "id"]), [true, false], "{kind:?}");
+            assert_eq!(masked(kind, pay, "select ssn as x from identifier('sales.orders')", &["x"]), [false], "{kind:?}");
+        }
+        assert_eq!(masked(ConnectorKind::Snowflake, pay, "select $1 as a, $2 as b from identifier($t)", &["a", "b"]), [true, true]);
+        // Snowflake: another query's results, and query texts.
+        assert_eq!(masked(ConnectorKind::Snowflake, pay, "select $1 as a from table(result_scan(last_query_id()))", &["a"]), [true]);
+        assert_eq!(masked(ConnectorKind::Snowflake, pay, "select query_text from table(information_schema.query_history())", &["query_text"]), [true]);
+        assert_eq!(masked(ConnectorKind::Snowflake, pay, "select id from sales.orders", &["id"]), [false]);
+    }
+
+    /// MongoDB: the shell reads escapes in strings and names (`"$\u0065mail"`
+    /// is `$email`), and `$getField` names a field at run time; masking
+    /// reads the text decoded, and masks everything a computed name could reach.
+    #[test]
+    fn escaped_or_computed_mongodb_field_names_are_masked() {
+        databrain_connector_core::language::set_mongo_analyzer(databrain_connector_mongodb::analyze);
+        let users = &["users.email"];
+        let mg = |cmd: &str, cols: &[&str]| masked(ConnectorKind::Mongodb, users, cmd, cols);
+        assert_eq!(mg(r#"db.users.find({}, {x: "$\u0065mail"})"#, &["_id", "x"]), [true, true]);
+        assert_eq!(mg(r#"db.users.aggregate([{$project: {x: "$\x65mail"}}])"#, &["_id", "x"]), [true, true]);
+        assert_eq!(mg(r#"db.users.aggregate([{$project: {x: "\u0024\u0024ROOT"}}])"#, &["_id", "x"]), [true, true]);
+        assert_eq!(mg(r#"db.users.aggregate([{$project: {x: {$getField: {$concat: ["em", "ail"]}}}}])"#, &["_id", "x"]), [true, true]);
+        assert_eq!(mg(r#"db.users.aggregate([{$project: {x: {$objectToArray: "$profile"}}}])"#, &["_id", "x"]), [true, true]);
+        // Allowed: plain fields, escapes that spell nothing ruled, other collections.
+        assert_eq!(mg(r#"db.users.find({}, {x: "$n\u0061me"})"#, &["_id", "x"]), [false, false]);
+        assert_eq!(mg(r#"db.leads.aggregate([{$project: {x: {$getField: {$concat: ["em", "ail"]}}}}])"#, &["_id", "x"]), [false, false]);
+        assert_eq!(mg("db.users.find({}, {name: 1})", &["_id", "name"]), [false, false]);
     }
 
     #[test]

@@ -52,6 +52,11 @@ The review's privacy gaps and bugs were fixed on 2026-11-15 (a connection's rule
 - **Databricks without Unity Catalog:** the schema and catalog lists fall back to `hive_metastore` only when the statement is answered as failed; which error a workspace without the `system` catalog gives wasn't seen on a live one.
 - **Workspace SQLite on the async runtime**: `knowledge::retrieve` and a schema's index write run on the runtime's threads; a learn pass commits once per sighting.
 - **A stream's events are capped, not what they add up to per field:** a stream may send 128 MB in all (a line or an event 32 MB); within that, an answer's text or one tool call's arguments can take all of it.
+- **Safety gaps left by the review of 2026-12-03** (the rest fixed then):
+  - ClickHouse `s3(url, key, secret, session_token, format)`: the session token (4th argument) isn't redacted. ClickHouse tells it from a format name by the format list, which redaction doesn't have; hiding every 4th argument would turn `'CSV'` into `'***'` in history.
+  - Queries' text from other sessions (Postgres `pg_stat_activity.query`, `pg_stat_statements.query`, SQL Server `sys.dm_exec_sql_text`, Snowflake's `account_usage.query_history` view) can hold another query's literal values; PII rules mask by column, not by what a query text quotes. Snowflake's `query_history` table functions are masked whole; the views and other engines' are not.
+  - Postgres operators from extensions (pgvector `<=>`, `<#>`; pg_trgm `<%`, `%>`) count as unknown functions, so where the AI may not write on a connection that isn't read-only, a query using them needs the user's confirmation.
+  - MongoDB: a field reached as a subdocument (`{x: "$profile"}` where a rule names `profile.email`) comes back as one JSON cell, masked only when the rule's column name appears in the command.
 - **Providers**: the OpenAI-compatible stream is still read as complete when it ends without `[DONE]` or a finish reason (some local servers end that way); Gemini's `thoughtSignature` is not kept with a tool call (newer models may want it back; not confirmed); inline completions cancelled before the first byte are counted as zero tokens.
 
 ## Connectors (review of 2026-11-15)

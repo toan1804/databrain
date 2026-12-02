@@ -88,7 +88,7 @@ impl ParsedStatement {
 
     /// [`super::unknown_functions`] for this statement.
     pub fn unknown_functions(&self) -> Vec<String> {
-        self.parse.as_ref().map(read_only::functions_in).unwrap_or_default()
+        self.parse.as_ref().map(|p| read_only::functions_in(&self.span.sql, self.kind, p)).unwrap_or_default()
     }
 
     /// The tables this statement reads and writes.

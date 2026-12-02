@@ -12,7 +12,10 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{ObjectName, ObjectNamePart, ObjectType, Query, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, ObjectName, ObjectNamePart, ObjectNamePartFunction, ObjectType, Query, SetExpr, Statement, TableFactor, Value, Visit,
+    Visitor,
+};
 
 use crate::sql::{ParsedStatement, leading_keyword, parse_script};
 use crate::traits::QueryLanguage;
@@ -31,6 +34,13 @@ pub struct TableRefs {
     /// A statement changes the default database/schema (`USE`, `SET search_path`…),
     /// so later unqualified names can't be placed.
     pub changes_default: bool,
+    /// A table is named where it can't be read before the statement runs:
+    /// in text a function reads or runs (`table_to_xml('hr.pay')`,
+    /// `query_to_xml('select …')`, DuckDB `query(…)`), by a name built at
+    /// run time (`IDENTIFIER($t)`), or in another query's results
+    /// (Snowflake `result_scan`, `query_history`). Such a statement is
+    /// also `opaque`; PII masking masks all it returns.
+    pub hidden: bool,
 }
 
 impl TableRefs {
@@ -45,14 +55,129 @@ fn eq_name(a: &TableName, b: &TableName) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
-fn parts(name: &ObjectName) -> TableName {
-    name.0
-        .iter()
-        .map(|p| match p {
-            ObjectNamePart::Identifier(i) => i.value.clone(),
-            other => other.to_string(),
-        })
-        .collect()
+/// The parts of a table's name as written, unquoted. `IDENTIFIER('a.b')`
+/// (Snowflake, Databricks) is the name in the string; `None` when a part
+/// is built when the statement runs (`IDENTIFIER($t)`, `IDENTIFIER('a' || b)`).
+pub fn name_of(name: &ObjectName) -> Option<TableName> {
+    let mut out = Vec::new();
+    for p in &name.0 {
+        match p {
+            ObjectNamePart::Identifier(i) => out.push(i.value.clone()),
+            ObjectNamePart::Function(f) => out.extend(identifier_literal(f)?),
+        }
+    }
+    Some(out)
+}
+
+/// The name in `IDENTIFIER('…')`, when it is one string literal.
+fn identifier_literal(f: &ObjectNamePartFunction) -> Option<TableName> {
+    if !f.name.value.eq_ignore_ascii_case("identifier") {
+        return None;
+    }
+    literal_name(&f.args)
+}
+
+/// The name in the one string argument of `IDENTIFIER(…)`.
+fn literal_name(args: &[FunctionArg]) -> Option<TableName> {
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = args else { return None };
+    let (Value::SingleQuotedString(s) | Value::DoubleQuotedString(s)) = &v.value else { return None };
+    split_name(s)
+}
+
+/// Databricks' `FROM IDENTIFIER('a.b')`, a table function to sqlparser
+/// (`name` and `args`): the table it names, when it is a literal.
+pub fn identifier_call(name: &ObjectName, args: &[FunctionArg], kind: ConnectorKind) -> Option<TableName> {
+    if identifier_word(name, kind) { literal_name(args) } else { None }
+}
+
+/// Databricks reads `FROM IDENTIFIER('t')` as a table function named
+/// `identifier`, and `INSERT INTO IDENTIFIER('t')` as a table `identifier`
+/// with a column list: that name, unquoted, is the clause there.
+fn identifier_word(name: &ObjectName, kind: ConnectorKind) -> bool {
+    matches!(kind, ConnectorKind::Snowflake | ConnectorKind::Databricks)
+        && matches!(name.0.as_slice(), [ObjectNamePart::Identifier(i)] if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("identifier"))
+}
+
+/// `a.b`, `"A"."b.c"`, `` `a`.`b` ``: the parts, unquoted (a doubled quote
+/// inside quotes is one). `None` for an empty part or an unclosed quote.
+fn split_name(s: &str) -> Option<TableName> {
+    let mut parts = Vec::new();
+    let mut chars = s.trim().chars().peekable();
+    loop {
+        let mut part = String::new();
+        match chars.peek().copied() {
+            Some(q @ ('"' | '`')) => {
+                chars.next();
+                loop {
+                    match chars.next()? {
+                        c if c == q && chars.peek() == Some(&q) => {
+                            chars.next();
+                            part.push(q);
+                        }
+                        c if c == q => break,
+                        c => part.push(c),
+                    }
+                }
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            _ => {
+                while let Some(&c) = chars.peek() {
+                    if c == '.' {
+                        break;
+                    }
+                    part.push(c);
+                    chars.next();
+                }
+                part = part.trim().to_string();
+            }
+        }
+        if part.is_empty() {
+            return None;
+        }
+        parts.push(part);
+        match chars.next() {
+            None => return Some(parts),
+            Some('.') => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+}
+
+/// Functions that read tables named in a string, or run SQL from text
+/// (or run it elsewhere), or return another query's rows: what they read
+/// can't be told from the statement. By the function's own name, on the
+/// engines that have it.
+fn reads_through_text(name: &ObjectName, kind: ConnectorKind) -> bool {
+    let part = |p: &ObjectNamePart| p.to_string().trim_matches(['"', '`', '[', ']']).to_ascii_lowercase();
+    let Some(last) = name.0.last().map(part) else { return false };
+    let f = last.as_str();
+    match kind {
+        ConnectorKind::Postgres => {
+            let xml = ["query", "table", "cursor", "schema", "database"]
+                .iter()
+                .any(|w| f.strip_prefix(w).is_some_and(|rest| matches!(rest, "_to_xml" | "_to_xmlschema" | "_to_xml_and_xmlschema")));
+            xml || f.starts_with("dblink") || f.starts_with("crosstab") || matches!(f, "ts_stat" | "ts_rewrite" | "connectby" | "get_raw_page")
+        }
+        ConnectorKind::Duckdb => matches!(f, "query" | "query_table" | "postgres_query" | "mysql_query"),
+        ConnectorKind::Snowflake => {
+            matches!(f, "result_scan" | "query_history" | "query_history_by_session" | "query_history_by_user" | "query_history_by_warehouse")
+        }
+        ConnectorKind::Clickhouse => {
+            f.starts_with("dictget")
+                || matches!(f, "merge" | "loop" | "joinget" | "joingetornull" | "cluster" | "clusterallreplicas" | "remote" | "remotesecure")
+        }
+        ConnectorKind::Oracle => name.0.iter().map(part).any(|p| matches!(p.as_str(), "dbms_xmlgen" | "dbms_sql")),
+        ConnectorKind::Mssql => matches!(f, "openquery" | "openrowset" | "opendatasource"),
+        ConnectorKind::Bigquery => f == "external_query",
+        ConnectorKind::Databricks => f == "remote_query",
+        _ => false,
+    }
 }
 
 /// Statements that run code the parser can't see into.
@@ -97,11 +222,30 @@ pub(crate) fn collect_statement(p: &ParsedStatement, out: &mut TableRefs) {
     match p.statements() {
         Some(stmts) if !stmts.is_empty() => {
             for s in stmts {
-                collect(s, out);
+                collect(s, p.kind(), out);
             }
         }
-        _ => out.opaque.push(keyword),
+        _ => match table_statement(text, p.kind()) {
+            // `TABLE t`, which sqlparser reads only as a query's body.
+            Some(stmts) => {
+                for s in &stmts {
+                    collect(s, p.kind(), out);
+                }
+            }
+            None => out.opaque.push(keyword),
+        },
     }
+}
+
+/// A statement `TABLE t` (Postgres, MySQL, DuckDB: `SELECT * FROM t`), read
+/// as the parenthesized query `(TABLE t)`, the form sqlparser knows.
+fn table_statement(text: &str, kind: ConnectorKind) -> Option<Vec<Statement>> {
+    if leading_keyword(text) != "TABLE" {
+        return None;
+    }
+    let body = text.trim().trim_end_matches(';');
+    let stmts = sqlparser::parser::Parser::parse_sql(crate::sql::dialect_for(kind).as_ref(), &format!("({body}\n)")).ok()?;
+    (stmts.len() == 1 && matches!(&stmts[0], Statement::Query(_))).then_some(stmts)
 }
 
 /// `other` added to `into`: tables once each, opaque statements all.
@@ -114,6 +258,7 @@ pub fn merge(into: &mut TableRefs, other: TableRefs) {
     }
     into.opaque.extend(other.opaque);
     into.changes_default |= other.changes_default;
+    into.hidden |= other.hidden;
 }
 
 /// `USE db`, `SET search_path …`, `SET SCHEMA …`, `ALTER SESSION SET CURRENT_SCHEMA …`, `USE CATALOG/SCHEMA …`.
@@ -135,6 +280,7 @@ fn changes_default(text: &str) -> bool {
 /// being visited tell reads from writes.
 struct Collector<'a> {
     out: &'a mut TableRefs,
+    kind: ConnectorKind,
     depth: usize,
     /// Query depth of each enclosing non-query statement.
     writes_at: Vec<usize>,
@@ -142,6 +288,36 @@ struct Collector<'a> {
     ctes: Vec<String>,
     reads: Vec<TableName>,
     writes: Vec<TableName>,
+    /// What hides a table ([`TableRefs::hidden`]): a function's name, or
+    /// `IDENTIFIER`.
+    hidden: Vec<String>,
+    /// The name an `IDENTIFIER('…')` table function gives the relation
+    /// visited next (`None`: built at run time).
+    pending: Option<Option<TableName>>,
+}
+
+impl Collector<'_> {
+    fn function(&mut self, name: &ObjectName) {
+        if reads_through_text(name, self.kind) {
+            self.hidden.push(format!("{name}()"));
+        }
+    }
+
+    /// `TABLE t` in a query's body, through its set operations (a
+    /// parenthesized body is a query of its own, visited on its own).
+    fn table_bodies(&mut self, e: &SetExpr) {
+        match e {
+            SetExpr::Table(t) => {
+                let name: TableName = t.schema_name.iter().chain(&t.table_name).cloned().collect();
+                self.reads.push(name);
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.table_bodies(left);
+                self.table_bodies(right);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Visitor for Collector<'_> {
@@ -152,6 +328,7 @@ impl Visitor for Collector<'_> {
         if let Some(with) = &q.with {
             self.ctes.extend(with.cte_tables.iter().map(|c| c.alias.name.value.to_ascii_lowercase()));
         }
+        self.table_bodies(&q.body);
         ControlFlow::Continue(())
     }
 
@@ -169,7 +346,10 @@ impl Visitor for Collector<'_> {
             && matches!(object_type, ObjectType::Table | ObjectType::View | ObjectType::MaterializedView)
         {
             for n in names {
-                self.writes.push(parts(n));
+                match name_of(n) {
+                    Some(t) => self.writes.push(t),
+                    None => self.hidden.push("IDENTIFIER".into()),
+                }
             }
         }
         ControlFlow::Continue(())
@@ -183,7 +363,15 @@ impl Visitor for Collector<'_> {
     }
 
     fn pre_visit_relation(&mut self, r: &ObjectName) -> ControlFlow<()> {
-        let name = parts(r);
+        let name = match self.pending.take() {
+            Some(name) => name,
+            None if identifier_word(r, self.kind) => None,
+            None => name_of(r),
+        };
+        let Some(name) = name else {
+            self.hidden.push("IDENTIFIER".into());
+            return ControlFlow::Continue(());
+        };
         let is_write = self.writes_at.last() == Some(&self.depth);
         if is_write {
             self.writes.push(name);
@@ -192,20 +380,44 @@ impl Visitor for Collector<'_> {
         }
         ControlFlow::Continue(())
     }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(f) = e {
+            self.function(&f.name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        match t {
+            TableFactor::Table { name, args: Some(a), .. } if identifier_word(name, self.kind) => self.pending = Some(literal_name(&a.args)),
+            TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => self.function(name),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
-fn collect(s: &Statement, out: &mut TableRefs) {
-    let mut c = Collector { out, depth: 0, writes_at: vec![], ctes: vec![], reads: vec![], writes: vec![] };
+fn collect(s: &Statement, kind: ConnectorKind, out: &mut TableRefs) {
+    let mut c = Collector { out, kind, depth: 0, writes_at: vec![], ctes: vec![], reads: vec![], writes: vec![], hidden: vec![], pending: None };
     let _ = s.visit(&mut c);
     let ctes = std::mem::take(&mut c.ctes);
     let not_cte = |t: &TableName| !(t.len() == 1 && ctes.contains(&t[0].to_ascii_lowercase()));
-    let (reads, writes) = (std::mem::take(&mut c.reads), std::mem::take(&mut c.writes));
+    let (reads, writes, hidden) = (std::mem::take(&mut c.reads), std::mem::take(&mut c.writes), std::mem::take(&mut c.hidden));
     let out = c.out;
     for t in reads.into_iter().filter(not_cte) {
         TableRefs::push(&mut out.reads, t);
     }
     for t in writes.into_iter().filter(not_cte) {
         TableRefs::push(&mut out.writes, t);
+    }
+    if !hidden.is_empty() {
+        out.hidden = true;
+        for h in hidden {
+            if !out.opaque.contains(&h) {
+                out.opaque.push(h);
+            }
+        }
     }
     // Procedures, GRANT, dynamic SQL…: statements that change something
     // without naming a table we could check.
@@ -270,6 +482,93 @@ mod tests {
         }
         assert!(!table_refs("set timezone = 'UTC'", ConnectorKind::Postgres).changes_default);
         assert!(!table_refs("cypher", ConnectorKind::Neo4j).opaque.is_empty());
+    }
+
+    /// `TABLE t` (a query of its own, `SetExpr::Table`) reads `t`: alone,
+    /// in a set operation, in a CTE, as an INSERT's source.
+    #[test]
+    fn table_statements_read_their_table() {
+        assert_eq!(names(&table_refs("table hr.pay", ConnectorKind::Postgres).reads), ["hr.pay"]);
+        assert_eq!(refs("table hr.pay"), (vec!["hr.pay".into()], vec![]));
+        assert_eq!(refs("select 1 union table hr.pay").0, ["hr.pay"]);
+        assert_eq!(refs("select * from a.t union all (table hr.pay)").0, ["a.t", "hr.pay"]);
+        assert_eq!(refs("with x as (table hr.pay) select * from x").0, ["hr.pay"]);
+        assert_eq!(refs("table hr.pay -- a comment"), (vec!["hr.pay".into()], vec![]));
+        // What sqlparser can't read stays opaque.
+        assert!(!table_refs("insert into s.dst table hr.pay", ConnectorKind::Postgres).opaque.is_empty());
+        // A CTE read with TABLE is no table.
+        assert_eq!(refs("with x as (select * from a.t) table x").0, ["a.t"]);
+    }
+
+    /// Snowflake and Databricks `IDENTIFIER('…')`: a literal name is that
+    /// table; a name built at run time can't be told (opaque, hidden).
+    #[test]
+    fn identifier_names_are_read_or_opaque() {
+        for kind in [ConnectorKind::Snowflake, ConnectorKind::Databricks] {
+            let r = table_refs("select * from identifier('hr.pay')", kind);
+            assert_eq!(names(&r.reads), ["hr.pay"], "{kind:?}");
+            assert!(r.opaque.is_empty() && !r.hidden, "{kind:?}: {r:?}");
+        }
+        let r = table_refs(r#"select ssn from IDENTIFIER('"Hr"."Pay"') p join db.s.t using (id)"#, ConnectorKind::Snowflake);
+        assert_eq!(names(&r.reads), ["Hr.Pay", "db.s.t"]);
+        let r = table_refs("insert into identifier('s.dst') select 1", ConnectorKind::Snowflake);
+        assert_eq!(names(&r.writes), ["s.dst"]);
+        // Databricks reads this one as a table `identifier` with a column list: can't be told.
+        let r = table_refs("insert into identifier('s.dst') select 1", ConnectorKind::Databricks);
+        assert!(r.hidden && r.writes.is_empty(), "{r:?}");
+        let r = table_refs("select * from identifier('a.b') x join identifier('c.d') y using (id)", ConnectorKind::Databricks);
+        assert_eq!(names(&r.reads), ["a.b", "c.d"]);
+        for sql in ["select * from identifier($t)", "select * from identifier(:t)", "select * from identifier('hr.' || 'pay')"] {
+            let r = table_refs(sql, ConnectorKind::Snowflake);
+            assert!(!r.opaque.is_empty() && r.hidden, "{sql}: {r:?}");
+        }
+    }
+
+    /// Functions that read tables named in text or run SQL from text, and
+    /// Snowflake's results of other queries: what they read can't be told.
+    #[test]
+    fn tables_read_through_text_are_hidden() {
+        use ConnectorKind::*;
+        for (kind, sql) in [
+            (Postgres, "select table_to_xml('hr.pay', true, false, '')"),
+            (Postgres, "select query_to_xml('select * from hr.pay', true, false, '')"),
+            (Postgres, "select * from pg_catalog.query_to_xml_and_xmlschema('select 1', true, false, '')"),
+            (Postgres, "select table_to_xmlschema('hr.pay', true, false, '')"),
+            (Postgres, "select cursor_to_xml('c', 10, true, false, '')"),
+            (Postgres, "select schema_to_xml('hr', true, false, '')"),
+            (Postgres, "select database_to_xml(true, false, '')"),
+            (Postgres, "select * from ts_stat('select tsv from hr.notes')"),
+            (Postgres, "select ts_rewrite('a'::tsquery, 'select t, s from hr.aliases')"),
+            (Postgres, "select * from crosstab('select * from hr.pay') as ct(a int, b int)"),
+            (Postgres, "select * from public.connectby('hr.tree', 'id', 'parent', '1', 0) as t(id int, p int, l int)"),
+            (Postgres, "select get_raw_page('hr.pay', 0)"),
+            (Postgres, "select * from dblink('dbname=x', 'select * from hr.pay') as t(a int)"),
+            (Duckdb, "select * from query('select * from hr.pay')"),
+            (Duckdb, "select * from query_table('hr.pay')"),
+            (Snowflake, "select * from table(result_scan('01a2-b3'))"),
+            (Snowflake, "select * from table(result_scan(last_query_id()))"),
+            (Snowflake, "select query_text from table(information_schema.query_history())"),
+            (Snowflake, "select * from table(db.information_schema.query_history_by_user())"),
+            (Clickhouse, "select * from merge('hr', '^pay')"),
+            (Clickhouse, "select joinGet('hr.pay_join', 'ssn', 1)"),
+            (Clickhouse, "select dictGet('hr.pay_dict', 'ssn', toUInt64(1))"),
+            (Oracle, "select dbms_xmlgen.getxml('select * from hr.pay') from dual"),
+        ] {
+            let r = table_refs(sql, kind);
+            assert!(r.hidden && !r.opaque.is_empty(), "{kind:?}: {sql}: {r:?}");
+        }
+        // Their names elsewhere, and other functions, hide nothing.
+        for (kind, sql) in [
+            (Postgres, "select xpath('/a', x) from hr.docs"),
+            (Postgres, "select * from merge_rows"),
+            (Postgres, "select count(*), lower(name) from s.t"),
+            (Mysql, "select query from s.t"),
+            (Snowflake, "select * from table(flatten(input => parse_json('[1]')))"),
+            (Clickhouse, "select * from hr.pay"),
+        ] {
+            let r = table_refs(sql, kind);
+            assert!(!r.hidden && r.opaque.is_empty(), "{kind:?}: {sql}: {r:?}");
+        }
     }
 
     #[test]

@@ -387,12 +387,65 @@ pub fn unknown_functions(sql: &str, kind: ConnectorKind) -> Vec<String> {
     if !kind.traits().language.is_sql() {
         return vec![];
     }
-    functions_in(&Parse::of(sql, kind))
+    functions_in(sql, kind, &Parse::of(sql, kind))
+}
+
+/// Postgres operators that are built in (`pg_operator` of a new
+/// database), as Postgres lexes them. Any other operator was made with
+/// `CREATE OPERATOR` and calls its creator's function.
+const PG_OPERATORS: &[&str] = &[
+    "+", "-", "*", "/", "%", "^", "=", "<>", "!=", "<", ">", "<=", ">=", "=>", "||", "|/", "||/", "!", "!!", "@", "&", "|", "#", "~", "<<", ">>", "&&", "<<=",
+    ">>=", "@>", "<@", "->", "->>", "#>", "#>>", "#-", "?", "?|", "?&", "@?", "@@", "@@@", "~~", "!~~", "~~*", "!~~*", "~*", "!~", "!~*", "^@", "<->", "<<|",
+    "|>>", "&<", "&>", "&<|", "|&>", "<^", ">^", "?#", "?-", "?-|", "?||", "~=", "-|-", "@-@", "##",
+];
+
+/// Operators in Postgres `sql` that are not built in, as `operator ###`:
+/// each run of operator characters outside strings and comments, split as
+/// Postgres does (a multi-character operator ends in `+` or `-` only when
+/// it also has one of ``~!@#%^&|`?``: `+++` is three `+`).
+fn pg_custom_operators(sql: &str) -> Vec<String> {
+    const OP: &[u8] = b"+-*/<>=~!@#%^&|`?";
+    // Every single character but `` ` `` is built in: without two side by
+    // side, or a backtick, there is nothing to read.
+    if !sql.contains('`') && !sql.as_bytes().windows(2).any(|w| OP.contains(&w[0]) && OP.contains(&w[1])) {
+        return vec![];
+    }
+    let code = super::code_text(sql, ConnectorKind::Postgres);
+    let b = code.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !OP.contains(&b[i]) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < b.len() && OP.contains(&b[end]) {
+            end += 1;
+        }
+        let mut s = i;
+        while s < end {
+            let mut e = end;
+            while e - s > 1 && matches!(b[e - 1], b'+' | b'-') && !b[s..e].iter().any(|c| b"~!@#%^&|`?".contains(c)) {
+                e -= 1;
+            }
+            let op = &code[s..e];
+            if !PG_OPERATORS.contains(&op) {
+                let name = format!("operator {op}");
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            s = e;
+        }
+        i = end;
+    }
+    out
 }
 
 /// [`unknown_functions`] of a text the parser has read.
-pub(crate) fn functions_in(parse: &Parse) -> Vec<String> {
-    use sqlparser::ast::{Expr, ObjectName, TableFactor, Visit, Visitor};
+pub(crate) fn functions_in(sql: &str, kind: ConnectorKind, parse: &Parse) -> Vec<String> {
+    use sqlparser::ast::{BinaryOperator, Expr, ObjectName, TableFactor, Visit, Visitor};
     use std::ops::ControlFlow;
     struct V(Vec<String>);
     impl V {
@@ -407,8 +460,16 @@ pub(crate) fn functions_in(parse: &Parse) -> Vec<String> {
     impl Visitor for V {
         type Break = ();
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            if let Expr::Function(f) = e {
-                self.check(&f.name);
+            match e {
+                Expr::Function(f) => self.check(&f.name),
+                // Postgres `a OPERATOR(myschema.+) b`: whoever made it.
+                Expr::BinaryOp { op: op @ BinaryOperator::PGCustomBinaryOperator(_), .. } => {
+                    let n = op.to_string().replace(' ', "").to_ascii_lowercase();
+                    if !self.0.contains(&n) {
+                        self.0.push(n);
+                    }
+                }
+                _ => {}
             }
             ControlFlow::Continue(())
         }
@@ -424,6 +485,13 @@ pub(crate) fn functions_in(parse: &Parse) -> Vec<String> {
         Ok(stmts) => {
             let mut v = V(vec![]);
             let _ = stmts.visit(&mut v);
+            if kind == ConnectorKind::Postgres {
+                for op in pg_custom_operators(sql) {
+                    if !v.0.contains(&op) {
+                        v.0.push(op);
+                    }
+                }
+            }
             v.0
         }
         // Can't tell: assume the worst.
@@ -520,5 +588,29 @@ mod read_only_tests {
         assert_eq!(unknown_functions("select * from t where id in (select pkg.f() from dual)", Oracle), vec!["pkg.f"]);
         assert_eq!(unknown_functions("selec f(", Mssql), vec!["(SQL that could not be parsed)"]);
         assert!(unknown_functions("db.c.find({})", Mongodb).is_empty(), "not SQL");
+    }
+
+    /// A Postgres operator that isn't built in calls a function of its
+    /// creator's (`CREATE OPERATOR ### (function = …)`), which may write.
+    /// Operators are read as Postgres lexes them, outside strings and comments.
+    #[test]
+    fn postgres_operators_that_are_not_built_ins_count_as_functions() {
+        for sql in [
+            "select 1 + 2, a || b, j ->> 'k', j -> 'k', j #>> '{a}', a @> b, a <@ b, x ~~ y, x !~* y, a <-> b from t",
+            "select count(*), -1, a=-1, b<>-2, x::int, 2^3 % 4, |/ 9, a && b, t @@ q, a -|- b, j ? 'k', j ?| array['a'], j #- '{a}' from t",
+            "select concat(a => 1), a <= b, a >= b, a != b, a << b, a >> b, a & b, a | b, a # b, ~a, a ^@ 'x', a @? '$.x' from t",
+            // `+++` is `+ + +` to Postgres (an operator can't end in `+` without one of ~!@#%^&|`?).
+            "select 1 +++ 2, 3 --- 4\n, 5",
+            "select '###' as a, \"x###\", $$ ### $$ from t -- ###\n /* ### */",
+        ] {
+            assert!(unknown_functions(sql, Postgres).is_empty(), "{sql}: {:?}", unknown_functions(sql, Postgres));
+        }
+        assert_eq!(unknown_functions("select 1 ### 2", Postgres), vec!["operator ###"]);
+        assert_eq!(unknown_functions("select a <<->> b, c ~~~ d from t", Postgres), vec!["operator <<->>", "operator ~~~"]);
+        assert_eq!(unknown_functions("select a @@@@ b from t", Postgres), vec!["operator @@@@"]);
+        assert_eq!(unknown_functions("select a <=> b from t", Postgres), vec!["operator <=>"], "an extension's (pgvector) is not built in");
+        assert_eq!(unknown_functions("select 1 operator(public.+) 2", Postgres), vec!["operator(public.+)"]);
+        // Other engines have no user operators.
+        assert!(unknown_functions("select 1 <=> 2", Mysql).is_empty());
     }
 }

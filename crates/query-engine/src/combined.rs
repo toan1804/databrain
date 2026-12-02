@@ -907,7 +907,7 @@ impl QueryEngine {
         if rows.is_empty() {
             return;
         }
-        let _ = crate::blocking(|| {
+        crate::blocking(|| {
             for h in rows {
                 let _ = self.workspace.add_history(h);
             }

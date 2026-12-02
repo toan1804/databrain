@@ -254,6 +254,12 @@ fn check_refs(profile: &ConnectionProfile, r: TableRefs) -> Result<(), String> {
                 .into(),
         );
     }
+    if r.hidden {
+        let what = r.opaque.iter().filter(|k| k.ends_with("()") || *k == "IDENTIFIER").cloned().collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "table access rules are set on this connection, and the tables this query reads through {what} can't be checked (they are named in text, at run time, or in another query's results); name the tables in the query instead"
+        ));
+    }
     if let Some(k) = r.opaque.first() {
         return Err(format!(
             "table access rules are set on this connection, and the tables a {k} statement uses can't be checked; use plain SELECT/INSERT/UPDATE/DELETE statements that name their tables"
@@ -406,6 +412,40 @@ mod tests {
         remember(&ms.id, Learned { levels: vec![], ambiguous: true });
         assert!(check_sql(&ms, "select * from other").unwrap_err().contains("full name"));
         assert!(check_sql(&ms, "select * from app.sales.other").is_ok());
+    }
+
+    /// Tables named outside a FROM clause: `TABLE t`, `IDENTIFIER('…')`,
+    /// and functions that read a table named in text or another query's
+    /// results. The rules see the table, or refuse what they can't see.
+    #[test]
+    fn tables_named_outside_the_from_clause_are_checked() {
+        let deny = AiPolicy { read_deny: parse_patterns("%.hr.%"), ..Default::default() };
+        let pg = profile(ConnectorKind::Postgres, Some("app"), deny.clone());
+        for sql in ["table hr.pay", "select 1 union table hr.pay", "with x as (table hr.pay) select * from x"] {
+            assert!(check_sql(&pg, sql).unwrap_err().contains("hr.pay"), "{sql}");
+        }
+        assert!(check_sql(&pg, "table sales.orders").is_ok());
+        assert!(check_sql(&pg, "select 1 union table sales.orders").is_ok());
+        for sql in [
+            "select table_to_xml('hr.pay', true, false, '')",
+            "select query_to_xml('select * from hr.pay', true, false, '')",
+            "select * from ts_stat('select tsv from hr.notes')",
+        ] {
+            assert!(check_sql(&pg, sql).unwrap_err().contains("can't be checked"), "{sql}");
+        }
+        for kind in [ConnectorKind::Snowflake, ConnectorKind::Databricks] {
+            let p = profile(kind, Some("app"), deny.clone());
+            assert!(check_sql(&p, "select * from identifier('main.hr.pay')").unwrap_err().contains("deny"), "{kind:?}");
+            assert!(check_sql(&p, "select * from identifier('main.sales.orders')").is_ok(), "{kind:?}");
+        }
+        let sf = profile(ConnectorKind::Snowflake, Some("app"), deny);
+        for sql in
+            ["select * from identifier($t)", "select * from table(result_scan(last_query_id()))", "select * from table(information_schema.query_history())"]
+        {
+            assert!(check_sql(&sf, sql).unwrap_err().contains("can't be checked"), "{sql}");
+        }
+        // No rules: nothing to check.
+        assert!(check_sql(&profile(ConnectorKind::Snowflake, None, AiPolicy::default()), "select * from identifier($t)").is_ok());
     }
 
     #[test]

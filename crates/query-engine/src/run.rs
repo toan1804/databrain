@@ -362,10 +362,11 @@ impl QueryEngine {
         let job_start = Instant::now();
         let mut status = RunStatus::Success;
         let limit = req.row_limit.filter(|l| *l > 0);
-        let (conn_name, conn_kind, read_only) = self
+        // `guarded`: the server keeps the session read-only (see `read_may_write`).
+        let (conn_name, conn_kind, guarded) = self
             .workspace
             .get_connection(&req.connection_id)
-            .map(|p| (p.name, p.config.kind, p.config.read_only))
+            .map(|p| (p.name, p.config.kind, server_guards(&p.config)))
             .unwrap_or_else(|_| (req.connection_id.clone(), databrain_connector_core::ConnectorKind::Sqlite, false));
         let mut last_output: Option<String> = None;
         // From the first statement that may write to the end of the run, a
@@ -382,7 +383,7 @@ impl QueryEngine {
             self.run_info_statement(&job_id, pos, stmt.sql());
             match &mut writing {
                 Some(w) => w.renew(),
-                None if may_write(stmt, conn_kind, read_only) => writing = Some(self.write_mark(&req.connection_id)),
+                None if may_write(stmt, conn_kind, guarded) => writing = Some(self.write_mark(&req.connection_id)),
                 None => {}
             }
             // (Every statement that changes tables may write: the mark above covers it.)
@@ -1061,37 +1062,47 @@ fn changes_tables(kind: StatementKind) -> bool {
     matches!(kind, StatementKind::Ddl | StatementKind::Other | StatementKind::Unknown | StatementKind::Transaction)
 }
 
-/// Statement `stmt` (on a `kind` connection, `read_only` or not) may
-/// write: anything but a read or a session statement that only sets
-/// session state (`SET`, `USE`: as a read-only connection allows them,
+/// Statement `stmt` (on a `kind` connection, `guarded` by the server or
+/// not: [`server_guards`]) may write: anything but a read or a session
+/// statement that only sets session state (`SET`, `USE`: as a read-only
+/// connection allows them,
 /// [`read_only_allows`](databrain_connector_core::sql::read_only_allows)),
 /// or a read that may write through a function it calls
 /// ([`read_may_write`]). A combined statement reads (its parts run
 /// elsewhere and only read).
-fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorKind, read_only: bool) -> bool {
+fn may_write(stmt: &PlannedStatement, kind: databrain_connector_core::ConnectorKind, guarded: bool) -> bool {
     if stmt.combined {
         return false;
     }
     match stmt.classification().kind {
-        StatementKind::Read => read_may_write(stmt.sql(), kind, read_only),
+        StatementKind::Read => read_may_write(stmt.sql(), kind, guarded),
         // `SET @x = (SELECT f())` (MySQL) calls a function as a read does.
         StatementKind::Session => {
-            !databrain_connector_core::sql::read_only_allows(stmt.sql(), stmt.classification()) || read_may_write(stmt.sql(), kind, read_only)
+            !databrain_connector_core::sql::read_only_allows(stmt.sql(), stmt.classification()) || read_may_write(stmt.sql(), kind, guarded)
         }
         _ => true,
     }
 }
 
+/// The server keeps this connection's session from writing, also through
+/// functions: set to read-only on a server that enforces it
+/// ([`ConnectionConfig::server_read_only`](databrain_connector_core::ConnectionConfig::server_read_only):
+/// not Redshift, whose read-only session isn't known to hold).
+pub(crate) fn server_guards(config: &databrain_connector_core::ConnectionConfig) -> bool {
+    config.read_only && config.server_read_only()
+}
+
 /// A read that may write through a function it calls: on PostgreSQL,
 /// MySQL and Oracle a user function called from a `SELECT` can write
 /// (`SELECT archive_orders()`), unless the session is read-only on a
-/// server that keeps it so. PostgreSQL's own catalog functions that only
-/// read (`pg_get_*`, sizes, `pg_is_*`, …) don't; other `pg_*` ones may
-/// (`pg_background_launch`).
+/// server that keeps it so (`guarded`, [`server_guards`]). PostgreSQL's own
+/// catalog functions that only read (`pg_get_*`, sizes, `pg_is_*`, …)
+/// don't; other `pg_*` ones may (`pg_background_launch`), and so may an
+/// operator that isn't built in (it calls a function).
 /// Elsewhere a function called from a query can't write.
-pub(crate) fn read_may_write(sql: &str, kind: databrain_connector_core::ConnectorKind, read_only: bool) -> bool {
+pub(crate) fn read_may_write(sql: &str, kind: databrain_connector_core::ConnectorKind, guarded: bool) -> bool {
     use databrain_connector_core::ConnectorKind::{Mysql, Oracle, Postgres};
-    if !matches!(kind, Postgres | Mysql | Oracle) || (read_only && kind.server_read_only()) {
+    if !matches!(kind, Postgres | Mysql | Oracle) || guarded {
         return false;
     }
     databrain_connector_core::sql::unknown_functions(sql, kind).iter().any(|f| {
@@ -1118,8 +1129,14 @@ mod write_tests {
     use databrain_connector_core::ConnectorKind::{self, Bigquery, Mysql, Oracle, Postgres, Snowflake, Sqlite};
 
     fn writes(sql: &str, kind: ConnectorKind, read_only: bool) -> bool {
-        let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked: Checked::new(sql, kind), combined: false };
-        may_write(&stmt, kind, read_only)
+        let mut config = databrain_connector_core::ConnectionConfig::new(kind, databrain_auth::AuthMethod::None);
+        config.read_only = read_only;
+        writes_on(sql, &config)
+    }
+
+    fn writes_on(sql: &str, config: &databrain_connector_core::ConnectionConfig) -> bool {
+        let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked: Checked::new(sql, config.kind), combined: false };
+        may_write(&stmt, config.kind, server_guards(config))
     }
 
     /// What marks its server written for "Run the join only": writes, and
@@ -1159,5 +1176,25 @@ mod write_tests {
         }
         let combined = PlannedStatement { index: 0, start: 0, end: 0, checked: Checked::new("select 1", Postgres), combined: true };
         assert!(!may_write(&combined, Postgres, false));
+        // A Postgres operator made with CREATE OPERATOR calls a function.
+        assert!(writes("select 1 ### 2", Postgres, false));
+        assert!(!writes("select a @> b, j ->> 'k' from t", Postgres, false));
+    }
+
+    /// Redshift's read-only session isn't known to hold (see
+    /// `ConnectionConfig::server_read_only`): a read-only Redshift
+    /// connection's user function may still write; plain Postgres's can't.
+    #[test]
+    fn a_read_only_redshift_connection_may_write_through_functions() {
+        let mut rs = databrain_connector_core::ConnectionConfig::new(Postgres, databrain_auth::AuthMethod::None);
+        rs.read_only = true;
+        rs.options.insert("flavor".into(), "redshift".into());
+        assert!(writes_on("select public.archive()", &rs));
+        let mut by_host = databrain_connector_core::ConnectionConfig::new(Postgres, databrain_auth::AuthMethod::None);
+        by_host.read_only = true;
+        by_host.host = Some("wh.abc123.eu-west-1.redshift.amazonaws.com".into());
+        assert!(writes_on("select public.archive()", &by_host));
+        assert!(!writes_on("select count(*) from t", &rs), "built-ins only");
+        assert!(!writes("select public.archive()", Postgres, true), "plain Postgres keeps it read-only");
     }
 }

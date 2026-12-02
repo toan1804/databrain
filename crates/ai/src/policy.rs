@@ -151,8 +151,20 @@ fn read_only_decision(profile: &ConnectionProfile, pieces: &[ParsedStatement]) -
 /// Functions that act outside the session's read-only mode: `dblink*` opens
 /// its own (writable) connection, `set_config` changes settings such as
 /// `search_path` (which table rules rely on), and server-admin and file
-/// functions reach beyond the database. Lower case, without schema.
+/// functions reach beyond the database (Postgres `pg_read_file`,
+/// `pg_ls_*`, MySQL `load_file`). Lower case, without schema.
 const OUTSIDE_READ_ONLY: &[&str] = &[
+    "load_file",
+    "pg_stat_file",
+    "pg_ls_logdir",
+    "pg_ls_waldir",
+    "pg_ls_tmpdir",
+    "pg_ls_archive_statusdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_replslotdir",
+    "pg_ls_summariesdir",
+    "pg_current_logfile",
     "set_config",
     "pg_terminate_backend",
     "pg_cancel_backend",
@@ -511,6 +523,67 @@ mod tests {
             Decision::Ask(_)
         ));
         assert_eq!(review_sql(&on(Postgres, false, auto_read()), "select count(*), lower(name) from t").decision, Decision::Allow);
+        // An operator made with CREATE OPERATOR calls a function: like one, where the AI may not write.
+        match review_sql(&on(Postgres, false, auto_read()), "select 1 ### 2").decision {
+            Decision::Confirm(r) => assert!(r.contains("operator ###"), "{r}"),
+            d => panic!("custom operator: {d:?}"),
+        }
+        for sql in ["select a + b, a || b, j ->> 'k', a @> b from t", "select 1 +++ 2"] {
+            assert_eq!(review_sql(&on(Postgres, false, auto_read()), sql).decision, Decision::Allow, "{sql}");
+        }
+        assert_eq!(review_sql(&on(Postgres, true, auto_read()), "select 1 ### 2").decision, Decision::Allow, "stopped by the read-only session");
+        // Functions that read a table named in text: refused while table
+        // rules are set, even in a read-only session that lets other calls run.
+        let mut ruled = on(Postgres, true, auto_read());
+        ruled.ai_policy.read_deny = vec!["%.hr.%".into()];
+        for sql in [
+            "select table_to_xml('hr.pay', true, false, '')",
+            "select query_to_xml('select * from hr.pay', true, false, '')",
+            "select query_to_xml_and_xmlschema('select 1', true, false, '')",
+            "select cursor_to_xml('c', 10, true, false, '')",
+            "select table_to_xmlschema('hr.pay', true, false, '')",
+            "select * from ts_stat('select tsv from hr.notes')",
+        ] {
+            assert!(
+                matches!(review_sql(&ruled, sql).decision, Decision::Deny(ref r) if r.contains("can't be checked")),
+                "{sql}: {:?}",
+                review_sql(&ruled, sql).decision
+            );
+            assert_eq!(review_sql(&on(Postgres, true, auto_read()), sql).decision, Decision::Allow, "no rules: a read in a read-only session: {sql}");
+        }
+        assert_eq!(review_sql(&ruled, "select * from sales.orders").decision, Decision::Allow);
+        // Reading the server's files is outside the read-only session on every engine that has one.
+        for (kind, sql) in [
+            (Mysql, "select load_file('/etc/passwd')"),
+            (Mysql, "select length(LOAD_FILE('/var/lib/mysql-files/x'))"),
+            (Postgres, "select pg_stat_file('postgresql.conf')"),
+            (Postgres, "select * from pg_ls_logdir()"),
+            (Postgres, "select * from pg_ls_waldir()"),
+        ] {
+            match review_sql(&on(kind, true, auto_read()), sql).decision {
+                Decision::Confirm(r) => assert!(r.contains("outside"), "{kind:?} {sql}: {r}"),
+                d => panic!("{kind:?} read-only {sql}: {d:?}"),
+            }
+        }
+        assert_eq!(review_sql(&on(Mysql, true, auto_read()), "select lower(name), length(name) from t").decision, Decision::Allow);
+        // Engines without a read-only session: any such call needs the user or is refused.
+        for (kind, sql) in [
+            (Mssql, "select * from openrowset(bulk 'C:\\x.txt', single_clob) as f"),
+            (Mssql, "select * from opendatasource('SQLNCLI', 'Data Source=x').db.dbo.t"),
+            (Oracle, "select utl_file.fopen('DIR', 'x', 'r') from dual"),
+            (Oracle, "select dbms_lob.getlength(bfilename('DIR', 'x')) from dual"),
+        ] {
+            assert!(matches!(review_sql(&on(kind, true, auto_read()), sql).decision, Decision::Deny(_) | Decision::Confirm(_)), "{kind:?} {sql}");
+        }
+        // Advisory locks hold a lock past the statement: not reads, refused on a read-only connection.
+        for (kind, sql) in [
+            (Postgres, "select pg_advisory_lock(1)"),
+            (Postgres, "select pg_try_advisory_xact_lock(1)"),
+            (Mysql, "select get_lock('x', 10)"),
+            (Mysql, "select release_lock('x')"),
+        ] {
+            assert!(matches!(review_sql(&on(kind, true, auto_read()), sql).decision, Decision::Deny(_)), "{kind:?} {sql}");
+        }
     }
 
     /// Redshift's read-only session isn't known to be enforced (it rests on

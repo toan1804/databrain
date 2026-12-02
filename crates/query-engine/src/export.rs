@@ -54,7 +54,7 @@ impl QueryEngine {
         };
         let tab = shared.map_or_else(|| SessionRole::Export(export_id.to_string()).key(), str::to_string);
         // Run again: a function it calls may write (as in a run).
-        let written = crate::run::read_may_write(checked.sql(), kind, profile.config.read_only).then(|| self.write_mark(connection_id));
+        let written = crate::run::read_may_write(checked.sql(), kind, crate::run::server_guards(&profile.config)).then(|| self.write_mark(connection_id));
         let out = self.export_stream(connection_id, &tab, &checked, path, opts, &cancel, progress).await;
         drop(written);
         self.exports.lock().remove(export_id);

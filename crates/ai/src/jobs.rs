@@ -1056,7 +1056,12 @@ pub fn step_writes(engine: &databrain_query_engine::QueryEngine, n: &JobNode) ->
             };
             // A combined query only reads (each part is checked as a read on its connection when it runs).
             let combined = step_parts(ws, n).is_ok_and(|p| !p.parts.is_empty() && p.plain.is_empty() && !p.loose);
-            let read = combined || profile.as_ref().is_some_and(|p| crate::policy::review_sql(p, &n.sql).kind.is_read());
+            // Nor a read calling a function that could write (`select archive_orders()`), which review asks about.
+            let read = combined
+                || profile.as_ref().is_some_and(|p| {
+                    let r = crate::policy::review_sql(p, &n.sql);
+                    r.kind.is_read() && !r.could_write
+                });
             (!read).then(|| match profile {
                 Some(p) => format!("{} may change data on \"{}\"", n.name, p.name),
                 None => format!("{} may change data", n.name),
@@ -1798,6 +1803,44 @@ mod ai_sql_tests {
         ] {
             assert!(j.nodes[2].ai_sql, "{what}");
         }
+    }
+
+    /// What a job says it changes: a query step that reads only built-ins
+    /// doesn't; one calling a function that could write does, as `review`
+    /// asks about it.
+    #[test]
+    fn a_read_calling_a_function_that_could_write_changes_data() {
+        use databrain_query_engine::QueryEngine;
+        let ws = std::sync::Arc::new(databrain_workspace::Workspace::open_in_memory().unwrap());
+        let engine = QueryEngine::new(
+            databrain_connector_core::ConnectorRegistry::new(),
+            ws.clone(),
+            std::sync::Arc::new(databrain_auth::MemoryStore::default()),
+            std::sync::Arc::new(databrain_result_store::ResultStore::new()),
+            databrain_query_engine::EventHub::new(std::sync::Arc::new(databrain_query_engine::CollectingSink::default())),
+        );
+        let pg = ws
+            .save_connection(databrain_workspace::ConnectionProfile {
+                id: String::new(),
+                name: "pg".into(),
+                config: databrain_connector_core::ConnectionConfig::new(
+                    databrain_connector_core::ConnectorKind::Postgres,
+                    databrain_auth::AuthMethod::Password { user: "u".into() },
+                ),
+                color: None,
+                env: databrain_workspace::EnvTag::Dev,
+                folder_id: None,
+                has_secret: false,
+                ai_policy: databrain_workspace::AiPolicy { run_query: databrain_workspace::RunQueryPolicy::AutoRead, ..Default::default() },
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let step =
+            |sql: &str| -> JobNode { serde_json::from_value(json!({"id": "q", "name": "q", "kind": "query", "connection_id": pg.id, "sql": sql})).unwrap() };
+        assert!(step_writes(&engine, &step("select archive_orders()")).is_some_and(|w| w.contains("may change data")));
+        assert!(step_writes(&engine, &step("delete from orders where id = 1")).is_some());
+        assert_eq!(step_writes(&engine, &step("select count(*), lower(name) from orders")), None);
     }
 
     /// `rename` only renames steps of the job to step names, once each; a
