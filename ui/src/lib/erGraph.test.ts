@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { erGraph, erTrace, nodeId } from "./erGraph";
-import { layout } from "./lineageLayout";
+import { layout, trace } from "./lineageLayout";
 import { exportText, moreLabel, toSvg } from "./lineageExport";
 import type { TableColumns } from "./types";
 
@@ -95,6 +95,15 @@ describe("ER diagram traced from the table explorer", () => {
     const links = svg.match(/<path [^>]*stroke-width[^>]*>/g) ?? [];
     expect(links.length).toBeGreaterThan(0);
     expect(links.filter((p) => p.includes('opacity="0.18"'))).toEqual([]);
+  });
+
+  it("lineage's trace of a whole table finds no ER link (why erTrace exists)", () => {
+    const g = erGraph("sales", tables).graph;
+    // Lineage follows only row-level links from a table; every ER link is between columns.
+    expect(g.edges.length).toBeGreaterThan(0);
+    expect(g.edges.every((e) => e.to_column !== undefined && e.to_column !== null)).toBe(true);
+    for (const node of ["sales.orders", "sales.customers"]) expect([...trace(g, node).edges], node).toEqual([]);
+    expect([...erTrace(g, { node: "sales.orders" }).edges]).toHaveLength(1);
   });
 
   it("a column's trace is lineage's: its key only", () => {
