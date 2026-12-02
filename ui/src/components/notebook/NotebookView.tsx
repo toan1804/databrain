@@ -34,6 +34,7 @@ import { resultsConnection } from "../../outputs";
 import { cellDeps, type CellDeps } from "../../lib/dataflow";
 import { Cell } from "./Cell";
 import { cellKey, readsOutputsOutsideParts, waitForRun } from "./shared";
+import { saveBeforeQuit } from "../../quit";
 
 const SAVE_DELAY = 700;
 
@@ -48,7 +49,11 @@ export function NotebookView({
 }) {
   const [nb, setNb] = useState<NotebookT | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState<"idle" | "pending" | "saving">("idle");
+  const [saving, setSaving] = useState<"idle" | "pending" | "saving" | "failed">("idle");
+  /** Why the last save failed (shown on "Not saved"). */
+  const [saveError, setSaveError] = useState<string | null>(null);
+  /** Edits not saved yet (waiting for the pause, being saved, or a save that failed). */
+  const unsaved = useRef(false);
   const [focused, setFocused] = useState<string | null>(null);
   const [runningAll, setRunningAll] = useState(false);
   const stopAll = useRef(false);
@@ -83,21 +88,33 @@ export function NotebookView({
     clearTimeout(saveTimer.current);
     const cur = latest.current;
     if (!cur) return;
+    unsaved.current = false;
     setSaving("saving");
     try {
       await api.saveNotebook(cur);
-      setSaving("idle");
+      // Edited while it saved: the newer notebook is saved next.
+      const newer = latest.current !== cur;
+      if (newer) unsaved.current = true;
+      setSaving(newer ? "pending" : "idle");
+      setSaveError(null);
       void useStore.getState().refreshNotebooks();
     } catch (e) {
-      setSaving("idle");
-      toast(`Notebook not saved: ${toError(e).message}`, "error");
+      // Not "Saved": the next edit, closing the tab or quitting tries again.
+      unsaved.current = true;
+      const message = toError(e).message;
+      setSaving("failed");
+      setSaveError(message);
+      toast(`Notebook not saved: ${message}`, "error");
     }
   }, [toast]);
+
+  // Quitting the app saves what waits for the pause.
+  useEffect(() => saveBeforeQuit(async () => void (unsaved.current && (await flush()))), [flush]);
 
   // Tab closed: save, then release the shared session and cell results.
   useEffect(
     () => () => {
-      void flush();
+      if (unsaved.current) void flush();
       void api.closeTab(`nb:${notebookId}`).catch(() => {});
       for (const c of latest.current?.cells ?? [])
         void api.closeTab(cellKey(notebookId, c.id)).catch(() => {});
@@ -115,6 +132,7 @@ export function NotebookView({
         latest.current = next;
         return next;
       });
+      unsaved.current = true;
       setSaving("pending");
       clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => void flush(), SAVE_DELAY);
@@ -176,9 +194,12 @@ export function NotebookView({
   const deps = useMemo(() => (settled ? cellDeps(settled, outputNames ? outputNames.split("\u0000") : []) : {}), [settled, outputNames]);
   const runDependents = async (id: string) => {
     const order = latest.current?.cells ?? [];
+    // The cells as they are now: one typed a moment ago (`results.x` added
+    // before the pause updated `deps`) counts.
+    const now = cellDeps(order, outputNames ? outputNames.split("\u0000") : []);
     const seen = new Set<string>();
     const walk = (x: string) => {
-      for (const d of deps[x]?.dependents ?? [])
+      for (const d of now[x]?.dependents ?? [])
         if (!seen.has(d)) {
           seen.add(d);
           walk(d);
@@ -481,11 +502,17 @@ export function NotebookView({
           <Workflow size={13} /> <span className="@max-[640px]:hidden">Create job</span>
         </button>
         <span className="ml-auto whitespace-nowrap pl-2 text-[11.5px] text-muted" aria-live="polite">
-          {saving === "saving"
-            ? "Saving…"
-            : saving === "pending"
-              ? "Edited"
-              : "Saved"}
+          {saving === "saving" ? (
+            "Saving…"
+          ) : saving === "pending" ? (
+            "Edited"
+          ) : saving === "failed" ? (
+            <span className="text-danger" title={saveError ?? undefined}>
+              Not saved
+            </span>
+          ) : (
+            "Saved"
+          )}
         </span>
       </div>
       <ParamBar tabId={tabId} kind={conn?.config.kind} />

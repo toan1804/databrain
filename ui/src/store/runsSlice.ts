@@ -8,7 +8,8 @@ import { outputLabel } from "../lib/dataflow";
 import { ddlEffect } from "./explorerSlice";
 import { keptIndex, outputRun, persistAdded, persistTabs, restoredRun } from "./helpers";
 import { uid } from "../lib/util";
-import { isQueryTab, type AddedResult, type RunInput, type State, type StatementRun, type TabRun } from "./types";
+import { editCount } from "../lib/gridEdits";
+import { isQueryTab, type AddedResult, type GridEditState, type RunInput, type State, type StatementRun, type TabRun } from "./types";
 
 /**
  * Job events that arrived before the `run_query` response told us the job id.
@@ -27,6 +28,30 @@ function bufferEarly(e: JobEvent) {
   const entry = earlyEvents.get(e.job_id) ?? { at: now, events: [] };
   entry.events.push(e);
   earlyEvents.set(e.job_id, entry);
+}
+
+/**
+ * Unsaved changes in result grids whose run key `match`es, only in the
+ * results `resultIds` when given.
+ */
+export function gridChanges(s: State, match: (runKey: string) => boolean, resultIds?: Set<string>): number {
+  let n = 0;
+  for (const [key, byResult] of Object.entries(s.gridEdits)) {
+    if (!match(key)) continue;
+    for (const [id, e] of Object.entries(byResult)) if (!resultIds || resultIds.has(id)) n += editCount(e.edits);
+  }
+  return n;
+}
+
+/** The results a new run of `run` replaces: one output's (`replaces`), or all but the kept ones. */
+function replacedResults(run: TabRun | undefined, replaces?: string): Set<string> {
+  const ids = new Set<string>();
+  if (!run) return ids;
+  for (const x of [...run.statements, ...(run.parts ?? [])]) {
+    if (!x.result) continue;
+    if (replaces ? x.output?.handle === replaces : !x.output?.kept) ids.add(x.result.id);
+  }
+  return ids;
 }
 
 /** Test hook. */
@@ -70,6 +95,13 @@ export interface RunsSlice {
   forgetRuns: (keys: string[], prefix?: string) => void;
   /** Run keys whose owner is gone for good (a notebook cell deleted): their runs go, and a run of one still starting is stopped. */
   retireRunKeys: (keys: string[]) => void;
+  /**
+   * Result grids in edit mode, by run key and result id. Kept here, not in
+   * the grid: the changes stay while another tab or result is shown.
+   */
+  gridEdits: Record<string, Record<string, GridEditState>>;
+  /** Edit mode and changes of a grid (`null`: edit mode off, changes dropped). */
+  setGridEdit: (runKey: string, resultId: string, edit: GridEditState | null) => void;
   /** Tabs whose session has an open transaction → the connection it is on. */
   txOpen: Record<string, string>;
   /** Re-read whether the tab's session has an open transaction. */
@@ -279,15 +311,29 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     const of = (k: string) => keys.includes(k) || (prefix !== undefined && k.startsWith(prefix));
     const gone = Object.keys(get().runs).filter(of);
     const refused = Object.keys(get().preRunErrors).filter(of);
-    if (!gone.length && !refused.length) return;
+    const edited = Object.keys(get().gridEdits).filter(of);
+    if (!gone.length && !refused.length && !edited.length) return;
     set((s) => {
       const runs = { ...s.runs };
       for (const k of gone) delete runs[k];
       const preRunErrors = { ...s.preRunErrors };
       for (const k of refused) delete preRunErrors[k];
-      return { runs, preRunErrors };
+      const gridEdits = { ...s.gridEdits };
+      for (const k of edited) delete gridEdits[k];
+      return { runs, preRunErrors, gridEdits };
     });
   },
+  gridEdits: {},
+  setGridEdit: (runKey, resultId, edit) =>
+    set((s) => {
+      const mine = { ...s.gridEdits[runKey] };
+      if (edit) mine[resultId] = edit;
+      else delete mine[resultId];
+      const gridEdits = { ...s.gridEdits };
+      if (Object.keys(mine).length) gridEdits[runKey] = mine;
+      else delete gridEdits[runKey];
+      return { gridEdits };
+    }),
   txOpen: {},
   refreshTxState: async (tabId, connectionId) => {
     if (!isTauri()) return;
@@ -554,6 +600,22 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
         return false;
       }
     };
+    // Changes typed into a result this run replaces would be lost unsaved: asked first.
+    const replaced = replacedResults(get().runs[runKey], replaces);
+    const changes = gridChanges(get(), (k) => k === runKey, replaced);
+    if (changes) {
+      const discard = await new Promise<boolean>((resolve) =>
+        get().askConfirm({
+          title: `Discard ${changes} unsaved change${changes === 1 ? "" : "s"} in the result?`,
+          reasons: ["Running again replaces the result, and the changes typed into it are not saved to the database.", "Cancel to save them first (Save on the grid's editing bar)."],
+          confirmLabel: "Discard and run",
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false),
+        }),
+      );
+      if (!discard) return false;
+      for (const id of replaced) if (get().gridEdits[runKey]?.[id]) get().setGridEdit(runKey, id, null);
+    }
     return submit(false);
   },
   refreshResult: async (runKey, index) => {

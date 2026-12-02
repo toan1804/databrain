@@ -17,6 +17,7 @@ import { JobPanel } from "./job/JobPanel";
 import { NodeCard } from "./job/NodeCard";
 import { NodePanel } from "./job/NodePanel";
 import { EDITOR_KEY, applyPatch, isResults, latestTab, type Patch } from "./job/shared";
+import { saveBeforeQuit } from "../quit";
 
 const SAVE_DELAY = 600;
 const PANEL_KEY = "db.job.panel";
@@ -238,8 +239,9 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     },
     [persist],
   );
-  // Save what's pending when the tab closes.
+  // Save what's pending when the tab closes, and when the app quits.
   useEffect(() => () => void (dirty.current && persist()), [persist]);
+  useEffect(() => saveBeforeQuit(async () => void (dirty.current && (await persist()))), [persist]);
 
   const updateNode = useCallback(
     (id: string, patch: Patch<JobNode>) =>

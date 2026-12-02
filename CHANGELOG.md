@@ -7,6 +7,13 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 ### Fixed
 
 - **Result toolbar cut off Export in a smaller window:** its buttons dropped their labels only when the result pane was under 768 px wide (in practice, when the AI panel was open), but with Keep and Compare with… the labels need about 1,010 px, so a window of roughly 1,070–1,310 px cut Export in half. The labels now drop whenever they don't fit, and come back when they do; if even the icons don't fit, the toolbar scrolls sideways.
+- **Unsaved changes in the result grid were lost without a word:** switching to another tab or result threw away the cells you had changed, and running the query again or closing the tab dropped them unasked. The changes now stay until you save them or leave edit mode, and running again or closing the tab asks first ("Discard and run", "Close without saving").
+- **A query or file saved while you typed showed as saved:** text typed while the save was on its way was marked saved, so closing the tab didn't ask. The tab now stays unsaved until what it holds is what was saved.
+- **A notebook that failed to save said "Saved":** it now says "Not saved" (with the reason), shows the error, and saves again with your next edit, when you close its tab or when you quit.
+- **Closing the window lost the last moment's work:** text typed less than about a second before, the open tabs, and notebook and job edits waiting to be saved were not saved. They are now saved before the window closes (it waits at most 3 seconds), and DataBrain asks first when a tab has an open transaction, changes not saved to its file or saved query, unsaved grid changes, or an export running. Quitting from the macOS menu (⌘Q) doesn't save them yet.
+- **Changing a tab's connection with a transaction open** left the transaction badge on the tab, and Commit went to the old connection. DataBrain now asks to commit or roll back first, and the tab moves only once the transaction has ended. Closing a tab with an open transaction asks in DataBrain's own dialog, with the other reasons it has.
+- **Run dependents in a notebook missed a cell typed into a moment before:** it now reads the cells as they are when you click.
+- **A saved query without a connection opened on the active tab's connection,** which could be a production one. It now opens with no connection chosen, for you to pick.
 
 ## 0.5.4 - 2026-12-02
 

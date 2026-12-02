@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { JobEvent, OutputInfo, RunRequest } from "./lib/types";
+import type { EditTarget, JobEvent, OutputInfo, RunRequest, SavedQuery } from "./lib/types";
+import { emptyEdits, setCell } from "./lib/gridEdits";
 
 // Fake backend: run_query emits the job's events *before* resolving, like a
 // warm session finishing a fast statement before the IPC response arrives.
@@ -25,9 +26,25 @@ let loadFails = false;
 const ran: RunRequest[] = [];
 /** How the next refresh of one result (rerun_output) ends. */
 let rerunStatus: "success" | "error" = "success";
+/** Inside the desktop app (`isTauri`): file checks, settings and transaction re-reads run. */
+const tauri = { on: false };
+/** Whether a run ends with a transaction open (`job_finished.in_transaction`). */
+let inTx = false;
+/** COMMIT / ROLLBACK fails while set; what the server says after it. */
+let txFail = false;
+let txState = false;
+const txEnds: [string, string, boolean][] = [];
+/** Saved queries (`save_query` stores, `list_saved_queries` lists); a save waits for `saveGate`. */
+let savedList: Record<string, unknown>[] = [];
+let saveGate: Promise<void> | null = null;
+/** Files on disk by path; a write waits for `writeGate`, and is refused as changed on disk while `writeConflict`. */
+let disk: Record<string, { path: string; text: string; mtime_ms: number }> = {};
+let writeGate: Promise<void> | null = null;
+let writeConflict = false;
+const writes: { path: string; text: string; expected: number | null }[] = [];
 
 vi.mock("./lib/api", () => ({
-  isTauri: () => false,
+  isTauri: () => tauri.on,
   announceSshHostKey: () => {},
   toError: (e: unknown) => (e && typeof e === "object" && "message" in e ? { kind: "internal", ...e } : { kind: "internal", message: String(e) }),
   onJobEvent: async () => () => {},
@@ -59,9 +76,37 @@ vi.mock("./lib/api", () => ({
         const t = req.tab_id;
         handler?.({ type: "statement_started", job_id, tab_id: t, index: 0, sql: req.sql });
         handler?.({ type: "statement_finished", job_id, tab_id: t, index: 0, result: null, output: null, rows_affected: 0, duration_ms: 1, notices: [] });
-        handler?.({ type: "job_finished", job_id, tab_id: t, status: "success", duration_ms: 1, in_transaction: false });
+        handler?.({ type: "job_finished", job_id, tab_id: t, status: "success", duration_ms: 1, in_transaction: inTx });
       }
       return { status: "started", job_id, statements: [plan] };
+    },
+    endTransaction: async (conn: string, tab: string, commit: boolean) => {
+      txEnds.push([conn, tab, commit]);
+      if (txFail) throw { kind: "connection", message: "connection lost" };
+      return false;
+    },
+    transactionState: async () => txState,
+    setAutoCommit: async () => {},
+    setSetting: async () => {},
+    saveTabs: async () => {},
+    saveQuery: async (q: Record<string, unknown>) => {
+      if (saveGate) await saveGate;
+      savedList = [...savedList.filter((x) => x.id !== q.id), q];
+      return q;
+    },
+    listSavedQueries: async () => savedList,
+    readSqlFile: async (path: string) => {
+      if (!disk[path]) throw new Error(`no ${path}`);
+      return disk[path];
+    },
+    sqlFileMtimes: async (paths: string[]) => paths.map((p) => disk[p]?.mtime_ms ?? null),
+    writeSqlFile: async (path: string, text: string, expected: number | null) => {
+      writes.push({ path, text, expected });
+      if (writeGate) await writeGate;
+      if (writeConflict && expected !== null) throw { kind: "conflict", message: `${path} was changed by another program` };
+      const mtime_ms = (disk[path]?.mtime_ms ?? 0) + 1;
+      disk[path] = { path, text, mtime_ms };
+      return mtime_ms;
     },
     cancelQuery: async (id: string) => {
       cancelled.push(id);
@@ -104,10 +149,13 @@ vi.mock("./lib/api", () => ({
 }));
 
 const { useStore, _earlyEventCount, restoredRun, shownStatement, RESTORED_NOTICE } = await import("./store");
+const { setDraft, useDrafts } = await import("./drafts");
 
 beforeEach(() => {
   handler = (e) => useStore.getState().handleJobEvent(e);
   emitBeforeResolve = true;
+  tauri.on = false;
+  inTx = false;
   useStore.setState({ runs: {}, connections: [], backendAvailable: true });
 });
 
@@ -802,5 +850,285 @@ describe("results added from another tab", () => {
     const { parseAdded } = await import("./store/helpers");
     expect(parseAdded({ t: [{ handle: "a", pinned: true }, { nope: 1 }], gone: [{ handle: "b" }] }, ["t"])).toEqual({ t: [{ handle: "a" }] });
     expect(parseAdded(null, ["t"])).toEqual({});
+  });
+});
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+/** Toasts shown since `recordToasts` (earlier tests stub `toast`). */
+let toasts: { message: string; kind: string }[] = [];
+const recordToasts = () => {
+  toasts = [];
+  useStore.setState({ toast: (message: string, kind = "info") => void toasts.push({ message, kind }) });
+};
+
+describe("unsaved grid edits", () => {
+  const target: EditTarget = { connection_id: "c1", schema: "public", table: "customers", key_columns: [0], columns: ["id", "name"], apply: "transaction" };
+  const pending = () => ({ target, edits: setCell(emptyEdits(), 0, ["1"], 1, "Alice", "Alicia") });
+  const shown = (id: string) => ({ ...out(`o-${id}`, "ge", 0), result_id: id });
+  const st = () => useStore.getState();
+  beforeEach(() => {
+    useStore.setState({
+      tabs: [
+        { id: "ge", title: "Edits", sql: "select * from customers", connection_id: "c1" },
+        { id: "other", title: "Other", sql: "", connection_id: "c1" },
+      ],
+      activeTabId: "ge",
+      confirm: null,
+      gridEdits: {},
+      runs: { ge: { jobId: "j0", running: false, startedAt: 0, statements: [{ ...restoredRun("ge", [shown("res-a")])!.statements[0] }], activeIndex: 0 } },
+    });
+  });
+
+  it("are kept in the store by tab and result, so they outlive the grid", () => {
+    st().setGridEdit("ge", "res-a", pending());
+    // Another tab shown and this one again: the grid reads them back.
+    st().setActiveTab("other");
+    st().setActiveTab("ge");
+    expect(st().gridEdits.ge?.["res-a"]?.edits.updates.get(0)?.values.get(1)).toBe("Alicia");
+    st().setGridEdit("ge", "res-a", null);
+    expect(st().gridEdits.ge).toBeUndefined();
+  });
+
+  it("closing the tab asks first; closing drops them", () => {
+    st().setGridEdit("ge", "res-a", pending());
+    st().requestCloseTab("ge");
+    expect(st().tabs.map((t) => t.id)).toContain("ge");
+    expect(st().confirm?.reasons.join(" ")).toMatch(/1 change in the result grid not saved/);
+    st().confirm!.onConfirm();
+    expect(st().tabs.map((t) => t.id)).not.toContain("ge");
+    expect(st().gridEdits.ge).toBeUndefined();
+  });
+
+  it("running the tab again asks before its results go: Cancel runs nothing, Discard runs", async () => {
+    st().setGridEdit("ge", "res-a", pending());
+    const before = ran.length;
+    const first = st().runSql("ge", "c1", "select 2");
+    await tick();
+    expect(st().confirm?.title).toMatch(/Discard 1 unsaved change/);
+    expect(ran.length).toBe(before);
+    st().confirm!.onCancel!();
+    expect(await first).toBe(false);
+    expect(ran.length).toBe(before);
+    expect(st().gridEdits.ge?.["res-a"]).toBeDefined();
+
+    useStore.setState({ confirm: null });
+    const second = st().runSql("ge", "c1", "select 2");
+    await tick();
+    st().confirm!.onConfirm();
+    expect(await second).toBe(true);
+    expect(ran.length).toBe(before + 1);
+    expect(st().gridEdits.ge).toBeUndefined();
+  });
+
+  it("a run doesn't ask for edits of a result it keeps, nor without edits", async () => {
+    // Edit mode on with no change yet: nothing to lose.
+    st().setGridEdit("ge", "res-a", { target, edits: emptyEdits() });
+    expect(await st().runSql("ge", "c1", "select 2")).toBe(true);
+    expect(st().confirm).toBeNull();
+  });
+});
+
+describe("saving while typing", () => {
+  const st = () => useStore.getState();
+  beforeEach(() => useDrafts.setState({ text: {} }));
+  const query = { id: "q1", name: "Q1", sql: "select 1", connection_id: "c1", tags: [], created_at: 1, updated_at: 1 } as SavedQuery;
+
+  it("a saved query typed in while it saves stays unsaved, and closing asks", async () => {
+    savedList = [query];
+    useStore.setState({ tabs: [{ id: "sq", title: "Q1", sql: "select 1", connection_id: "c1", saved_query_id: "q1", dirty: true }], activeTabId: "sq", savedQueries: [query], confirm: null });
+    let release!: () => void;
+    saveGate = new Promise((r) => (release = r));
+    const saving = st().saveTabQuery("sq");
+    // Typed while the save is on its way (the editor marks the tab unsaved).
+    setDraft("sq", "select 12");
+    release();
+    await saving;
+    saveGate = null;
+    expect(savedList[0].sql).toBe("select 1");
+    expect(st().tabs[0].dirty).toBe(true);
+    st().requestCloseTab("sq");
+    expect(st().confirm?.reasons[0]).toMatch(/unsaved changes to its saved query/);
+  });
+
+  it("a saved query saved as it is becomes clean", async () => {
+    savedList = [query];
+    useStore.setState({ tabs: [{ id: "sq", title: "Q1", sql: "select 2", connection_id: "c1", saved_query_id: "q1", dirty: true }], savedQueries: [query], confirm: null });
+    await st().saveTabQuery("sq");
+    expect(savedList[0].sql).toBe("select 2");
+    expect(st().tabs[0].dirty).toBe(false);
+  });
+
+  it("a file typed in while it saves stays unsaved", async () => {
+    disk = { "/q/a.sql": { path: "/q/a.sql", text: "select 1", mtime_ms: 5 } };
+    useStore.setState({ tabs: [{ id: "f", title: "a.sql", sql: "select 1;", connection_id: "c1", file_path: "/q/a.sql", file_text: "select 1", file_mtime: 5, dirty: true }], activeTabId: "f", confirm: null });
+    let release!: () => void;
+    writeGate = new Promise((r) => (release = r));
+    const saving = st().saveTabFile("f");
+    setDraft("f", "select 1; select 2");
+    release();
+    await saving;
+    writeGate = null;
+    expect(disk["/q/a.sql"].text).toBe("select 1;");
+    expect(st().tabs[0]).toMatchObject({ file_text: "select 1;", file_mtime: 6, dirty: true });
+    // Saved again without typing: clean.
+    await st().saveTabFile("f");
+    expect(st().tabs[0]).toMatchObject({ file_text: "select 1; select 2", dirty: false });
+  });
+
+  it("a file changed on disk since it was read offers Overwrite", async () => {
+    disk = { "/q/a.sql": { path: "/q/a.sql", text: "from elsewhere", mtime_ms: 9 } };
+    writeConflict = true;
+    writes.length = 0;
+    useStore.setState({ tabs: [{ id: "f", title: "a.sql", sql: "mine", connection_id: "c1", file_path: "/q/a.sql", file_text: "select 1", file_mtime: 5, dirty: true }], confirm: null });
+    await st().saveTabFile("f");
+    expect(writes).toEqual([{ path: "/q/a.sql", text: "mine", expected: 5 }]);
+    expect(st().confirm?.confirmLabel).toBe("Overwrite");
+    st().confirm!.onConfirm();
+    await tick();
+    writeConflict = false;
+    expect(writes[1]).toEqual({ path: "/q/a.sql", text: "mine", expected: null });
+    expect(disk["/q/a.sql"].text).toBe("mine");
+    expect(st().tabs[0]).toMatchObject({ file_text: "mine", dirty: false });
+  });
+});
+
+describe("files changed by another program", () => {
+  const st = () => useStore.getState();
+  beforeEach(() => {
+    tauri.on = true;
+    useStore.setState({ confirm: null });
+    recordToasts();
+  });
+
+  it("a clean tab reloads from disk", async () => {
+    disk = { "/q/a.sql": { path: "/q/a.sql", text: "select 2", mtime_ms: 8 } };
+    useStore.setState({ tabs: [{ id: "f", title: "a.sql", sql: "select 1", connection_id: "c1", file_path: "/q/a.sql", file_text: "select 1", file_mtime: 5 }] });
+    await st().checkFiles();
+    expect(st().tabs[0]).toMatchObject({ sql: "select 2", file_text: "select 2", file_mtime: 8, dirty: false });
+    expect(st().confirm).toBeNull();
+    expect(toasts.at(-1)?.message).toMatch(/Reloaded a\.sql/);
+  });
+
+  it("a tab with unsaved edits asks once per change, and reloads only on yes", async () => {
+    disk = { "/q/a.sql": { path: "/q/a.sql", text: "select 2", mtime_ms: 8 } };
+    useStore.setState({ tabs: [{ id: "f", title: "a.sql", sql: "mine", connection_id: "c1", file_path: "/q/a.sql", file_text: "select 1", file_mtime: 5, dirty: true }] });
+    await st().checkFiles();
+    expect(st().tabs[0].sql).toBe("mine");
+    expect(st().confirm?.confirmLabel).toBe("Reload from disk");
+    useStore.setState({ confirm: null });
+    // The window gets focus again, the file unchanged since: not asked again.
+    await st().checkFiles();
+    expect(st().confirm).toBeNull();
+    // A new change asks again; yes reloads.
+    disk["/q/a.sql"] = { path: "/q/a.sql", text: "select 3", mtime_ms: 9 };
+    await st().checkFiles();
+    st().confirm!.onConfirm();
+    expect(st().tabs[0]).toMatchObject({ sql: "select 3", dirty: false });
+  });
+});
+
+describe("transactions", () => {
+  const st = () => useStore.getState();
+  beforeEach(() => {
+    txEnds.length = 0;
+    txFail = false;
+    useStore.setState({
+      tabs: [{ id: "tx", title: "Tx", sql: "update t set a = 1", connection_id: "c1", auto_commit: false }],
+      activeTabId: "tx",
+      txOpen: {},
+      confirm: null,
+    });
+    recordToasts();
+  });
+
+  it("a run that ends inside a transaction shows it; Commit ends it", async () => {
+    inTx = true;
+    await st().runSql("tx", "c1", "update t set a = 1");
+    expect(st().txOpen).toEqual({ tx: "c1" });
+    await st().endTransaction("tx", true);
+    expect(txEnds).toEqual([["c1", "tx", true]]);
+    expect(st().txOpen).toEqual({});
+    expect(toasts.at(-1)?.message).toBe("Committed");
+  });
+
+  it("a failed Commit says why and reads the state again", async () => {
+    tauri.on = true;
+    txFail = true;
+    useStore.setState({ txOpen: { tx: "c1" } });
+    txState = true;
+    await st().endTransaction("tx", true);
+    expect(toasts.at(-1)).toMatchObject({ kind: "error", message: "connection lost" });
+    expect(st().txOpen).toEqual({ tx: "c1" });
+    // The server ended it anyway (the connection dropped): the badge goes.
+    txState = false;
+    await st().endTransaction("tx", true);
+    expect(st().txOpen).toEqual({});
+  });
+
+  it("closing the tab asks before rolling back", () => {
+    useStore.setState({ txOpen: { tx: "c1" } });
+    st().requestCloseTab("tx");
+    expect(st().tabs.map((t) => t.id)).toEqual(["tx"]);
+    expect(st().confirm?.reasons.join(" ")).toMatch(/open transaction/);
+    st().confirm!.onConfirm();
+    expect(st().tabs.map((t) => t.id)).not.toContain("tx");
+    expect(st().txOpen).toEqual({});
+  });
+
+  it("moving the tab to another connection asks first: Cancel stays, Commit ends it there and moves", async () => {
+    useStore.setState({ txOpen: { tx: "c1" } });
+    st().setTabConnection("tx", "c2");
+    expect(st().tabs[0].connection_id).toBe("c1");
+    expect(st().confirm?.title).toMatch(/open transaction/);
+    // Cancel: the dialog closes, nothing else.
+    st().askConfirm(null);
+    expect(st().tabs[0].connection_id).toBe("c1");
+    expect(txEnds).toEqual([]);
+
+    st().setTabConnection("tx", "c2");
+    expect(st().confirm?.confirmLabel).toBe("Commit and switch");
+    expect(st().confirm?.alt?.label).toBe("Roll back and switch");
+    st().confirm!.onConfirm();
+    await tick();
+    expect(txEnds).toEqual([["c1", "tx", true]]);
+    expect(st().txOpen).toEqual({});
+    expect(st().tabs[0].connection_id).toBe("c2");
+  });
+
+  it("a failed Rollback leaves the tab where its transaction is", async () => {
+    tauri.on = true;
+    txFail = true;
+    txState = true;
+    useStore.setState({ txOpen: { tx: "c1" } });
+    st().setTabConnection("tx", "c2");
+    st().confirm!.alt!.onConfirm();
+    await tick();
+    await tick();
+    expect(txEnds).toEqual([["c1", "tx", false]]);
+    expect(st().tabs[0].connection_id).toBe("c1");
+    expect(st().txOpen).toEqual({ tx: "c1" });
+  });
+
+  it("moves at once without an open transaction", () => {
+    st().setTabConnection("tx", "c2");
+    expect(st().confirm).toBeNull();
+    expect(st().tabs[0].connection_id).toBe("c2");
+  });
+});
+
+describe("opening a saved query", () => {
+  const st = () => useStore.getState();
+  const q = (id: string, connection_id: string | null) => ({ id, name: id, sql: "delete from t", connection_id, tags: [], created_at: 1, updated_at: 1 }) as SavedQuery;
+  beforeEach(() => useStore.setState({ tabs: [{ id: "p", title: "Prod", sql: "", connection_id: "prod" }], activeTabId: "p" }));
+
+  it("saved without a connection: opens with none chosen, not on the active tab's", () => {
+    st().openSavedQuery(q("loose", null));
+    const t = st().tabs.find((x) => x.saved_query_id === "loose")!;
+    expect(t.connection_id).toBeNull();
+  });
+
+  it("saved with one: opens on it", () => {
+    st().openSavedQuery(q("bound", "c1"));
+    expect(st().tabs.find((x) => x.saved_query_id === "bound")!.connection_id).toBe("c1");
   });
 });
