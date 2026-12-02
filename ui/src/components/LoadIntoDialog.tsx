@@ -3,7 +3,7 @@
 // merge by key; a missing table is created). Also the last step of
 // importing a CSV/Excel/Parquet file: query it, then load the result.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Loader2, Square, Upload } from "lucide-react";
 import { api, toError } from "../lib/api";
 import { useLoads } from "../loadsStore";
@@ -11,7 +11,17 @@ import type { LoadDryRun, LoadMode, LoadReport, ResultInfo } from "../lib/types"
 import { formatCount, uid } from "../lib/util";
 import { useStore } from "../store";
 import { Warnings } from "./job/shared";
-import { DryRunReport, LoadTargetCheck, isKeyedMode, loadModesFor, loadResultAsking, loadTargetBlocked, useLoadTarget } from "./job/LoadFields";
+import {
+  DryRunReport,
+  EmptyClearsField,
+  LoadTargetCheck,
+  emptiesWithoutRows,
+  isKeyedMode,
+  loadModesFor,
+  loadResultAsking,
+  loadTargetBlocked,
+  useLoadTarget,
+} from "./job/LoadFields";
 import { Modal } from "./ui";
 
 /** The table generated test data was made for (its output's SQL is `-- Test data for <table> (…)`). */
@@ -53,6 +63,7 @@ export function LoadIntoDialog({
   const connections = useStore((s) => s.connections);
   const writable = useMemo(() => connections.filter((c) => !c.config.read_only), [connections]);
   const generated = testDataTable(sql) !== null;
+  const fieldId = useId();
   // Generated test data goes back into the table it was made for, on its
   // own connection. Any other result has no default: its own connection
   // would offer its own table with Append (rows loaded twice), and the
@@ -62,6 +73,7 @@ export function LoadIntoDialog({
   const [mode, setMode] = useState<LoadMode>("append");
   const [keys, setKeys] = useState<string[]>([]);
   const [create, setCreate] = useState(!generated);
+  const [emptyClears, setEmptyClears] = useState(false);
   const [dry, setDry] = useState<{ busy: boolean; report?: LoadDryRun }>({ busy: false });
   // The load running from this dialog: its progress comes through the loads
   // store, which keeps following it if the dialog closes (the activity bar).
@@ -88,7 +100,16 @@ export function LoadIntoDialog({
   // A result cut short (row limit or memory): run its query again and stream every row (default).
   const [everyRow, setEveryRow] = useState(info.truncated);
   const streaming = info.truncated && everyRow;
-  const args = { target_connection_id: target, table, mode, key_columns: keyed ? keys : [], create_table: create, confirmed: false, every_row: streaming };
+  const args = {
+    target_connection_id: target,
+    table,
+    mode,
+    key_columns: keyed ? keys : [],
+    create_table: create,
+    confirmed: false,
+    every_row: streaming,
+    empty_clears: emptiesWithoutRows(mode) && emptyClears,
+  };
   const targetCheck = useLoadTarget(target, table);
   const blocked = loadTargetBlocked(targetCheck, mode, create);
   // Not while the table is being checked: what it says (it exists and is
@@ -97,7 +118,7 @@ export function LoadIntoDialog({
   const ready = !!target && !!table.trim() && (!keyed || keys.length > 0) && !blocked && !checking;
   // A dry run is about the settings it was made with.
   const keyList = keys.join(",");
-  useEffect(() => setDry({ busy: false }), [target, table, mode, keyList, create]);
+  useEffect(() => setDry({ busy: false }), [target, table, mode, keyList, create, emptyClears]);
 
 
   const check = async () => {
@@ -221,9 +242,11 @@ export function LoadIntoDialog({
             </div>
           )}
           <div className="grid grid-cols-2 gap-2">
-            <label className="space-y-1">
-              <span className="block text-[11.5px] font-medium text-muted">Into connection</span>
-              <select className="field" value={target} onChange={(e) => setTarget(e.target.value)}>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldId}-target`} className="block text-[11.5px] font-medium text-muted">
+                Into connection
+              </label>
+              <select id={`${fieldId}-target`} className="field" value={target} onChange={(e) => setTarget(e.target.value)}>
                 {writable.length === 0 && <option value="">No connection allows writes</option>}
                 {writable.length > 0 && target === "" && <option value="">Choose a connection…</option>}
                 {writable.map((c) => (
@@ -232,15 +255,19 @@ export function LoadIntoDialog({
                   </option>
                 ))}
               </select>
-            </label>
-            <label className="space-y-1">
-              <span className="block text-[11.5px] font-medium text-muted">Table</span>
-              <input className="field font-mono" placeholder="schema.table" value={table} onChange={(e) => setTable(e.target.value)} />
-            </label>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldId}-table`} className="block text-[11.5px] font-medium text-muted">
+                Table
+              </label>
+              <input id={`${fieldId}-table`} className="field font-mono" placeholder="schema.table" value={table} onChange={(e) => setTable(e.target.value)} />
+            </div>
           </div>
-          <label className="block space-y-1">
-            <span className="block text-[11.5px] font-medium text-muted">Mode</span>
-            <select className="field" value={mode} onChange={(e) => setMode(e.target.value as LoadMode)}>
+          <div className="block space-y-1">
+            <label htmlFor={`${fieldId}-mode`} className="block text-[11.5px] font-medium text-muted">
+              Mode
+            </label>
+            <select id={`${fieldId}-mode`} className="field" value={mode} onChange={(e) => setMode(e.target.value as LoadMode)}>
               {modes.map((m) => (
                 <option key={m.mode} value={m.mode}>
                   {m.text}
@@ -248,7 +275,8 @@ export function LoadIntoDialog({
               ))}
             </select>
             {hint && <span className="block text-[11.5px] text-muted">{hint}</span>}
-          </label>
+          </div>
+          <EmptyClearsField mode={mode} checked={emptyClears} onChange={setEmptyClears} />
           {keyed && (
             <fieldset className="space-y-1">
               <legend className="text-[11.5px] font-medium text-muted">Key columns (identify a row)</legend>

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use databrain_connector_core::arrow::array::{Array, RecordBatch};
 use databrain_connector_core::arrow::datatypes::{DataType, Field, SchemaRef};
 use databrain_connector_core::arrow::util::display::ArrayFormatter;
-use databrain_connector_core::traits::{CreateIfMissing, LoadTraits, MergeStyle, StageTable, TextLiteral};
+use databrain_connector_core::traits::{CreateIfMissing, DecimalSized, LoadTraits, MergeStyle, StageTable, TextLiteral};
 use databrain_connector_core::value::META_DB_TYPE;
 use databrain_connector_core::{ConnectorKind, quote_ident, quote_literal, quote_path};
 use databrain_result_store::display::{format_options, is_decimal_text};
@@ -159,19 +159,38 @@ pub fn column_type(dialect: ConnectorKind, f: &Field) -> Cow<'static, str> {
 }
 
 /// The type of an exact decimal of precision and scale `ps` (`None`: not
-/// known) in `dialect`. Past the dialect's precision, its widest with the
-/// same scale (a value too large for it is refused, never rounded).
+/// known) in `dialect`, by [`fit_decimal`].
 fn decimal_type(dialect: ConnectorKind, ps: Option<(u16, u16)>) -> Cow<'static, str> {
     let t = &lt(dialect).types;
     match (t.decimal_sized, ps) {
         (Some(d), Some((p, s))) if p > 0 => {
-            let p = p.min(d.max_precision);
-            let s = s.min(d.max_scale).min(p);
+            let (p, s) = fit_decimal(d, p, s);
             Cow::Owned(format!("{}({p}, {s})", d.name))
         }
         _ => Cow::Borrowed(t.decimal),
     }
 }
+
+/// Precision and scale within `d`'s limits for a decimal of `p` digits, `s`
+/// after the point. The digits before the point are kept (a value too large
+/// for them is refused by the database); past the limits, decimal places
+/// go instead, and the database rounds values to the places left
+/// ([`rounded_decimals`] says so): `numeric(50, 40)` on a 38-digit database
+/// is `(38, 28)`, never `(38, 38)`, which refuses any value from 1 up. When
+/// even the digits before the point don't fit (`numeric(50, 4)`), the scale
+/// stays as far as it leaves [`STREAMED_INT_DIGITS`] of them.
+fn fit_decimal(d: DecimalSized, p: u16, s: u16) -> (u16, u16) {
+    let s = s.min(p);
+    let int = p - s;
+    let p = p.min(d.max_precision);
+    let room = if int <= p { int } else { STREAMED_INT_DIGITS.min(p) };
+    (p, s.min(d.max_scale).min(p - room))
+}
+
+/// Digits before the point a created column keeps for rows that come after
+/// the first batch (a load that streams): at least this many, more when the
+/// first batch has more.
+pub const STREAMED_INT_DIGITS: u16 = 18;
 
 /// Precision and scale of a database decimal type: `numeric(12,2)`,
 /// `DECIMAL(10, 3)`, `NUMBER(10)` (scale 0). `None` without them (`numeric`,
@@ -192,9 +211,15 @@ fn precision_scale(db_type: &str) -> Option<(u16, u16)> {
 /// text without a known precision and scale gets a scale wide enough for
 /// the digits after the point the rows have, where the dialect's type for
 /// any decimal has fewer (DuckDB's `DECIMAL(38, 10)` and a value with 12),
-/// and the digits before it still fit. Rows that come later (a load that
-/// streams) are not seen.
-pub fn create_schema(dialect: ConnectorKind, schema: &SchemaRef, rows: &[RecordBatch]) -> SchemaRef {
+/// as far as the digits before the point leave room; past that, the widest
+/// scale that still fits them (the database rounds the rest,
+/// [`rounded_decimals`]).
+///
+/// `streaming`: `rows` are only the first of them. The scale then widens
+/// only as far as it leaves [`STREAMED_INT_DIGITS`] digits before the point
+/// (or the first rows' own, when more), so a later row with a larger whole
+/// part still fits; rows after the first that have more places are rounded.
+pub fn create_schema(dialect: ConnectorKind, schema: &SchemaRef, rows: &[RecordBatch], streaming: bool) -> SchemaRef {
     let t = &lt(dialect).types;
     let (Some(sized), Some((p0, s0))) = (t.decimal_sized, precision_scale(t.decimal)) else { return schema.clone() };
     let mut changed = false;
@@ -207,22 +232,16 @@ pub fn create_schema(dialect: ConnectorKind, schema: &SchemaRef, rows: &[RecordB
             if !is_decimal_text(&f) || f.metadata().get(META_DB_TYPE).and_then(|d| precision_scale(d)).is_some() {
                 return f;
             }
-            let mut fit = databrain_result_store::spill::DecimalFit::default();
-            for b in rows {
-                if let Some(c) = b.columns().get(i) {
-                    fit.add(c.as_ref());
-                }
-            }
-            let Some((int, scale)) = fit.digits() else { return f };
-            let (int, scale) = (int as u16, scale as u16);
+            let Some((int, scale)) = rows_digits(rows, i) else { return f };
             if scale <= s0 && int <= p0 - s0 {
                 return f;
             }
             let p = sized.max_precision;
-            let s = scale.max(s0).min(sized.max_scale).min(p.saturating_sub(int));
-            if s < scale {
-                return f; // no type holds them all: the dialect's own (an error, never rounding)
+            let room = if streaming { int.max(STREAMED_INT_DIGITS) } else { int };
+            if room > p {
+                return f; // too many digits before the point for any type: the dialect's own (refused)
             }
+            let s = scale.max(s0).min(sized.max_scale).min(p - room);
             changed = true;
             let mut m = f.metadata().clone();
             m.insert(META_DB_TYPE.to_string(), format!("decimal({p},{s})"));
@@ -230,6 +249,50 @@ pub fn create_schema(dialect: ConnectorKind, schema: &SchemaRef, rows: &[RecordB
         })
         .collect();
     if changed { Arc::new(databrain_connector_core::arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())) } else { schema.clone() }
+}
+
+/// Digits before and after the point of the widest values of column `i`
+/// of `rows` (decimal text); `None` when one isn't a plain decimal.
+fn rows_digits(rows: &[RecordBatch], i: usize) -> Option<(u16, u16)> {
+    let mut fit = databrain_result_store::spill::DecimalFit::default();
+    for b in rows {
+        if let Some(c) = b.columns().get(i) {
+            fit.add(c.as_ref());
+        }
+    }
+    fit.digits().map(|(int, scale)| (int.min(u16::MAX as usize) as u16, scale.min(u16::MAX as usize) as u16))
+}
+
+/// The decimal places a table created from `created` (by
+/// [`create_schema`] from `schema` and `rows`) rounds off: per column whose
+/// type keeps fewer places than the rows' type (or, for decimal text of no
+/// known scale, than `rows` have), a warning naming the column, its type
+/// and the places lost. The database rounds those values without an error.
+pub fn rounded_decimals(dialect: ConnectorKind, schema: &SchemaRef, created: &SchemaRef, rows: &[RecordBatch]) -> Vec<String> {
+    if lt(dialect).types.decimal_sized.is_none() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for (i, (f, c)) in schema.fields().iter().zip(created.fields()).enumerate() {
+        let has = match f.data_type() {
+            DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) | DataType::Decimal256(_, s) => (*s >= 0).then_some(*s as u16),
+            _ if is_decimal_text(f) => match f.metadata().get(META_DB_TYPE).and_then(|d| precision_scale(d)) {
+                Some((_, s)) => Some(s),
+                None => rows_digits(rows, i).map(|(_, s)| s),
+            },
+            _ => None,
+        };
+        let ty = column_type(dialect, c);
+        let (Some(has), Some((_, kept))) = (has, precision_scale(&ty)) else { continue };
+        if kept < has {
+            out.push(format!(
+                "Column {} is created as {ty}, which keeps {kept} decimal places: values with more are rounded ({} of up to {has} places lost).",
+                f.name(),
+                has - kept
+            ));
+        }
+    }
+    out
 }
 
 /// `CREATE TABLE table (col type, …)` for the columns of `schema`; columns
@@ -1603,10 +1666,29 @@ mod tests {
             assert_eq!(column_type(k, &unknown), any, "{k:?} numeric");
             assert_eq!(column_type(k, &wide), widest, "{k:?} Decimal128(38, 20)");
         }
-        // Past the dialect's limits: its widest, the scale kept where it fits.
+        // Past the dialect's limits: the digits before the point are kept,
+        // decimal places go (the database rounds them, with a warning below).
         assert_eq!(column_type(K::Duckdb, &text("numeric(50,4)")), "DECIMAL(38, 4)");
-        assert_eq!(column_type(K::Mysql, &text("numeric(60,40)")), "DECIMAL(60, 30)");
+        assert_eq!(column_type(K::Duckdb, &text("numeric(80,40)")), "DECIMAL(38, 20)", "18 digits before the point");
         assert_eq!(column_type(K::Mssql, &text("NUMBER(10)")), "DECIMAL(10, 0)");
+        // (dialect, source type, created type): a capped scale, a precision
+        // past the maximum (10 digits before the point stay, never
+        // `DECIMAL(38, 38)`), and one with no digit before the point.
+        for (k, source, created) in [
+            (K::Mysql, "numeric(60,40)", "DECIMAL(60, 30)"),
+            (K::Mysql, "numeric(70,40)", "DECIMAL(65, 30)"),
+            (K::Snowflake, "numeric(38,38)", "DECIMAL(38, 37)"),
+            (K::Snowflake, "numeric(50,40)", "DECIMAL(38, 28)"),
+            (K::Duckdb, "numeric(50,40)", "DECIMAL(38, 28)"),
+            (K::Duckdb, "numeric(38,38)", "DECIMAL(38, 38)"),
+            (K::Mssql, "numeric(50,40)", "DECIMAL(38, 28)"),
+            (K::Databricks, "numeric(50,40)", "DECIMAL(38, 28)"),
+            (K::Oracle, "numeric(50,40)", "NUMBER(38, 28)"),
+            (K::Clickhouse, "numeric(80,40)", "Decimal(76, 36)"),
+            (K::Postgres, "numeric(1200,1100)", "NUMERIC(1000, 900)"),
+        ] {
+            assert_eq!(column_type(k, &text(source)), created, "{k:?} {source}");
+        }
         for unread in ["money", "NUMBER", "NUMBER(*,2)", "newdecimal"] {
             assert_eq!(column_type(K::Duckdb, &text(unread)), "DECIMAL(38, 10)", "{unread}");
         }
@@ -1618,7 +1700,7 @@ mod tests {
             RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..v.len() as i64)), Arc::new(StringArray::from(v.to_vec()))])
                 .unwrap()
         };
-        let typed = |k: K, rows: &[RecordBatch]| column_type(k, create_schema(k, &schema, rows).field(1)).into_owned();
+        let typed = |k: K, rows: &[RecordBatch]| column_type(k, create_schema(k, &schema, rows, false).field(1)).into_owned();
         let few = b(&[Some("1.23456"), None, Some("-12.5")]);
         assert_eq!(typed(K::Duckdb, std::slice::from_ref(&few)), "DECIMAL(38, 10)", "10 places hold them");
         let many = b(&[Some("1.234567890123"), Some("123456.5")]);
@@ -1626,16 +1708,84 @@ mod tests {
         assert_eq!(typed(K::Mssql, &[few.clone(), many.clone()]), "DECIMAL(38, 12)", "every batch held");
         assert_eq!(typed(K::Mysql, std::slice::from_ref(&many)), "DECIMAL(65, 30)", "30 places hold them");
         assert_eq!(typed(K::Postgres, std::slice::from_ref(&many)), "NUMERIC", "NUMERIC holds anything");
-        // 30 digits before the point and 12 after: no 38-digit type holds both, so the dialect's own (refused, not rounded).
+        // 30 digits before the point and 12 after: no 38-digit type holds
+        // both, so the widest scale that keeps the 30 (8; 4 places rounded off).
         let huge = b(&[Some("123456789012345678901234567890.123456789012")]);
-        assert_eq!(typed(K::Duckdb, &[huge]), "DECIMAL(38, 10)");
+        assert_eq!(typed(K::Duckdb, std::slice::from_ref(&huge)), "DECIMAL(38, 8)");
+        assert_eq!(typed(K::Mssql, std::slice::from_ref(&huge)), "DECIMAL(38, 8)");
+        assert_eq!(typed(K::Snowflake, std::slice::from_ref(&huge)), "DECIMAL(38, 8)");
+        assert_eq!(typed(K::Clickhouse, std::slice::from_ref(&huge)), "Decimal(76, 12)", "76 digits hold both");
+        // 2 before the point and 40 after: 36 places (not the default's 10).
+        let fine = b(&[Some("12.1234567890123456789012345678901234567890")]);
+        assert_eq!(typed(K::Duckdb, std::slice::from_ref(&fine)), "DECIMAL(38, 36)");
+        assert_eq!(typed(K::Snowflake, std::slice::from_ref(&fine)), "DECIMAL(38, 36)");
+        assert_eq!(typed(K::Mysql, std::slice::from_ref(&fine)), "DECIMAL(65, 30)", "MySQL keeps at most 30");
+        // More digits before the point than any type has: the dialect's own (refused).
+        let wider = b(&[Some(&format!("{}.5", "9".repeat(40)))]);
+        assert_eq!(typed(K::Duckdb, &[wider]), "DECIMAL(38, 10)");
         assert_eq!(typed(K::Duckdb, &[b(&[Some("1e5")])]), "DECIMAL(38, 10)");
         assert_eq!(typed(K::Duckdb, &[]), "DECIMAL(38, 10)");
+        // Streamed (only the first batch seen): the scale leaves 18 digits
+        // before the point (or the first rows' own, when more).
+        let streamed = |k: K, rows: &[RecordBatch]| column_type(k, create_schema(k, &schema, rows, true).field(1)).into_owned();
+        assert_eq!(streamed(K::Duckdb, std::slice::from_ref(&fine)), "DECIMAL(38, 20)");
+        assert_eq!(streamed(K::Duckdb, std::slice::from_ref(&many)), "DECIMAL(38, 12)", "12 places leave 26 digits");
+        assert_eq!(streamed(K::Duckdb, std::slice::from_ref(&huge)), "DECIMAL(38, 8)", "the first rows' 30 digits");
+        assert_eq!(streamed(K::Mysql, std::slice::from_ref(&fine)), "DECIMAL(65, 30)");
+        assert_eq!(streamed(K::Duckdb, std::slice::from_ref(&few)), "DECIMAL(38, 10)");
         // The SQL a load runs.
         assert_eq!(
-            create_table_sql(K::Duckdb, "t", &create_schema(K::Duckdb, &schema, &[many])),
+            create_table_sql(K::Duckdb, "t", &create_schema(K::Duckdb, &schema, &[many], false)),
             r#"CREATE TABLE "t" ("id" BIGINT NOT NULL, "amount" DECIMAL(38, 12))"#
         );
+    }
+
+    /// A created column that keeps fewer decimal places than the rows have
+    /// is named in a warning (the database rounds them without an error);
+    /// one that keeps them all isn't.
+    #[test]
+    fn rounded_decimal_places_are_warned_about() {
+        use ConnectorKind as K;
+        let text =
+            |db: &str| Field::new("amount", DataType::Utf8, true).with_metadata(std::collections::HashMap::from([(META_DB_TYPE.to_string(), db.to_string())]));
+        let warn = |k: K, f: Field, rows: &[&str], streaming: bool| {
+            let schema: SchemaRef = Arc::new(Schema::new(vec![f]));
+            // Rows only for text columns.
+            let rows =
+                if rows.is_empty() { vec![] } else { vec![RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(rows.to_vec()))]).unwrap()] };
+            let created = create_schema(k, &schema, &rows, streaming);
+            rounded_decimals(k, &schema, &created, &rows)
+        };
+        assert_eq!(
+            warn(K::Mysql, text("numeric(60,40)"), &[], false),
+            vec![
+                "Column amount is created as DECIMAL(60, 30), which keeps 30 decimal places: values with more are rounded (10 of up to 40 places lost)."
+                    .to_string()
+            ]
+        );
+        assert!(warn(K::Snowflake, text("numeric(38,38)"), &[], false)[0].contains("DECIMAL(38, 37), which keeps 37 decimal places"));
+        assert!(warn(K::Duckdb, text("numeric(50,40)"), &[], false)[0].contains("DECIMAL(38, 28)"));
+        assert!(warn(K::Duckdb, Field::new("amount", DataType::Decimal256(50, 40), true), &[], false)[0].contains("(12 of up to 40 places lost)"));
+        // Decimal text of no known scale: the rows' places.
+        let huge = "123456789012345678901234567890.123456789012";
+        assert!(
+            warn(K::Duckdb, text("numeric"), &[huge], false)[0]
+                .contains("DECIMAL(38, 8), which keeps 8 decimal places: values with more are rounded (4 of up to 12")
+        );
+        let fine = "12.1234567890123456789012345678901234567890";
+        assert!(warn(K::Duckdb, text("numeric"), &[fine], true)[0].contains("DECIMAL(38, 20)"), "streamed");
+        // Every place kept: nothing to say.
+        for (k, f, rows) in [
+            (K::Duckdb, text("numeric(12,5)"), vec![]),
+            (K::Mysql, text("numeric(65,30)"), vec![]),
+            (K::Duckdb, text("numeric"), vec!["1.234567890123"]),
+            (K::Postgres, text("numeric"), vec![fine]),
+            (K::Bigquery, text("numeric(60,40)"), vec![]),
+            (K::Duckdb, Field::new("amount", DataType::Decimal128(38, 20), true), vec![]),
+            (K::Duckdb, Field::new("amount", DataType::Utf8, true), vec!["x"]),
+        ] {
+            assert_eq!(warn(k, f.clone(), &rows, false), Vec::<String>::new(), "{k:?} {f:?}");
+        }
     }
 
     /// MySQL keeps no offset: a timestamp with a time zone goes in as its

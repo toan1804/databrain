@@ -13,4 +13,9 @@ confirmed: boolean,
  * The result was cut short (row limit or memory): run its query again
  * and load every row it returns, streamed, instead of the rows held.
  */
-every_row?: boolean | null, };
+every_row?: boolean | null, 
+/**
+ * "No rows empties the table": with no rows, Delete rows then insert,
+ * Replace table and Sync leave the table empty instead of being refused.
+ */
+empty_clears?: boolean | null, };

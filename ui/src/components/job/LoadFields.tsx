@@ -234,21 +234,43 @@ export const LOAD_MODES: { mode: LoadMode; text: string; hint: string }[] = [
   {
     mode: "truncate",
     text: "Delete rows, then insert",
-    hint: "Delete every row of the table, then insert. A missing table can be created. Without rows it is refused (it would empty the table).",
+    hint: "Delete every row of the table, then insert. A missing table can be created. Without rows it is refused (it would empty the table) unless \"No rows empties the table\" is on.",
   },
   {
     mode: "replace",
     text: "Replace table",
-    hint: "Drop the table if it exists and create it again from the rows' columns, then insert. Without rows it is refused (it would empty the table).",
+    hint: "Drop the table if it exists and create it again from the rows' columns, then insert. Without rows it is refused (it would empty the table) unless \"No rows empties the table\" is on.",
   },
   { mode: "update", text: "Update by key", hint: "The table must exist. Rows whose key columns match are updated; the others are ignored." },
   { mode: "merge", text: "Merge (upsert) by key", hint: "The table must exist. Rows whose key columns match are updated, the others inserted." },
   {
     mode: "sync",
     text: "Sync (mirror) by key",
-    hint: "The table must exist. Like Merge, then the table's rows whose key isn't among the rows are deleted: it ends up holding exactly these rows. A step without rows is refused.",
+    hint: "The table must exist. Like Merge, then the table's rows whose key isn't among the rows are deleted: it ends up holding exactly these rows. Without rows it is refused unless \"No rows empties the table\" is on.",
   },
 ];
+
+/** Modes that would empty an existing table when there are no rows. */
+export function emptiesWithoutRows(mode: LoadMode | undefined | null): boolean {
+  return mode === "truncate" || mode === "replace" || mode === "sync";
+}
+
+/** "No rows empties the table", for the modes that would empty it with no
+ * rows: off (the default), such a load is refused. */
+export function EmptyClearsField({ mode, checked, onChange }: { mode: LoadMode | undefined | null; checked: boolean; onChange: (on: boolean) => void }) {
+  if (!emptiesWithoutRows(mode)) return null;
+  return (
+    <div>
+      <label className="flex items-center gap-1.5 text-[12px]">
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        No rows empties the table
+      </label>
+      <div className="mt-0.5 text-[11px] text-muted">
+        {checked ? "With no rows, the load leaves the table empty." : "Off: with no rows the load is refused and the table kept (no rows is usually an upstream mistake)."}
+      </div>
+    </div>
+  );
+}
 
 /** Modes that match rows by key columns. */
 export function isKeyedMode(mode: LoadMode | undefined | null): boolean {
@@ -362,6 +384,7 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
           Create the table if it's missing (from the rows' columns; you get a notice)
         </label>
       )}
+      <EmptyClearsField mode={node.load_mode} checked={!!node.load_empty_clears} onChange={(on) => onChange({ load_empty_clears: on })} />
       {keyed && (
         <div>
           <label className={label} htmlFor={`keys-${node.id}`}>

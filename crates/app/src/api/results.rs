@@ -212,6 +212,10 @@ pub struct LoadResultArgs {
     /// and load every row it returns, streamed, instead of the rows held.
     #[serde(default)]
     pub every_row: Option<bool>,
+    /// "No rows empties the table": with no rows, Delete rows then insert,
+    /// Replace table and Sync leave the table empty instead of being refused.
+    #[serde(default)]
+    pub empty_clears: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -226,6 +230,9 @@ impl LoadResultArgs {
             key_columns: self.key_columns.clone(),
             create_table: self.create_table,
             confirmed: self.confirmed,
+            empty_clears: self.empty_clears.unwrap_or(false),
+            // Shown only to the user who loads (the dialog), never kept for the assistant.
+            key_values_in_error: true,
             ..Default::default()
         }
     }

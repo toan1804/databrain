@@ -529,7 +529,7 @@ pub fn describe(job: &Job, conns: &[ConnRef]) -> String {
         match n.kind {
             JobNodeKind::Query => t.push_str(&format!("- {} = query on \"{}\"{after}\n", n.name, conn_name(conns, n.connection_id.as_deref()))),
             JobNodeKind::Load => t.push_str(&format!(
-                "- {} = load into \"{}\" table {} ({:?}{}{}){after}\n",
+                "- {} = load into \"{}\" table {} ({:?}{}{}{}){after}\n",
                 n.name,
                 conn_name(conns, n.target_connection_id.as_deref()),
                 n.target_table.as_deref().unwrap_or("?"),
@@ -540,6 +540,7 @@ pub fn describe(job: &Job, conns: &[ConnRef]) -> String {
                 } else {
                     ""
                 },
+                if n.load_empty_clears { ", no rows empties the table" } else { "" },
             )),
             JobNodeKind::Export => t.push_str(&format!(
                 "- {} = save to a {} file {} in {}{after}\n",
@@ -748,6 +749,13 @@ pub fn changes(old: &Job, new: &Job) -> Vec<String> {
                         None => format!("step {}: no longer incremental (it reads all rows each run)", n.name),
                     });
                 }
+                if a.load_empty_clears != b.load_empty_clears {
+                    out.push(format!(
+                        "step {}: {}",
+                        n.name,
+                        if b.load_empty_clears { "no rows empties the table" } else { "no rows is refused (it would empty the table)" }
+                    ));
+                }
                 if a.load_insert_only != b.load_insert_only {
                     out.push(format!(
                         "step {}: {}",
@@ -924,6 +932,7 @@ pub fn merge_job(old: &Job, args: &Value, conns: &[ConnRef], taken: &HashSet<Str
                     n.batch_rows = o.batch_rows;
                     n.batch_kb = o.batch_kb;
                     n.load_insert_only = o.load_insert_only;
+                    n.load_empty_clears = o.load_empty_clears;
                 }
                 n.limits = o.limits.clone();
                 n.incremental_column = o.incremental_column.clone();
@@ -1358,6 +1367,7 @@ mod tests {
         old.nodes[0].incremental_column = Some("updated_at".into());
         old.nodes[0].incremental_start = Some("2026-01-01".into());
         old.nodes[1].load_insert_only = true;
+        old.nodes[1].load_empty_clears = true;
         old.nodes[1].batch_rows = Some(200);
         let mut spec = spec_of(&old, &c);
         spec["job"] = json!("j");
@@ -1368,18 +1378,20 @@ mod tests {
         let (new, _) = merge_job(&old, &spec, &c, &HashSet::new()).unwrap();
         assert_eq!(new.nodes[0].incremental_column.as_deref(), Some("updated_at"));
         assert_eq!(new.nodes[0].incremental_start.as_deref(), Some("2026-01-01"));
-        assert!(new.nodes[1].load_insert_only && new.nodes[1].batch_rows == Some(200));
+        assert!(new.nodes[1].load_insert_only && new.nodes[1].load_empty_clears && new.nodes[1].batch_rows == Some(200));
         assert_eq!(changes(&old, &new), vec!["changes step orders".to_string()]);
         // A step that stops loading drops the load's settings.
         spec["steps"][1] = json!({"name": "copy", "connection": "Results", "after": ["orders"], "sql": "select * from results.orders"});
         let (q, _) = merge_job(&old, &spec, &c, &HashSet::new()).unwrap();
-        assert!(!q.nodes[1].load_insert_only && q.nodes[1].batch_rows.is_none());
+        assert!(!q.nodes[1].load_insert_only && !q.nodes[1].load_empty_clears && q.nodes[1].batch_rows.is_none());
         // A change to them (made elsewhere) is listed.
         let mut other = old.clone();
         other.nodes[0].incremental_column = None;
         other.nodes[1].load_insert_only = false;
+        other.nodes[1].load_empty_clears = false;
         let ch = changes(&old, &other);
         assert!(ch.iter().any(|x| x.contains("no longer incremental")) && ch.iter().any(|x| x.contains("bulk load")), "{ch:?}");
+        assert!(ch.iter().any(|x| x == "step copy: no rows is refused (it would empty the table)"), "{ch:?}");
     }
 
     /// `{"off": true}` turns only the time schedule off: the user's times,

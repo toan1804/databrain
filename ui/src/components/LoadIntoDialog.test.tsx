@@ -37,8 +37,8 @@ beforeEach(() => {
   a.dryRunResultLoad = dry;
 });
 
-const modeSelect = () => screen.getAllByRole("combobox")[1] as HTMLSelectElement;
-const targetSelect = () => screen.getAllByRole("combobox")[0] as HTMLSelectElement;
+const modeSelect = () => screen.getByRole("combobox", { name: "Mode" }) as HTMLSelectElement;
+const targetSelect = () => screen.getByRole("combobox", { name: "Into connection" }) as HTMLSelectElement;
 
 /** Dry run (once the table is checked): the arguments the load would send. */
 async function sent(): Promise<LoadResultArgs> {
@@ -72,6 +72,29 @@ describe("load into dialog", () => {
     await waitFor(() => expect(modeSelect().value).toBe("append"));
     expect([...modeSelect().options].map((o) => o.value)).not.toContain("merge");
     expect(await sent()).toMatchObject({ target_connection_id: "ch", mode: "append", key_columns: [] });
+  });
+
+  it("sends \"No rows empties the table\" only for the modes it applies to", async () => {
+    render(<LoadIntoDialog info={info(false)} sql="select * from people" onClose={() => {}} />);
+    fireEvent.change(targetSelect(), { target: { value: "pg" } });
+    expect(screen.queryByRole("checkbox", { name: "No rows empties the table" })).toBeNull();
+    expect(await sent()).toMatchObject({ mode: "append", empty_clears: false });
+    for (const mode of ["truncate", "replace"]) {
+      fireEvent.change(modeSelect(), { target: { value: mode } });
+      const box = screen.getByRole("checkbox", { name: "No rows empties the table" }) as HTMLInputElement;
+      expect(box.checked).toBe(false);
+      expect(await sent()).toMatchObject({ mode, empty_clears: false });
+      fireEvent.click(box);
+      expect(await sent()).toMatchObject({ mode, empty_clears: true });
+      fireEvent.click(box);
+    }
+    fireEvent.change(modeSelect(), { target: { value: "sync" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "id" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "No rows empties the table" }));
+    expect(await sent()).toMatchObject({ mode: "sync", key_columns: ["id"], empty_clears: true });
+    // Back to Insert: not sent as on.
+    fireEvent.change(modeSelect(), { target: { value: "append" } });
+    expect(await sent()).toMatchObject({ mode: "append", empty_clears: false });
   });
 
   it("loads every row of a cut result unless told otherwise", async () => {

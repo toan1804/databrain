@@ -2479,6 +2479,10 @@ pub fn load_spec(node: &JobNode) -> LoadSpec {
         // The job was saved to write there; its runs don't ask.
         confirmed: true,
         insert_only: node.load_insert_only,
+        empty_clears: node.load_empty_clears,
+        // The step's error is kept with the run, which the assistant reads
+        // (`get_job`): key values go only to the run log's info lines.
+        key_values_in_error: false,
     }
 }
 

@@ -83,6 +83,7 @@ async fn loads_a_result_into_another_connection() {
         create_table: true,
         confirmed: false,
         every_row: None,
+        empty_clears: None,
     };
 
     // Dry run keeps nothing.
@@ -194,6 +195,7 @@ async fn checks_the_target_path_before_loading() {
         create_table: true,
         confirmed: false,
         every_row: None,
+        empty_clears: None,
     };
     let e = api::load_result(&st, &info.id, args.clone(), "x1").await.unwrap_err();
     assert!(e.message.contains("nosuch doesn't exist") && e.message.contains("ATTACH DATABASE"), "{}", e.message);
@@ -250,6 +252,7 @@ async fn loads_into_clickhouse_live() {
         create_table: true,
         confirmed: false,
         every_row: None,
+        empty_clears: None,
     };
     async fn count(st: &AppState, target: &str) -> (String, String) {
         let r = run(st, target, "select count() as n, countIf(name is null) as nulls from databrain_load.people").await.result.unwrap();
@@ -310,6 +313,7 @@ async fn clickhouse_refuses_keyed_loads_up_front() {
             create_table: true,
             confirmed: false,
             every_row: None,
+            empty_clears: None,
         };
         let e = api::load_result(&st, &info.id, args, "k").await.unwrap_err();
         assert!(e.message.contains("ClickHouse can't update rows by key") && e.message.contains("Replace table"), "{}", e.message);
@@ -349,6 +353,7 @@ async fn sync_mirrors_the_rows_by_key() {
         create_table: true,
         confirmed: false,
         every_row: None,
+        empty_clears: None,
     };
 
     let first = run(&st, &duck, "select i as id, 'name ' || i as name from range(25) t(i)").await.result.unwrap();
@@ -371,13 +376,19 @@ async fn sync_mirrors_the_rows_by_key() {
     let ids: i64 = (0..20).sum::<i64>() + 30 + 31 + 32;
     assert_eq!(page.rows[0], vec![Some("23".to_string()), Some(ids.to_string()), Some("renamed".to_string())]);
 
+    // Two rows of one key: refused, and the dialog's error names the key
+    // values (a grid load's error isn't kept for the assistant).
+    let dups = run(&st, &duck, "select 5 as id, 'a' as name union all select 5, 'b'").await.result.unwrap();
+    let e = api::load_result(&st, &dups.id, args(LoadMode::Merge), "d1").await.unwrap_err();
+    assert!(e.message.contains("same key: id = 5 (2 rows)") && e.message.contains("nothing was written into people"), "{}", e.message);
+
     // No rows: refused, nothing deleted.
     let empty = run(&st, &duck, "select 1 as id, 'x' as name where false").await.result.unwrap();
     let e = api::load_result(&st, &empty.id, args(LoadMode::Sync), "s3").await.unwrap_err();
     assert!(e.message.contains("Sync would delete every row"), "{}", e.message);
     let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
     assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("23"));
-    assert!(e.message.contains("To empty it on purpose, run DELETE FROM people"), "{}", e.message);
+    assert!(e.message.contains("turn on \"No rows empties the table\""), "{}", e.message);
 
     // "Delete rows, then insert" and Replace table would empty it too: refused the same way.
     for (mode, what) in
@@ -385,7 +396,7 @@ async fn sync_mirrors_the_rows_by_key() {
     {
         let e = api::load_result(&st, &empty.id, args(mode), "s4").await.unwrap_err();
         assert!(e.message.contains(&format!("The step has no rows: {what} in copy")), "{mode:?}: {}", e.message);
-        assert!(e.message.contains("run DELETE FROM people on copy"), "{}", e.message);
+        assert!(e.message.contains("turn on \"No rows empties the table\""), "{}", e.message);
         let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
         assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("23"), "{mode:?}");
     }
@@ -400,6 +411,14 @@ async fn sync_mirrors_the_rows_by_key() {
     }
     let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
     assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("23"));
+    // With "No rows empties the table", each of them empties it.
+    for mode in [LoadMode::Truncate, LoadMode::Replace, LoadMode::Sync] {
+        api::load_result(&st, &first.id, args(LoadMode::Append), "s7").await.unwrap();
+        let rep = api::load_result(&st, &empty.id, LoadResultArgs { empty_clears: Some(true), ..args(mode) }, "s8").await.unwrap();
+        assert_eq!(rep.rows, 0, "{mode:?}: {rep:?}");
+        let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
+        assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("0"), "{mode:?}: emptied");
+    }
 }
 
 async fn run_as(
@@ -474,6 +493,7 @@ async fn every_row_runs_a_cut_result_again() {
         create_table: true,
         confirmed: false,
         every_row: every,
+        empty_clears: None,
     };
 
     let rep = api::load_result(&st, &info.id, args(None), "held").await.unwrap();
@@ -687,6 +707,7 @@ async fn results_larger_than_memory_continue_on_disk() {
         create_table: true,
         confirmed: false,
         every_row: None,
+        empty_clears: None,
     };
     assert_eq!(api::load_result(&st, &info.id, args, "disk").await.unwrap().rows, n as u64);
     // The loaded rows' values across the files, as exported.

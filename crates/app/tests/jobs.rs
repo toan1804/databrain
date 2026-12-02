@@ -74,6 +74,7 @@ fn node(id: &str, name: &str, kind: JobNodeKind, conn: Option<&str>, sql: &str) 
         batch_rows: None,
         batch_kb: None,
         load_insert_only: false,
+        load_empty_clears: false,
         export_folder: None,
         export_file: None,
         export_format: FileFormat::Csv,
@@ -385,7 +386,7 @@ async fn load_into_server_databases() {
                 let run = finished(&st, &job.id).await;
                 assert_eq!(run.status, "error", "{kind:?} {mode:?}: {run:?}");
                 let err = step(&run, "loaded").error.unwrap_or_default();
-                assert!(err.contains("same key: id = 1 (2 rows)"), "{kind:?} {mode:?}: {err}");
+                assert!(err.contains("same key (id;"), "{kind:?} {mode:?}: {err}");
                 let names = rows(&st, &id, "select name from databrain_job_load order by id").await;
                 assert_eq!(names, vec![vec!["it's \"x\""], vec!["b"]], "{kind:?} {mode:?}: nothing changed");
             }
@@ -1203,6 +1204,41 @@ async fn failed_load_is_rolled_back() {
     .await;
 }
 
+/// A load whose upstream has no rows: Delete rows then insert, Replace
+/// table and Sync are refused by default (they would empty the table),
+/// naming the setting; with "No rows empties the table" on, the run
+/// succeeds and leaves the table empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_rows_empties_the_table_only_when_the_step_says_so() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let dst = sqlite(&st, "dst", &dir.path().join("dst.db"), false);
+        let none = "select 1 as id, 'x' as name where false";
+        for mode in [LoadMode::Truncate, LoadMode::Replace, LoadMode::Sync] {
+            rows(&st, &dst, "drop table if exists t; create table t (id integer, name text); insert into t values (1, 'a'), (2, 'b'); select 1").await;
+            let job = load_job(&st, &dst, "t", none, |n| {
+                n.load_mode = mode;
+                n.key_columns = vec!["id".into()];
+            });
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "error", "{mode:?}: {run:?}");
+            let err = step(&run, "loaded").error.unwrap();
+            assert!(err.contains("The step has no rows") && err.contains("turn on \"No rows empties the table\""), "{mode:?}: {err}");
+            assert_eq!(rows(&st, &dst, "select count(*) from t").await, vec![vec!["2"]], "{mode:?}: kept");
+
+            let mut j = st.workspace.get_job(&job.id).unwrap();
+            j.nodes.iter_mut().find(|n| n.kind == JobNodeKind::Load).unwrap().load_empty_clears = true;
+            let job = st.workspace.save_job(j).unwrap();
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "success", "{mode:?}: {run:?}");
+            assert_eq!(step(&run, "loaded").rows, Some(0), "{mode:?}");
+            assert_eq!(rows(&st, &dst, "select count(*) from t").await, vec![vec!["0"]], "{mode:?}: emptied");
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn update_and_merge_by_key_columns() {
     guarded(async {
@@ -1263,9 +1299,18 @@ async fn update_and_merge_by_key_columns() {
             let run = run_all(&st, &job).await;
             assert_eq!(run.status, "error", "{dst} {mode:?}: {run:?}");
             let err = step(&run, "loaded").error.unwrap();
-            assert!(err.contains("More than one of the rows has the same key"), "{mode:?}: {err}");
-            assert!(err.contains("id = 1 (2 rows)") && err.contains("id = 3 (2 rows)") && !err.contains("id = 2"), "{mode:?}: {err}");
-            assert!(err.contains("nothing was written"), "{err}");
+            assert!(err.contains("More than one of the rows has the same key (id; the run log lists the values)"), "{mode:?}: {err}");
+            assert!(err.contains("nothing was written into nokey"), "{err}");
+            // The values are in the run log's info lines only: the error is
+            // kept with the run, and the assistant reads it (get_job).
+            assert!(!err.contains("id = 1") && !err.contains("id = 3"), "{mode:?}: {err}");
+            let log = api::job_run_log(&st, &job.id, run.id).unwrap();
+            let listed = log.iter().find(|l| l.message.contains("key values held by more than one row")).expect("values logged");
+            assert_eq!(listed.level, "info", "{listed:?}");
+            assert!(listed.message.contains("id = 1 (2 rows)") && listed.message.contains("id = 3 (2 rows)") && !listed.message.contains("id = 2"), "{listed:?}");
+            assert!(log.iter().filter(|l| l.level != "info").all(|l| !l.message.contains("id = 1")), "{log:?}");
+            let seen = databrain_ai::jobs::describe(&st.workspace.get_job(&job.id).unwrap(), &[]);
+            assert!(seen.contains("same key (id;") && !seen.contains("id = 1"), "{seen}");
             assert_eq!(rows(&st, &dst, "select id, name from nokey order by id").await, vec![vec!["1", "x"], vec!["2", "y"]], "{mode:?}");
             let stages = match st.workspace.get_connection(&dst).unwrap().config.kind {
                 ConnectorKind::Duckdb => "select count(*) from duckdb_tables() where table_name like 'databrain_stage%'",
@@ -1278,8 +1323,30 @@ async fn update_and_merge_by_key_columns() {
             n.load_mode = LoadMode::Merge;
             n.key_columns = vec!["id".into()];
         });
-        let err = step(&run_all(&st, &job).await, "loaded").error.unwrap();
-        assert!(err.contains("id NULL (2 rows)"), "{err}");
+        let run = run_all(&st, &job).await;
+        assert!(step(&run, "loaded").error.unwrap().contains("same key (id;"));
+        let log = api::job_run_log(&st, &job.id, run.id).unwrap();
+        assert!(log.iter().any(|l| l.message.contains("id NULL (2 rows)")), "{log:?}");
+        // Two key columns: rows differing in either one are distinct keys and
+        // merge; two rows alike in both are refused.
+        rows(&st, &dst, "create table pairs (id integer, part text, qty integer); insert into pairs values (1, 'a', 0); select 1").await;
+        let pairs = |sql: &str| {
+            load_job(&st, &dst, "pairs", sql, |n| {
+                n.load_mode = LoadMode::Merge;
+                n.key_columns = vec!["id".into(), "part".into()];
+            })
+        };
+        let job = pairs("select 1 as id, 'a' as part, 10 as qty union all select 1, 'b', 20 union all select 2, 'a', 30");
+        let run = run_all(&st, &job).await;
+        assert_eq!(run.status, "success", "{dst}: {run:?}");
+        assert_eq!(rows(&st, &dst, "select id, part, qty from pairs order by id, part").await, vec![vec!["1", "a", "10"], vec!["1", "b", "20"], vec!["2", "a", "30"]]);
+        let job = pairs("select 1 as id, 'b' as part, 1 as qty union all select 1, 'b', 2 union all select 2, 'b', 3");
+        let run = run_all(&st, &job).await;
+        assert_eq!(run.status, "error", "{dst}: {run:?}");
+        assert!(step(&run, "loaded").error.unwrap().contains("same key (id, part;"), "{run:?}");
+        let log = api::job_run_log(&st, &job.id, run.id).unwrap();
+        assert!(log.iter().any(|l| l.message.contains("id = 1, part = 'b' (2 rows)") && !l.message.contains("part = 'a'")), "{log:?}");
+        assert_eq!(rows(&st, &dst, "select count(*) from pairs").await, vec![vec!["3"]], "nothing written");
         // Unique keys merge as before.
         let job = load_job(&st, &dst, "nokey", "select 3 as id, 'a' as name union all select 1, 'p'", |n| {
             n.load_mode = LoadMode::Merge;
@@ -3897,6 +3964,39 @@ async fn marks_keep_their_columns_type() {
             let sql: Vec<String> = log.iter().filter_map(|l| l.sql.clone()).collect();
             assert!(sql.iter().any(|s| s.contains(want)), "{name}: {sql:#?}");
             assert_eq!(step(&second, name).rows, Some(0), "{name}: the largest row isn't read again");
+        }
+    })
+    .await;
+}
+
+/// Live (MySQL, MariaDB): a timestamp with a time zone loaded into an
+/// existing TIMESTAMP column keeps its instant when the session's time
+/// zone isn't UTC (here set by the before SQL), and a DATETIME column gets
+/// its UTC time; the after SQL runs in the session's own zone again.
+#[ignore = "live: needs DATABRAIN_MYSQL_HOST and DATABRAIN_MARIADB_HOST (cargo test -- --ignored)"]
+#[tokio::test(flavor = "multi_thread")]
+async fn live_mysql_timestamps_keep_their_instant_in_another_zone() {
+    guarded(async {
+        let st = state();
+        let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        for (env, port) in [("DATABRAIN_MYSQL", "3306"), ("DATABRAIN_MARIADB", "3307")] {
+            let conn = live_conn(&st, env, ConnectorKind::Mysql, "root", port, "mysql");
+            let table = format!("db_tz_{suffix}");
+            rows(&st, &conn, &format!("create table {table} (id int, at_ts timestamp(6) null, at_dt datetime(6) null, zone varchar(64) null); select 1")).await;
+            // 2026-01-01 00:00:00 UTC.
+            let src = "select 1 as id, timestamptz '2026-01-01 02:00:00+02:00' as at_ts, timestamptz '2026-01-01 02:00:00+02:00' as at_dt";
+            let job = load_job(&st, &conn, &table, src, |n| {
+                n.create_table = false;
+                n.load_before_sql = Some("SET time_zone = '+05:00'".into());
+                n.load_after_sql = Some(format!("update {table} set zone = @@session.time_zone"));
+            });
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "success", "{env}: {run:?}");
+            assert!(step(&run, "loaded").notices.iter().any(|n| n.contains("time zone set to UTC while the rows are written")), "{env}: {run:?}");
+            let got =
+                rows(&st, &conn, &format!("select cast(unix_timestamp(at_ts) as signed), date_format(at_dt, '%Y-%m-%d %H:%i:%s'), zone from {table}")).await;
+            assert_eq!(got, vec![vec!["1767225600", "2026-01-01 00:00:00", "+05:00"]], "{env}: the instant, the UTC time, the session's zone after");
+            rows(&st, &conn, &format!("drop table {table}; select 1")).await;
         }
     })
     .await;
