@@ -42,16 +42,14 @@ pub(crate) fn write_xlsx(file: std::fs::File, schema: &SchemaRef, batches: &[Rec
                             ws.write_number(row, col, v)?;
                         }
                         _ => {
-                            ws.write_string(row, col, &text)?;
+                            ws.write_string(row, col, cell_text(text))?;
                         }
                     },
                     Kind::Bool => {
                         ws.write_boolean(row, col, text == "true")?;
                     }
                     _ => {
-                        // Excel cells hold at most 32,767 characters.
-                        let t: String = text.chars().take(32_767).collect();
-                        ws.write_string(row, col, &t)?;
+                        ws.write_string(row, col, cell_text(text))?;
                     }
                 }
             }
@@ -67,4 +65,28 @@ pub(crate) fn write_xlsx(file: std::fs::File, schema: &SchemaRef, batches: &[Rec
     }
     wb.save_to_writer(file)?;
     Ok((row - 1) as u64)
+}
+
+/// Most characters in an Excel cell, counted in UTF-16 units (an emoji is two).
+pub(crate) const XLSX_MAX_CELL: usize = 32_767;
+
+/// `text` within an Excel cell's limit: longer text is cut there and ends
+/// with `…`, so the cut shows. Cut by UTF-16 units, as Excel counts: text
+/// of emoji cut at 32,767 characters was twice too long and failed the export.
+pub(crate) fn cell_text(text: String) -> String {
+    // UTF-8 bytes are never fewer than UTF-16 units.
+    if text.len() <= XLSX_MAX_CELL || text.encode_utf16().count() <= XLSX_MAX_CELL {
+        return text;
+    }
+    let mut units = 0;
+    let mut out = String::with_capacity(XLSX_MAX_CELL * 2);
+    for c in text.chars() {
+        units += c.len_utf16();
+        if units > XLSX_MAX_CELL - 1 {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    out
 }

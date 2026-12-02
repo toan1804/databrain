@@ -2114,6 +2114,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ts-rs",
+ "zip 9.2.2",
 ]
 
 [[package]]
