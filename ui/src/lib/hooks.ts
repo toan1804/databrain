@@ -63,3 +63,39 @@ export function useWidth<T extends HTMLElement>(): [(el: T | null) => void, numb
   }, []);
   return [ref, width];
 }
+
+/**
+ * Drop a toolbar's button labels only when they don't fit. The returned ref
+ * goes on the toolbar (with the `group` class); labels hide with
+ * `group-data-compact:hidden`. Each check shows the labels, measures, and sets
+ * `data-compact` if the content is then wider than the toolbar, all before the
+ * browser paints. A width breakpoint goes stale as buttons are added (Keep and
+ * Compare made the result toolbar wider than its old one); measuring doesn't.
+ * Checks again on resize and after every render (a button may have come or
+ * gone). A hidden tab (display: none) measures 0 and keeps its last state.
+ */
+export function useLabelsFit<T extends HTMLElement>(): (el: T | null) => void {
+  const node = useRef<T | null>(null);
+  const ro = useRef<ResizeObserver | null>(null);
+  const check = useCallback(() => {
+    const el = node.current;
+    if (!el || el.clientWidth === 0) return;
+    delete el.dataset.compact;
+    if (el.scrollWidth > el.clientWidth) el.dataset.compact = "";
+  }, []);
+  const ref = useCallback(
+    (el: T | null) => {
+      ro.current?.disconnect();
+      ro.current = null;
+      node.current = el;
+      if (!el) return;
+      check();
+      if (typeof ResizeObserver === "undefined") return;
+      ro.current = new ResizeObserver(check);
+      ro.current.observe(el);
+    },
+    [check],
+  );
+  useLayoutEffect(check);
+  return ref;
+}

@@ -1,7 +1,7 @@
 import { act, render } from "@testing-library/react";
 import { useEffect, useState } from "react";
-import { describe, expect, it } from "vitest";
-import { useEvent } from "./hooks";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEvent, useLabelsFit } from "./hooks";
 
 describe("useEvent", () => {
   it("is stable across renders and calls the latest function", () => {
@@ -25,5 +25,139 @@ describe("useEvent", () => {
     act(() => getByRole("button").click());
     expect(identities.size).toBe(1);
     expect(seen).toEqual([0, 2]);
+  });
+});
+
+describe("useLabelsFit", () => {
+  // jsdom has no layout: the bar's width is `box`; its content is each
+  // child's `data-w` plus its `data-label` while labels show.
+  let box = 0;
+  let resized: (() => void) | null = null;
+  beforeEach(() => {
+    box = 0;
+    resized = null;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.dataset.testid === "bar" ? box : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.dataset.testid !== "bar") return 0;
+        const labels = this.dataset.compact === undefined;
+        return [...this.children].reduce((sum, c) => {
+          const d = (c as HTMLElement).dataset;
+          return sum + Number(d.w ?? 0) + (labels ? Number(d.label ?? 0) : 0);
+        }, 0);
+      },
+    });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: () => void) {
+          resized = cb;
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          resized = null;
+        }
+      },
+    );
+  });
+  afterEach(() => {
+    // jsdom defines both on Element: dropping ours brings its own back.
+    Reflect.deleteProperty(HTMLElement.prototype, "clientWidth");
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollWidth");
+    vi.unstubAllGlobals();
+  });
+
+  function Bar({ buttons }: { buttons: number }) {
+    const ref = useLabelsFit<HTMLDivElement>();
+    return (
+      <div ref={ref} data-testid="bar" className="group">
+        {Array.from({ length: buttons }, (_, i) => (
+          <button key={i} data-w="30" data-label="50">
+            <span className="group-data-compact:hidden">Label {i}</span>
+          </button>
+        ))}
+      </div>
+    );
+  }
+  const compact = (el: HTMLElement) => el.dataset.compact !== undefined;
+  const resize = (w: number) =>
+    act(() => {
+      box = w;
+      resized?.();
+    });
+
+  it("keeps the labels when they fit, exactly or with room", () => {
+    box = 400;
+    const { getByTestId, rerender } = render(<Bar buttons={5} />);
+    expect(compact(getByTestId("bar"))).toBe(false);
+    rerender(<Bar buttons={4} />);
+    expect(compact(getByTestId("bar"))).toBe(false);
+  });
+
+  it("drops the labels when they don't fit, though the icons alone would", () => {
+    box = 399;
+    const { getByTestId } = render(<Bar buttons={5} />);
+    expect(compact(getByTestId("bar"))).toBe(true);
+  });
+
+  it("follows the width both ways: narrower drops them, wider brings them back", () => {
+    box = 600;
+    const { getByTestId } = render(<Bar buttons={5} />);
+    const bar = getByTestId("bar");
+    expect(compact(bar)).toBe(false);
+    resize(200);
+    expect(compact(bar)).toBe(true);
+    // Measured with the labels shown, not from the compact width.
+    resize(399);
+    expect(compact(bar)).toBe(true);
+    resize(400);
+    expect(compact(bar)).toBe(false);
+  });
+
+  it("checks again when a button comes or goes at the same width", () => {
+    box = 400;
+    const { getByTestId, rerender } = render(<Bar buttons={5} />);
+    rerender(<Bar buttons={6} />);
+    expect(compact(getByTestId("bar"))).toBe(true);
+    rerender(<Bar buttons={5} />);
+    expect(compact(getByTestId("bar"))).toBe(false);
+  });
+
+  it("keeps its last state while hidden (measures 0)", () => {
+    box = 200;
+    const { getByTestId } = render(<Bar buttons={5} />);
+    const bar = getByTestId("bar");
+    expect(compact(bar)).toBe(true);
+    resize(0);
+    expect(compact(bar)).toBe(true);
+    resize(900);
+    expect(compact(bar)).toBe(false);
+    resize(0);
+    expect(compact(bar)).toBe(false);
+  });
+
+  it("stops watching once unmounted", () => {
+    box = 400;
+    const { unmount } = render(<Bar buttons={5} />);
+    expect(resized).not.toBeNull();
+    unmount();
+    expect(resized).toBeNull();
+  });
+
+  it("still measures on render without ResizeObserver", () => {
+    vi.stubGlobal("ResizeObserver", undefined);
+    box = 200;
+    const { getByTestId, rerender } = render(<Bar buttons={5} />);
+    expect(compact(getByTestId("bar"))).toBe(true);
+    box = 400;
+    rerender(<Bar buttons={5} />);
+    expect(compact(getByTestId("bar"))).toBe(false);
   });
 });
