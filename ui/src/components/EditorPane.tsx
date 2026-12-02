@@ -19,17 +19,21 @@ import { AUTO_COST_KINDS, estimateCost } from "../costPreview";
 import { traitsOf } from "../lib/sourceTraits";
 import type { ConnectionView } from "../lib/types";
 import { kbd } from "../lib/platform";
+import { useLabelsFit } from "../lib/hooks";
 
 const ROW_LIMITS = [100, 500, 1000, 5000, 10000, 50000, 100000, 0];
 
 /** Databases whose open transactions the app can tell (manual commit works there). */
+/** The query toolbar's steps when it doesn't fit: labels drop, then the right-hand buttons go into More. */
+const TOOLBAR_STAGES = ["compact", "overflow"] as const;
+
 const TX_KINDS = new Set(["postgres", "mysql", "mssql", "sqlite", "duckdb", "snowflake"]);
 
 /**
  * Auto/manual commit toggle and, while the tab's session has a transaction
  * open, a badge with Commit and Rollback.
  */
-function TxControls({ tab, conn, running, compact }: { tab: Tab; conn?: ConnectionView; running: boolean; compact: boolean }) {
+function TxControls({ tab, conn, running }: { tab: Tab; conn?: ConnectionView; running: boolean }) {
   const txConn = useStore((s) => s.txOpen[tab.id]);
   const endTransaction = useStore((s) => s.endTransaction);
   const setAutoCommit = useStore((s) => s.setAutoCommit);
@@ -48,12 +52,13 @@ function TxControls({ tab, conn, running, compact }: { tab: Tab; conn?: Connecti
           }
           onClick={() => setAutoCommit(tab.id, manual)}
         >
-          {manual ? "Manual commit" : compact ? "Auto" : "Auto-commit"}
+          {manual ? "Manual commit" : <><span className="group-data-compact:hidden">Auto-commit</span>
+          <span className="hidden group-data-compact:inline">Auto</span></>}
         </button>
       )}
       {txConn && (
         <span className="flex shrink-0 items-center gap-1 rounded-md bg-warning/15 py-0.5 pl-2 pr-0.5 text-[11.5px] text-warning" role="status">
-          {!compact && "Transaction open"}
+          <span className="group-data-compact:hidden">Transaction open</span>
           <button className="btn-ghost h-5 px-1.5 py-0 text-[11.5px] text-fg" disabled={running} title="COMMIT the open transaction" onClick={() => void endTransaction(tab.id, true)}>
             Commit
           </button>
@@ -359,18 +364,11 @@ function Toolbar() {
   const send = useAi((s) => s.send);
   const setAiOpen = useAi((s) => s.setOpen);
 
-  // Fit narrow editors (AI panel open, wide sidebar): first the right-hand
-  // buttons lose their labels, then they move into a "More" menu.
-  const bar = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(Infinity);
-  const hasTab = !!tab;
-  useEffect(() => {
-    const el = bar.current;
-    if (!el) return;
-    const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [hasTab]);
+  // Fit narrow editors (AI panel open, wide sidebar, a long connection
+  // name, manual commit): first the buttons lose their labels, then the
+  // right-hand ones move into a "More" menu, measured (a fixed width went
+  // stale as the row grew); past that the row scrolls.
+  const bar = useLabelsFit<HTMLDivElement>(TOOLBAR_STAGES);
   // BigQuery: a dry run (free) of the statement a moment after the editor stops changing.
   const autoCost = !!conn && AUTO_COST_KINDS.has(conn.config.kind) && !run?.running;
   // Asked again when the tab moves to another connection: an estimate is of
@@ -393,9 +391,6 @@ function Toolbar() {
     conn && AUTO_COST_KINDS.has(conn.config.kind)
       ? "What the statement would scan (BigQuery dry run: free, nothing runs). Also checked as you type"
       : "What the statement would scan, from EXPLAIN (nothing runs; uses the warehouse)";
-
-  const iconOnly = width < 860;
-  const overflow = width < 640;
 
   const trigger = (mode: "statement" | "all") => {
     const v = editorBridge.get(tab.id);
@@ -421,14 +416,14 @@ function Toolbar() {
   return (
     <div
       ref={bar}
-      className={`flex h-10 shrink-0 items-center gap-2 border-b px-2 ${
+      className={`group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b px-2 ${
         conn?.env === "prod" ? "border-danger/50 bg-danger/5" : "border-line"
       }`}
     >
-      <div className="flex min-w-0 shrink items-center gap-1.5 rounded-md border border-line bg-panel-2 pl-2">
+      <div className="flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-panel-2 pl-2 group-data-overflow:min-w-0 group-data-overflow:shrink">
         <ConnDot color={conn?.color} connected={conn?.connected} />
         <select
-          className={`h-7 min-w-0 bg-transparent pr-1 text-[12.5px] outline-none ${overflow ? "max-w-[140px]" : "max-w-[220px]"}`}
+          className="h-7 min-w-0 max-w-[220px] bg-transparent pr-1 text-[12.5px] outline-none group-data-overflow:max-w-[140px]"
           aria-label="Connection"
           value={tab.connection_id ?? ""}
           onChange={(e) => {
@@ -445,103 +440,109 @@ function Toolbar() {
           <option value="__new__">+ New connection…</option>
         </select>
       </div>
-      {conn && !overflow && <EnvBadge env={conn.env} />}
+      {conn && (
+        <span className="contents group-data-overflow:hidden">
+        <EnvBadge env={conn.env} />
+      </span>
+    )}
 
-      <div className="mx-1 h-5 w-px shrink-0 bg-line" />
+    <div className="mx-1 h-5 w-px shrink-0 bg-line" />
 
-      {run?.running ? (
-        <button className="btn-danger shrink-0 py-1" onClick={() => cancelTab(tab.id)} title={kbd("Cancel (⌘.)")}>
-          <Square size={12} fill="currentColor" /> Stop
+    {run?.running ? (
+      <button className="btn-danger shrink-0 py-1" onClick={() => cancelTab(tab.id)} title={kbd("Cancel (⌘.)")}>
+        <Square size={12} fill="currentColor" /> Stop
+      </button>
+    ) : (
+      <>
+        <button className="btn-primary shrink-0 py-1" onClick={() => trigger("statement")} disabled={!conn} title={kbd("Run statement or selection (⌘↵)")}>
+          <Play size={13} fill="currentColor" /> Run
         </button>
-      ) : (
-        <>
-          <button className="btn-primary shrink-0 py-1" onClick={() => trigger("statement")} disabled={!conn} title={kbd("Run statement or selection (⌘↵)")}>
-            <Play size={13} fill="currentColor" /> Run
-          </button>
-          <button
-            className="btn-ghost shrink-0 py-1"
-            onClick={() => trigger("all")}
-            disabled={!conn}
-            title={kbd("Run all statements (⇧⌘↵)")}
-            aria-label="Run all"
-          >
-            <PlayCircle size={14} /> {!overflow && "Run all"}
-          </button>
-        </>
-      )}
-
-      <label className="ml-1 flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
-        {!iconOnly && "Limit"}
-        <select
-          className="h-7 rounded-md border border-line bg-panel-2 px-1.5 text-[12px] text-fg outline-none"
-          value={rowLimit}
-          aria-label="Row limit"
-          title="Row limit"
-          onChange={(e) => setRowLimit(Number(e.target.value))}
+        <button
+          className="btn-ghost shrink-0 py-1"
+          onClick={() => trigger("all")}
+          disabled={!conn}
+          title={kbd("Run all statements (⇧⌘↵)")}
+          aria-label="Run all"
         >
-          {ROW_LIMITS.map((n) => (
-            <option key={n} value={n}>
-              {n === 0 ? "No limit" : n.toLocaleString()}
-            </option>
-          ))}
-        </select>
-      </label>
+          <PlayCircle size={14} /> <span className="group-data-overflow:hidden">Run all</span>
+        </button>
+      </>
+    )}
 
-      <TxControls tab={tab} conn={conn} running={!!run?.running} compact={iconOnly} />
+    <label className="ml-1 flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
+      <span className="group-data-compact:hidden">Limit</span>
+      <select
+        className="h-7 rounded-md border border-line bg-panel-2 px-1.5 text-[12px] text-fg outline-none"
+        value={rowLimit}
+        aria-label="Row limit"
+        title="Row limit"
+        onChange={(e) => setRowLimit(Number(e.target.value))}
+      >
+        {ROW_LIMITS.map((n) => (
+          <option key={n} value={n}>
+            {n === 0 ? "No limit" : n.toLocaleString()}
+          </option>
+        ))}
+      </select>
+    </label>
 
-      <div className="ml-auto flex shrink-0 items-center gap-1">
-        {conn?.config.read_only && !overflow && (
-          <span className="rounded bg-panel-2 px-1.5 py-0.5 text-[11px] text-muted">{iconOnly ? "RO" : "read-only"}</span>
-        )}
-        {overflow ? (
+    <TxControls tab={tab} conn={conn} running={!!run?.running} />
+
+    <div className="ml-auto flex shrink-0 items-center gap-1">
+      {conn?.config.read_only && (
+        <span className="rounded bg-panel-2 px-1.5 py-0.5 text-[11px] text-muted group-data-overflow:hidden">
+          <span className="group-data-compact:hidden">read-only</span>
+          <span className="hidden group-data-compact:inline">RO</span>
+        </span>
+      )}
+      <span className="hidden group-data-overflow:contents">
+        <button
+          className="btn-ghost py-1"
+          title="More: Lineage, Plan, Explain, AI, Save"
+          aria-label="More actions"
+          aria-haspopup="menu"
+          aria-expanded={!!more}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMore({ x: r.right - 200, y: r.bottom + 4 });
+          }}
+        >
+          <MoreHorizontal size={14} />
+        </button>
+      </span>
+      <span className="contents group-data-overflow:hidden">
           <button
             className="btn-ghost py-1"
-            title="More: Lineage, Plan, Explain, AI, Save"
-            aria-label="More actions"
-            aria-haspopup="menu"
-            aria-expanded={!!more}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              setMore({ x: r.right - 200, y: r.bottom + 4 });
-            }}
+            title="Column lineage of the statement or selection, in a new tab"
+            aria-label="Lineage"
+            onClick={() => openLineage(tab.id)}
           >
-            <MoreHorizontal size={14} />
+            <Network size={13} /> <span className="group-data-compact:hidden">Lineage</span>
           </button>
-        ) : (
-          <>
-            <button
-              className="btn-ghost py-1"
-              title="Column lineage of the statement or selection, in a new tab"
-              aria-label="Lineage"
-              onClick={() => openLineage(tab.id)}
-            >
-              <Network size={13} /> {!iconOnly && "Lineage"}
+          <button
+            className="btn-ghost py-1"
+            disabled={!conn}
+            title="Query plan of the statement or selection (EXPLAIN), in a new tab"
+            aria-label="Plan"
+            onClick={() => void openPlan(tab.id)}
+          >
+            <GitFork size={13} className="rotate-90" /> <span className="group-data-compact:hidden">Plan</span>
+          </button>
+          {canCost && (
+            <button className="btn-ghost py-1" title={costTitle} aria-label="Cost" onClick={() => void estimateCost(tab.id)}>
+              <Gauge size={13} /> <span className="group-data-compact:hidden">Cost</span>
             </button>
-            <button
-              className="btn-ghost py-1"
-              disabled={!conn}
-              title="Query plan of the statement or selection (EXPLAIN), in a new tab"
-              aria-label="Plan"
-              onClick={() => void openPlan(tab.id)}
-            >
-              <GitFork size={13} className="rotate-90" /> {!iconOnly && "Plan"}
-            </button>
-            {canCost && (
-              <button className="btn-ghost py-1" title={costTitle} aria-label="Cost" onClick={() => void estimateCost(tab.id)}>
-                <Gauge size={13} /> {!iconOnly && "Cost"}
-              </button>
-            )}
-            <button className="btn-ghost py-1" disabled={!conn} title="Explain this query with AI" aria-label="Explain" onClick={explain}>
-              <Lightbulb size={13} /> {!iconOnly && "Explain"}
-            </button>
-            <button className="btn-ghost py-1" title={kbd("Edit with AI (⌘I) · open assistant (⌘L)")} aria-label="AI" onClick={editWithAi}>
-              <Sparkles size={13} /> {!iconOnly && "AI"}
-            </button>
-            <button className="btn-ghost py-1" onClick={save} title={saveTitle} aria-label={saveLabel}>
-              <Save size={13} /> {!iconOnly && saveLabel}
-            </button>
-          </>
-        )}
+          )}
+          <button className="btn-ghost py-1" disabled={!conn} title="Explain this query with AI" aria-label="Explain" onClick={explain}>
+            <Lightbulb size={13} /> <span className="group-data-compact:hidden">Explain</span>
+          </button>
+          <button className="btn-ghost py-1" title={kbd("Edit with AI (⌘I) · open assistant (⌘L)")} aria-label="AI" onClick={editWithAi}>
+            <Sparkles size={13} /> <span className="group-data-compact:hidden">AI</span>
+          </button>
+          <button className="btn-ghost py-1" onClick={save} title={saveTitle} aria-label={saveLabel}>
+            <Save size={13} /> <span className="group-data-compact:hidden">{saveLabel}</span>
+          </button>
+        </span>
       </div>
       {more && (
         <Popover x={more.x} y={more.y} onClose={() => setMore(null)} className="w-[200px]">

@@ -5,7 +5,7 @@
 // (`nb:{notebook}`), so temp tables and session settings carry across cells.
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useEvent } from "../../lib/hooks";
+import { LABELS_THEN_NAMES, useEvent, useLabelsFit } from "../../lib/hooks";
 import {
   Code2,
   FileText,
@@ -57,6 +57,8 @@ export function NotebookView({
   const connections = useStore((s) => s.connections);
   const updateTab = useStore((s) => s.updateTab);
   const toast = useStore((s) => s.toast);
+  // Labels show only while they fit; then the name and connection narrow; past that the row scrolls.
+  const bar = useLabelsFit<HTMLDivElement>(LABELS_THEN_NAMES);
   // Subscribed (not read once) so Run all / Stop always reflects the cells' state.
   const anyRunning = useStore((s) =>
     Object.entries(s.runs).some(
@@ -409,11 +411,12 @@ export function NotebookView({
       style={{ display: visible ? "flex" : "none" }}
     >
       <div
-        className={`@container flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b px-2 [&>*]:shrink-0 [&_button]:whitespace-nowrap ${conn?.env === "prod" ? "border-danger/50 bg-danger/5" : "border-line"}`}
+        ref={bar}
+        className={`group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b px-2 [&>*]:shrink-0 [&_button]:whitespace-nowrap ${conn?.env === "prod" ? "border-danger/50 bg-danger/5" : "border-line"}`}
       >
         <FileText size={14} className="text-muted" />
         <input
-          className="w-44 rounded bg-transparent px-1 text-[13px] font-medium outline-none hover:bg-hover focus:bg-panel-2"
+          className="w-44 rounded bg-transparent px-1 text-[13px] font-medium outline-none hover:bg-hover focus:bg-panel-2 group-data-tight:w-24"
           defaultValue={nb.name}
           key={nb.id}
           aria-label="Notebook name"
@@ -425,7 +428,7 @@ export function NotebookView({
         <div className="flex items-center gap-1.5 rounded-md border border-line bg-panel-2 pl-2">
           <ConnDot color={conn?.color} connected={conn?.connected} />
           <select
-            className="h-7 max-w-[200px] bg-transparent pr-1 text-[12.5px] outline-none"
+            className="h-7 max-w-[200px] bg-transparent pr-1 text-[12.5px] outline-none group-data-tight:max-w-[110px]"
             aria-label="Notebook connection"
             value={connId ?? ""}
             onChange={(e) => setConnection(e.target.value || null)}
@@ -442,7 +445,7 @@ export function NotebookView({
         <div className="mx-1 h-5 w-px bg-line" />
         {runningAll || anyRunning ? (
           <button className="btn-danger py-1" onClick={stop} title="Stop" aria-label="Stop">
-            <Square size={12} fill="currentColor" /> <span className="@max-[640px]:hidden">Stop</span>
+            <Square size={12} fill="currentColor" /> <span className="group-data-compact:hidden">Stop</span>
           </button>
         ) : (
           <button
@@ -452,7 +455,7 @@ export function NotebookView({
             title="Run all cells in order (stops at the first error)"
             aria-label="Run all"
           >
-            <PlayCircle size={14} /> <span className="@max-[640px]:hidden">Run all</span>
+            <PlayCircle size={14} /> <span className="group-data-compact:hidden">Run all</span>
           </button>
         )}
         <button
@@ -461,7 +464,7 @@ export function NotebookView({
           title="Add a SQL cell"
           aria-label="Add a SQL cell"
         >
-          <Code2 size={13} /> <span className="@max-[640px]:hidden">SQL</span>
+          <Code2 size={13} /> <span className="group-data-compact:hidden">SQL</span>
         </button>
         <button
           className="btn-ghost py-1"
@@ -469,7 +472,7 @@ export function NotebookView({
           title="Add a text cell"
           aria-label="Add a text cell"
         >
-          <Type size={13} /> <span className="@max-[640px]:hidden">Text</span>
+          <Type size={13} /> <span className="group-data-compact:hidden">Text</span>
         </button>
         <button
           className="btn-ghost py-1"
@@ -478,7 +481,7 @@ export function NotebookView({
           aria-label="Create job"
           onClick={() => latest.current && void useJobs.getState().createFromNotebook(latest.current, tabId)}
         >
-          <Workflow size={13} /> <span className="@max-[640px]:hidden">Create job</span>
+          <Workflow size={13} /> <span className="group-data-compact:hidden">Create job</span>
         </button>
         <span className="ml-auto whitespace-nowrap pl-2 text-[11.5px] text-muted" aria-live="polite">
           {saving === "saving"

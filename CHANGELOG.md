@@ -7,6 +7,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 ### Fixed
 
 - **Result toolbar cut off Export in a smaller window:** its buttons dropped their labels only when the result pane was under 768 px wide (in practice, when the AI panel was open), but with Keep and Compare with… the labels need about 1,010 px, so a window of roughly 1,070–1,310 px cut Export in half. The labels now drop whenever they don't fit, and come back when they do; if even the icons don't fit, the toolbar scrolls sideways.
+- **Other toolbars cut off their buttons too:** the query editor, the DDL tab and notebooks dropped their labels (the editor also moved buttons into More) at fixed widths, so with a long connection name, a production badge, or Manual commit and an open transaction, buttons went past the window: Save and AI in a 1,200–1,400 px window, the DDL tab's Reload at 1,100–1,200 px, a notebook's Create job below 1,200 px. They now measure, as the result toolbar does (and so do the ER and lineage tabs): labels drop only when they don't fit and come back when they do; then the editor moves its right-hand buttons into More and a notebook narrows its name and connection; past that the row scrolls sideways.
 
 ## 0.5.4 - 2026-12-02
 

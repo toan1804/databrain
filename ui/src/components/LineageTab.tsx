@@ -1,6 +1,6 @@
 import { traitsOf } from "../lib/sourceTraits";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useEvent, useWidth } from "../lib/hooks";
+import { LABELS_THEN_NAMES, useEvent, useLabelsFit } from "../lib/hooks";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { AlertCircle, AlertTriangle, ArrowDown, ArrowRight, Minus, Plus, CheckCircle2, Columns3, ExternalLink, Rows3, Workflow, ChevronDown, ClipboardCopy, Download, Loader2, Maximize2, Network, RefreshCw, TextCursorInput, WifiOff, X } from "lucide-react";
 import { api, isTauri, toError } from "../lib/api";
@@ -104,9 +104,8 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
   const [focus, setFocus] = useState<{ node: string; column?: string } | null>(null);
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  // Narrow tab (AI panel open): buttons drop their labels, like the editor's.
-  const [barRef, barWidth] = useWidth<HTMLDivElement>();
-  const iconOnly = barWidth < 900;
+  // Labels show only while they fit (the AI panel, a wide sidebar); then the title narrows; past that the row scrolls.
+  const barRef = useLabelsFit<HTMLDivElement>(LABELS_THEN_NAMES);
   const [showWarnings, setShowWarnings] = useState(false);
   const [dir, setDirState] = useState<Direction>(() => (localStorage.getItem("db.lineage.dir") === "tb" ? "tb" : "lr"));
   /** Nodes the user dragged (view only: the SQL is not changed). */
@@ -309,11 +308,11 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
   const focusCol = focusNode && focus?.column !== undefined ? focusNode.columns.find((c) => c.name === focus.column) : undefined;
   return (
     <div className="h-full min-h-0 flex-col" style={{ display: visible ? "flex" : "none" }}>
-      <div ref={barRef} className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-[12.5px]">
+      <div ref={barRef} className="group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b border-line px-3 text-[12.5px]">
         <Network size={14} className="shrink-0 text-muted" />
-        <span className="min-w-0 truncate font-medium">{tab.title}</span>
-        {graph && !iconOnly && (
-          <span className="shrink-0 text-muted">
+        <span className="min-w-16 truncate font-medium group-data-tight:min-w-0">{tab.title}</span>
+        {graph && (
+          <span className="shrink-0 text-muted group-data-compact:hidden">
             · {graph.statements.length} statement{graph.statements.length === 1 ? "" : "s"} ·{" "}
             {isChain ? `${shown?.nodes.length ?? 0} tables and results` : `${graph.nodes.filter((n) => n.name).length} nodes`}
           </span>
@@ -335,7 +334,8 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <label className="flex items-center gap-1 text-[11.5px] text-muted" title="Describe uncached tables and check each query with EXPLAIN (never runs it)">
-            <input type="checkbox" checked={check} disabled={!conn} onChange={(e) => setCheck(e.target.checked)} /> {iconOnly ? "Check" : "Check with database"}
+            <input type="checkbox" checked={check} disabled={!conn} onChange={(e) => setCheck(e.target.checked)} /> <span className="group-data-compact:hidden">Check with database</span>
+            <span className="hidden group-data-compact:inline">Check</span>
           </label>
           {!columnTab && (
             <>
@@ -358,7 +358,7 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
                   setPos({});
                 }}
               >
-                {icon} {!iconOnly && text}
+                {icon} <span className="group-data-compact:hidden">{text}</span>
               </button>
             ))}
           </div>
@@ -370,25 +370,26 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
             title={expanded === "all" ? "Show tables only (click a table to list its columns)" : "List the columns the SQL uses in every table"}
             aria-label={expanded === "all" ? "Tables only" : "All columns"}
           >
-            {expanded === "all" ? <Rows3 size={13} /> : <Columns3 size={13} />} {!iconOnly && (expanded === "all" ? "Tables only" : "All columns")}
+            {expanded === "all" ? <Rows3 size={13} /> : <Columns3 size={13} />} <span className="group-data-compact:hidden">{expanded === "all" ? "Tables only" : "All columns"}</span>
           </button>
           )}
           {Object.keys(pos).length > 0 && (
             <button className="btn-ghost py-1" onClick={() => setPos({})} title="Put moved tables back where the layout puts them">
-              {iconOnly ? "Reset" : "Reset layout"}
+              <span className="group-data-compact:hidden">Reset layout</span>
+              <span className="hidden group-data-compact:inline">Reset</span>
             </button>
           )}
           <button className="btn-ghost py-1" onClick={fit} disabled={!lay} title="Fit the diagram to the window" aria-label="Fit">
-            <Maximize2 size={13} /> {!iconOnly && "Fit"}
+            <Maximize2 size={13} /> <span className="group-data-compact:hidden">Fit</span>
           </button>
             </>
           )}
           <button className="btn-ghost py-1" onClick={refresh} disabled={load.status === "loading"} title="Trace the editor's current SQL again" aria-label="Refresh">
-            <RefreshCw size={13} className={load.status === "loading" ? "animate-spin" : ""} /> {!iconOnly && "Refresh"}
+            <RefreshCw size={13} className={load.status === "loading" ? "animate-spin" : ""} /> <span className="group-data-compact:hidden">Refresh</span>
           </button>
           {!columnTab && (
           <button className="btn-ghost py-1" disabled={!graph} onClick={(e) => setMenu({ x: e.clientX, y: e.clientY + 8 })} aria-haspopup="menu" title="Export the diagram" aria-label="Export">
-            <Download size={13} /> {!iconOnly && "Export"} <ChevronDown size={11} />
+            <Download size={13} /> <span className="group-data-compact:hidden">Export</span> <ChevronDown size={11} />
           </button>
           )}
         </div>

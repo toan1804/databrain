@@ -30,7 +30,8 @@ describe("useEvent", () => {
 
 describe("useLabelsFit", () => {
   // jsdom has no layout: the bar's width is `box`; its content is each
-  // child's `data-w` plus its `data-label` while labels show.
+  // child's `data-w` plus its `data-label` while labels show. With
+  // `data-overflow` set, `data-inline` children hide and `data-more` ones show.
   let box = 0;
   let resized: (() => void) | null = null;
   beforeEach(() => {
@@ -47,8 +48,10 @@ describe("useLabelsFit", () => {
       get(this: HTMLElement) {
         if (this.dataset.testid !== "bar") return 0;
         const labels = this.dataset.compact === undefined;
+        const more = this.dataset.overflow !== undefined;
         return [...this.children].reduce((sum, c) => {
           const d = (c as HTMLElement).dataset;
+          if ((d.more !== undefined && !more) || (d.inline !== undefined && more)) return sum;
           return sum + Number(d.w ?? 0) + (labels ? Number(d.label ?? 0) : 0);
         }, 0);
       },
@@ -159,5 +162,49 @@ describe("useLabelsFit", () => {
     box = 400;
     rerender(<Bar buttons={5} />);
     expect(compact(getByTestId("bar"))).toBe(false);
+  });
+
+  const STAGES = ["compact", "overflow"] as const;
+  /** Two buttons that stay, three that go into More, and More (80 px a button with its label, 30 without). */
+  function Staged() {
+    const ref = useLabelsFit<HTMLDivElement>(STAGES);
+    return (
+      <div ref={ref} data-testid="bar" className="group">
+        <button data-w="30" data-label="50" />
+        <button data-w="30" data-label="50" />
+        {[0, 1, 2].map((i) => (
+          <button key={i} data-inline data-w="30" data-label="50" />
+        ))}
+        <button data-more data-w="30" />
+      </div>
+    );
+  }
+  const stages = (el: HTMLElement) => STAGES.filter((s) => el.dataset[s] !== undefined);
+
+  it("takes the stages one after the other, each only while the content still doesn't fit", () => {
+    box = 400;
+    const { getByTestId } = render(<Staged />);
+    const bar = getByTestId("bar");
+    expect(stages(bar)).toEqual([]);
+    resize(399);
+    expect(stages(bar)).toEqual(["compact"]);
+    resize(150);
+    expect(stages(bar)).toEqual(["compact"]);
+    resize(149);
+    expect(stages(bar)).toEqual(["compact", "overflow"]);
+    // Still too narrow: the last stage stays (the row scrolls).
+    resize(60);
+    expect(stages(bar)).toEqual(["compact", "overflow"]);
+  });
+
+  it("starts again from none on each check: wider brings every stage back", () => {
+    box = 100;
+    const { getByTestId } = render(<Staged />);
+    const bar = getByTestId("bar");
+    expect(stages(bar)).toEqual(["compact", "overflow"]);
+    resize(200);
+    expect(stages(bar)).toEqual(["compact"]);
+    resize(400);
+    expect(stages(bar)).toEqual([]);
   });
 });

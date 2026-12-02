@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
 
 /**
  * A stable function that always calls the latest `fn` (React's planned
@@ -41,28 +41,15 @@ export function useStickToBottom(ref: RefObject<HTMLElement | null>, content: un
   return { pin, onScroll };
 }
 
+/** The one stage of a toolbar that only drops its labels. */
+const LABELS_ONLY = ["compact"] as const;
+
 /**
- * The width of an element, kept up to date with a ResizeObserver. Toolbars
- * use it to drop button labels when the AI panel or a wide sidebar narrows
- * the tab (the buttons keep their tooltip and aria-label). Infinity until the
- * element is measured, so the first paint shows the full labels.
+ * Labels drop first (`data-compact`); then names and titles that keep a
+ * minimum width while labels show give it up (`data-tight`, e.g.
+ * `min-w-16 group-data-tight:min-w-0`).
  */
-export function useWidth<T extends HTMLElement>(): [(el: T | null) => void, number] {
-  const [width, setWidth] = useState(Infinity);
-  const ro = useRef<ResizeObserver | null>(null);
-  const ref = useCallback((el: T | null) => {
-    ro.current?.disconnect();
-    ro.current = null;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const obs = new ResizeObserver(([e]) => {
-      // A hidden tab (display: none) measures 0: keep the last real width.
-      if (e.contentRect.width > 0) setWidth(e.contentRect.width);
-    });
-    obs.observe(el);
-    ro.current = obs;
-  }, []);
-  return [ref, width];
-}
+export const LABELS_THEN_NAMES = ["compact", "tight"] as const;
 
 /**
  * Drop a toolbar's button labels only when they don't fit. The returned ref
@@ -73,16 +60,25 @@ export function useWidth<T extends HTMLElement>(): [(el: T | null) => void, numb
  * Compare made the result toolbar wider than its old one); measuring doesn't.
  * Checks again on resize and after every render (a button may have come or
  * gone). A hidden tab (display: none) measures 0 and keeps its last state.
+ *
+ * `stages` are the steps taken one after the other while the content
+ * doesn't fit (by default only `compact`), each kept with those before it: `["compact",
+ * "overflow"]` sets `data-compact`, then also `data-overflow` (e.g. buttons
+ * moving into a More menu). Each check starts again from none. A list of
+ * fixed names: pass a module constant, so the ref stays the same.
  */
-export function useLabelsFit<T extends HTMLElement>(): (el: T | null) => void {
+export function useLabelsFit<T extends HTMLElement>(stages: readonly string[] = LABELS_ONLY): (el: T | null) => void {
   const node = useRef<T | null>(null);
   const ro = useRef<ResizeObserver | null>(null);
   const check = useCallback(() => {
     const el = node.current;
     if (!el || el.clientWidth === 0) return;
-    delete el.dataset.compact;
-    if (el.scrollWidth > el.clientWidth) el.dataset.compact = "";
-  }, []);
+    for (const s of stages) delete el.dataset[s];
+    for (const s of stages) {
+      if (el.scrollWidth <= el.clientWidth) break;
+      el.dataset[s] = "";
+    }
+  }, [stages]);
   const ref = useCallback(
     (el: T | null) => {
       ro.current?.disconnect();

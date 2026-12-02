@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useEvent, useWidth } from "../lib/hooks";
+import { LABELS_THEN_NAMES, useEvent, useLabelsFit } from "../lib/hooks";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, ArrowDown, ArrowRight, ChevronDown, ClipboardCopy, Columns3, Download, Loader2, Maximize2, Minus, Plus, RefreshCw, Rows3, Search, Share2 } from "lucide-react";
 import { api, isTauri, toError } from "../lib/api";
@@ -26,9 +26,8 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
   const [load, setLoad] = useState<Load>({ status: "loading" });
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  // Narrow tab (AI panel open): buttons drop their labels, like the editor's.
-  const [barRef, barWidth] = useWidth<HTMLDivElement>();
-  const iconOnly = barWidth < 860;
+  // Labels show only while they fit (the AI panel, a wide sidebar); then the title narrows; past that the row scrolls.
+  const barRef = useLabelsFit<HTMLDivElement>(LABELS_THEN_NAMES);
   const [dir, setDirState] = useState<Direction>(() => (localStorage.getItem(DIR_KEY) === "tb" ? "tb" : "lr"));
   const [pos, setPos] = useState<Positions>({});
   /** Columns listed: all by default (key and foreign key columns of wide tables). */
@@ -184,11 +183,11 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
   const tableCount = er ? er.graph.nodes.length - er.external.length : 0;
   return (
     <div className="h-full min-h-0 flex-col" style={{ display: visible ? "flex" : "none" }}>
-      <div ref={barRef} className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-[12.5px]">
+      <div ref={barRef} className="group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b border-line px-3 text-[12.5px]">
         <Share2 size={14} className="shrink-0 text-muted" />
-        <span className="min-w-0 truncate font-medium">{tab.title}</span>
-        {er && !iconOnly && (
-          <span className="shrink-0 text-muted">
+        <span className="min-w-16 truncate font-medium group-data-tight:min-w-0">{tab.title}</span>
+        {er && (
+          <span className="shrink-0 text-muted group-data-compact:hidden">
             · {tableCount} table{tableCount === 1 ? "" : "s"} · {er.foreignKeys} foreign key{er.foreignKeys === 1 ? "" : "s"}
             {er.external.length > 0 ? ` · ${er.external.length} in other schemas` : ""}
           </span>
@@ -196,10 +195,11 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <label className="flex h-6 items-center gap-1 rounded-md border border-line px-1.5 text-muted">
             <Search size={12} />
-            <input className={`${iconOnly ? "w-20" : "w-32"} bg-transparent text-[11.5px] text-fg outline-none`} placeholder={iconOnly ? "Filter" : "Filter tables"} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter tables" />
+            <input className="w-32 bg-transparent text-[11.5px] text-fg outline-none group-data-compact:w-20" placeholder="Filter tables" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter tables" />
           </label>
           <label className="flex items-center gap-1 text-[11.5px] text-muted" title="Hide tables without foreign keys">
-            <input type="checkbox" checked={linkedOnly} onChange={(e) => setLinkedOnly(e.target.checked)} /> {iconOnly ? "Linked" : "Linked only"}
+            <input type="checkbox" checked={linkedOnly} onChange={(e) => setLinkedOnly(e.target.checked)} /> <span className="group-data-compact:hidden">Linked only</span>
+            <span className="hidden group-data-compact:inline">Linked</span>
           </label>
           <button
             className="btn-ghost py-1"
@@ -208,21 +208,22 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
             title={expanded === "all" ? "Show tables only (click a table to list its columns)" : "List the columns of every table"}
             aria-label={expanded === "all" ? "Tables only" : "All columns"}
           >
-            {expanded === "all" ? <Rows3 size={13} /> : <Columns3 size={13} />} {!iconOnly && (expanded === "all" ? "Tables only" : "All columns")}
+            {expanded === "all" ? <Rows3 size={13} /> : <Columns3 size={13} />} <span className="group-data-compact:hidden">{expanded === "all" ? "Tables only" : "All columns"}</span>
           </button>
           {Object.keys(pos).length > 0 && (
             <button className="btn-ghost py-1" onClick={() => setPos({})} title="Put moved tables back where the layout puts them">
-              {iconOnly ? "Reset" : "Reset layout"}
+              <span className="group-data-compact:hidden">Reset layout</span>
+              <span className="hidden group-data-compact:inline">Reset</span>
             </button>
           )}
           <button className="btn-ghost py-1" onClick={fit} disabled={!lay} title="Fit the diagram to the window" aria-label="Fit">
-            <Maximize2 size={13} /> {!iconOnly && "Fit"}
+            <Maximize2 size={13} /> <span className="group-data-compact:hidden">Fit</span>
           </button>
           <button className="btn-ghost py-1" onClick={() => void run()} disabled={load.status === "loading"} title="Read the schema again" aria-label="Refresh">
-            <RefreshCw size={13} className={load.status === "loading" ? "animate-spin" : ""} /> {!iconOnly && "Refresh"}
+            <RefreshCw size={13} className={load.status === "loading" ? "animate-spin" : ""} /> <span className="group-data-compact:hidden">Refresh</span>
           </button>
           <button className="btn-ghost py-1" disabled={!shown} onClick={(e) => setMenu({ x: e.clientX, y: e.clientY + 8 })} aria-haspopup="menu" title="Export the diagram" aria-label="Export">
-            <Download size={13} /> {!iconOnly && "Export"} <ChevronDown size={11} />
+            <Download size={13} /> <span className="group-data-compact:hidden">Export</span> <ChevronDown size={11} />
           </button>
         </div>
       </div>
