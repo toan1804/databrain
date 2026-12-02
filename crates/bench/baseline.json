@@ -61,6 +61,7 @@
     "workspace/explorer_cache_put_5k": 9264291,
     "workspace/explorer_cache_read_5k": 1279333,
     "workspace/history_add": 118291,
+    "workspace/history_on_connection": 209300,
     "workspace/history_recent": 102508,
     "workspace/history_search_20k": 3010750
   },

@@ -54,6 +54,13 @@ pub struct HistoryEntry {
     pub output_handle: Option<String>,
     #[serde(default)]
     pub result_id: Option<String>,
+    /// A combined statement's join and its parts share one
+    /// (`{job}:{statement index}`); History folds them together.
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// The group's join (the combined statement); its other entries are its parts.
+    #[serde(default)]
+    pub group_join: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +75,10 @@ pub struct NewHistory {
     pub error: Option<String>,
     pub output_handle: Option<String>,
     pub result_id: Option<String>,
+    /// See [`HistoryEntry::group_id`].
+    pub group_id: Option<String>,
+    /// See [`HistoryEntry::group_join`].
+    pub group_join: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS)]
@@ -139,8 +150,7 @@ pub const HISTORY_LIMIT: i64 = 5000;
 
 /// Columns a history row is read from, for [`history_row`]; `h` is
 /// `query_history`, `c` the `connections` it is LEFT JOINed with.
-pub(crate) const HISTORY_COLUMNS: &str =
-    "h.id, h.connection_id, c.name, h.sql, h.started_at, h.duration_ms, h.rows, h.status, h.error, h.origin, h.output_handle, h.result_id";
+pub(crate) const HISTORY_COLUMNS: &str = "h.id, h.connection_id, c.name, h.sql, h.started_at, h.duration_ms, h.rows, h.status, h.error, h.origin, h.output_handle, h.result_id, h.group_id, h.group_join";
 
 pub(crate) fn history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
     Ok(HistoryEntry {
@@ -156,6 +166,8 @@ pub(crate) fn history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntr
         error: r.get(8)?,
         output_handle: r.get(10)?,
         result_id: r.get(11)?,
+        group_id: r.get(12)?,
+        group_join: r.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -170,8 +182,8 @@ impl Workspace {
         h.error = h.error.map(|e| databrain_connector_core::sql::redact_text(&e));
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO query_history (connection_id, sql, started_at, duration_ms, rows, status, error, origin, output_handle, result_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO query_history (connection_id, sql, started_at, duration_ms, rows, status, error, origin, output_handle, result_id, group_id, group_join) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 h.connection_id,
                 h.sql,
@@ -183,6 +195,8 @@ impl Workspace {
                 h.origin.as_str(),
                 h.output_handle,
                 h.result_id,
+                h.group_id,
+                h.group_join && h.group_id.is_some(),
             ],
         )?;
         let id = c.last_insert_rowid();
@@ -202,7 +216,8 @@ impl Workspace {
         let mut sql = format!(
             "SELECT {HISTORY_COLUMNS} \
              FROM query_history h LEFT JOIN connections c ON c.id = h.connection_id \
-             WHERE (?1 IS NULL OR h.connection_id = ?1) \
+             WHERE (?1 IS NULL OR h.connection_id = ?1 \
+                    OR h.group_id IN (SELECT g.group_id FROM query_history g WHERE g.connection_id = ?1 AND g.group_id IS NOT NULL)) \
                AND (?2 IS NULL OR h.id < ?2) \
                AND (?4 = 0 OR h.origin NOT IN ('ai', 'mcp')) \
                AND (?5 IS NULL OR h.status = ?5)",
@@ -220,6 +235,23 @@ impl Workspace {
         Ok(rows)
     }
 
+    /// Every entry of these groups (a combined statement's join and its
+    /// parts), oldest first: what History folds under a join when a page
+    /// holds only some of them. At most 100 groups.
+    pub fn history_groups(&self, group_ids: &[String]) -> Result<Vec<HistoryEntry>> {
+        let ids: Vec<&String> = group_ids.iter().take(100).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let c = self.conn.lock();
+        let marks = (1..=ids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+        let mut stmt = c.prepare(&format!(
+            "SELECT {HISTORY_COLUMNS} FROM query_history h LEFT JOIN connections c ON c.id = h.connection_id WHERE h.group_id IN ({marks}) ORDER BY h.id"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), history_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// The latest `limit` entries on `connection_id` whose SQL contains
     /// `text` (not case-sensitive for ASCII; the SQL only, not the error or
     /// the connection's name, as [`Workspace::list_history`] searches).
@@ -232,6 +264,18 @@ impl Workspace {
         ))?;
         let rows = stmt.query_map(params![connection_id, like, limit.min(5000)], history_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Delete a combined statement's join and its parts; returns their
+    /// result ids (to drop the results too).
+    pub fn delete_history_group(&self, group_id: &str) -> Result<Vec<String>> {
+        let c = self.conn.lock();
+        let ids: Vec<String> = c
+            .prepare("SELECT result_id FROM query_history WHERE group_id = ?1 AND result_id IS NOT NULL")?
+            .query_map(params![group_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        c.execute("DELETE FROM query_history WHERE group_id = ?1", params![group_id])?;
+        Ok(ids)
     }
 
     /// Delete one history entry; returns its result id (to drop the result too).
@@ -313,6 +357,8 @@ mod mentioning_tests {
                 error: error.map(str::to_string),
                 output_handle: None,
                 result_id: None,
+                group_id: None,
+                group_join: false,
             })
             .unwrap()
         };

@@ -58,6 +58,11 @@ pub(crate) async fn list_history(state: State<'_, AppState>, query: HistoryQuery
 }
 
 #[tauri::command]
+pub(crate) async fn history_groups(state: State<'_, AppState>, group_ids: Vec<String>) -> R<Vec<HistoryEntry>> {
+    api::history_groups(&state, group_ids)
+}
+
+#[tauri::command]
 pub(crate) async fn clear_history(state: State<'_, AppState>, what: Option<databrain_workspace::HistoryClear>, forget_learned: Option<bool>) -> R<usize> {
     api::clear_history(&state, what, forget_learned.unwrap_or(false))
 }
@@ -65,6 +70,11 @@ pub(crate) async fn clear_history(state: State<'_, AppState>, what: Option<datab
 #[tauri::command]
 pub(crate) async fn delete_history_entry(state: State<'_, AppState>, id: i64) -> R<()> {
     api::delete_history_entry(&state, id)
+}
+
+#[tauri::command]
+pub(crate) async fn delete_history_group(state: State<'_, AppState>, group_id: String) -> R<()> {
+    api::delete_history_group(&state, &group_id)
 }
 
 #[tauri::command]

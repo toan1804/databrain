@@ -444,7 +444,7 @@ fn workspace(s: &mut Suite) {
     let ws = Arc::new(Workspace::open_in_memory().expect("workspace"));
     let entry = |i: usize| NewHistory {
         origin: Origin::User,
-        connection_id: Some("c1".into()),
+        connection_id: Some(if i % 10 == 1 { "c2" } else { "c1" }.into()),
         sql: format!("select * from app.orders_{} where id = {i} -- {QUERY}", i % 97),
         started_at: i as i64,
         duration_ms: 12,
@@ -453,6 +453,9 @@ fn workspace(s: &mut Suite) {
         error: None,
         output_handle: None,
         result_id: None,
+        // Some are a combined statement's join and parts (on c2).
+        group_id: (i % 10 < 3).then(|| format!("job{}:0", i / 10)),
+        group_join: i % 10 == 2,
     };
     for i in 0..20_000 {
         ws.add_history(entry(i)).expect("history");
@@ -467,6 +470,10 @@ fn workspace(s: &mut Suite) {
     s.add("history_recent", "the history panel opens", 5, None, {
         let ws = ws.clone();
         move || ws.list_history(&HistoryQuery { limit: Some(200), ..Default::default() }).expect("history").len()
+    });
+    s.add("history_on_connection", "the history panel filtered on a connection (with the combined queries a part of it is in)", 10, None, {
+        let ws = ws.clone();
+        move || ws.list_history(&HistoryQuery { connection_id: Some("c2".into()), limit: Some(50), ..Default::default() }).expect("history").len()
     });
     s.add("history_search_20k", "a search in 20,000 history entries", 60, None, {
         let ws = ws.clone();

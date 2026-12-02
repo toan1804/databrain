@@ -21,6 +21,8 @@ const entry: HistoryEntry = {
   origin: "user",
   output_handle: null,
   result_id: null,
+  group_id: null,
+  group_join: false,
 };
 const queries: HistoryQuery[] = [];
 
@@ -59,6 +61,103 @@ describe("History panel", () => {
     tab = useStore.getState().tabs.at(-1) as { sql: string; connection_id: string };
     expect(tab.connection_id).toBe("pg2");
     expect(runTab).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("History → a combined statement", () => {
+  const at = Date.now();
+  const h = (id: number, sql: string, connection_id: string, connection_name: string, group_id: string | null, group_join = false): HistoryEntry => ({
+    ...entry,
+    id,
+    sql,
+    connection_id,
+    connection_name,
+    group_id,
+    group_join,
+    started_at: at,
+  });
+  const join = h(12, "with o as (@Sales select * from orders) select count(*) from o", "results", "Results", "job:0", true);
+  const part = h(11, "select * from orders", "pg", "Sales", "job:0");
+  const other = h(13, "select 1", "pg2", "Sales copy", null);
+
+  it("folds its part under the join (fetched when the page lacks it); runs the join on a part's connection, opens a part on its own", async () => {
+    const user = userEvent.setup();
+    const runTab = vi.fn(async () => {});
+    useStore.setState({ runTab });
+    // A search that matched only the join: its part is fetched by group.
+    vi.spyOn(api, "listHistory").mockImplementation(async () => [other, join]);
+    const groups = vi.spyOn(api, "historyGroups").mockImplementation(async () => [part, join]);
+    render(<HistoryPanel />);
+    const toggle = await screen.findByRole("button", { name: "1 part" });
+    expect(groups).toHaveBeenCalledWith(["job:0"]);
+    expect(screen.queryByText("select * from orders")).toBeNull();
+    await user.click(toggle);
+    const parts = screen.getByRole("group", { name: "Parts" });
+    expect(parts.textContent).toContain("select * from orders");
+    expect(parts.textContent).toContain("Sales");
+
+    // Run again on the join: the combined statement, in a tab on its part's connection.
+    const runs = screen.getAllByRole("button", { name: "Run again" });
+    expect(runs).toHaveLength(2);
+    await user.click(runs[1]);
+    let tab = useStore.getState().tabs.at(-1) as { sql: string; connection_id: string };
+    expect([tab.sql, tab.connection_id]).toEqual([join.sql, "pg"]);
+
+    // A part opens on its own connection.
+    await user.click(screen.getByText("select * from orders"));
+    tab = useStore.getState().tabs.at(-1) as { sql: string; connection_id: string };
+    expect([tab.sql, tab.connection_id]).toEqual([part.sql, "pg"]);
+  });
+
+  it("deleting the join deletes the whole group, also parts not on the page", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "listHistory").mockImplementation(async () => [join, part]);
+    const groups = vi.spyOn(api, "historyGroups").mockImplementation(async () => [part, join]);
+    const delGroup = vi.spyOn(api, "deleteHistoryGroup").mockImplementation(async () => {});
+    const delOne = vi.spyOn(api, "deleteHistoryEntry").mockImplementation(async () => {});
+    vi.spyOn(useStore.getState(), "refreshOutputs").mockImplementation(async () => {});
+    render(<HistoryPanel />);
+    await screen.findByRole("button", { name: "1 part" });
+    // Fetched once: the page can't tell the group is whole.
+    await waitFor(() => expect(groups).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "Delete this query from history" }));
+    await waitFor(() => expect(delGroup).toHaveBeenCalledWith("job:0"));
+    expect(delOne).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByText(/count\(\*\) from o/)).toBeNull());
+    expect(screen.queryByText("select * from orders")).toBeNull();
+  });
+
+  it("parts whose join isn't written yet (still running) are each on their own, opened and run on their own connection", async () => {
+    const user = userEvent.setup();
+    const runTab = vi.fn(async () => {});
+    useStore.setState({ runTab });
+    const other = h(10, "select * from customers", "pg2", "Sales copy", "job:0");
+    vi.spyOn(api, "listHistory").mockImplementation(async () => [part, other]);
+    const groups = vi.spyOn(api, "historyGroups").mockImplementation(async () => []);
+    render(<HistoryPanel />);
+    await screen.findByText("select * from orders");
+    expect(screen.queryByRole("button", { name: /part/ })).toBeNull();
+    expect(groups).not.toHaveBeenCalled();
+    const runs = screen.getAllByRole("button", { name: "Run again" });
+    await user.click(runs[1]);
+    const tab = useStore.getState().tabs.at(-1) as { sql: string; connection_id: string };
+    expect([tab.sql, tab.connection_id]).toEqual(["select * from customers", "pg2"]);
+  });
+
+  it("when its parts can't be fetched, the join is shown with the parts on the page", async () => {
+    vi.spyOn(api, "listHistory").mockImplementation(async () => [join]);
+    const groups = vi.spyOn(api, "historyGroups").mockImplementation(async () => {
+      throw new Error("offline");
+    });
+    render(<HistoryPanel />);
+    await screen.findByText(/count\(\*\) from o/);
+    await waitFor(() => expect(groups).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: /part/ })).toBeNull();
+    // Deleting it still deletes the whole group (its parts weren't fetched).
+    const delGroup = vi.spyOn(api, "deleteHistoryGroup").mockImplementation(async () => {});
+    vi.spyOn(useStore.getState(), "refreshOutputs").mockImplementation(async () => {});
+    await userEvent.setup().click(screen.getByRole("button", { name: "Delete this query from history" }));
+    await waitFor(() => expect(delGroup).toHaveBeenCalledWith("job:0"));
   });
 });
 

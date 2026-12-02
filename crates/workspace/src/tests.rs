@@ -362,8 +362,8 @@ fn schema_version_guard_and_backup() {
     {
         let c = Connection::open(&path).unwrap();
         c.pragma_update(None, "user_version", 19i64).unwrap();
-        // Undo v29, v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
-        c.execute_batch("DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
+        // Undo v30, v29, v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
+        c.execute_batch("DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
         // Undo v20, as an older version left it: schema `s`
         // indexed in full (index scope `*`), `hr.teams` indexed on its own,
         // and `hr.salaries` only seen in the explorer.
@@ -423,6 +423,8 @@ fn history_search_words_and_filters() {
             error: error.map(str::to_string),
             output_handle: None,
             result_id: None,
+            group_id: None,
+            group_join: false,
         })
         .unwrap();
     };
@@ -462,6 +464,8 @@ fn history_tabs_settings() {
             error: None,
             output_handle: (i == 0).then(|| "r1".to_string()),
             result_id: (i == 0).then(|| "job:0".to_string()),
+            group_id: None,
+            group_join: false,
         })
         .unwrap();
     }
@@ -746,7 +750,7 @@ fn an_earlier_draft_of_v22_is_repaired() {
         // At v22, which then held v23's tables too: v23 runs over them.
         // Later migrations are taken back too, so they can run again.
         c.pragma_update(None, "user_version", 22i64).unwrap();
-        c.execute_batch("DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
+        c.execute_batch("DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
         c.execute_batch(
             "DROP TABLE job_after_pending; \
              CREATE TABLE job_after_pending (job_id TEXT PRIMARY KEY, after TEXT NOT NULL, added_at INTEGER NOT NULL); \
@@ -815,4 +819,54 @@ fn write_counts_are_shared_through_the_workspace_file() {
     app.end_write(&ids[..1], &open).unwrap();
     drop((app, runner));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// History's connection filter keeps a combined statement's whole group
+/// when one of its entries is on that connection, together with the other
+/// filters (status, AI, search, paging); a group with none there isn't kept.
+#[test]
+fn history_groups_and_the_connection_filter() {
+    let ws = Workspace::open_in_memory().unwrap();
+    let a = ws.save_connection(profile("A")).unwrap().id;
+    let b = ws.save_connection(profile("B")).unwrap().id;
+    let add = |conn: &str, sql: &str, group: Option<&str>, join: bool, origin: Origin, status: RunStatus| {
+        ws.add_history(NewHistory {
+            origin,
+            connection_id: Some(conn.into()),
+            sql: sql.into(),
+            started_at: now_ms(),
+            status: Some(status),
+            group_id: group.map(str::to_string),
+            group_join: join,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let p1 = add(&a, "select * from orders", Some("j1:0"), false, Origin::User, RunStatus::Success);
+    let p2 = add(&b, "select * from customers", Some("j1:0"), false, Origin::User, RunStatus::Success);
+    let j1 = add(&a, "with o as (@A …) select 1", Some("j1:0"), true, Origin::User, RunStatus::Error);
+    let solo = add(&a, "select 2", None, false, Origin::User, RunStatus::Success);
+    let only_a = add(&a, "select * from items", Some("j2:0"), false, Origin::Ai, RunStatus::Success);
+    let j2 = add(&a, "with i as (@A …) select 3", Some("j2:0"), true, Origin::Ai, RunStatus::Success);
+    let ids = |q: HistoryQuery| ws.list_history(&q).unwrap().into_iter().map(|h| h.id).collect::<Vec<_>>();
+    let on_b = || HistoryQuery { connection_id: Some(b.clone()), ..Default::default() };
+
+    // On B: the whole of j1 (one part is there), not j2 or the plain one.
+    assert_eq!(ids(on_b()), vec![j1, p2, p1]);
+    // With the other filters, which still apply to each entry.
+    assert_eq!(ids(HistoryQuery { status: Some(RunStatus::Error), ..on_b() }), vec![j1]);
+    assert_eq!(ids(HistoryQuery { search: Some("customers".into()), ..on_b() }), vec![p2]);
+    assert_eq!(ids(HistoryQuery { before: Some(j1), ..on_b() }), vec![p2, p1]);
+    assert_eq!(ids(HistoryQuery { exclude_ai: true, connection_id: Some(a.clone()), ..Default::default() }), vec![solo, j1, p2, p1]);
+    // Unfiltered: as written; the join marked.
+    assert_eq!(ids(HistoryQuery::default()), vec![j2, only_a, solo, j1, p2, p1]);
+    let g = ws.history_groups(&["j1:0".into(), "j2:0".into(), "none".into()]).unwrap();
+    assert_eq!(g.iter().map(|h| (h.id, h.group_join)).collect::<Vec<_>>(), vec![(p1, false), (p2, false), (j1, true), (only_a, false), (j2, true)]);
+    assert!(ws.history_groups(&[]).unwrap().is_empty());
+    // A join flag without a group isn't kept.
+    let odd = add(&a, "select 4", None, true, Origin::User, RunStatus::Success);
+    assert!(!ws.list_history(&HistoryQuery::default()).unwrap().iter().find(|h| h.id == odd).unwrap().group_join);
+    // Deleting a group: its entries only.
+    assert!(ws.delete_history_group("j1:0").unwrap().is_empty());
+    assert_eq!(ids(HistoryQuery::default()), vec![odd, j2, only_a, solo]);
 }
