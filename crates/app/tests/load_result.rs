@@ -635,7 +635,31 @@ async fn results_larger_than_memory_continue_on_disk() {
     .await
     .unwrap();
     assert_eq!(wrote, n as u64);
-    assert_eq!(std::fs::read_to_string(&csv).unwrap().lines().count(), n + 1);
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), n + 1);
+    // Values, not only the count: rows at either side of each file's end
+    // (files hold up to CHUNK_ROWS rows) and the last row.
+    let chunk = databrain_result_store::spill::CHUNK_ROWS;
+    let mut ids: Vec<usize> = (1..n / chunk + 1).flat_map(|k| [k * chunk - 1, k * chunk]).filter(|i| *i < n).collect();
+    ids.extend([0, 999, 1000, 1001, n - 1]);
+    let wanted = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let expect = run_as(
+        &st,
+        &duck,
+        &format!(
+            "select i::varchar || ',' || md5(i::varchar) || ',' || (i / 100)::decimal(12,2)::varchar from range({n}) t(i) where i in ({wanted}) order by i"
+        ),
+        None,
+        Origin::User,
+    )
+    .await;
+    let expect = api::fetch_page(&st, expect.result.unwrap().id, Default::default(), 0, 100).await.unwrap();
+    let expect: Vec<String> = expect.rows.into_iter().map(|r| r[0].clone().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.iter().map(|i| lines[i + 1].to_string()).collect::<Vec<_>>(), expect, "exported rows across files");
 
     // Load into another connection: every row, streamed.
     let dir = tempfile::tempdir().unwrap();
@@ -656,7 +680,7 @@ async fn results_larger_than_memory_continue_on_disk() {
     let target =
         api::save_connection(&st, api::SaveConnectionArgs { profile, secret: None, clear_secret: false, extra_secrets: Default::default() }).unwrap().id;
     let args = LoadResultArgs {
-        target_connection_id: target,
+        target_connection_id: target.clone(),
         table: "big".into(),
         mode: LoadMode::Append,
         key_columns: vec![],
@@ -665,12 +689,95 @@ async fn results_larger_than_memory_continue_on_disk() {
         every_row: None,
     };
     assert_eq!(api::load_result(&st, &info.id, args, "disk").await.unwrap().rows, n as u64);
+    // The loaded rows' values across the files, as exported.
+    let got = run_as(
+        &st,
+        &target,
+        &format!("select cast(id as text) || ',' || s || ',' || printf('%.2f', amount) from big where id in ({wanted}) order by id"),
+        None,
+        Origin::User,
+    )
+    .await;
+    let got = api::fetch_page(&st, got.result.unwrap_or_else(|| panic!("{:?}", got.error)).id, Default::default(), 0, 100).await.unwrap();
+    assert_eq!(got.rows.into_iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>(), expect, "loaded rows across files");
 
     // Freed: the files go too.
     let spill_dir = st.engine.results().spill_dir(&info.id).unwrap();
     assert!(spill_dir.is_dir());
     assert!(api::release_result(&st, &info.id));
     assert!(!spill_dir.exists(), "{}", spill_dir.display());
+}
+
+/// Compare reads outputs on disk as it reads them in memory: the same
+/// counts for two results kept on disk as for the same results in memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_of_results_on_disk_counts_as_in_memory() {
+    let before = "select i as id, md5(i::varchar) as s, (i / 100)::decimal(12,2) as amount from range(300000) t(i)";
+    let after = "select i as id, md5(i::varchar) as s, \
+                 case when i % 1000 = 0 then (i / 100)::decimal(12,2) + 1 else (i / 100)::decimal(12,2) end as amount from range(10, 300050) t(i)";
+    let mut summaries = Vec::new();
+    for on_disk in [true, false] {
+        let st = AppState::new(Arc::new(Workspace::open_in_memory().unwrap()), Arc::new(MemoryStore::default()), Arc::new(Quiet), Arc::new(NoUi));
+        let app_dir = tempfile::tempdir().unwrap();
+        if on_disk {
+            api::set_results_spill(&st.engine, app_dir.path());
+            st.engine.outputs().set_budget(0); // the 16 MB floor: 8 MB per result
+        }
+        let duck = st.engine.results_connection().unwrap().id;
+        let mut handles = Vec::new();
+        for (tab, sql) in [("before", before), ("after", after)] {
+            let out = st
+                .engine
+                .run_and_wait(
+                    &st.hub,
+                    RunRequest {
+                        connection_id: duck.clone(),
+                        tab_id: tab.into(),
+                        sql: sql.into(),
+                        base_offset: 0,
+                        row_limit: None,
+                        confirmed: true,
+                        origin: Default::default(),
+                        session_key: None,
+                        output_name: None,
+                        params: Default::default(),
+                        output_masks: None,
+                        part_rows: None,
+                        pushdown: None,
+                        only_part: None,
+                        reuse_parts: false,
+                        ai_parts: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+                .remove(0);
+            let info = out.result.unwrap_or_else(|| panic!("{:?}", out.error));
+            assert_eq!(info.on_disk, on_disk, "{tab}: {info:?}");
+            handles.push(st.engine.outputs().by_result(&info.id).unwrap().handle);
+        }
+        let spec = api::CompareSpec {
+            before: handles[0].clone(),
+            after: handles[1].clone(),
+            keys: vec!["id".into()],
+            mapping: vec![],
+            exact: false,
+            options: Default::default(),
+        };
+        let run = api::compare_outputs(&st, spec, "cmp").await.unwrap();
+        for h in &handles {
+            assert_eq!(st.engine.outputs().get(h).unwrap().spilled, on_disk, "still {}", if on_disk { "on disk" } else { "in memory" });
+        }
+        let sql = api::output_diff_sql(&st, &handles[0], &handles[1], vec!["id".into()], vec![], false, &Default::default()).unwrap();
+        assert_eq!(sql, run.sql);
+        summaries.push((run.summary, run.result.total_rows));
+    }
+    let (disk, memory) = (&summaries[0], &summaries[1]);
+    assert_eq!(disk, memory);
+    let s = &disk.0;
+    assert_eq!((s.before_rows, s.after_rows, s.same, s.changed, s.added, s.removed), (300_000, 300_040, 299_691, 299, 50, 10), "{s:?}");
+    assert_eq!(disk.1, 299 + 50 + 10, "the differing rows");
 }
 
 /// Folders left by a process that quit are deleted at start; a live

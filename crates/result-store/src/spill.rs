@@ -516,6 +516,71 @@ mod tests {
         assert_eq!(s.rows(), s.written_rows());
     }
 
+    /// Typed values come back from the files as they went in, past a file's
+    /// rows: exact decimals as text with their database type, Decimal128,
+    /// a timestamp in +02:00, dates, bytes, text beyond ASCII, NULLs; with
+    /// the columns' metadata.
+    #[test]
+    fn typed_values_round_trip_through_the_files() {
+        use databrain_connector_core::arrow::array::{BinaryArray, Date32Array, Decimal128Array, TimestampMicrosecondArray};
+        use databrain_connector_core::arrow::datatypes::TimeUnit;
+        use databrain_connector_core::value::META_DB_TYPE;
+        let md = |t: &str| std::collections::HashMap::from([(META_DB_TYPE.to_string(), t.to_string())]);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("dec_text", DataType::Utf8, true).with_metadata(md("numeric(30,12)")),
+            Field::new("dec", DataType::Decimal128(38, 10), true),
+            Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into())), true).with_metadata(md("timestamptz")),
+            Field::new("day", DataType::Date32, true),
+            Field::new("bytes", DataType::Binary, true),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let n = CHUNK_ROWS + 1000;
+        let null = |i: usize| i % 11 == 3;
+        let rows = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter((0..n).map(|i| (!null(i)).then(|| format!("{i}.000000000001"))))),
+                Arc::new(
+                    Decimal128Array::from_iter((0..n).map(|i| (!null(i)).then(|| i as i128 * 10_i128.pow(10) + 1234567891)))
+                        .with_precision_and_scale(38, 10)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter((0..n).map(|i| (!null(i)).then(|| 1_767_225_600_000_000 + i as i64 * 1_000_001)))
+                        .with_timezone("+02:00"),
+                ),
+                Arc::new(Date32Array::from_iter((0..n).map(|i| (!null(i)).then_some(20_000 + i as i32)))),
+                Arc::new(BinaryArray::from_iter((0..n).map(|i| (!null(i)).then(|| vec![0u8, 255, (i % 256) as u8])))),
+                Arc::new(StringArray::from_iter((0..n).map(|i| (!null(i)).then(|| format!("ünï 😀 {i}"))))),
+            ],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spill::create(dir.path().join("t"), schema.clone()).unwrap();
+        s.push(rows.slice(0, 20_000)).unwrap();
+        s.push(rows.slice(20_000, n - 20_000)).unwrap();
+        s.finish().unwrap();
+        assert_eq!(s.files().len(), 2, "past one file's rows");
+        let mut back = Vec::new();
+        s.for_each(10_000, &mut |b| {
+            assert_eq!(b.schema(), schema, "types and metadata");
+            back.push(b);
+            Ok(())
+        })
+        .unwrap();
+        let back = concat_batches(&schema, &back).unwrap();
+        assert_eq!(back, rows);
+        // Read anew from the files (not the cache), across the boundary.
+        let mut fresh = Spill::create(dir.path().join("u"), schema.clone()).unwrap();
+        fresh.push(rows.clone()).unwrap();
+        fresh.finish().unwrap();
+        fresh.cache.clear();
+        assert_eq!(fresh.slice(CHUNK_ROWS - 2, 4).unwrap(), rows.slice(CHUNK_ROWS - 2, 4));
+        let at = back.column(2).as_primitive::<databrain_connector_core::arrow::datatypes::TimestampMicrosecondType>();
+        assert_eq!(at.timezone(), Some("+02:00"));
+        assert_eq!(back.schema().field(0).metadata().get(META_DB_TYPE).map(String::as_str), Some("numeric(30,12)"));
+    }
+
     #[test]
     fn exotic_decimals_are_doubles() {
         for v in ["Infinity", "-Infinity", "inf", "NaN", "1e5"] {

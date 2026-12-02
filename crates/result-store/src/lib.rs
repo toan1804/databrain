@@ -967,6 +967,59 @@ mod spill_tests {
         assert_eq!(rs.view_slice(&ViewSpec::default(), 39_999, 5).unwrap().0.num_rows(), 1, "every row still there");
     }
 
+    /// The largest value of a result on disk is read from every file: with
+    /// it in the last of four files, and with exact decimals kept as text
+    /// (compared by value, 100 > 99.5) and NULLs among the rows.
+    #[test]
+    fn column_max_reads_every_file_on_disk() {
+        use databrain_connector_core::arrow::array::StringArray;
+        use databrain_connector_core::value::META_DB_TYPE;
+        let md = HashMap::from([(META_DB_TYPE.to_string(), "numeric".to_string())]);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true), Field::new("d", DataType::Utf8, true).with_metadata(md)]));
+        let n = spill::CHUNK_ROWS as i64 * 3 + 100;
+        // Small everywhere but in the last file: n 5,000,000 and d 100 near the end.
+        let big = n - 50;
+        let b = |from: i64, len: i64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter((from..from + len).map(|i| {
+                        if i == big {
+                            Some(5_000_000)
+                        } else if i % 10 == 0 {
+                            None
+                        } else {
+                            Some(i)
+                        }
+                    }))),
+                    Arc::new(StringArray::from_iter((from..from + len).map(|i| match i {
+                        _ if i == big => Some("100".to_string()),
+                        _ if i % 7 == 0 => None,
+                        _ => Some(format!("{}.5", i % 100)),
+                    }))),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut rs = ResultSet::new("r", schema.clone());
+        rs.push(b(0, 1000));
+        rs.spill_to(dir.path().join("r"), &b(0, 1)).unwrap();
+        let mut at = 1000;
+        while at < n {
+            let len = 10_000.min(n - at);
+            rs.push(b(at, len));
+            at += len;
+        }
+        rs.finish(false);
+        assert!(rs.is_on_disk());
+        let files = rs.spill_files().unwrap();
+        assert!(files.len() >= 4, "{} files", files.len());
+        assert!(big as usize >= spill::CHUNK_ROWS * 3, "the largest is in the last file");
+        assert_eq!(rs.column_max(0).unwrap().as_deref(), Some("5000000"));
+        assert_eq!(rs.column_max(1).unwrap().as_deref(), Some("100"), "by value, not as text (99.5 > 100)");
+    }
+
     /// The first move to disk writes without the result's lock: readers see
     /// the rows in memory until the files are in place; rows added in
     /// between make the move refused (the files go, the rows stay).

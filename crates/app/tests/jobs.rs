@@ -3051,6 +3051,36 @@ async fn job_outputs_have_their_own_memory() {
     .expect("in time");
 }
 
+/// An incremental step whose output moved to disk: its mark is the largest
+/// value over every row (the files too), not of the rows in memory; the
+/// next run reads only rows past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_marks_read_outputs_on_disk() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        st.engine.results().set_spill_root(dir.path().join("spill"));
+        // 16 MB: the job steps' share is 4 MB, the step's rows about 22 MB.
+        st.engine.outputs().set_budget(16 << 20);
+        let src = sqlite(&st, "src", &dir.path().join("src.db"), false);
+        let sql = format!("{} where i > :watermark", wide_rows(200_000));
+        let mut read = node("a", "wide_new", JobNodeKind::Query, Some(&src), &sql);
+        read.incremental_column = Some("i".into());
+        read.incremental_start = Some("0".into());
+        let job = st.workspace.save_job(plain_job("wide incremental", vec![read])).unwrap();
+        let run = run_all(&st, &job).await;
+        assert_eq!(run.status, "success", "{run:?}");
+        let out = st.engine.outputs().resolve("wide_new").unwrap();
+        assert!(out.spilled && out.rows == 200_000, "{out:?}");
+        assert_eq!(api::job_watermark(&st, &job.id, "a", "i").unwrap().map(|w| w.value).as_deref(), Some("200000"));
+        let run = run_all(&st, &job).await;
+        assert_eq!(step(&run, "wide_new").rows, Some(0), "{run:?}");
+        assert_eq!(api::job_watermark(&st, &job.id, "a", "i").unwrap().map(|w| w.value).as_deref(), Some("200000"));
+    })
+    .await
+    .expect("in time");
+}
+
 /// An incremental step: its SQL gets `:watermark`, the start value on the
 /// first run and then the largest value of its column; the mark moves only
 /// when the step and the load after it succeed; Reset starts over.
