@@ -23,6 +23,9 @@ pub struct SqlReview {
     pub statements: Vec<Classification>,
     /// Highest-risk classification across statements.
     pub kind: StatementKind,
+    /// A read that could write: it calls functions DataBrain doesn't know
+    /// only read (asked, or confirmed by the user only).
+    pub could_write: bool,
 }
 
 /// Review SQL the AI wants to execute on a connection.
@@ -35,18 +38,28 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
     let stmts: Vec<Classification> = pieces.iter().map(|p| p.classification().clone()).collect();
     let worst = stmts.iter().map(|c| c.kind).max().unwrap_or(StatementKind::Unknown);
     let mut decision = decide(profile, policy, &stmts, worst);
+    let mut writes_through = false;
     if profile.config.read_only && !matches!(decision, Decision::Deny(_)) {
-        decision = read_only_decision(profile, &pieces).unwrap_or(decision);
+        if let Some(d) = read_only_decision(profile, &pieces) {
+            writes_through = matches!(d, Decision::Confirm(_));
+            decision = d;
+        }
     } else if !matches!(decision, Decision::Deny(_)) {
         match write_denied(profile) {
             // The AI may not write here (writes off, production…): a "read"
             // calling a user function can still write through it.
-            Some(why) => decision = function_writes(profile, &pieces, &why).unwrap_or(decision),
+            Some(why) => {
+                if let Some(d) = function_writes(profile, &pieces, &why) {
+                    writes_through = true;
+                    decision = d;
+                }
+            }
             // It may: writes always ask, so a "read" that could write
             // (unknown functions, SQL that can't be parsed) asks too.
             None if decision == Decision::Allow => {
                 let fns = could_write(&pieces);
                 if !fns.is_empty() {
+                    writes_through = true;
                     decision = Decision::Ask(format!("This query calls {}, which could write", fns.join(", ")));
                 }
             }
@@ -60,7 +73,7 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
     {
         decision = Decision::Deny(reason);
     }
-    SqlReview { decision, statements: stmts, kind: worst }
+    SqlReview { decision, statements: stmts, kind: worst, could_write: writes_through }
 }
 
 fn decide(profile: &ConnectionProfile, policy: &AiPolicy, stmts: &[Classification], worst: StatementKind) -> Decision {
@@ -284,6 +297,34 @@ pub fn same_table(a: &[String], b: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// `could_write`: a read calling a function DataBrain doesn't know only
+    /// reads, asked (writes allowed) or confirmed (not); a plain read isn't.
+    #[test]
+    fn a_read_that_could_write_says_so() {
+        let mut p = databrain_workspace::ConnectionProfile {
+            id: "c".into(),
+            name: "c".into(),
+            config: databrain_connector_core::ConnectionConfig::new(ConnectorKind::Postgres, databrain_auth::AuthMethod::None),
+            color: None,
+            env: EnvTag::Dev,
+            folder_id: None,
+            has_secret: false,
+            ai_policy: AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() },
+            created_at: 0,
+            updated_at: 0,
+        };
+        let plain = review_sql(&p, "select id from orders");
+        assert!(!plain.could_write && plain.decision == Decision::Allow);
+        let confirmed = review_sql(&p, "select mystery(id) from orders");
+        assert!(confirmed.could_write && matches!(confirmed.decision, Decision::Confirm(_)), "{:?}", confirmed.decision);
+        p.ai_policy.allow_write = true;
+        let asked = review_sql(&p, "select mystery(id) from orders");
+        assert!(asked.could_write && matches!(asked.decision, Decision::Ask(_)), "{:?}", asked.decision);
+        // A write is no read that could write: denied or asked as a write.
+        assert!(!review_sql(&p, "delete from orders where id = 1").could_write);
+    }
+
     use super::*;
     use databrain_auth::AuthMethod;
     use databrain_connector_core::ConnectionConfig;

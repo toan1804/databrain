@@ -69,6 +69,7 @@ fn req(f: &Fixture, sql: &str) -> RunRequest {
         pushdown: None,
         only_part: None,
         reuse_parts: false,
+        ai_parts: None,
     }
 }
 
@@ -1720,6 +1721,7 @@ async fn a_table_is_described_once_for_callers_together() {
         pushdown: None,
         only_part: None,
         reuse_parts: false,
+        ai_parts: None,
     };
     let hub = crate::EventHub::new(Arc::new(CollectingSink::default()));
     assert!(engine.run_and_wait(&hub, r("select 1"), None).await.unwrap().iter().all(|o| o.error.is_none()));
@@ -1987,13 +1989,38 @@ fn only_the_users_runs_split_parts_by_their_connection() {
     f.ws.save_connection(my).unwrap();
     let p = f.ws.get_connection(&f.conn_id).unwrap();
     let text = "with a as (@my select 'a\\'; select 3; x' y) select * from a; select 2";
-    let n = |o: Origin| f.engine.plan_from(&p, text, o).len();
+    let n = |o: Origin| f.engine.plan_from(&p, text, o, None).len();
     assert_eq!((n(Origin::User), n(Origin::Cli), n(Origin::Job)), (2, 2, 2));
     let tab = f.engine.plan(&p, text).len();
     assert_ne!(tab, 2, "the tab's dialect alone splits it elsewhere");
     for o in [Origin::Ai, Origin::Mcp, Origin::Explorer] {
         assert_eq!(n(o), tab, "{o:?}");
     }
+}
+
+/// The assistant's combined query (with a scope): a part naming an id in
+/// the scope is read in its connection's dialect; by name, or by an id
+/// outside it, in the tab's, so the split says nothing of other connections.
+#[test]
+fn the_assistants_scoped_parts_split_in_their_dialect() {
+    let f = fixture(EnvTag::None);
+    let mut my = f.ws.get_connection(&f.conn_id).unwrap();
+    my.id = String::new();
+    my.name = "my".into();
+    my.config.kind = ConnectorKind::Mysql;
+    my.config.file_path = None;
+    my.config.host = Some("db.invalid".into());
+    let my = f.ws.save_connection(my).unwrap().id;
+    let p = f.ws.get_connection(&f.conn_id).unwrap();
+    let text = |r: &str| format!("with a as (@{r} select 'a\\'; select 3; x' y) select * from a; select 2");
+    let scope = vec![my.clone()];
+    let split = |t: &str, scope: Option<&[String]>| f.engine.plan_from(&p, t, Origin::Ai, scope).len();
+    assert_eq!(split(&text(&format!("id:{my}")), Some(&scope)), 2, "an id in the scope: MySQL's dialect");
+    let tab = f.engine.plan(&p, &text("my")).len();
+    assert_ne!(tab, 2);
+    assert_eq!(split(&text("my"), Some(&scope)), tab, "by name: the tab's");
+    assert_eq!(split(&text(&format!("id:{my}")), Some(&[])), tab, "an id outside it: the tab's");
+    assert_eq!(split(&text(&format!("id:{my}")), None), tab, "no scope: the tab's");
 }
 
 // ------------------------------------------------------------ running queries
@@ -2189,6 +2216,7 @@ async fn another_process_lists_and_stops_a_run() {
         pushdown: None,
         only_part: None,
         reuse_parts: false,
+        ai_parts: None,
     };
     // Over at once: the other engine never sees it.
     let quick = started(mcp.run(run("select 1")).unwrap());

@@ -83,6 +83,15 @@ export function SqlBlock({ code, lang }: { code: string; lang: string }) {
   );
 }
 
+/** A part of a query over several connections, as the approval lists it. */
+interface ApprovalPart {
+  name: string;
+  connection: string;
+  connection_id: string;
+  env: string;
+  sql: string;
+}
+
 /** SQL blocks in answers (module-level, so Markdown's memo holds). */
 const sqlCode: CodeRenderer = (c, l, k) => <SqlBlock key={k} code={c} lang={l} />;
 
@@ -241,6 +250,9 @@ function ApprovalCard({
   const conn = useStore((s) => (connId ? s.connections.find((c) => c.id === connId) : connName ? s.connections.find((c) => c.name === connName) : undefined));
   const kind = typeof item.detail.kind === "string" ? item.detail.kind : undefined;
   const lines = sql.split("\n").length;
+  // A query over several connections: each part on its connection (shown by
+  // name, environment and SQL), the query around them in DuckDB.
+  const parts = item.detail.combined === true && Array.isArray(item.detail.parts) ? (item.detail.parts as ApprovalPart[]) : null;
   return (
     <div className={`rounded-lg border p-2 text-[12.5px] ${pending ? "border-warning/50 bg-warning/5" : "border-line"}`}>
       <div className="mb-1 flex items-center gap-1.5 font-medium">
@@ -262,6 +274,22 @@ function ApprovalCard({
         </div>
       )}
       <div className="mb-1.5 text-[11.5px] text-muted">{item.summary}</div>
+      {parts && (
+        <div className="mb-1.5 space-y-1" role="list" aria-label="Parts">
+          {parts.map((p) => (
+            <div key={p.name} role="listitem" className="rounded border border-line px-1.5 py-1">
+              <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                <span className="font-mono font-medium">{p.name}</span>
+                <span>on “{p.connection}”</span>
+                {p.env === "prod" && <span className="rounded border border-danger/60 bg-danger/10 px-1 py-px font-medium text-danger">PRODUCTION</span>}
+                {p.env === "staging" && <span className="rounded border border-line px-1 py-px text-muted">staging</span>}
+              </div>
+              <pre className="mt-0.5 whitespace-pre-wrap wrap-anywhere font-mono text-[11px] text-muted select-text">{p.sql}</pre>
+            </div>
+          ))}
+          <div className="text-[11px] text-muted">Each part is read whole on its connection; the query around them runs in DuckDB. Auto-approve doesn't answer this.</div>
+        </div>
+      )}
       {initialSql !== undefined &&
         (pending ? (
           <>

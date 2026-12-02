@@ -26,18 +26,25 @@ impl QueryEngine {
     /// table explorer's sample check): how it splits never says which
     /// connections exist.
     pub fn plan(&self, profile: &ConnectionProfile, sql: &str) -> Vec<PlannedStatement> {
-        self.plan_from(profile, sql, Origin::Ai)
+        self.plan_from(profile, sql, Origin::Ai, None)
     }
 
     /// [`Self::plan`], for a run from `origin`: the user's own (a tab, `dbr`,
     /// a job) reads a combined query's parts in their connections' dialects; others
     /// in the tab's, so how a script splits never says which connections
-    /// exist (the rule of `plan_combined`).
-    pub(crate) fn plan_from(&self, profile: &ConnectionProfile, sql: &str, origin: Origin) -> Vec<PlannedStatement> {
+    /// exist (the rule of `plan_combined`), but the assistant's parts named
+    /// by an id in its `scope` ([`crate::AiParts`]).
+    pub(crate) fn plan_from(&self, profile: &ConnectionProfile, sql: &str, origin: Origin, scope: Option<&[String]>) -> Vec<PlannedStatement> {
         let kind = profile.config.kind;
         let spans = if matches!(origin, Origin::User | Origin::Cli | Origin::Job) && sql.contains('@') {
             let all = self.workspace.list_connections().unwrap_or_default();
             databrain_connector_core::sql::split_statements_with_parts(sql, kind, &mut |r| databrain_workspace::part_kind(&all, r))
+        } else if let Some(scope) = scope.filter(|_| sql.contains('@')) {
+            let all = self.workspace.list_connections().unwrap_or_default();
+            databrain_connector_core::sql::split_statements_with_parts(sql, kind, &mut |r| match r {
+                databrain_connector_core::sql::ConnectionRef::Id(id) if scope.contains(id) => databrain_workspace::part_kind(&all, r),
+                _ => None,
+            })
         } else {
             split_statements(sql, kind)
         };
@@ -77,7 +84,7 @@ impl QueryEngine {
     fn mark_combined(&self, req: &RunRequest, plan: &mut [PlannedStatement]) -> Result<()> {
         for p in plan.iter_mut() {
             let text = &req.sql[p.start..p.end];
-            let planned = self.plan_combined(text, &req.params, req.origin, req.session_key()).map_err(|e| {
+            let planned = self.plan_combined(text, &req.params, req.origin, req.session_key(), req.ai_scope()).map_err(|e| {
                 // Positions are in the statement, which the editor marks.
                 EngineError {
                     message: if plan_len_hint(req, p) { format!("Statement {}: {}", p.index + 1, e.message) } else { e.message },
@@ -141,7 +148,7 @@ impl QueryEngine {
 
     fn start(self: &Arc<Self>, req: RunRequest, waiter: Option<Waiter>, replaces: Option<&str>) -> Result<RunResponse> {
         let profile = self.workspace.get_connection(&req.connection_id)?;
-        let mut plan = self.plan_from(&profile, &req.sql, req.origin);
+        let mut plan = self.plan_from(&profile, &req.sql, req.origin, req.ai_scope());
         if plan.is_empty() {
             return Err(EngineError::new("invalid", "Nothing to run"));
         }

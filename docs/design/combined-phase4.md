@@ -10,6 +10,15 @@ the code says a call used (`audit_on`), never one read from the call's
 arguments. PR 1 (2026-12-01): Run in tab also waits for the user's Run when
 the block holds SQL besides the combined query (it would run on the tab's
 connection) or a part can't be read; comments around it are fine.
+PR 2 (2026-12-01): the scope and the masks are one `RunRequest.ai_parts`
+(`AiParts { scope, masks }`), so neither comes without the other; the
+statement must be the SQL's only one; the join's values are masked as
+DuckDB loads each part, so its summary isn't traced again; MCP keeps the
+engine's refusal with a message of its own until PR 3. The assistant's
+masked DuckDB sessions refuse SQL built from text (`refuse_built_queries`)
+and drop the `results` tables a statement doesn't name (`evict_unnamed`),
+except in a file instance the user's tabs share (AI external access on),
+where the user's loads are kept (docs/TODO.md).
 Parent: [cross-connection-queries.md](cross-connection-queries.md)
 §6, §9, §11. Phase 3: [combined-phase3.md](combined-phase3.md).
 

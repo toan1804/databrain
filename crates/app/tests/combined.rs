@@ -72,6 +72,7 @@ fn req(conn: &str, tab: &str, sql: &str) -> RunRequest {
         pushdown: None,
         only_part: None,
         reuse_parts: false,
+        ai_parts: None,
     }
 }
 
@@ -1039,4 +1040,125 @@ async fn mongodb_parts_only_read_rows() {
         // Refused by nothing: it fails only reaching the server.
         assert_eq!(e.kind, "connection", "{part}: {e:?}");
     }
+}
+
+// ----------------------------------------------------- the assistant's combined run
+
+/// `JOIN` with each part naming its connection by id, as the assistant runs it.
+fn by_id(s: &Setup) -> String {
+    JOIN.replace("@\"Sales DB\"", &format!("@id:{}", s.sales)).replace("@crm", &format!("@id:{}", s.crm))
+}
+
+/// The assistant's run: on Results, its parts in `scope`, each part's
+/// masks from `masks`.
+fn ai_req(
+    s: &Setup,
+    sql: &str,
+    scope: Vec<String>,
+    masks: impl Fn(&databrain_query_engine::OutputInfo) -> Result<Vec<String>, String> + Send + Sync + 'static,
+) -> RunRequest {
+    let mut r = req(&s.st.engine.results_connection().unwrap().id, "ai:chat-1", sql);
+    r.origin = databrain_workspace::Origin::Ai;
+    r.pushdown = Some(false);
+    r.ai_parts = Some(Arc::new(databrain_query_engine::AiParts { scope, masks: Box::new(masks) }));
+    r
+}
+
+/// With a scope, the assistant's parts run when each names an id in it;
+/// the outer query reads each part with the masks it was given (asked for
+/// every part, once its rows are an output).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistants_parts_run_within_its_scope_masked() {
+    let s = setup().await;
+    let asked = Arc::new(parking_lot::Mutex::new(Vec::<(Option<String>, String)>::new()));
+    let seen = asked.clone();
+    let r = ai_req(&s, &by_id(&s), vec![s.sales.clone(), s.crm.clone()], move |o| {
+        seen.lock().push((o.part.clone(), o.connection_id.clone()));
+        // `name` of the customers part is sensitive.
+        Ok(if o.part.as_deref() == Some("c") { vec!["name".into()] } else { vec![] })
+    });
+    let out = s.run(r).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    assert_eq!(s.rows(&out[0]), vec!["***|17.0"], "both customers' names masked, one group");
+    let mut got = asked.lock().clone();
+    got.sort();
+    assert_eq!(got, vec![(Some("c".into()), s.crm.clone()), (Some("o".into()), s.sales.clone())]);
+}
+
+/// Refused before any lookup: a part named by name, or by an id outside the
+/// scope (the same answer, naming no connection); without a scope, refused
+/// as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistants_parts_outside_its_scope_are_refused() {
+    let s = setup().await;
+    let named = s.run(ai_req(&s, JOIN, vec![s.sales.clone(), s.crm.clone()], |_| Ok(vec![]))).await.unwrap_err();
+    let outside = s.run(ai_req(&s, &by_id(&s), vec![s.sales.clone()], |_| Ok(vec![]))).await.unwrap_err();
+    for e in [&named, &outside] {
+        assert_eq!(e.kind, "unsupported", "{}", e.message);
+        assert!(!e.message.contains("crm") && !e.message.contains("Sales"), "{}", e.message);
+    }
+    assert_eq!(named.message, outside.message);
+    let mut plain = req(&s.st.engine.results_connection().unwrap().id, "ai:chat-1", &by_id(&s));
+    plain.origin = databrain_workspace::Origin::Ai;
+    assert!(s.run(plain).await.unwrap_err().message.contains("not from ai"));
+    // MCP with a scope: not yet (phase 4 §3).
+    let mut mcp = ai_req(&s, &by_id(&s), vec![s.sales.clone(), s.crm.clone()], |_| Ok(vec![]));
+    mcp.origin = databrain_workspace::Origin::Mcp;
+    assert!(s.run(mcp).await.unwrap_err().message.contains("not from mcp"));
+}
+
+/// The masks fail closed: an error or a panic for a part's output stops the
+/// statement before the outer query reads any part.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistants_masks_fail_closed() {
+    let s = setup().await;
+    let scope = vec![s.sales.clone(), s.crm.clone()];
+    for fail in [true, false] {
+        let r = ai_req(&s, &by_id(&s), scope.clone(), move |o| {
+            if o.part.as_deref() != Some("c") {
+                return Ok(vec![]);
+            }
+            if fail { Err("the rules couldn't be read".into()) } else { panic!("boom") }
+        });
+        let out = s.run(r).await.unwrap();
+        let e = out[0].error.as_ref().expect("refused");
+        assert!(e.message.contains("Part `c` (on \"crm\")") && e.message.contains("nothing was read through it"), "{}", e.message);
+        assert!(out[0].result.is_none());
+    }
+}
+
+/// `ai_parts` comes only from the code: a request from the UI that names it
+/// gets none.
+#[test]
+fn the_ui_cant_give_a_scope() {
+    let r: RunRequest = serde_json::from_value(serde_json::json!({
+        "connection_id": "c", "tab_id": "t", "sql": "select 1",
+        "ai_parts": {"scope": ["c"]},
+    }))
+    .unwrap();
+    assert!(r.ai_parts.is_none());
+}
+
+/// The assistant's outer query failing in DuckDB is marked so (its message
+/// may quote the parts' rows); DataBrain's refusal of SQL built from text
+/// keeps its own code; the user's run is as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistants_outer_failures_are_marked() {
+    let s = setup().await;
+    let scope = vec![s.sales.clone(), s.crm.clone()];
+    let failing =
+        by_id(&s).replace("select c.name, sum(o.total) as total", "select error(string_agg(c.name, ',')) as boom").replace(" group by 1 order by 1", "");
+    let out = s.run(ai_req(&s, &failing, scope.clone(), |_| Ok(vec![]))).await.unwrap();
+    assert_eq!(out[0].error.as_ref().and_then(|e| e.code.as_deref()), Some(databrain_query_engine::OUTER_FAILED));
+    let built = by_id(&s).replace("from o join c", "from query('select 1') q, o join c");
+    let out = s.run(ai_req(&s, &built, scope, |_| Ok(vec![]))).await.unwrap();
+    assert_eq!(out[0].error.as_ref().and_then(|e| e.code.as_deref()), Some(databrain_connector_core::REFUSED_FOR_AI));
+    // The user's own: no mark.
+    let user = s
+        .run(req(&s.sales, "t-user", &failing.replace(&format!("@id:{}", s.sales), "@\"Sales DB\"").replace(&format!("@id:{}", s.crm), "@crm")))
+        .await
+        .unwrap();
+    let e = user[0].error.as_ref().expect("fails");
+    assert_ne!(e.code.as_deref(), Some(databrain_query_engine::OUTER_FAILED));
+    assert!(e.message.contains("Ann"), "the user reads their own error: {}", e.message);
 }

@@ -944,6 +944,7 @@ pub async fn run_with(state: &AppState, opts: Opts, io: Io<'_>, terminal: Termin
             pushdown: None,
             only_part: None,
             reuse_parts: false,
+            ai_parts: None,
         };
         // Stopped before this one started: it isn't started (a quick read
         // would print rows before the stop reaches it).

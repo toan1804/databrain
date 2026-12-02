@@ -63,6 +63,10 @@ fn view_catalog<'a>(
 impl ToolContext {
     pub(super) async fn run_query(&self, args: &Value) -> Result<ToolOutput> {
         let sql = arg(args, "sql")?.to_string();
+        // A query over several connections: each part under its own connection's rules.
+        if let Some(o) = self.run_combined_query(args, &sql).await? {
+            return Ok(o);
+        }
         // `connection`: another connection (its own policy applies).
         let target = self.schema_target(args)?;
         // results.<output> only exists on the Results (DuckDB) connection:
@@ -126,6 +130,7 @@ impl ToolContext {
                     pushdown: None,
                     only_part: None,
                     reuse_parts: false,
+                    ai_parts: None,
                 },
                 Some(self.cancel.clone()),
             )
@@ -272,24 +277,43 @@ impl ToolContext {
     /// rules, traced through the SQL that made it (aliases, expressions,
     /// `SELECT *`, and outputs combined on DuckDB through their inputs).
     pub(super) fn pii_mask(&self, result_id: &str, columns: &[String], depth: usize) -> Vec<bool> {
-        let Some(o) = self.engine.outputs().by_result(result_id) else {
+        pii_mask(&self.engine, &self.profile, result_id, columns, depth)
+    }
+}
+
+/// [`ToolContext::pii_mask`] for a conversation on `chat` (a result that
+/// isn't an output is masked by its rules): also what the engine asks for
+/// each part of the assistant's combined query, outside the tool call.
+pub(crate) fn pii_mask(
+    engine: &databrain_query_engine::QueryEngine,
+    chat: &databrain_workspace::ConnectionProfile,
+    result_id: &str,
+    columns: &[String],
+    depth: usize,
+) -> Vec<bool> {
+    {
+        let Some(o) = engine.outputs().by_result(result_id) else {
             // Not an output: no SQL to trace and no table to match a rule against.
-            return policy::masked_by_name(self.policy(), columns);
+            return policy::masked_by_name(&chat.ai_policy, columns);
         };
-        let src = if o.connection_id == self.profile.id { Ok(self.profile.clone()) } else { self.engine.workspace().get_connection(&o.connection_id) };
+        let src = if o.connection_id == chat.id { Ok(chat.clone()) } else { engine.workspace().get_connection(&o.connection_id) };
         let Ok(src) = src else { return vec![true; columns.len()] };
         let pol = &src.ai_policy;
         let mut rule_columns: Vec<String> = pol.pii_columns.iter().filter_map(|p| crate::policy::name_parts(p).pop()).collect();
         // Inputs (`results.<x>`): their masked columns, by every name the SQL may use.
         let mut inputs: std::collections::HashMap<String, Vec<String>> = Default::default();
         if depth < 5 {
-            for input in self.engine.outputs().referenced(&o.sql) {
+            for input in engine.outputs().referenced(&o.sql) {
                 if input.result_id == o.result_id {
                     continue;
                 }
                 let names: Vec<String> = input.columns.iter().map(|c| c.name.clone()).collect();
-                let masked: Vec<String> =
-                    names.iter().zip(self.pii_mask(&input.result_id, &names, depth + 1)).filter(|(_, m)| *m).map(|(n, _)| n.to_ascii_lowercase()).collect();
+                let masked: Vec<String> = names
+                    .iter()
+                    .zip(pii_mask(engine, chat, &input.result_id, &names, depth + 1))
+                    .filter(|(_, m)| *m)
+                    .map(|(n, _)| n.to_ascii_lowercase())
+                    .collect();
                 if masked.is_empty() {
                     continue;
                 }
@@ -310,7 +334,7 @@ impl ToolContext {
             t => is_pii(pol, t.as_deref(), c),
         };
         let opaque = std::cell::RefCell::new(std::collections::HashSet::new());
-        let catalog = view_catalog(self.engine.workspace(), &o.connection_id, &opaque, None);
+        let catalog = view_catalog(engine.workspace(), &o.connection_id, &opaque, None);
         // A view whose definition isn't known hides where its columns come
         // from: masked whole, when a rule names a table (a rule on a column
         // alone already matches by name).
@@ -318,7 +342,9 @@ impl ToolContext {
         let is_opaque = |t: &str| table_rules && opaque.borrow().contains(&t.to_ascii_lowercase());
         crate::pii::masked_columns(&o.sql, src.config.kind, columns, &rule_columns, &check, &crate::pii::Views { catalog: &catalog, opaque: &is_opaque })
     }
+}
 
+impl ToolContext {
     /// Read the definitions of the views the SQL of result `result_id` reads
     /// (and the views those read, a few levels down) that aren't kept yet,
     /// so masking traces them; at most a few seconds. Only when the source
@@ -327,6 +353,13 @@ impl ToolContext {
         let Some(o) = self.engine.outputs().by_result(result_id) else { return };
         let ws = self.engine.workspace();
         let Ok(src) = (if o.connection_id == self.profile.id { Ok(self.profile.clone()) } else { ws.get_connection(&o.connection_id) }) else { return };
+        self.read_view_definitions_of(&src, &o.sql).await;
+    }
+
+    /// [`Self::read_view_definitions`] for `sql` on `src`, before it runs (a
+    /// combined query's part has no output yet).
+    pub(super) async fn read_view_definitions_of(&self, src: &databrain_workspace::ConnectionProfile, sql: &str) {
+        let ws = self.engine.workspace();
         if !src.config.kind.traits().language.is_sql() || !src.ai_policy.pii_columns.iter().any(|p| crate::policy::name_parts(p).len() > 1) {
             return;
         }
@@ -335,7 +368,7 @@ impl ToolContext {
         for _ in 0..4 {
             let opaque = std::cell::RefCell::new(std::collections::HashSet::new());
             let unversioned = std::cell::RefCell::new(std::collections::HashSet::new());
-            databrain_lineage::analyze(&o.sql, src.config.kind, &view_catalog(ws, &o.connection_id, &opaque, Some(&unversioned)));
+            databrain_lineage::analyze(sql, src.config.kind, &view_catalog(ws, &src.id, &opaque, Some(&unversioned)));
             // Not kept, or kept without a version the database gives (a
             // change wouldn't be seen): read now, once per view.
             let missing: Vec<String> = opaque.into_inner().into_iter().chain(unversioned.into_inner()).filter(|v| tried.insert(v.clone())).collect();
@@ -343,10 +376,10 @@ impl ToolContext {
                 return;
             }
             for v in missing {
-                let Some((schema, name)) = ws.meta_get(&o.connection_id, &v).ok().flatten() else { continue };
+                let Some((schema, name)) = ws.meta_get(&src.id, &v).ok().flatten() else { continue };
                 // Fresh: masking follows the view as it is now, never a
                 // description kept from before it was redefined.
-                let read = self.engine.object_ddl_with(&o.connection_id, &schema, &name, databrain_connector_core::ObjectKind::View, true);
+                let read = self.engine.object_ddl_with(&src.id, &schema, &name, databrain_connector_core::ObjectKind::View, true);
                 if tokio::time::timeout_at(deadline, read).await.is_err() {
                     return;
                 }
@@ -356,10 +389,19 @@ impl ToolContext {
 
     pub(super) fn summarize(&self, result_id: &str) -> Result<String> {
         let pol = self.source_policy(result_id)?;
+        self.summarize_as(result_id, &pol, false)
+    }
+
+    /// [`Self::summarize`] under `pol` (what may be shown of its rows), for a
+    /// result whose sources were checked otherwise (a combined query's join:
+    /// the strictest of its parts' policies). `masked_at_load`: its values
+    /// were masked as DuckDB read its inputs (every input given masks, else
+    /// refused), so nothing more is masked.
+    pub(super) fn summarize_as(&self, result_id: &str, pol: &databrain_workspace::AiPolicy, masked_at_load: bool) -> Result<String> {
         let rs = self.engine.results().get(result_id).map_err(|e| AiError::Internal(e.to_string()))?;
         // Before locking the result: tracing looks outputs up (and their results).
         let names: Vec<String> = rs.lock().info().columns.iter().map(|c| c.name.clone()).collect();
-        let mask = self.pii_mask(result_id, &names, 0);
+        let mask = if masked_at_load { vec![false; names.len()] } else { self.pii_mask(result_id, &names, 0) };
         let mut g = rs.lock();
         let info = g.info();
         let view = ViewSpec::default();
@@ -611,6 +653,7 @@ impl ToolContext {
                     pushdown: None,
                     only_part: None,
                     reuse_parts: false,
+                    ai_parts: None,
                 },
                 Some(self.cancel.clone()),
             )
@@ -698,6 +741,7 @@ impl ToolContext {
                     pushdown: None,
                     only_part: None,
                     reuse_parts: false,
+                    ai_parts: None,
                 },
                 Some(self.cancel.clone()),
             )

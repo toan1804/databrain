@@ -1,6 +1,8 @@
 //! Tools the AI can call. Each tool is described by a JSON Schema (sent to
 //! the model and exposed over MCP) and executed here with policy checks.
 
+mod combined;
+pub use combined::{AI_PART_ROWS_DEFAULT, AI_PART_ROWS_SETTING};
 mod gate;
 mod jobs;
 mod notes;

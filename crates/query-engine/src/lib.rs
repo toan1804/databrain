@@ -31,7 +31,7 @@ pub mod schema_diff;
 mod sessions;
 pub mod testdata;
 
-pub use combined::{PART_ROWS_DEFAULT, PART_ROWS_SETTING, PART_TOO_LARGE, PUSHDOWN_SETTING};
+pub use combined::{OUTER_FAILED, PART_ROWS_DEFAULT, PART_ROWS_SETTING, PART_TOO_LARGE, PUSHDOWN_SETTING};
 pub use error::*;
 pub use events::*;
 use guard::{Guarded, Hold, Intent};
@@ -115,9 +115,40 @@ pub struct RunRequest {
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub reuse_parts: bool,
+    /// The assistant's combined query (docs/design/combined-phase4.md §2):
+    /// the connections its parts may be on and the masks of each part's
+    /// rows. Without it the assistant's and MCP's runs refuse parts. Only
+    /// in-process callers set it, never the UI.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub ai_parts: Option<std::sync::Arc<AiParts>>,
+}
+
+/// What the assistant's combined query may use: parts only on these
+/// connections, named by id (`@id:…`), and, once each part's rows are an
+/// output, the columns of it the outer query must see masked.
+pub struct AiParts {
+    /// Connection ids a part may name.
+    pub scope: Vec<String>,
+    /// The masked columns of a part's output (an empty list: none). An
+    /// error, or a panic, stops the statement before the outer query reads
+    /// any part.
+    #[allow(clippy::type_complexity)]
+    pub masks: Box<dyn Fn(&OutputInfo) -> std::result::Result<Vec<String>, String> + Send + Sync>,
+}
+
+impl std::fmt::Debug for AiParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiParts").field("scope", &self.scope).finish_non_exhaustive()
+    }
 }
 
 impl RunRequest {
+    /// The connections the assistant's parts may name ([`AiParts::scope`]).
+    pub(crate) fn ai_scope(&self) -> Option<&[String]> {
+        self.ai_parts.as_deref().map(|a| a.scope.as_slice())
+    }
+
     pub fn session_key(&self) -> &str {
         self.session_key.as_deref().filter(|k| !k.is_empty()).unwrap_or(&self.tab_id)
     }

@@ -59,10 +59,26 @@ pub(crate) fn load_outputs(
     // it is checked and masked. With `results` as the default catalog (or
     // on the search path) a bare `sales` would be the output as it was last
     // loaded, by anyone: refused, as is switching to it.
+    let names = referenced_results(sql);
     if masks.is_some() {
         refuse_results_as_default(conn, sql)?;
+        refuse_built_queries(sql)?;
     }
-    let names = referenced_results(sql);
+    // Only what this statement names, checked and masked for it, is in
+    // `results`: an output an earlier statement loaded (another part, a
+    // result it may no longer read) would be readable without being named,
+    // through DuckDB's catalog and storage functions, a view kept in the
+    // file, or a temporary view or macro over it. So the assistant's
+    // sessions clear it before each statement. A sealed (sandboxed) file
+    // instance is shared only by sessions of `Origin::Ai` and `Origin::Mcp`
+    // (chats, MCP clients, the assistant's job steps, which have no masks),
+    // so every session there clears it: with `refuse_shared_views`, which
+    // lets only a read name an output there, no statement can copy one's
+    // rows into the file. In a database file the user's tabs share, what
+    // is loaded may be theirs and is kept (docs/TODO.md).
+    if (masks.is_some() && !shared) || (shared && sandboxed) {
+        evict_unnamed(conn, &names)?;
+    }
     if names.is_empty() {
         return Ok(vec![]);
     }
@@ -185,6 +201,49 @@ pub(crate) fn load_outputs(
 
 /// See [`load_outputs`]: for the assistant's runs, `results` is never the
 /// default catalog and never on the search path.
+/// The assistant's SQL may not build SQL from text (`query('…')`,
+/// `query_table('…')`): what it reads would be hidden in a string, past the
+/// check of the outputs it names and their masks (an output loaded earlier
+/// in the session is still there to read).
+fn refuse_built_queries(sql: &str) -> Result<()> {
+    // Read as code (comments and strings blanked: `query /* x */ (`), and as
+    // written without quotes (`"query"('…')`): either finds the call. Text
+    // that only mentions one in a string is refused too, erring on the safe side.
+    let code = databrain_connector_core::sql::code_text(sql, ConnectorKind::Duckdb).to_ascii_lowercase();
+    find_built_query(&code)?;
+    find_built_query(&sql.replace(['"', '`'], "").to_ascii_lowercase())
+}
+
+fn find_built_query(code: &str) -> Result<()> {
+    let b = code.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && word(b[i]) {
+            i += 1;
+        }
+        let w = &code[start..i];
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if matches!(w, "query" | "query_table" | "json_execute_serialized_sql") && b.get(j) == Some(&b'(') {
+            return Err(ConnectorError {
+                code: Some(databrain_connector_core::REFUSED_FOR_AI.into()),
+                ..ConnectorError::query(format!(
+                    "{w}() isn't run for the assistant: it builds SQL from text, which DataBrain can't check; read outputs as results.<name>"
+                ))
+            });
+        }
+    }
+    Ok(())
+}
+
 fn refuse_results_as_default(conn: &duckdb::Connection, sql: &str) -> Result<()> {
     let names_results = |text: &str| text.to_ascii_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == RESULTS_SCHEMA);
     let keyword = databrain_connector_core::sql::leading_keyword(sql);
@@ -219,6 +278,28 @@ fn object_kind(conn: &duckdb::Connection, name: &str) -> Result<Option<String>> 
         |r| r.get(0),
     )
     .map_err(map_err)
+}
+
+/// Drop every table and view of `results` that `names` doesn't name.
+fn evict_unnamed(conn: &duckdb::Connection, names: &[String]) -> Result<()> {
+    let attached: bool = conn.query_row("SELECT count(*) > 0 FROM duckdb_databases() WHERE database_name = 'results'", [], |r| r.get(0)).map_err(map_err)?;
+    if !attached {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare("SELECT view_name, 'VIEW' FROM duckdb_views() WHERE database_name = 'results' AND NOT internal UNION ALL SELECT table_name, 'TABLE' FROM duckdb_tables() WHERE database_name = 'results'")
+        .map_err(map_err)?;
+    let loaded: Vec<(String, String)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(map_err)?.collect::<std::result::Result<_, _>>().map_err(map_err)?;
+    let drops: String = loaded
+        .iter()
+        .filter(|(n, _)| !names.iter().any(|k| k.eq_ignore_ascii_case(n)))
+        .map(|(n, k)| format!("DROP {k} IF EXISTS {RESULTS_SCHEMA}.main.{};", quote_ident(ConnectorKind::Duckdb, n)))
+        .collect();
+    if drops.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(&drops).map_err(map_err)
 }
 
 /// SQL that drops what `results.<name>` is now (a table, or a view over an
@@ -341,6 +422,28 @@ pub(crate) fn to_arrow58(b: &Batch59) -> Result<arrow58::record_batch::RecordBat
 
 #[cfg(test)]
 mod tests {
+    /// The assistant's SQL may not build SQL from text, however the call is
+    /// written; a CTE, a column or a word in a comment named `query` is fine.
+    #[test]
+    fn sql_built_from_text_is_refused() {
+        for bad in [
+            "select * from query('select * from results.x')",
+            "select * from QUERY_TABLE('results.x')",
+            "select * from query /* hidden */ ('select 1')",
+            "select * from \"query\"('select 1')",
+            "select json_execute_serialized_sql('x')",
+            // Only mentioned, in a comment or a string: refused too (the safe side).
+            "select 1 -- query('x')",
+            "select 'query(' as s",
+        ] {
+            let e = refuse_built_queries(bad).unwrap_err();
+            assert_eq!(e.code.as_deref(), Some(databrain_connector_core::REFUSED_FOR_AI), "{bad}");
+        }
+        for ok in ["with query as (select 1 as x) select x from query", "select query from t", "select * from results.sales"] {
+            assert!(refuse_built_queries(ok).is_ok(), "{ok}");
+        }
+    }
+
     use super::*;
     use crate::DuckdbConnector;
     use crate::test_util::*;
@@ -388,6 +491,151 @@ mod tests {
                 comment: Some("output r1".into()),
             }]
         }
+    }
+
+    /// For the assistant, `results` holds only what its statement names: an
+    /// output loaded before (by the user, or an earlier statement) is gone
+    /// from the catalog and storage functions; the user's runs keep theirs.
+    #[tokio::test]
+    async fn the_assistant_sees_only_the_outputs_it_names() {
+        use databrain_connector_core::external::OutputMasks;
+        let slot = ExternalTablesSlot::new();
+        slot.set(Arc::new(FakeOutputs(std::sync::Mutex::new(("v1".into(), 4)))));
+        let conn = DuckdbConnector::with_outputs(slot);
+        let creds = || Arc::new(InlineCredentialSource::new(AuthMethod::None, None));
+        let mem = conn.connect(&ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None), creds()).await.unwrap();
+        // The user's run loads it; a later run of theirs still finds it by name.
+        let _ = q(mem.as_ref(), "select count(*) from results.sales").await;
+        let tables = "select count(*) from duckdb_tables() where database_name = 'results'";
+        let n = |r: &databrain_connector_core::arrow::array::RecordBatch| r.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(n(&q(mem.as_ref(), tables).await.batches[0]), 1);
+        // The assistant's statement naming no output: nothing of it is left to read.
+        let masked = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+        let r = mem.execute(databrain_connector_core::Statement::internal(tables), masked).await.unwrap().collect().await.unwrap();
+        assert_eq!(n(&r.batches[0]), 0);
+        let storage = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+        let e = mem
+            .execute(databrain_connector_core::Statement::internal("select * from pragma_storage_info('results.sales')"), storage)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(e.is_err() || e.unwrap().batches.iter().all(|b| b.num_rows() == 0));
+        // Named (and checked): loaded for it, masked.
+        let named = ExecOptions { output_masks: Some(Arc::new(OutputMasks([("v1".to_string(), vec!["region".to_string()])].into()))), ..Default::default() };
+        let r = mem
+            .execute(databrain_connector_core::Statement::internal("select string_agg(distinct region, ',') from results.sales"), named)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(r.batches[0].column(0).as_string::<i32>().value(0), "***");
+
+        // A database file other sessions use: what is loaded there may be the
+        // user's (the instance is shared): never dropped, and the assistant's
+        // statements there still run, one after another.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        cfg.file_path = Some(dir.path().join("shared.duckdb").to_string_lossy().into_owned());
+        let user = conn.connect(&cfg, creds()).await.unwrap();
+        let ai = conn.connect(&cfg, creds()).await.unwrap();
+        let _ = q(user.as_ref(), "select count(*) from results.sales").await;
+        for sql in ["select 1", "select 42"] {
+            let none = ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+            assert!(ai.execute(databrain_connector_core::Statement::internal(sql), none).await.unwrap().collect().await.is_ok(), "{sql}");
+        }
+        assert_eq!(n(&q(user.as_ref(), tables).await.batches[0]), 1, "the user's output stays");
+    }
+
+    /// A sealed (sandboxed) file instance is shared only by the assistant's
+    /// and MCP's sessions: what one of them loaded is gone for the next
+    /// statement of another that doesn't name it, through a view kept in the
+    /// file, the catalog or the storage functions; the first one's next
+    /// statements still run and reload what they name.
+    #[tokio::test]
+    async fn chats_sharing_a_sealed_file_see_only_the_outputs_they_name() {
+        use databrain_connector_core::external::OutputMasks;
+        let slot = ExternalTablesSlot::new();
+        slot.set(Arc::new(FakeOutputs(std::sync::Mutex::new(("v1".into(), 4)))));
+        let conn = DuckdbConnector::with_outputs(slot);
+        let creds = || Arc::new(InlineCredentialSource::new(AuthMethod::None, None));
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        cfg.file_path = Some(dir.path().join("sealed.duckdb").to_string_lossy().into_owned());
+        // The user once kept a view over an output in the file, then closed it.
+        {
+            let user = conn.connect(&cfg, creds()).await.unwrap();
+            let _ = q(user.as_ref(), "select count(*) from results.sales").await;
+            q(user.as_ref(), "create view v as select * from results.sales").await;
+        }
+        cfg.options.insert(databrain_connector_core::SANDBOX_OPTION.into(), "1".into());
+        let a = conn.connect(&cfg, creds()).await.unwrap();
+        let b = conn.connect(&cfg, creds()).await.unwrap();
+        let checked = || ExecOptions { output_masks: Some(Arc::new(OutputMasks([("v1".to_string(), vec![])].into()))), ..Default::default() };
+        let none = || ExecOptions { output_masks: Some(Arc::new(OutputMasks::default())), ..Default::default() };
+        async fn run(s: &dyn databrain_connector_core::Session, sql: &str, o: ExecOptions) -> Result<databrain_connector_core::Collected> {
+            s.execute(databrain_connector_core::Statement::internal(sql), o).await?.collect().await
+        }
+        let rows = |r: &databrain_connector_core::Collected| r.batches.iter().map(|b| b.num_rows()).sum::<usize>();
+        let (a, b) = (a.as_ref(), b.as_ref());
+        // Chat A reads the output it was checked for.
+        assert_eq!(rows(&run(a, "select * from results.sales", checked()).await.unwrap()), 4);
+        // Chat B (or an MCP client) names none: nothing of A's load to read.
+        for sql in [
+            "select * from v",
+            "select * from pragma_storage_info('results.sales')",
+            "select column_name from duckdb_columns() where database_name = 'results'",
+            "select count(*) filter (where database_name = 'results') from duckdb_tables()",
+        ] {
+            match run(b, sql, none()).await {
+                Ok(r) if sql.starts_with("select count") => {
+                    assert_eq!(r.batches[0].column(0).as_primitive::<Int64Type>().value(0), 0, "{sql}")
+                }
+                Ok(r) => assert_eq!(rows(&r), 0, "{sql}"),
+                Err(e) => assert!(!e.message.contains("EU") && !e.message.contains("US"), "{sql}: {}", e.message),
+            }
+        }
+        // A's next statements still run, and it reloads what it names.
+        assert!(run(a, "select 1", checked()).await.is_ok());
+        assert_eq!(rows(&run(a, "select * from results.sales", checked()).await.unwrap()), 4);
+        // A temporary view over an output reads it only in a statement that
+        // also names it (the output is dropped by one that doesn't: an
+        // error, never other rows); a copy of its rows, kept in the file or
+        // in a temporary table, is refused.
+        run(a, "create temp view tv as select * from results.sales", checked()).await.unwrap();
+        assert!(run(a, "select * from tv", none()).await.is_err());
+        let both = "select count(*) from tv, (select 1 from results.sales limit 1)";
+        assert_eq!(run(a, both, checked()).await.unwrap().batches[0].column(0).as_primitive::<Int64Type>().value(0), 4);
+        for sql in ["create temp table tc as select * from results.sales", "create table pc as select * from results.sales"] {
+            let e = run(a, sql, checked()).await.unwrap_err();
+            assert!(e.message.contains("copied from one"), "{sql}: {}", e.message);
+        }
+        let kept = "select count(*) from duckdb_tables() where table_name in ('tc', 'pc')";
+        for s in [a, b] {
+            assert_eq!(run(s, kept, none()).await.unwrap().batches[0].column(0).as_primitive::<Int64Type>().value(0), 0);
+        }
+        // A job step the assistant wrote shares the instance without masks:
+        // it loads what it names, and a chat's statement doesn't break its
+        // next one that names it again.
+        assert_eq!(rows(&run(b, "select * from results.sales", ExecOptions::default()).await.unwrap()), 4);
+        run(a, "select 1", none()).await.unwrap();
+        assert_eq!(rows(&run(b, "select * from results.sales", ExecOptions::default()).await.unwrap()), 4);
+        // It clears `results` too, so a temporary macro or view over an
+        // output can't carry the rows into a statement that doesn't name it
+        // (and so isn't refused as a copy), masked session or not.
+        run(b, "create table leaked2 (region varchar, amount bigint)", ExecOptions::default()).await.unwrap();
+        for (s, o) in [(b, ExecOptions::default as fn() -> ExecOptions), (a, checked)] {
+            run(s, "create or replace temp macro m() as table select * from results.sales", o()).await.unwrap();
+            run(s, "create or replace temp view w as select * from results.sales", o()).await.unwrap();
+            for sql in ["create table leaked as from m()", "create table leaked as select * from w", "insert into leaked2 select * from m()"] {
+                let e = run(s, sql, o()).await.unwrap_err();
+                assert!(e.message.contains("does not exist"), "{sql}: {}", e.message);
+            }
+        }
+        let leaked = "select (select count(*) from duckdb_tables() where table_name = 'leaked'), (select count(*) from leaked2)";
+        let r = run(a, leaked, none()).await.unwrap();
+        assert_eq!((r.batches[0].column(0).as_primitive::<Int64Type>().value(0), r.batches[0].column(1).as_primitive::<Int64Type>().value(0)), (0, 0));
     }
 
     /// The assistant's runs load outputs with their sensitive columns masked,
