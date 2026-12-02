@@ -329,7 +329,6 @@ pub struct ConnectorInfo {
     pub auth_methods: Vec<AuthMethodKind>,
     pub capabilities: Capabilities,
     /// What the source type is like (quoting, levels, language, loads…).
-    #[ts(type = "import(\"../sourceTraits\").SourceTraits")]
     pub traits: &'static crate::traits::SourceTraits,
     /// Connection form fields (beyond auth) the UI should show.
     pub fields: Vec<FieldSpec>,

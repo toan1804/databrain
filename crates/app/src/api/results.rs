@@ -92,11 +92,8 @@ pub async fn export_full_result(state: &AppState, result_id: &str, options: Expo
     let o = state.engine.outputs().by_result(result_id).ok_or_else(|| invalid("The query of this result is no longer known; run it again"))?;
     let ui = state.ui.clone();
     let id = export_id.to_string();
-    let progress = move |p: databrain_query_engine::ExportProgress| {
-        let mut v = serde_json::to_value(p).unwrap_or_default();
-        v["export_id"] = serde_json::Value::String(id.clone());
-        ui.emit(EXPORT_EVENT, v);
-    };
+    let progress =
+        move |p: databrain_query_engine::ExportProgress| ui.emit(EXPORT_EVENT, crate::events::payload(crate::events::ExportProgressEvent::new(&id, p)));
     state.engine.export_query(export_id, &o.connection_id, Some(o.session()), &o.sql, &path, options, &progress).await
 }
 
@@ -252,7 +249,7 @@ struct LoadProgress {
 impl databrain_query_engine::LoadObserver for LoadProgress {
     fn event(&self, e: databrain_query_engine::LoadEvent) {
         if let databrain_query_engine::LoadEvent::Progress { done, total, .. } = e {
-            self.ui.emit(LOAD_EVENT, serde_json::json!({"load_id": self.id, "done": done, "total": total}));
+            self.ui.emit(LOAD_EVENT, crate::events::payload(crate::events::LoadProgressEvent { load_id: self.id.clone(), done, total }));
         }
     }
 }

@@ -3105,3 +3105,67 @@ async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
     assert!(o.content.starts_with("ERROR"), "{}", o.content);
     assert!(on(from, &other).iter().any(|(_, d, _)| d == "blocked"));
 }
+
+// ------------------------------------------------------------------ inline completion usage
+
+fn ghost_req(f: &Fixture) -> databrain_ai::ghost::GhostRequest {
+    databrain_ai::ghost::GhostRequest {
+        connection_id: f.conn.clone(),
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        exact_model: false,
+        prefix: "select country, sum(amount) from orders ".into(),
+        suffix: String::new(),
+    }
+}
+
+/// Inline completion counts in the provider's usage (Settings → AI usage):
+/// the tokens the provider reports.
+#[tokio::test]
+async fn inline_completion_counts_its_tokens() {
+    let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| {
+        sse(&[
+            json!({"choices": [{"delta": {"content": "group by country"}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 4}}),
+        ])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (0, 0));
+    let text = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap();
+    assert_eq!(text, "group by country");
+    assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (120, 4));
+}
+
+/// Typing on cancels the call before the provider's report comes: what was
+/// sent and received so far is estimated and counted.
+#[tokio::test]
+async fn inline_completion_cut_off_midway_counts_an_estimate() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let first = format!("data: {}\n\n", json!({"choices": [{"delta": {"content": "group by "}}]}));
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(format!("{head}{first}").as_bytes()).await;
+                let _ = s.flush().await;
+                // The rest never comes.
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+        }
+    });
+    let f = fixture(port, AiPolicy::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stop.cancel();
+    });
+    let r = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &cancel).await;
+    assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
+    let (input, output) = f.ws.ai_token_totals(&f.provider, 0).unwrap();
+    assert!(input > 0 && output > 0, "estimated: {input}, {output}");
+}

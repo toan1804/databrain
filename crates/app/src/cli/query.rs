@@ -719,8 +719,6 @@ async fn run(opts: Opts) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Listed in the app (History → Running now) as the terminal's, and stoppable from there.
-    state.engine.set_owner_kind("cli");
     // Ctrl-C: the statement stops on the server, reading and printing stop,
     // a question waiting for an answer is left.
     let cancel = databrain_connector_core::CancellationToken::new();
@@ -736,12 +734,15 @@ async fn run(opts: Opts) -> ExitCode {
     let ask = |q: &str| ask_on_terminal(q, std::io::stdin().is_terminal());
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr();
-    let code = run_with(&state, opts, Io { out: &mut stdout, err: &mut stderr, ask: &ask, cancel: cancel.clone() }, terminal).await;
+    let code = run_in(&state, opts, Io { out: &mut stdout, err: &mut stderr, ask: &ask, cancel: cancel.clone() }, terminal).await;
     let _ = stdout.flush();
-    // Its queries leave the app's Running now with it.
-    state.engine.unpublish();
-    crate::api::remove_spill_folders(&state.engine);
     ExitCode::from(code)
+}
+
+/// [`run_with`] as `dbr`'s process: listed in the app (History → Running
+/// now) as the terminal's, and stoppable from there, until it ends.
+pub async fn run_in(state: &AppState, opts: Opts, io: Io<'_>, terminal: Terminal) -> u8 {
+    super::as_process(&state.engine, "cli", run_with(state, opts, io, terminal)).await
 }
 
 /// Where `dbr` prints: to a terminal (else a pipe or file), how wide.

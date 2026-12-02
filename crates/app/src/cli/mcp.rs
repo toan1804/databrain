@@ -23,6 +23,35 @@ fn workspace_path() -> std::path::PathBuf {
     dirs::data_dir().unwrap_or_else(|| ".".into()).join("dev.databrain.app").join("workspace.db")
 }
 
+/// The server's engine on the workspace at `path`: the app's passwords,
+/// pinned outputs and drivers, the Instant Client folder followed as the app
+/// changes it (read before each load).
+pub fn engine(path: &std::path::Path, ws: Arc<Workspace>) -> (Arc<QueryEngine>, Arc<EventHub>) {
+    let hub = EventHub::new(Arc::new(Quiet));
+    let slot = databrain_connector_core::external::ExternalTablesSlot::new();
+    // Same credential store as the app (keychain or the local vault).
+    let dir = path.parent().unwrap_or(std::path::Path::new(""));
+    let secrets = Arc::new(SwitchableStore::new(crate::api::saved_store_kind(&ws), dir));
+    let engine = QueryEngine::new(crate::api::registry_with_outputs(Some(slot.clone())), ws.clone(), secrets, Arc::new(ResultStore::new()), hub.clone());
+    slot.set(engine.external_tables());
+    // Pinned outputs saved by the app are readable (read-only use) here too.
+    engine.outputs().set_snapshot_dir(dir.join("outputs"));
+    crate::api::setup_drivers(&engine, &ws, dir, crate::api::OracleClientSetting::Follow);
+    (engine, hub)
+}
+
+/// Serve MCP on `reader`/`writer` until the client closes it, as the MCP
+/// server's process: listed in the app (History → Running now) as the MCP
+/// server's, and stoppable from there, until it ends.
+pub async fn serve_on<R, W>(engine: Arc<QueryEngine>, hub: Arc<EventHub>, reader: R, writer: W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let server = McpServer { engine: engine.clone(), hub };
+    super::as_process(&engine, "mcp", server.serve(reader, writer)).await
+}
+
 /// Serve MCP on stdin/stdout until the client closes it.
 pub fn main(_args: Vec<String>) -> ExitCode {
     match super::runtime() {
@@ -45,43 +74,8 @@ async fn serve() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let hub = EventHub::new(Arc::new(Quiet));
-    let slot = databrain_connector_core::external::ExternalTablesSlot::new();
-    // Same credential store as the app (keychain or the local vault).
-    let vault_dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-    let secrets = Arc::new(SwitchableStore::new(crate::api::saved_store_kind(&ws), &vault_dir));
-    // System-engine builds: the DuckDB library installed on the computer.
-    #[cfg(feature = "duckdb-system")]
-    if let Some(e) = crate::api::load_duckdb_engine_from_settings(&ws).error {
-        tracing::warn!("DuckDB engine not loaded ({e}); DuckDB connections and outputs won't work");
-    }
-    // The Instant Client folder the app installed or chose, also when that
-    // happens while this server runs (read before each load).
-    crate::api::follow_oracle_client_setting(&ws);
-    let engine = QueryEngine::new(crate::api::registry_with_outputs(Some(slot.clone())), ws.clone(), secrets, Arc::new(ResultStore::new()), hub.clone());
-    slot.set(engine.external_tables());
-    // Listed in the app (History → Running now) as the MCP server's, and stoppable from there.
-    engine.set_owner_kind("mcp");
-    crate::api::apply_results_memory_to(&engine);
-    // Pinned outputs saved by the app are readable (read-only use) here too.
-    if let Some(dir) = path.parent() {
-        engine.outputs().set_snapshot_dir(dir.join("outputs"));
-        crate::api::set_duckdb_spill_dir(dir);
-        crate::api::set_results_spill(&engine, dir);
-        // Extensions copied there by the app.
-        #[cfg(feature = "duckdb")]
-        databrain_connector_duckdb::set_extension_dir(Some(dir.join("duckdb_extensions").to_string_lossy().into_owned()));
-
-        // The thin Oracle driver downloaded by the app, and where it comes from.
-        crate::api::oracle_agent_settings(&ws, dir);
-    }
-    let server = McpServer { engine: engine.clone(), hub };
-    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    let served = server.serve(stdin, tokio::io::stdout()).await;
-    // Its queries leave the app's Running now with it.
-    engine.unpublish();
-    // Results and DuckDB work kept on disk don't outlive the server.
-    crate::api::remove_spill_folders(&engine);
+    let (engine, hub) = engine(&path, ws);
+    let served = serve_on(engine, hub, tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await;
     if let Err(e) = served {
         tracing::error!("MCP server stopped: {e}");
         return ExitCode::FAILURE;

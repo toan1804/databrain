@@ -3,6 +3,7 @@ import { format, type SqlLanguage } from "sql-formatter";
 import type { ConnectorKind } from "./types";
 import type { CombinedPartView } from "./bindings/CombinedPartView";
 import type { CombinedStatementView } from "./bindings/CombinedStatementView";
+import type { SqlSyntax } from "./bindings/SqlSyntax";
 import { traitsOf } from "./sourceTraits";
 
 export function formatterDialect(kind: ConnectorKind | undefined): SqlLanguage {
@@ -124,24 +125,8 @@ export async function formatRange(doc: string, from: number, to: number, kind: C
   return formatScript(text, kind, deps);
 }
 
-/** How a dialect quotes and comments (its traits' `syntax`). */
-interface Quoting {
-  backslash_escapes?: boolean;
-  dash_comment_needs_space?: boolean;
-  backslash_in_double_quotes?: boolean;
-  backslash_in_backticks?: boolean;
-  backtick?: boolean;
-  brackets?: boolean;
-  bracket_doubling?: boolean;
-  dollar?: string;
-  escape_strings?: boolean;
-  hash_comment?: boolean;
-  slash_comment?: boolean;
-  nested_block_comments?: boolean;
-  q_quotes?: boolean;
-  raw_strings?: boolean;
-  triple_quotes?: boolean;
-}
+/** How a dialect quotes and comments (its traits' `syntax`; a test's traits may leave it out). */
+type Quoting = Partial<SqlSyntax>;
 
 const CLOSE: Record<string, string> = { "[": "]", "(": ")", "{": "}", "<": ">" };
 
@@ -152,7 +137,7 @@ const CLOSE: Record<string, string> = { "[": "]", "(": ")", "{": "}", "<": ">" }
  * in its order, so both see the same quotes. One not closed runs to the end.
  */
 function quotedSpans(sql: string, kind: ConnectorKind): { start: number; end: number; quoted: boolean }[] {
-  const t = (traitsOf(kind) as unknown as { syntax?: Quoting }).syntax ?? {};
+  const t: Quoting = (traitsOf(kind) as { syntax?: SqlSyntax }).syntax ?? {};
   const out: { start: number; end: number; quoted: boolean }[] = [];
   const n = sql.length;
   // The character before `k` continues a name (`x.r'…'` is no raw string).

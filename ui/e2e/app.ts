@@ -3,6 +3,13 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, type Page } from "@playwright/test";
+// Fixtures are checked against the backend's types (`tsc -p e2e/tsconfig.json`):
+// a field the backend adds, renames or drops fails here, not in a test run.
+import type { AiPolicy } from "../src/lib/bindings/AiPolicy";
+import type { BackgroundStatus } from "../src/lib/bindings/BackgroundStatus";
+import type { ConnectionView } from "../src/lib/bindings/ConnectionView";
+import type { ExplorerRevalidation } from "../src/lib/bindings/ExplorerRevalidation";
+import type { ProviderView } from "../src/lib/bindings/ProviderView";
 
 const traits: Record<string, unknown> = JSON.parse(readFileSync(new URL("../src/lib/sourceTraits.json", import.meta.url), "utf8"));
 const MOCK = fileURLToPath(new URL("./tauri-mock.js", import.meta.url));
@@ -40,13 +47,15 @@ export const AI_POLICY = {
   index_schemas: [],
   index_batch: 20,
   mcp_enabled: false,
+  mcp_client_approves: false,
   auto_approve_notes: false,
+  learn_from_history: false,
   read_allow: [],
   read_deny: [],
   write_allow: [],
   write_deny: [],
   external_access: false,
-};
+} satisfies AiPolicy;
 
 export const SHOP = {
   connected: true,
@@ -71,7 +80,7 @@ export const SHOP = {
   ai_policy: AI_POLICY,
   created_at: 1,
   updated_at: 1,
-};
+} satisfies ConnectionView;
 
 const col = (name: string, data_type: string, pk = false) => ({ name, data_type, nullable: !pk, is_primary_key: pk });
 const table = (name: string, row_estimate: number) => ({ schema: "public", name, kind: "table", comment: null, row_estimate });
@@ -96,7 +105,7 @@ export const PROVIDER = {
   config: { base_url: null, auth: "api_key", default_model: "gpt-test", fast_model: null, api_version: null, extra_headers: {}, max_output_tokens: null },
   created_at: 1,
   updated_at: 1,
-};
+} satisfies ProviderView;
 
 /** Default backend answers; tests override any of them. */
 export function backend(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -109,8 +118,15 @@ export function backend(over: Record<string, unknown> = {}): Record<string, unkn
     list_objects: OBJECTS,
     describe_object: null,
     ai_list_providers: [PROVIDER],
-    background_jobs_status: { installed: false, running: false, supported: false },
-    revalidate_explorer: { refreshed: [], skipped: true, fingerprints: {}, deferred: [] },
+    background_jobs_status: {
+      enabled: false,
+      installed: false,
+      mechanism: "launchd agent",
+      location: "~/Library/LaunchAgents/com.databrain.jobs.plist",
+      last_tick: null,
+      log_file: "~/Library/Logs/DataBrain/jobs.log",
+    } satisfies BackgroundStatus,
+    revalidate_explorer: { refreshed: [], unchanged: 0, skipped: true, fingerprints: false, deferred: [] } satisfies ExplorerRevalidation,
     ai_scope: [],
     ...over,
   };
