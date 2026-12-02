@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { backend, emit, openApp, SHOP } from "./app";
+import { answer, backend, calls, emit, openApp, SHOP } from "./app";
 
 /** Every button of the toolbar row ends inside the row (nothing cut off on the right). */
 async function fits(page: Page, names: string[]) {
@@ -218,7 +218,7 @@ const TOOLBARS: Record<string, Toolbar> = {
       return rowOf(page.getByRole("combobox", { name: "Connection", exact: true }));
     },
     label: ["Lineage", "Lineage"],
-    // Run, Run all, Limit, Manual commit, Commit and Rollback need about 530 px with the rest in More.
+    // The picker (64 px at least), the PROD badge, Run, Run all, Limit, Manual, Commit and Rollback need about 590 px with the rest in More.
     scrollsWithAi: [1100, 1200],
   },
   "DDL tab": {
@@ -374,5 +374,60 @@ test.describe("every toolbar fits with its widest content", () => {
     for (const width of [1300, 1100, 1000]) await fitsAt(page, bar, width);
     await openAiPanel(page);
     for (const width of [1300, 1200, 1100]) await fitsAt(page, bar, width);
+  });
+});
+
+test.describe("query editor toolbar", () => {
+  /** The editor of a manual-commit tab on PROD with a transaction open (its widest row). */
+  const openTransaction = (page: Page) => TOOLBARS["query editor (manual commit, transaction open)"].open(page);
+  const more = (page: Page) => page.getByRole("button", { name: "More actions" });
+
+  test("after Commit the buttons come back out of More (the row is measured again without the badge)", async ({ page }) => {
+    await page.setViewportSize({ width: 1250, height: 800 });
+    const bar = await openTransaction(page);
+    // With the transaction badge the icons don't fit: Lineage and the rest are in More.
+    await expect(more(page)).toBeVisible();
+    await expect(bar.getByRole("button", { name: "Lineage", exact: true })).toBeHidden();
+
+    await page.getByRole("button", { name: "Commit", exact: true }).click();
+    await expect.poll(async () => (await calls(page, "end_transaction")).map((c) => c.commit)).toEqual([true]);
+    await expect(page.getByRole("button", { name: "Rollback" })).toBeHidden();
+    // No resize happened: only the toolbar's own render brings them back.
+    await expect(more(page)).toBeHidden();
+    for (const name of ["Lineage", "Plan", "Explain", "AI", "Save as…"]) await expect(bar.getByRole("button", { name, exact: true })).toBeVisible();
+    await expect.poll(() => cutOff(bar)).toEqual([]);
+  });
+
+  // The badge is the row's production signal: the buttons go into More, the badge stays.
+  for (const width of [1300, 1200, 1100, 1000]) {
+    test(`a ${width} px window: the PROD badge stays in the row`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      const bar = await openTransaction(page);
+      // From 1,250 px down the buttons are in More.
+      if (width < 1250) await expect(more(page)).toBeVisible();
+      const badge = bar.getByText("prod", { exact: true });
+      await expect(badge).toBeVisible();
+      const [b, r] = [await badge.boundingBox(), await bar.boundingBox()];
+      expect(b && r && b.x >= r.x && b.x + b.width <= r.x + r.width, "the badge is inside the row").toBeTruthy();
+    });
+  }
+
+  test("More actions: Plan and Explain wait for a connection, Save works from there", async ({ page }) => {
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await openApp(page, backend({ load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select 1;", connection_id: null, auto_commit: false }] }));
+    await answer(page, "save_query", { id: "q-1", name: "Daily check", sql: "select 1;", connection_id: null, folder_id: null, description: null, tags: [], created_at: 1, updated_at: 1 });
+    await openAiPanel(page);
+    await more(page).click();
+    await expect(more(page)).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByRole("button", { name: /^Query plan/ })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Explain", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: /^Lineage/ })).toBeEnabled();
+
+    await page.getByRole("button", { name: /^Save as…/ }).click();
+    await expect(more(page)).toHaveAttribute("aria-expanded", "false");
+    await page.getByLabel("Name", { exact: true }).fill("Daily check");
+    await page.getByRole("dialog").getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(async () => (await calls(page, "save_query")).map((c) => (c.query as { name: string; sql: string }).name)).toEqual(["Daily check"]);
+    await expect(page.getByRole("tab", { name: /Daily check/ })).toBeVisible();
   });
 });
