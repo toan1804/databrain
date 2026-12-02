@@ -38,7 +38,7 @@ use guard::{Guarded, Hold, Intent};
 pub use load::{LoadCheck, LoadDryRun, LoadEvent, LoadObserver, LoadReport, LoadRows, LoadSpec, LoadTarget, NoLoadObserver};
 pub use metadata::DefaultNamespace;
 pub use outputs::{NewOutput, OutputInfo, OutputRegistry, OutputState, OutputTables};
-pub use run::{RowTap, TappedBatch};
+pub use run::{RowTap, TappedBatch, may_change_data};
 pub use running::{PUBLISH_EVERY, STOPPED};
 
 use databrain_auth::{

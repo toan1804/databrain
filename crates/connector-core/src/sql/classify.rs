@@ -90,11 +90,13 @@ pub(crate) fn classify_with(sql: &str, kind: ConnectorKind, parse: Option<&Parse
     // `\'` and writes a file, and `select 'a\'; drop table t; -- '` runs a
     // DROP. Such a server reads `'a\'` as the parser reads `'a\\'`, so the
     // text is also classified with every backslash doubled, and the
-    // stricter reading wins.
+    // stricter reading wins. The statements as DataBrain splits the text
+    // still count (below).
+    let mut c = c;
     if kind == ConnectorKind::Mysql && sql.contains('\\') {
         // Each statement as DataBrain splits the text, read the other way.
         let other = super::split_statements(sql, kind).iter().map(|p| no_backslash_kind(&p.sql, kind)).max().unwrap_or(StatementKind::Read);
-        return Classification { kind: c.kind.max(other), ..c };
+        c.kind = c.kind.max(other);
     }
     // Several statements as DataBrain splits the text (it reads strings as
     // the server does): the worst of them counts, whatever the parser saw.
@@ -777,8 +779,25 @@ const ACTING_FUNCTIONS: &[&str] = &[
     "gin_clean_pending_list",
     // DuckDB: attaching a SQLite file (writable by default).
     "sqlite_attach",
-    // Databricks: HTTP requests to other services.
+    // Databricks: HTTP requests to other services, SQL on other databases.
     "http_request",
+    "remote_query",
+    // Advisory and named locks, held past the statement (to the session's
+    // or the transaction's end): Postgres, MySQL.
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_unlock_all",
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
     "pg_import_system_collations",
     "pg_notify",
     "set_config",
@@ -1238,6 +1257,34 @@ mod tests {
         }
     }
 
+    /// Advisory and named locks are held past the statement (to the session's
+    /// or transaction's end), and Databricks' `remote_query` runs SQL on
+    /// another database: not reads. Lock checks that only look stay reads.
+    #[test]
+    fn locks_and_remote_queries_are_not_reads() {
+        for (kind, sql) in [
+            (Postgres, "select pg_advisory_lock(1)"),
+            (Postgres, "select pg_advisory_lock_shared(1, 2)"),
+            (Postgres, "select pg_advisory_xact_lock(1)"),
+            (Postgres, "select pg_try_advisory_lock(1)"),
+            (Postgres, "select pg_try_advisory_xact_lock_shared(1)"),
+            (Postgres, "select pg_advisory_unlock(1)"),
+            (Postgres, "select pg_catalog.pg_advisory_unlock_all()"),
+            (Mysql, "select get_lock('x', 10)"),
+            (Mysql, "select release_lock('x')"),
+            (Mysql, "select release_all_locks()"),
+            (Databricks, "select * from remote_query('pg', database => 'd', query => 'delete from t')"),
+            (Databricks, "select remote_query('pg', query => 'select 1')"),
+        ] {
+            let c = classify(sql, kind);
+            assert!(!c.kind.is_read(), "{kind:?}: {sql} is {:?}", c.kind);
+            assert!(!crate::sql::read_only_allows(sql, &c), "{kind:?}: {sql}");
+        }
+        for (kind, sql) in [(Mysql, "select is_free_lock('x'), is_used_lock('x')"), (Postgres, "select * from pg_locks where locktype = 'advisory'")] {
+            assert_eq!(classify(sql, kind).kind, StatementKind::Read, "{kind:?}: {sql}");
+        }
+    }
+
     #[test]
     fn selects_calling_ordinary_functions_stay_reads() {
         for (kind, sql) in [
@@ -1282,6 +1329,22 @@ mod tests {
         }
         assert_eq!(classify("select 1; select 2", Postgres).kind, StatementKind::Read);
         assert!(classify("select 1; drop table t", Postgres).kind.is_write());
+        // MySQL text with a backslash is also read the NO_BACKSLASH_ESCAPES
+        // way; the statements as DataBrain splits it still count.
+        for sql in [
+            "select 1 `a\\`; drop table t; -- `",
+            "select '\\\\'; drop table t",
+            "select \"a\\\\\"; drop table t",
+            "select 'a\\'b'; drop table t",
+            "select 1 /* \\ */; drop table t",
+            "select '\\n' as x; drop table t",
+        ] {
+            let pieces = crate::sql::split_statements(sql, Mysql);
+            assert!(pieces.len() > 1, "{sql}");
+            let k = classify(sql, Mysql).kind;
+            assert!(!k.is_read(), "{sql}: {k:?}");
+        }
+        assert_eq!(classify("select 'a\\'b'; select 'c\\\\'", Mysql).kind, StatementKind::Read);
     }
 
     #[test]

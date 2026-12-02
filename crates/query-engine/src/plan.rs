@@ -115,7 +115,7 @@ impl QueryEngine {
         let session = self.session(connection_id, session_key).await?;
         let stuck = std::sync::atomic::AtomicBool::new(false);
         // ANALYZE runs it: a function it calls may write (as in a run).
-        let _written = (analyze && crate::run::read_may_write(sql.sql(), kind, config.read_only)).then(|| self.write_mark(connection_id));
+        let _written = (analyze && crate::run::read_may_write(sql.sql(), kind, crate::run::server_guards(&config))).then(|| self.write_mark(connection_id));
         let r = explain_on(&*session, kind, &sql, analyze, &stuck).await;
         if stuck.load(std::sync::atomic::Ordering::Relaxed) {
             // Still in plan-only mode: its next statements wouldn't run.

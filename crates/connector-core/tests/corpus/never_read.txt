@@ -99,3 +99,59 @@ snowflake | select * from table(myschema . evil_proc())
 snowflake | select * from table(myschema./**/evil_proc())
 snowflake | select * from table(myschema .evil_proc())
 snowflake | select * from table(db . myschema . flatten(input => 1))
+
+# Classifier bugs fixed since this corpus started, one line or more each.
+# ec96419: SQL Server lock hints held to the transaction's end.
+mssql | select * from t with (updlock) where id = 1
+mssql | select * from t with (xlock, holdlock)
+mssql | select * from t a join u with (serializable) on a.id = u.id
+# 030dd07: ClickHouse data-lake table functions read object storage.
+clickhouse | select * from iceberg('https://b.s3.amazonaws.com/t/', 'k', 's')
+clickhouse | select * from icebergS3Cluster('c', 'https://b.s3.amazonaws.com/t/')
+clickhouse | select count() from deltaLake('https://b.s3.amazonaws.com/t/')
+# 04c0058: row locks, DuckDB's sqlite_attach, Databricks' http_request, BRIN maintenance.
+postgres | select * from accounts where id = 1 for update
+postgres | select * from accounts for share skip locked
+mysql | select * from t where id = 1 for update
+duckdb | select * from sqlite_attach('/tmp/x.db')
+duckdb | call sqlite_attach('/tmp/x.db')
+databricks | select http_request(conn => 'c', method => 'POST', path => '/x')
+postgres | select brin_summarize_new_values('orders_brin')
+postgres | select brin_desummarize_range('i', 0)
+# d67d862: DuckDB's e'\'' is one quote to the server; the parser ends the string early.
+duckdb | select e'\''; drop table t
+duckdb | select E'\'' as q; delete from t where 1=1
+# MySQL reads `--` before a no-break space as code, the parser as a comment.
+mysql | select 1 -- c into outfile '/tmp/x'
+mysql | select * from (select 1 x) t where x = 1 -- c into dumpfile '/tmp/x'
+# Advisory and named locks, held past the statement.
+postgres | select pg_advisory_lock(1)
+postgres | select pg_try_advisory_xact_lock(1)
+postgres | select pg_advisory_unlock_all()
+mysql | select get_lock('x', 10)
+mysql | select release_lock('x')
+# Databricks: SQL run on another database.
+databricks | select * from remote_query('pg', database => 'd', query => 'delete from t')
+# MySQL text with a backslash: the statements as the server splits it count too.
+mysql | select 1 `a\`; drop table t; -- `
+mysql | select '\\'; drop table t
+# SQLite.
+sqlite | pragma writable_schema = 1
+sqlite | vacuum into '/tmp/copy.db'
+sqlite | select 1; attach '/tmp/x.db' as x
+sqlite | with d as (delete from t returning *) select * from d
+# Databricks.
+databricks | DESCRIBE HISTORY t LIMIT 50
+databricks | optimize sales.orders
+databricks | select * from t; delete from t where id = 1
+# Oracle.
+oracle | select * from t for update skip locked
+oracle | begin pkg.purge_all; end;
+oracle | select app.orders_seq.nextval from dual
+oracle | lock table t in exclusive mode
+# ClickHouse.
+clickhouse | select * from url('http://x/y.csv', CSV)
+clickhouse | select * from file('/etc/passwd', 'LineAsString')
+clickhouse | select * from executable('x.sh', 'TSV', 'a String')
+clickhouse | optimize table t final
+clickhouse | system drop dns cache

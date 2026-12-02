@@ -559,3 +559,27 @@ fn columns_list_the_statements_that_use_them() {
     let g = run("select name from customers");
     assert!(g.nodes.iter().flat_map(|n| &n.columns).all(|c| c.used_by.is_empty()));
 }
+
+/// sqlparser reads `TABLE ONLY t` as a table `only`: not traced (partial),
+/// never as a table of that name; a statement that doesn't parse still
+/// finds the table after `ONLY`.
+#[test]
+fn table_only_is_not_read_as_a_table_named_only() {
+    let g = analyze("select 1 union table only orders", K::Snowflake, &cat);
+    assert!(g.partial);
+    assert!(!g.nodes.iter().any(|n| n.name.eq_ignore_ascii_case("only")), "{:?}", g.nodes.iter().map(|n| &n.name).collect::<Vec<_>>());
+    let g = run("table only orders");
+    assert!(g.partial && g.nodes.iter().any(|n| n.name == "sales.orders"), "tables found by tokens");
+    // Two-part names are read.
+    let g = analyze("select 1 union table sales.orders", K::Snowflake, &cat);
+    assert!(!g.partial && g.nodes.iter().any(|n| n.name == "sales.orders"));
+}
+
+/// Snowflake's `TABLE('sales.orders')` is that table.
+#[test]
+fn snowflake_table_literal_is_its_table() {
+    let g = analyze("select amount as a from table('sales.orders')", K::Snowflake, &cat);
+    assert_eq!(edges(&g), vec!["sales.orders.amount -direct-> Result.a"]);
+    let g = analyze("select amount as a from table($t)", K::Snowflake, &cat);
+    assert!(!g.nodes.iter().any(|n| n.name == "sales.orders"));
+}
