@@ -12,27 +12,37 @@ let kept: Record<string, string[]> = {};
 
 vi.mock("./lib/api", () => ({
   isTauri: () => true,
-  api: {
-    completeTablesLocal: async (id: string, _s: string | null, q: string) => {
-      asked.local.push(`tables ${id} ${q}`);
-      return [] as DbObject[];
-    },
-    completeTables: async (id: string, _s: string | null, q: string) => {
-      asked.remote.push(`tables ${id} ${q}`);
-      return [{ schema: "public", name: "orders_remote", kind: "table" }];
-    },
-    completeColumnsLocal: async (id: string, _s: string, t: string) => {
-      asked.local.push(`columns ${id} ${t}`);
-      return id === "pg" && t === "orders" ? ["id", "total", "customer_id"] : null;
-    },
-    completeRoutinesLocal: async () => [],
-    completeRoutines: async (id: string) => {
-      asked.remote.push(`routines ${id}`);
-      return [];
-    },
-    keptPartColumns: async (id: string, sql: string) => kept[`${id}|${sql}`] ?? [],
-  },
+  // Any other command counts as asking the server (e.g. table_layout, package_members).
+  api: new Proxy({} as Record<string, unknown>, {
+    get: (t, k: string) =>
+      t[k] ??
+      (async () => {
+        asked.remote.push(String(k));
+        return [];
+      }),
+    set: (t, k: string, v) => ((t[k] = v), true),
+  }),
 }));
+const apiCalls = {
+  completeTablesLocal: async (id: string, _s: string | null, q: string) => {
+    asked.local.push(`tables ${id} ${q}`);
+    return [] as DbObject[];
+  },
+  completeTables: async (id: string, _s: string | null, q: string) => {
+    asked.remote.push(`tables ${id} ${q}`);
+    return [{ schema: "public", name: "orders_remote", kind: "table" }];
+  },
+  completeColumnsLocal: async (id: string, _s: string, t: string) => {
+    asked.local.push(`columns ${id} ${t}`);
+    return id === "pg" && t === "orders" ? ["id", "total", "customer_id"] : null;
+  },
+  completeRoutinesLocal: async () => [],
+  completeRoutines: async (id: string) => {
+    asked.remote.push(`routines ${id}`);
+    return [];
+  },
+  keptPartColumns: async (id: string, sql: string) => kept[`${id}|${sql}`] ?? [],
+};
 
 const state = {
   connections: [
@@ -56,6 +66,7 @@ const state = {
 };
 vi.mock("./store", () => ({ useStore: Object.assign((f: (s: unknown) => unknown) => f(state), { getState: () => state, subscribe: () => () => {} }) }));
 
+Object.assign((await import("./lib/api")).api, apiCalls);
 const { completionSource, partColumns, storeProvider } = await import("./components/sqlAssist");
 const { combinedField, setCombined } = await import("./components/combinedExt");
 const { selectListColumns } = await import("./lib/sqlComplete");
@@ -204,6 +215,44 @@ describe("completion in a combined query (docs/design/combined-phase3.md §4)", 
     expect(selectListColumns("select * from t where id in (1, 2) order by a, b", "postgres")).toEqual({ star: ["t"] });
     expect(selectListColumns('select a and b, not x, ts at time zone \'UTC\', y::int, "order", z as "from" from t', "postgres")).toEqual({ columns: ["y", "order", "from"] });
     expect(selectListColumns("select x::int as y, x::double precision as d, time t, a.zone z from t", "postgres")).toEqual({ columns: ["y", "d", "t", "z"] });
+  });
+
+  it("no lookup of the cache-only provider asks the server (every one of them)", async () => {
+    // Each of the provider's lookups, with arguments that would make the live one ask.
+    const calls: Record<string, () => unknown> = {
+      routines: () => off.routines!("public", "fn"),
+      packageMembers: () => off.packageMembers!("public", "pkg"),
+      schemas: () => off.schemas(),
+      objects: () => off.objects("sales", "ord"),
+      cachedObjects: () => off.cachedObjects(),
+      cachedNamed: () => off.cachedNamed!("orders"),
+      searchTables: () => off.searchTables("cust"),
+      columns: () => off.columns("public", "customers"),
+      columnComments: () => off.columnComments!("public", "customers"),
+      columnRoles: () => off.columnRoles!("public", "orders"),
+      virtualTables: () => off.virtualTables!(),
+      cteColumns: () => off.cteColumns?.("o"),
+    };
+    const saved = state.schemas;
+    state.schemas = {};
+    const off = storeProvider("pg", undefined, { live: false })!;
+    const keys = Object.keys(off).filter((k) => typeof (off as unknown as Record<string, unknown>)[k] === "function");
+    // A lookup added to storeProvider must be added here (and check `live`).
+    expect(keys.filter((k) => !(k in calls))).toEqual([]);
+    asked.remote.length = 0;
+    for (const k of keys) await calls[k]();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(asked.remote).toEqual([]);
+
+    // The same lookups live do ask (so the check above can see one that does).
+    const on = storeProvider("pg")!;
+    on.schemas();
+    await on.packageMembers!("public", "pkg");
+    on.columnRoles!("public", "orders");
+    await on.columns("public", "customers");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(asked.remote).toEqual(expect.arrayContaining(["schemas pg", "packageMembers", "tableLayout", "describe pg customers"]));
+    state.schemas = saved;
   });
 
   it("asks a part's server nothing in the cache-only mode, and the connection's when live", async () => {
