@@ -600,6 +600,51 @@ async fn kept_types_in_another_order_are_read_again() {
     let mut off = req(&s.sales, "r1", q);
     off.pushdown = Some(false);
     assert_eq!(s.rows(&again[0]), s.rows(&s.run(off).await.unwrap()[0]), "{:?}", again[0].error);
+
+    // `dbr --csv` prints the tapped rows as they are read: with the kept
+    // types old again, what it is handed is exactly the stored result, never
+    // the rows of an attempt that was then done again.
+    let sess = s.st.engine.session_for_tests(&s.sales).await.unwrap();
+    for stmt in ["drop table pair", "create table pair (a integer, b integer)", "insert into pair values (1, 5), (2, 6), (3, 5)"] {
+        sess.execute(databrain_connector_core::Statement::internal(stmt), Default::default()).await.unwrap().collect().await.unwrap();
+    }
+    assert_eq!(s.rows(&s.run(req(&s.sales, "r1", q)).await.unwrap()[0]), ["1", "3"], "kept types for this order");
+    for stmt in ["drop table pair", "create table pair (b integer, a integer)", "insert into pair values (5, 1), (6, 2), (5, 3), (1, 5), (9, 5)"] {
+        sess.execute(databrain_connector_core::Statement::internal(stmt), Default::default()).await.unwrap().collect().await.unwrap();
+    }
+    let (tap, mut rx) = s.st.engine.tap_rows("r1");
+    let run = {
+        let (engine, hub, r) = (s.st.engine.clone(), s.st.hub.clone(), req(&s.sales, "r1", q));
+        tokio::spawn(async move { engine.run_and_wait(&hub, r, None).await })
+    };
+    let mut tapped = Vec::new();
+    let mut run = std::pin::pin!(run);
+    let out = loop {
+        tokio::select! {
+            b = rx.recv() => tapped.extend(b),
+            out = &mut run => break out.unwrap().unwrap(),
+        }
+    };
+    while let Ok(b) = rx.try_recv() {
+        tapped.push(b);
+    }
+    drop(tap);
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    let stored = s.rows(&out[0]);
+    let mut off = req(&s.sales, "r2", q);
+    off.pushdown = Some(false);
+    assert_eq!(stored, s.rows(&s.run(off).await.unwrap()[0]));
+    assert_eq!(stored, ["1", "9"], "x is b now (columns by place), y = a = 5");
+    assert!(tapped.iter().all(|b| b.index == 0));
+    let schema = tapped.first().map(|b| b.batch.schema()).expect("rows were tapped");
+    let mut rs = databrain_result_store::ResultSet::new("tapped", schema);
+    for b in tapped {
+        rs.push(b.batch);
+    }
+    rs.finish(false);
+    let page = rs.page(&databrain_result_store::ViewSpec::default(), 0, 1000).unwrap();
+    let printed: Vec<String> = page.rows.iter().map(|row| row.iter().map(|v| v.clone().unwrap_or_default()).collect::<Vec<_>>().join("|")).collect();
+    assert_eq!(printed, stored, "dbr prints what the result holds");
 }
 
 /// "Run this part" (docs/design/combined-phase3.md §5): one part alone on

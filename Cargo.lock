@@ -2089,6 +2089,7 @@ dependencies = [
  "databrain-connector-core",
  "futures",
  "rusqlite",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
