@@ -82,12 +82,14 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
       <div className="flex items-start gap-2">
         <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warning" />
         <div className="min-w-0 flex-1">
-          <div className="font-medium">Oracle Instant Client is required</div>
+          <div className="font-medium">{st.broken ? "Oracle Instant Client doesn't load" : "Oracle Instant Client is required"}</div>
           {!compact && (
             <div className="text-[12px] text-muted">
-              {st.found
-                ? `Oracle connections use Oracle's client library. One is in ${st.found}; DataBrain loads it only if you choose it (its code runs inside the app).`
-                : `Oracle connections use Oracle's client library. It was not found on this computer${st.lib_dir ? ` (checked ${st.lib_dir})` : ""}.`}
+              {st.broken
+                ? <span className="whitespace-pre-wrap break-words">{st.message}</span>
+                : st.found
+                  ? `Oracle connections use Oracle's client library. One is in ${st.found}; DataBrain loads it only if you choose it (its code runs inside the app).`
+                  : `Oracle connections use Oracle's client library. It was not found on this computer${st.lib_dir ? ` (checked ${st.lib_dir})` : ""}.`}
             </div>
           )}
         </div>
@@ -102,7 +104,7 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
             <FolderOpen size={12} /> Use the one found
           </button>
         )}
-        {st.platform.auto_install && (
+        {st.platform.auto_install && !st.broken && (
           <button className="btn-primary py-1" onClick={() => void install()} disabled={!!busy}>
             {busy === "install" ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
             Install Instant Client
@@ -117,12 +119,14 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
           </button>
         )}
       </div>
-      <p className="text-[11px] text-muted">
-        {st.platform.auto_install
-          ? "Downloads Oracle's Basic package (~85–145 MB), checks it against the SHA-256 Oracle publishes, and installs it into DataBrain's app-data folder."
-          : "Download the Basic package for your system and choose its folder."}
-        {st.platform.note ? ` ${st.platform.note}` : ""} By installing you accept Oracle's license terms for Instant Client.
-      </p>
+      {!st.broken && (
+        <p className="text-[11px] text-muted">
+          {st.platform.auto_install
+            ? "Downloads Oracle's Basic package (~85–145 MB), checks it against the SHA-256 Oracle publishes, and installs it into DataBrain's app-data folder."
+            : "Download the Basic package for your system and choose its folder."}
+          {st.platform.note ? ` ${st.platform.note}` : ""} By installing you accept Oracle's license terms for Instant Client.
+        </p>
+      )}
     </div>
   );
 }
@@ -174,11 +178,12 @@ function InstallProgressBar({ p, onCancel }: { p: OracleInstallProgress | null; 
 /** App-wide prompt (opened at startup or after a DPI-1047 connect error). */
 export function OracleClientDialog() {
   const open = useStore((s) => s.oracleClientPrompt);
-  const close = () => useStore.setState({ oracleClientPrompt: false });
+  const dir = useStore((s) => s.oracleClientPromptDir);
+  const close = () => useStore.setState({ oracleClientPrompt: false, oracleClientPromptDir: null });
   if (!open) return null;
   return (
     <Modal title="Oracle Instant Client" onClose={close} width={520} footer={<button className="btn-ghost" onClick={close}>Close</button>}>
-      <OracleClientPanel />
+      <OracleClientPanel libDir={dir} />
     </Modal>
   );
 }
@@ -192,7 +197,8 @@ export async function checkOracleClientAtStartup() {
   try {
     const dir = thick.map((c) => c.config.options?.client_lib_dir).find(Boolean) ?? null;
     const r = await api.oracleClientStatus(dir);
-    if (!r.installed) useStore.setState({ oracleClientPrompt: true });
+    // The folder checked is the one the prompt shows (a connection's own is tried before the default).
+    if (!r.installed) useStore.setState({ oracleClientPrompt: true, oracleClientPromptDir: dir });
   } catch {
     /* Oracle not enabled in this build */
   }

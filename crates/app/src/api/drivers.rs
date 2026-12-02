@@ -101,8 +101,7 @@ pub fn setup_oracle_agent(state: &AppState, app_dir: &Path) {
     #[cfg(feature = "oracle")]
     {
         use databrain_connector_oracle::agent;
-        agent::set_dir(Some(app_dir.join("oracle-agent")));
-        agent::set_base_url(state.workspace.get_setting(ORACLE_AGENT_URL_SETTING).ok().flatten().and_then(|v| v.as_str().map(str::to_string)));
+        oracle_agent_settings(&state.workspace, app_dir);
         let ui = state.ui.clone();
         agent::set_progress_hook(Some(Arc::new(move |p: agent::Download| {
             ui.emit(
@@ -136,7 +135,7 @@ struct ClientManifest {
 
 /// Hash the libraries of `dir`, remember them, and check them before loading.
 #[cfg(feature = "oracle")]
-fn trust_oracle_client(ws: &Workspace, dir: &str) -> Result<()> {
+pub(crate) fn trust_oracle_client(ws: &Workspace, dir: &str) -> Result<()> {
     use databrain_connector_oracle::client;
     let files = client::manifest(Path::new(dir)).map_err(|e| EngineError::new("install", e))?;
     ws.set_setting(ORACLE_CLIENT_MANIFEST_SETTING, &serde_json::to_value(ClientManifest { dir: dir.to_string(), files: files.clone() }).unwrap_or_default())?;
@@ -150,29 +149,69 @@ fn trust_oracle_client(ws: &Workspace, dir: &str) -> Result<()> {
 /// (once; from then on it is checked).
 pub fn apply_oracle_client_setting(state: &AppState) {
     #[cfg(feature = "oracle")]
-    {
-        use databrain_connector_oracle::client;
-        let dir =
-            state.workspace.get_setting(ORACLE_CLIENT_SETTING).ok().flatten().and_then(|v| v.as_str().map(str::to_string)).filter(|d| !d.trim().is_empty());
-        let saved: Option<ClientManifest> =
-            state.workspace.get_setting(ORACLE_CLIENT_MANIFEST_SETTING).ok().flatten().and_then(|v| serde_json::from_value(v).ok());
-        client::set_default_dir(dir.clone());
-        match (dir, saved) {
-            (Some(d), Some(m)) if m.dir == d => client::set_trusted(Some((d, m.files))),
-            (Some(d), _) => {
-                client::set_trusted(None);
-                let ws = state.workspace.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = trust_oracle_client(&ws, &d) {
-                        tracing::warn!(dir = %d, error = %e.message, "Instant Client folder not hashed");
-                    }
-                });
-            }
-            (None, _) => client::set_trusted(None),
-        }
-    }
+    read_oracle_client_setting(&state.workspace, true);
     #[cfg(not(feature = "oracle"))]
     let _ = state;
+}
+
+/// For a process that outlives changes made in the app (the MCP server):
+/// the saved folder is read before each attempt to load Instant Client, so
+/// a connection switched to Instant Client, or Instant Client installed,
+/// in the app is used without a restart (until one has loaded: a process
+/// loads it once).
+pub fn follow_oracle_client_setting(ws: &Arc<Workspace>) {
+    #[cfg(feature = "oracle")]
+    {
+        let ws = ws.clone();
+        databrain_connector_oracle::client::set_reload(Some(Arc::new(move || read_oracle_client_setting(&ws, false))));
+    }
+    #[cfg(not(feature = "oracle"))]
+    let _ = ws;
+}
+
+/// The saved folder and its manifest into the Oracle driver. A folder
+/// without a manifest is hashed: by the app (`app`) on a thread, the hash
+/// saved; by another process now and kept in memory only (the app's saved
+/// hash, taken as it installed the folder, is never written over).
+#[cfg(feature = "oracle")]
+fn read_oracle_client_setting(ws: &Arc<Workspace>, app: bool) {
+    use databrain_connector_oracle::client;
+    let dir = ws.get_setting(ORACLE_CLIENT_SETTING).ok().flatten().and_then(|v| v.as_str().map(str::to_string)).filter(|d| !d.trim().is_empty());
+    let saved: Option<ClientManifest> = ws.get_setting(ORACLE_CLIENT_MANIFEST_SETTING).ok().flatten().and_then(|v| serde_json::from_value(v).ok());
+    client::set_default_dir(dir.clone());
+    match (dir, saved) {
+        (Some(d), Some(m)) if m.dir == d => client::set_trusted(Some((d, m.files))),
+        (Some(d), _) if app => {
+            client::set_trusted(None);
+            let ws = ws.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = trust_oracle_client(&ws, &d) {
+                    tracing::warn!(dir = %d, error = %e.message, "Instant Client folder not hashed");
+                }
+            });
+        }
+        (Some(d), _) => match client::manifest(Path::new(&d)) {
+            Ok(files) => client::set_trusted(Some((d, files))),
+            Err(e) => {
+                tracing::warn!(dir = %d, error = %e, "Instant Client folder not hashed");
+                client::set_trusted(None);
+            }
+        },
+        (None, _) => client::set_trusted(None),
+    }
+}
+
+/// The thin Oracle driver's download folder (`<app data>/oracle-agent`) and
+/// release location, as the app keeps them.
+pub fn oracle_agent_settings(ws: &Workspace, app_dir: &Path) {
+    #[cfg(feature = "oracle")]
+    {
+        use databrain_connector_oracle::agent;
+        agent::set_dir(Some(app_dir.join("oracle-agent")));
+        agent::set_base_url(ws.get_setting(ORACLE_AGENT_URL_SETTING).ok().flatten().and_then(|v| v.as_str().map(str::to_string)));
+    }
+    #[cfg(not(feature = "oracle"))]
+    let _ = (ws, app_dir);
 }
 
 /// Is Oracle Instant Client available? (`lib_dir`: a folder to check first.)
