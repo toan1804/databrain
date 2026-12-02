@@ -5,8 +5,8 @@ import { AlertTriangle, ArrowDown, ArrowRight, ChevronDown, ClipboardCopy, Colum
 import { api, isTauri, toError } from "../lib/api";
 import { kbd } from "../lib/platform";
 import type { TableColumns } from "../lib/types";
-import { erGraph } from "../lib/erGraph";
-import { layout, normalize, trace, withPositions, type Direction, type Positions } from "../lib/lineageLayout";
+import { erGraph, erTrace, nodeId } from "../lib/erGraph";
+import { layout, normalize, withPositions, type Direction, type Positions } from "../lib/lineageLayout";
 import { EXPORTS, exportText, toMermaid, toSvg, type ExportFormat } from "../lib/lineageExport";
 import { useStore, type Tab } from "../store";
 import { copyText } from "./CatalogMenus";
@@ -53,7 +53,7 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
       setLoad({ status: "ready", tables: r.tables, offline: r.offline, stale: r.stale });
       setPos({});
       // A table asked for before the diagram was read (the explorer opening it): traced now, once.
-      setFocus(pending.current ? { node: `${ref.schema}.${pending.current}` } : null);
+      setFocus(pending.current ? { node: nodeId(ref.schema, pending.current) } : null);
       pending.current = null;
     } catch (e) {
       if (my === seq.current) setLoad({ status: "error", message: toError(e).message });
@@ -75,7 +75,7 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
     if (!askedAt || !ref?.focus) return;
     setFilter("");
     setLinkedOnly(false);
-    if (load.status === "ready") setFocus({ node: `${ref.schema}.${ref.focus}` });
+    if (load.status === "ready") setFocus({ node: nodeId(ref.schema, ref.focus) });
     else pending.current = ref.focus;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- each ask (its time), not the whole ref (a new object at every tab change)
   }, [askedAt]);
@@ -90,7 +90,7 @@ export function ErTab({ tabId, visible }: { tabId: string; visible: boolean }) {
     const keep = new Set(g.nodes.filter((n) => (!linkedOnly || linked.has(n.id)) && (!q || n.name.toLowerCase().includes(q))).map((n) => n.id));
     return { ...g, nodes: g.nodes.filter((n) => keep.has(n.id)), edges: g.edges.filter((e) => keep.has(e.from) && keep.has(e.to)) };
   }, [er, filter, linkedOnly]);
-  const traced = useMemo(() => (shown && focus ? trace(shown, focus.node, focus.column) : null), [shown, focus]);
+  const traced = useMemo(() => (shown && focus ? erTrace(shown, focus) : null), [shown, focus]);
   const base = useMemo(() => (shown ? layout(shown, dir, { expanded, show: traced?.cols }) : null), [shown, dir, expanded, traced]);
   const lay = useMemo(() => (base ? withPositions(base, pos) : null), [base, pos]);
   // themeColors reads CSS variables, which change with the theme and appearance.

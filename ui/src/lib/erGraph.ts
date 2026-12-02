@@ -1,6 +1,7 @@
 // ER diagram of a schema as a lineage graph, so the lineage layout, SVG and
 // exports draw it: tables are nodes, each foreign key column pair is an edge
 // from the referenced (parent) column to the referencing (child) column.
+import { colKey, trace } from "./lineageLayout";
 import type { LineageEdge, LineageGraph, LineageNode, TableColumns } from "./types";
 
 export interface ErGraph {
@@ -11,7 +12,8 @@ export interface ErGraph {
   external: string[];
 }
 
-const nodeId = (schema: string, table: string) => `${schema}.${table}`;
+/** A table's node id: the ER tab traces a table the explorer asks for by it. */
+export const nodeId = (schema: string, table: string) => `${schema}.${table}`;
 
 export function erGraph(schema: string, tables: TableColumns[]): ErGraph {
   const nodes = new Map<string, LineageNode>();
@@ -61,4 +63,23 @@ export function erGraph(schema: string, tables: TableColumns[]): ErGraph {
     foreignKeys,
     external,
   };
+}
+
+/**
+ * What the ER tab highlights for a focus: a column's keys, or a whole table's
+ * (each of its columns traced). Lineage's `trace` of a table follows only
+ * row-level links, and every ER link is between columns: it found none.
+ */
+export function erTrace(g: LineageGraph, focus: { node: string; column?: string }): { cols: Set<string>; edges: Set<number> } {
+  if (focus.column !== undefined) return trace(g, focus.node, focus.column);
+  const cols = new Set<string>([colKey(focus.node)]);
+  const edges = new Set<number>();
+  for (const c of g.nodes.find((n) => n.id === focus.node)?.columns ?? []) {
+    const t = trace(g, focus.node, c.name);
+    // A column without keys is no part of the table's links.
+    if (!t.edges.size) continue;
+    t.cols.forEach((k) => cols.add(k));
+    t.edges.forEach((i) => edges.add(i));
+  }
+  return { cols, edges };
 }

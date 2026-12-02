@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { erGraph } from "./erGraph";
+import { describe, expect, it, vi } from "vitest";
+import { erGraph, erTrace, nodeId } from "./erGraph";
 import { layout } from "./lineageLayout";
 import { exportText, moreLabel, toSvg } from "./lineageExport";
 import type { TableColumns } from "./types";
@@ -76,5 +76,46 @@ describe("ER layout on a large schema", () => {
     const l = layout(g, "tb", { expanded: "all" });
     expect(performance.now() - t0).toBeLessThan(3000);
     expect(new Set(l.nodes.map((n) => n.rank)).size).toBe(20_000);
+  });
+});
+
+describe("ER diagram traced from the table explorer", () => {
+  // The explorer opens the diagram with `er.focus` = the table's name; the
+  // ER tab traces the node `nodeId(schema, focus)`, which must be erGraph's id.
+  it("traces a table by its node id to the tables its foreign keys reach", () => {
+    const g = erGraph("sales", tables).graph;
+    expect(nodeId("sales", "orders")).toBe("sales.orders");
+    const t = erTrace(g, { node: nodeId("sales", "orders") });
+    expect([...t.edges].map((i) => [g.edges[i].from, g.edges[i].to])).toEqual([["sales.customers", "sales.orders"]]);
+    expect([...t.cols].sort()).toEqual(["sales.customers|id", "sales.orders|", "sales.orders|customer_id"]);
+    // From the other end too.
+    expect([...erTrace(g, { node: "sales.customers" }).edges]).toEqual([...t.edges]);
+    // The link is drawn highlighted, not dimmed with the rest.
+    const svg = toSvg(g, layout(g, "lr", { expanded: "all", show: t.cols }), { focus: t, inner: true });
+    const links = svg.match(/<path [^>]*stroke-width[^>]*>/g) ?? [];
+    expect(links.length).toBeGreaterThan(0);
+    expect(links.filter((p) => p.includes('opacity="0.18"'))).toEqual([]);
+  });
+
+  it("a column's trace is lineage's: its key only", () => {
+    const g = erGraph("sales", tables).graph;
+    expect([...erTrace(g, { node: "sales.orders", column: "amount" }).edges]).toEqual([]);
+    expect([...erTrace(g, { node: "sales.orders", column: "customer_id" }).edges]).toHaveLength(1);
+  });
+
+  it("openErDiagram sets the table to trace (focus) on the tab, and again on an open one", async () => {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    const { useStore } = await import("../store");
+    const { openErDiagram } = await import("../components/openTabs");
+    useStore.setState({ tabs: [], activeTabId: null });
+    openErDiagram("conn-1", "sales", "Shop · sales", "orders");
+    const er = () => useStore.getState().tabs.find((t) => t.er)!.er!;
+    expect(er()).toMatchObject({ schema: "sales", focus: "orders" });
+    const first = er().focus_at;
+    expect(first).toEqual(expect.any(Number));
+    openErDiagram("conn-1", "sales", "Shop · sales", "customers");
+    expect(useStore.getState().tabs.filter((t) => t.er)).toHaveLength(1);
+    expect(er().focus).toBe("customers");
+    vi.unstubAllGlobals();
   });
 });
