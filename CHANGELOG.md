@@ -6,6 +6,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- **A table a load created rounded its decimals:** an exact decimal got a bare `NUMERIC`, which is `DECIMAL(18,3)` on DuckDB, `(18,0)` on SQL Server and `(10,0)` on MySQL, so `1.23456` was stored as `1.235` (or `1`). The column now gets the decimal's own precision and scale, or, when they aren't known (Postgres `numeric`), a type wide enough for the rows' digits (`DECIMAL(38, 10)` or more places, `DECIMAL(65, 30)` on MySQL).
+- **Merge, Update and Sync by key with two rows of one key:** into a table without a unique key Merge inserted both, and Update set the row from one of them picked at random. Such a load is now refused before anything is written, naming the key values held by more than one row.
+- **"Delete rows, then insert" and Replace table with no rows** emptied the table without a word (Sync already refused it as almost always an upstream mistake). They are refused the same way when the table exists; the message says to run `DELETE FROM` to empty it on purpose.
+- **MySQL loads of timestamps with a time zone:** the offset was left to the server (MySQL 8.0.19+ moved the time into the session's zone, MariaDB refused it). They are now written as UTC times, and the load says so.
 - **Result toolbar cut off Export in a smaller window:** its buttons dropped their labels only when the result pane was under 768 px wide (in practice, when the AI panel was open), but with Keep and Compare with… the labels need about 1,010 px, so a window of roughly 1,070–1,310 px cut Export in half. The labels now drop whenever they don't fit, and come back when they do; if even the icons don't fit, the toolbar scrolls sideways.
 
 ## 0.5.4 - 2026-12-02

@@ -109,6 +109,12 @@ impl DecimalFit {
         }
     }
 
+    /// Digits before and after the point the widest values have; `None`
+    /// when a value isn't a plain decimal (an exponent, NaN, infinity).
+    pub fn digits(&self) -> Option<(usize, usize)> {
+        (!self.float).then_some((self.int_digits.max(1), self.scale))
+    }
+
     pub fn data_type(&self) -> DataType {
         let p = self.int_digits.max(1) + self.scale;
         if self.float || p > 38 { DataType::Float64 } else { DataType::Decimal128(p as u8, self.scale as i8) }

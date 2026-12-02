@@ -1,10 +1,14 @@
 //! SQL to copy rows into a table of another database: `CREATE TABLE` from
 //! the rows' Arrow types and batched `INSERT` statements, per dialect.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use databrain_connector_core::arrow::array::{Array, RecordBatch};
 use databrain_connector_core::arrow::datatypes::{DataType, Field, SchemaRef};
 use databrain_connector_core::arrow::util::display::ArrayFormatter;
 use databrain_connector_core::traits::{CreateIfMissing, LoadTraits, MergeStyle, StageTable, TextLiteral};
+use databrain_connector_core::value::META_DB_TYPE;
 use databrain_connector_core::{ConnectorKind, quote_ident, quote_literal, quote_path};
 use databrain_result_store::display::{format_options, is_decimal_text};
 
@@ -118,19 +122,28 @@ pub(crate) fn lit_kind(f: &Field) -> Lit {
     }
 }
 
-/// Column type for a `CREATE TABLE` in `dialect`.
-pub fn column_type(dialect: ConnectorKind, f: &Field) -> &'static str {
+/// Column type for a `CREATE TABLE` in `dialect`. An exact decimal gets its
+/// own precision and scale when they are known (Arrow `Decimal128(p, s)`,
+/// or the database type of a decimal kept as text, `numeric(12,2)`), else
+/// the dialect's type for any decimal ([`TypeNames::decimal`]): never a
+/// bare `NUMERIC`, which rounds on MySQL, SQL Server and DuckDB.
+///
+/// [`TypeNames::decimal`]: databrain_connector_core::traits::TypeNames::decimal
+pub fn column_type(dialect: ConnectorKind, f: &Field) -> Cow<'static, str> {
     let t = &lt(dialect).types;
     if is_decimal_text(f) {
-        return t.decimal;
+        return decimal_type(dialect, f.metadata().get(META_DB_TYPE).and_then(|d| precision_scale(d)));
     }
-    match f.data_type() {
+    Cow::Borrowed(match f.data_type() {
         DataType::Boolean => t.boolean,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             t.integer
         }
         DataType::Float16 | DataType::Float32 | DataType::Float64 => t.float,
-        DataType::Decimal128(..) | DataType::Decimal256(..) => t.decimal,
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) => {
+            return decimal_type(dialect, (*s >= 0).then_some((u16::from(*p), *s as u16)));
+        }
+        DataType::Decimal256(p, s) => return decimal_type(dialect, (*s >= 0).then_some((u16::from(*p), *s as u16))),
         DataType::Date32 | DataType::Date64 => t.date,
         DataType::Timestamp(_, tz) => {
             if tz.is_some() {
@@ -142,7 +155,81 @@ pub fn column_type(dialect: ConnectorKind, f: &Field) -> &'static str {
         DataType::Time32(_) | DataType::Time64(_) => t.time,
         DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_) => t.binary,
         _ => t.text,
+    })
+}
+
+/// The type of an exact decimal of precision and scale `ps` (`None`: not
+/// known) in `dialect`. Past the dialect's precision, its widest with the
+/// same scale (a value too large for it is refused, never rounded).
+fn decimal_type(dialect: ConnectorKind, ps: Option<(u16, u16)>) -> Cow<'static, str> {
+    let t = &lt(dialect).types;
+    match (t.decimal_sized, ps) {
+        (Some(d), Some((p, s))) if p > 0 => {
+            let p = p.min(d.max_precision);
+            let s = s.min(d.max_scale).min(p);
+            Cow::Owned(format!("{}({p}, {s})", d.name))
+        }
+        _ => Cow::Borrowed(t.decimal),
     }
+}
+
+/// Precision and scale of a database decimal type: `numeric(12,2)`,
+/// `DECIMAL(10, 3)`, `NUMBER(10)` (scale 0). `None` without them (`numeric`,
+/// `NUMBER`, `money`) or when they don't read (`NUMBER(*,2)`).
+fn precision_scale(db_type: &str) -> Option<(u16, u16)> {
+    let (_, args) = db_type.split_once('(')?;
+    let args = args.split_once(')')?.0;
+    let mut it = args.split(',').map(str::trim);
+    let p: u16 = it.next()?.parse().ok()?;
+    let s: u16 = match it.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    (it.next().is_none() && p > 0).then_some((p, s))
+}
+
+/// The schema to create a table from for `rows`: an exact decimal kept as
+/// text without a known precision and scale gets a scale wide enough for
+/// the digits after the point the rows have, where the dialect's type for
+/// any decimal has fewer (DuckDB's `DECIMAL(38, 10)` and a value with 12),
+/// and the digits before it still fit. Rows that come later (a load that
+/// streams) are not seen.
+pub fn create_schema(dialect: ConnectorKind, schema: &SchemaRef, rows: &[RecordBatch]) -> SchemaRef {
+    let t = &lt(dialect).types;
+    let (Some(sized), Some((p0, s0))) = (t.decimal_sized, precision_scale(t.decimal)) else { return schema.clone() };
+    let mut changed = false;
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let f = f.as_ref().clone();
+            if !is_decimal_text(&f) || f.metadata().get(META_DB_TYPE).and_then(|d| precision_scale(d)).is_some() {
+                return f;
+            }
+            let mut fit = databrain_result_store::spill::DecimalFit::default();
+            for b in rows {
+                if let Some(c) = b.columns().get(i) {
+                    fit.add(c.as_ref());
+                }
+            }
+            let Some((int, scale)) = fit.digits() else { return f };
+            let (int, scale) = (int as u16, scale as u16);
+            if scale <= s0 && int <= p0 - s0 {
+                return f;
+            }
+            let p = sized.max_precision;
+            let s = scale.max(s0).min(sized.max_scale).min(p.saturating_sub(int));
+            if s < scale {
+                return f; // no type holds them all: the dialect's own (an error, never rounding)
+            }
+            changed = true;
+            let mut m = f.metadata().clone();
+            m.insert(META_DB_TYPE.to_string(), format!("decimal({p},{s})"));
+            f.with_metadata(m)
+        })
+        .collect();
+    if changed { Arc::new(databrain_connector_core::arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())) } else { schema.clone() }
 }
 
 /// `CREATE TABLE table (col type, …)` for the columns of `schema`; columns
@@ -303,6 +390,15 @@ pub fn delete_missing_sql(dialect: ConnectorKind, target: &str, stage: &str, key
             format!("DELETE FROM {t} WHERE NOT EXISTS (SELECT 1 FROM {s} src WHERE {on})")
         }
     }
+}
+
+/// The key values the staged rows hold more than once, with how many rows
+/// hold each (NULL keys equal, as the merge matches them): a Merge or Update
+/// by those keys would insert every one of them, or write a row of the table
+/// from one picked at random, so the load is refused before that.
+pub fn duplicate_keys_sql(dialect: ConnectorKind, stage: &str, keys: &[String]) -> String {
+    let list = keys.iter().map(|k| quote_ident(dialect, k)).collect::<Vec<_>>().join(", ");
+    format!("SELECT {list}, COUNT(*) FROM {} GROUP BY {list} HAVING COUNT(*) > 1", quote_path(dialect, stage))
 }
 
 /// Engines that update/merge with a native `MERGE`; the others use
@@ -502,11 +598,23 @@ pub(crate) fn literal(cell: Option<&str>, kind: Lit, dialect: ConnectorKind) -> 
         // Oracle reads text as a timestamp only with NLS settings, and its
         // literal wants a space before the offset: `TIMESTAMP '… +02:00'`.
         Lit::TimestampTz if l.typed_datetime_literals => format!("TIMESTAMP {}", quote_literal(&spaced_offset(s))),
-        // The same text escaper as parameters (connector-core).
-        _ => match l.text_literal {
-            TextLiteral::NPrefix => format!("N{}", databrain_connector_core::sql::quote_string(s, dialect)),
-            TextLiteral::BackslashEscaped | TextLiteral::Plain => databrain_connector_core::sql::quote_string(s, dialect),
+        // No type keeps the offset (MySQL's DATETIME): the instant as UTC,
+        // whatever the session's time zone and the server's version (MySQL
+        // 8.0.19+ would read an offset into the session's zone, MariaDB
+        // refuses it).
+        Lit::TimestampTz if l.utc_timestamps => match databrain_connector_core::value::parse_datetime(s) {
+            Some(us) => text_literal(&databrain_connector_core::value::format_timestamp(us), dialect),
+            None => text_literal(s, dialect),
         },
+        _ => text_literal(s, dialect),
+    }
+}
+
+/// The same text escaper as parameters (connector-core).
+fn text_literal(s: &str, dialect: ConnectorKind) -> String {
+    match lt(dialect).text_literal {
+        TextLiteral::NPrefix => format!("N{}", databrain_connector_core::sql::quote_string(s, dialect)),
+        TextLiteral::BackslashEscaped | TextLiteral::Plain => databrain_connector_core::sql::quote_string(s, dialect),
     }
 }
 
@@ -1461,6 +1569,103 @@ mod tests {
             delete_missing_sql(K::Mysql, "t", "s", Keys::nullable(&keys[..1]))
                 .starts_with("DELETE FROM `t` WHERE NOT EXISTS (SELECT 1 FROM `s` src WHERE src.`id` <=> `t`.`id`)")
         );
+    }
+
+    /// A new table's exact decimals never get a type that rounds them: their
+    /// own precision and scale when known (Arrow or the database type of a
+    /// decimal kept as text), else the dialect's type for any decimal, which
+    /// is never a bare NUMERIC/DECIMAL where that has a small default scale
+    /// (MySQL `(10, 0)`, SQL Server `(18, 0)`, DuckDB `(18, 3)`).
+    #[test]
+    fn decimal_columns_keep_their_digits() {
+        use ConnectorKind as K;
+        let text =
+            |db: &str| Field::new("amount", DataType::Utf8, true).with_metadata(std::collections::HashMap::from([(META_DB_TYPE.to_string(), db.to_string())]));
+        let arrow = Field::new("amount", DataType::Decimal128(12, 5), true);
+        let wide = Field::new("amount", DataType::Decimal128(38, 20), true);
+        let unknown = text("numeric");
+        // (dialect, Decimal128(12, 5), text numeric(12,5), text numeric without (p, s), Decimal128(38, 20))
+        for (k, sized, any, widest) in [
+            (K::Postgres, "NUMERIC(12, 5)", "NUMERIC", "NUMERIC(38, 20)"),
+            (K::Mysql, "DECIMAL(12, 5)", "DECIMAL(65, 30)", "DECIMAL(38, 20)"),
+            (K::Mssql, "DECIMAL(12, 5)", "DECIMAL(38, 10)", "DECIMAL(38, 20)"),
+            (K::Duckdb, "DECIMAL(12, 5)", "DECIMAL(38, 10)", "DECIMAL(38, 20)"),
+            (K::Sqlite, "NUMERIC", "NUMERIC", "NUMERIC"),
+            (K::Oracle, "NUMBER(12, 5)", "NUMBER", "NUMBER(38, 20)"),
+            (K::Snowflake, "DECIMAL(12, 5)", "DECIMAL(38, 10)", "DECIMAL(38, 20)"),
+            (K::Databricks, "DECIMAL(12, 5)", "DECIMAL(38, 10)", "DECIMAL(38, 20)"),
+            (K::Bigquery, "BIGNUMERIC", "BIGNUMERIC", "BIGNUMERIC"),
+            (K::Clickhouse, "Decimal(12, 5)", "Decimal(38, 10)", "Decimal(38, 20)"),
+        ] {
+            assert_eq!(column_type(k, &arrow), sized, "{k:?} Decimal128");
+            assert_eq!(column_type(k, &text("numeric(12,5)")), sized, "{k:?} numeric(12,5)");
+            assert_eq!(column_type(k, &text("DECIMAL(12, 5)")), sized, "{k:?} DECIMAL(12, 5)");
+            assert_eq!(column_type(k, &unknown), any, "{k:?} numeric");
+            assert_eq!(column_type(k, &wide), widest, "{k:?} Decimal128(38, 20)");
+        }
+        // Past the dialect's limits: its widest, the scale kept where it fits.
+        assert_eq!(column_type(K::Duckdb, &text("numeric(50,4)")), "DECIMAL(38, 4)");
+        assert_eq!(column_type(K::Mysql, &text("numeric(60,40)")), "DECIMAL(60, 30)");
+        assert_eq!(column_type(K::Mssql, &text("NUMBER(10)")), "DECIMAL(10, 0)");
+        for unread in ["money", "NUMBER", "NUMBER(*,2)", "newdecimal"] {
+            assert_eq!(column_type(K::Duckdb, &text(unread)), "DECIMAL(38, 10)", "{unread}");
+        }
+
+        // Decimal text without (p, s): the rows' digits after the point, where
+        // the dialect's type for any decimal has fewer.
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), unknown.clone()]));
+        let b = |v: &[Option<&str>]| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..v.len() as i64)), Arc::new(StringArray::from(v.to_vec()))])
+                .unwrap()
+        };
+        let typed = |k: K, rows: &[RecordBatch]| column_type(k, create_schema(k, &schema, rows).field(1)).into_owned();
+        let few = b(&[Some("1.23456"), None, Some("-12.5")]);
+        assert_eq!(typed(K::Duckdb, std::slice::from_ref(&few)), "DECIMAL(38, 10)", "10 places hold them");
+        let many = b(&[Some("1.234567890123"), Some("123456.5")]);
+        assert_eq!(typed(K::Duckdb, std::slice::from_ref(&many)), "DECIMAL(38, 12)");
+        assert_eq!(typed(K::Mssql, &[few.clone(), many.clone()]), "DECIMAL(38, 12)", "every batch held");
+        assert_eq!(typed(K::Mysql, std::slice::from_ref(&many)), "DECIMAL(65, 30)", "30 places hold them");
+        assert_eq!(typed(K::Postgres, std::slice::from_ref(&many)), "NUMERIC", "NUMERIC holds anything");
+        // 30 digits before the point and 12 after: no 38-digit type holds both, so the dialect's own (refused, not rounded).
+        let huge = b(&[Some("123456789012345678901234567890.123456789012")]);
+        assert_eq!(typed(K::Duckdb, &[huge]), "DECIMAL(38, 10)");
+        assert_eq!(typed(K::Duckdb, &[b(&[Some("1e5")])]), "DECIMAL(38, 10)");
+        assert_eq!(typed(K::Duckdb, &[]), "DECIMAL(38, 10)");
+        // The SQL a load runs.
+        assert_eq!(
+            create_table_sql(K::Duckdb, "t", &create_schema(K::Duckdb, &schema, &[many])),
+            r#"CREATE TABLE "t" ("id" BIGINT NOT NULL, "amount" DECIMAL(38, 12))"#
+        );
+    }
+
+    /// MySQL keeps no offset: a timestamp with a time zone goes in as its
+    /// UTC time (the same instant), whatever the session's time zone.
+    #[test]
+    fn mysql_timestamps_with_a_zone_are_written_in_utc() {
+        use ConnectorKind as K;
+        assert_eq!(literal(Some("2026-01-01 02:00:00+02:00"), Lit::TimestampTz, K::Mysql), "'2026-01-01 00:00:00'");
+        assert_eq!(literal(Some("2026-01-01T00:30:00.25-05:30"), Lit::TimestampTz, K::Mysql), "'2026-01-01 06:00:00.25'");
+        assert_eq!(literal(Some("2026-01-01 00:00:00Z"), Lit::TimestampTz, K::Mysql), "'2026-01-01 00:00:00'");
+        // Text that doesn't read as a timestamp is left to the server.
+        assert_eq!(literal(Some("soon"), Lit::TimestampTz, K::Mysql), "'soon'");
+        // Elsewhere the offset stays.
+        assert_eq!(literal(Some("2026-01-01 02:00:00+02:00"), Lit::TimestampTz, K::Postgres), "'2026-01-01 02:00:00+02:00'");
+        // Through the INSERT a load writes, from an Arrow timestamp in +02:00.
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into())), true)]));
+        let at = TimestampMicrosecondArray::from(vec![Some(1_767_225_600_000_000i64), None]).with_timezone("+02:00");
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(at)]).unwrap();
+        let (sql, _) = InsertSql::new(K::Mysql, "t", &schema, BatchSize { rows: 10, bytes: MB }).next(&batch, 0, None).unwrap().unwrap();
+        assert_eq!(sql, "INSERT INTO `t` (`at`) VALUES ('2026-01-01 00:00:00'), (NULL)");
+        assert_eq!(column_type(K::Mysql, schema.field(0)), "DATETIME(6)");
+    }
+
+    /// The check a Merge, Update or Sync runs on its staged rows first.
+    #[test]
+    fn duplicate_keys_query() {
+        use ConnectorKind as K;
+        let keys = vec!["id".to_string(), "day".to_string()];
+        assert_eq!(duplicate_keys_sql(K::Postgres, "s", &keys), r#"SELECT "id", "day", COUNT(*) FROM "s" GROUP BY "id", "day" HAVING COUNT(*) > 1"#);
+        assert_eq!(duplicate_keys_sql(K::Mssql, "#s", &keys[..1]), "SELECT [id], COUNT(*) FROM [#s] GROUP BY [id] HAVING COUNT(*) > 1");
     }
 
     /// Timestamps with a time zone load into Oracle as typed literals (text

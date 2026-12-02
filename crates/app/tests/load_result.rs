@@ -377,6 +377,29 @@ async fn sync_mirrors_the_rows_by_key() {
     assert!(e.message.contains("Sync would delete every row"), "{}", e.message);
     let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
     assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("23"));
+    assert!(e.message.contains("To empty it on purpose, run DELETE FROM people"), "{}", e.message);
+
+    // "Delete rows, then insert" and Replace table would empty it too: refused the same way.
+    for (mode, what) in
+        [(LoadMode::Truncate, "\"Delete rows, then insert\" would delete every row of people"), (LoadMode::Replace, "Replace table would leave empty people")]
+    {
+        let e = api::load_result(&st, &empty.id, args(mode), "s4").await.unwrap_err();
+        assert!(e.message.contains(&format!("The step has no rows: {what} in copy")), "{mode:?}: {}", e.message);
+        assert!(e.message.contains("run DELETE FROM people on copy"), "{}", e.message);
+        let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
+        assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("23"), "{mode:?}");
+    }
+    // Allowed: no rows appended (nothing is lost), and no rows into a table
+    // that doesn't exist yet (it is created, empty).
+    let rep = api::load_result(&st, &empty.id, args(LoadMode::Append), "s5").await.unwrap();
+    assert_eq!(rep.rows, 0);
+    for (mode, table) in [(LoadMode::Truncate, "fresh_t"), (LoadMode::Replace, "fresh_r")] {
+        let rep = api::load_result(&st, &empty.id, LoadResultArgs { table: table.into(), ..args(mode) }, "s6").await.unwrap();
+        assert!(rep.rows == 0 && rep.created_table == (mode == LoadMode::Truncate), "{mode:?}: {rep:?}");
+        assert!(run(&st, &target, &format!("select count(*) from {table}")).await.error.is_none(), "{mode:?}: {table} created");
+    }
+    let n = run(&st, &target, "select count(*) from people").await.result.unwrap();
+    assert_eq!(api::fetch_page(&st, n.id, Default::default(), 0, 1).await.unwrap().rows[0][0].as_deref(), Some("23"));
 }
 
 async fn run_as(

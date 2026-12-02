@@ -246,12 +246,16 @@ enum Act {
     Insert { label: String, table: String, target: bool },
     /// Can't be built (no rows to plan with).
     Skip { label: String, reason: String },
+    /// A query on the staged rows that must return nothing: key values held
+    /// by more than one row (`keys`, the key columns), which `mode` would
+    /// write into `table` ambiguously.
+    DuplicateKeys { label: String, sql: String, keys: Vec<String>, mode: LoadMode, table: String },
 }
 
 impl Act {
     fn label(&self) -> &str {
         match self {
-            Act::User { label, .. } | Act::Sql { label, .. } | Act::Insert { label, .. } | Act::Skip { label, .. } => label,
+            Act::User { label, .. } | Act::Sql { label, .. } | Act::Insert { label, .. } | Act::Skip { label, .. } | Act::DuplicateKeys { label, .. } => label,
         }
     }
 }
@@ -1120,9 +1124,31 @@ impl QueryEngine {
             vec![]
         };
 
+        // The rows at hand (all of them, or a stream's first batch): a new
+        // table's decimals get room for their digits.
+        let held: &[RecordBatch] = rows.map_or(&[], |r| &r.batches);
         let mut plan = Vec::new();
         for (i, s) in before.iter().enumerate() {
             plan.push(Act::User { label: format!("Before SQL {}", i + 1), sql: s.clone() });
+        }
+        // No rows would empty the table (Sync: delete every row; Delete rows
+        // then insert; Replace table): almost always an upstream mistake, so
+        // refused. A missing table loses nothing.
+        if rows.is_some_and(|r| r.count() == 0) {
+            let would = match spec.mode {
+                LoadMode::Sync if exists => Some("Sync would delete every row of"),
+                LoadMode::Truncate if exists => Some("\"Delete rows, then insert\" would delete every row of"),
+                LoadMode::Replace if exists => Some("Replace table would leave empty"),
+                _ => None,
+            };
+            if let Some(would) = would {
+                return Err(EngineError::new(
+                    "invalid",
+                    format!(
+                        "The step has no rows: {would} {table} in {conn}. To empty it on purpose, run DELETE FROM {table} on {conn} (in a query tab, or a query step before this one)."
+                    ),
+                ));
+            }
         }
         let mut creates = false;
         let mut permanent_stage = None;
@@ -1143,9 +1169,11 @@ impl QueryEngine {
                         notices
                             .push(format!("{table} doesn't exist in {conn}: {} creates it from the rows' columns.", if dry { "the run" } else { "this run" }));
                         plan.push(match &schema {
-                            Some(s) => {
-                                Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_if_missing_sql(dialect, &table, s), kind: ActKind::Ddl }
-                            }
+                            Some(s) => Act::Sql {
+                                label: "Create table".into(),
+                                sql: sqlgen::create_table_if_missing_sql(dialect, &table, &sqlgen::create_schema(dialect, s, held)),
+                                kind: ActKind::Ddl,
+                            },
                             None => no_rows("Create table"),
                         });
                     }
@@ -1162,7 +1190,8 @@ impl QueryEngine {
                 plan.push(Act::Sql { label: "Drop table".into(), sql: sqlgen::drop_table_sql(dialect, &table), kind: ActKind::Ddl });
                 match &schema {
                     Some(s) => {
-                        plan.push(Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_sql(dialect, &table, s), kind: ActKind::Ddl });
+                        let created = sqlgen::create_schema(dialect, s, held);
+                        plan.push(Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_sql(dialect, &table, &created), kind: ActKind::Ddl });
                         plan.push(Act::Insert { label: "Insert rows".into(), table: table.clone(), target: true });
                     }
                     None => plan.push(no_rows("Create table and insert rows")),
@@ -1174,15 +1203,6 @@ impl QueryEngine {
                     LoadMode::Merge => "Merge",
                     _ => "Sync",
                 };
-                // No rows would delete the whole table: almost always an upstream mistake.
-                if spec.mode == LoadMode::Sync && rows.is_some_and(|r| r.count() == 0) {
-                    return Err(EngineError::new(
-                        "invalid",
-                        format!(
-                            "The step has no rows: Sync would delete every row of {table} in {conn}. Use \"Delete rows, then insert\" to empty it on purpose."
-                        ),
-                    ));
-                }
                 if !exists {
                     if before.is_empty() {
                         return Err(EngineError::new("invalid", format!("{what} needs an existing table: {table} doesn't exist in {conn}{}.", reason())));
@@ -1205,6 +1225,13 @@ impl QueryEngine {
                             kind: ActKind::Stage,
                         });
                         plan.push(Act::Insert { label: "Stage rows".into(), table: stage.clone(), target: false });
+                        plan.push(Act::DuplicateKeys {
+                            label: "Check the keys are unique".into(),
+                            sql: sqlgen::duplicate_keys_sql(dialect, &stage, &keys),
+                            keys: keys.clone(),
+                            mode: spec.mode,
+                            table: table.clone(),
+                        });
                         let nullable = if exists { self.nullable_keys(connection_id, &table, &keys).await } else { keys.clone() };
                         let keys = sqlgen::Keys { all: &keys, nullable: &nullable };
                         let writes = if spec.mode == LoadMode::Update {
@@ -1238,6 +1265,24 @@ impl QueryEngine {
         }
         for (i, s) in after.iter().enumerate() {
             plan.push(Act::User { label: format!("After SQL {}", i + 1), sql: s.clone() });
+        }
+        if dialect.traits().load.is_some_and(|l| l.utc_timestamps)
+            && let Some(s) = &schema
+        {
+            let zoned: Vec<&str> = s
+                .fields()
+                .iter()
+                .filter(|f| matches!(f.data_type(), databrain_connector_core::arrow::datatypes::DataType::Timestamp(_, Some(_))))
+                .map(|f| f.name().as_str())
+                .collect();
+            if !zoned.is_empty() {
+                notices.push(format!(
+                    "{} has no type that keeps a time zone: {} {} written as UTC times (the same instants, without their offsets).",
+                    engine_name(dialect),
+                    zoned.join(", "),
+                    if zoned.len() == 1 { "is" } else { "are" }
+                ));
+            }
         }
         let (mut batch, lowered) = sqlgen::batch_limits(dialect).resolve(spec.batch_rows, spec.batch_kb);
         notices.extend(lowered);
@@ -1302,8 +1347,9 @@ fn fit_packet(batch: &mut sqlgen::BatchSize, packet: Option<usize>, user_set: bo
 }
 
 fn created_notice(p: &Prepared, rows: &LoadRows) -> String {
-    let cols: Vec<String> = rows.schema.fields().iter().take(12).map(|f| format!("{} {}", f.name(), sqlgen::column_type(p.dialect, f))).collect();
-    let more = rows.schema.fields().len().saturating_sub(12);
+    let schema = sqlgen::create_schema(p.dialect, &rows.schema, &rows.batches);
+    let cols: Vec<String> = schema.fields().iter().take(12).map(|f| format!("{} {}", f.name(), sqlgen::column_type(p.dialect, f))).collect();
+    let more = schema.fields().len().saturating_sub(12);
     format!(
         "Created table {} in {} from the rows' columns: {}{}",
         p.table,
@@ -2473,6 +2519,22 @@ async fn run_plan(
                     rec.push(LoadCheck { label: label.clone(), sql: String::new(), status: "unchecked".into(), message: Some(reason.clone()) });
                 }
             }
+            Act::DuplicateKeys { label, sql, keys, mode, table } => {
+                let started = std::time::Instant::now();
+                let r = first_rows(&p.session, sql, 6, cancel).await.and_then(|dups| match dups.is_empty() {
+                    true => Ok(()),
+                    false => Err(EngineError::new("invalid", duplicate_keys_message(&dups, keys, *mode, table))),
+                });
+                obs.event(LoadEvent::Statement {
+                    label: label.clone(),
+                    sql: sql.clone(),
+                    rows: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: r.as_ref().err().map(|e| e.message.clone()),
+                });
+                push(&mut record, label, sql, &r, None);
+                r?;
+            }
         }
     }
     let written = if staged > 0 || p.plan.iter().any(|a| matches!(a, Act::Insert { target: false, .. })) { affected.unwrap_or(staged) } else { inserted };
@@ -2493,6 +2555,8 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
             }
             Act::User { label, sql } => (label.clone(), sql.sql().to_string(), false),
             Act::Sql { label, sql, kind } => (label.clone(), sql.clone(), created_before && *kind != ActKind::Ddl),
+            // It reads the staging table, which the plan creates.
+            Act::DuplicateKeys { label, sql, .. } => (label.clone(), sql.clone(), true),
             Act::Insert { label, table, target } => {
                 let schema = p.schema.clone().unwrap_or_else(|| rows.schema.clone());
                 let b = sqlgen::InsertSql::new(p.dialect, table, &schema, p.batch);
@@ -2536,6 +2600,75 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
         }
         checks.push(c);
     }
+}
+
+/// The first `n` rows of `sql` as text (NULL as `None`); the rest isn't read.
+async fn first_rows(session: &Arc<dyn Session>, sql: &str, n: usize, cancel: &CancellationToken) -> Result<Vec<Vec<Option<String>>>> {
+    use databrain_connector_core::arrow::array::Array;
+    use databrain_connector_core::arrow::util::display::{ArrayFormatter, FormatOptions};
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("cancelled", "Cancelled"));
+    }
+    // Dropped once `n` rows are read: the stream ends.
+    let opts = ExecOptions { cancel: cancel.clone(), max_rows: Some(n), ..Default::default() };
+    let mut stream = session.execute(Statement::internal(sql), opts).await?;
+    let mut out = Vec::new();
+    while out.len() < n {
+        match stream.next().await {
+            Some(Ok(StreamEvent::Batch(b))) => {
+                let fmts = b
+                    .columns()
+                    .iter()
+                    .map(|a| ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| EngineError::new("internal", e.to_string()))?;
+                for i in 0..b.num_rows().min(n - out.len()) {
+                    out.push(b.columns().iter().zip(&fmts).map(|(a, f)| (!a.is_null(i)).then(|| f.value(i).to_string())).collect());
+                }
+            }
+            Some(Ok(StreamEvent::Done(_))) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("cancelled", "Cancelled"));
+    }
+    Ok(out)
+}
+
+/// Why a load by key is refused: the key values `dups` (key columns, then
+/// the count of rows; at most 5 shown, a sixth says there are more) are
+/// held by more than one row.
+fn duplicate_keys_message(dups: &[Vec<Option<String>>], keys: &[String], mode: LoadMode, table: &str) -> String {
+    let shown: Vec<String> = dups
+        .iter()
+        .take(5)
+        .map(|row| {
+            let key = keys
+                .iter()
+                .zip(row)
+                .map(|(k, v)| match v.as_deref() {
+                    None => format!("{k} NULL"),
+                    Some(v) if v.parse::<f64>().is_ok() => format!("{k} = {v}"),
+                    Some(v) => format!("{k} = '{v}'"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = row.get(keys.len()).cloned().flatten().unwrap_or_default();
+            format!("{key} ({n} rows)")
+        })
+        .collect();
+    let more = if dups.len() > 5 { "; and more" } else { "" };
+    let what = match mode {
+        LoadMode::Update => format!("Update would set each matching row of {table} from one of them, picked at random"),
+        LoadMode::Sync => format!("Sync would insert them all into {table}, or set a row of it from one of them picked at random"),
+        _ => format!("Merge would insert them all into {table}, or set a row of it from one of them picked at random"),
+    };
+    format!(
+        "More than one of the rows has the same key: {}{more}. {what}. Remove the duplicates in the rows (DISTINCT, GROUP BY) or choose key columns that identify one row; nothing was written.",
+        shown.join("; ")
+    )
 }
 
 /// `SELECT … WHERE 1 = 0` on `table`: (exists, its columns, why not).

@@ -231,8 +231,16 @@ function BatchFields({ node, kind, onChange }: { node: JobNode; kind?: string; o
 
 export const LOAD_MODES: { mode: LoadMode; text: string; hint: string }[] = [
   { mode: "append", text: "Insert", hint: "Insert the rows. A missing table can be created from the rows' columns." },
-  { mode: "truncate", text: "Delete rows, then insert", hint: "Delete every row of the table, then insert. A missing table can be created." },
-  { mode: "replace", text: "Replace table", hint: "Drop the table if it exists and create it again from the rows' columns, then insert." },
+  {
+    mode: "truncate",
+    text: "Delete rows, then insert",
+    hint: "Delete every row of the table, then insert. A missing table can be created. Without rows it is refused (it would empty the table).",
+  },
+  {
+    mode: "replace",
+    text: "Replace table",
+    hint: "Drop the table if it exists and create it again from the rows' columns, then insert. Without rows it is refused (it would empty the table).",
+  },
   { mode: "update", text: "Update by key", hint: "The table must exist. Rows whose key columns match are updated; the others are ignored." },
   { mode: "merge", text: "Merge (upsert) by key", hint: "The table must exist. Rows whose key columns match are updated, the others inserted." },
   {
