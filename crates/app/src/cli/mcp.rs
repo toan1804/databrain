@@ -75,16 +75,25 @@ async fn serve() -> ExitCode {
         // The thin Oracle driver downloaded by the app, and where it comes from.
         crate::api::oracle_agent_settings(&ws, dir);
     }
-    let server = McpServer { engine: engine.clone(), hub };
+    let server = McpServer { engine, hub };
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    let served = server.serve(stdin, tokio::io::stdout()).await;
-    // Its queries leave the app's Running now with it.
-    engine.unpublish();
-    // Results and DuckDB work kept on disk don't outlive the server.
-    crate::api::remove_spill_folders(&engine);
-    if let Err(e) = served {
+    if let Err(e) = serve_until_closed(&server, stdin, tokio::io::stdout()).await {
         tracing::error!("MCP server stopped: {e}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Serve MCP on `reader` / `writer` until the client closes its end, then
+/// leave nothing behind: the server's queries leave the app's Running now,
+/// and its results and DuckDB work kept on disk are deleted.
+pub async fn serve_until_closed<R, W>(server: &McpServer, reader: R, writer: W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let served = server.serve(reader, writer).await;
+    server.engine.unpublish();
+    crate::api::remove_spill_folders(&server.engine);
+    served
 }
