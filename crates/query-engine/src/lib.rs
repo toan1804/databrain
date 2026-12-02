@@ -115,10 +115,10 @@ pub struct RunRequest {
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub reuse_parts: bool,
-    /// The assistant's combined query (docs/design/combined-phase4.md §2):
-    /// the connections its parts may be on and the masks of each part's
-    /// rows. Without it the assistant's and MCP's runs refuse parts. Only
-    /// in-process callers set it, never the UI.
+    /// The assistant's combined query (docs/design/combined-phase4.md §2,
+    /// and an MCP client's, §3): the connections its parts may be on and
+    /// the masks of each part's rows. Without it the assistant's and MCP's
+    /// runs refuse parts. Only in-process callers set it, never the UI.
     #[serde(skip)]
     #[ts(skip)]
     pub ai_parts: Option<std::sync::Arc<AiParts>>,

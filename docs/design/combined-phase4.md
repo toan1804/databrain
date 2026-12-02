@@ -19,6 +19,13 @@ masked DuckDB sessions refuse SQL built from text (`refuse_built_queries`)
 and drop the `results` tables a statement doesn't name (`evict_unnamed`),
 except in a file instance the user's tabs share (AI external access on),
 where the user's loads are kept (docs/TODO.md).
+PR 3 (2026-12-01): over MCP, as in the chat, one approval always (a
+part is read whole, a plain read is capped): "its decision is Ask" in §3
+is that approval, so every part's connection must accept the client's
+approval, else elicitation (its question lists each part's connection and
+environment), else refused; the call's own connection counts only as a part's. The
+refusal advises DataBrain's query tab (MCP has no Run in tab);
+`run_query`'s tool description says how to write one.
 Parent: [cross-connection-queries.md](cross-connection-queries.md)
 §6, §9, §11. Phase 3: [combined-phase3.md](combined-phase3.md).
 
@@ -152,9 +159,10 @@ you ask the user once, parts are read whole (at most 100,000 rows each)."
 
 ## 3. MCP (its own PR, after §2)
 
-The same branch. Approval: every part's connection whose decision is Ask must
-allow client approval (`mcp_client_approves`), else elicitation, else
-refused; any part needing the user's own confirmation refuses the call.
+The same branch. Approval: the one approval of §2.2 (the combined statement's
+Ask) is the client's only when every part's connection allows client
+approval (`mcp_client_approves`), else elicitation, else refused; any part
+needing the user's own confirmation refuses the call.
 
 `gate()` already reads `mcp_client_approves` from the connection the call
 runs on: an MCP call names its connection (`mcp.rs:286-300` builds the

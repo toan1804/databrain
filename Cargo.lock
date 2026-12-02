@@ -1808,6 +1808,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ts-rs",
+ "unicode-normalization",
  "uuid",
 ]
 

@@ -4,10 +4,31 @@ use super::{Caller, ToolContext, mcp_ask_help};
 use crate::policy::Decision;
 use crate::types::{AiError, Result};
 
+/// Over MCP, who stands in for DataBrain's question: the client's own tool
+/// approval where every connection that asks accepts it, else the user
+/// through the client (elicitation).
+pub(super) struct McpApprovers<'a> {
+    /// Every connection that asks accepts the client's approval.
+    pub client_approves: bool,
+    /// The connections that would have to accept it, as the guide names
+    /// them ([`super::connection_label`]): asked for only when a refusal
+    /// shows the guide.
+    pub help_for: &'a (dyn Fn() -> Vec<String> + Send + Sync),
+}
+
 impl ToolContext {
     /// Ask about `tool` as `decision` says; audited on `on`, the connection
     /// it works on.
     pub(super) async fn gate(&self, tool: &str, on: &str, decision: Decision, summary: &str, detail: &Value) -> Result<Value> {
+        // The connections are read only when the guide is shown.
+        let name = || vec![super::connection_label(&self.profile, &self.engine.workspace().list_connections().unwrap_or_default())];
+        let approvers = McpApprovers { client_approves: self.profile.ai_policy.mcp_client_approves, help_for: &name };
+        self.gate_as(tool, on, decision, summary, detail, &approvers).await
+    }
+
+    /// [`Self::gate`] with, over MCP, `approvers` in place of the call's
+    /// connection (a combined query's parts' connections).
+    pub(super) async fn gate_as(&self, tool: &str, on: &str, decision: Decision, summary: &str, detail: &Value, approvers: &McpApprovers<'_>) -> Result<Value> {
         // What only the user may approve says so to the host, so nothing
         // approves it for them (the app's Auto-approve).
         let only_user = matches!(decision, Decision::Confirm(_));
@@ -35,7 +56,7 @@ impl ToolContext {
                     // The connection accepts the client's own tool approval:
                     // the call already went through it, so DataBrain doesn't
                     // ask again (whatever "AI may run queries" says).
-                    if self.profile.ai_policy.mcp_client_approves {
+                    if approvers.client_approves {
                         self.audit_on(on, tool, detail, "approved by MCP client", Some(&reason));
                         return Ok(detail.clone());
                     }
@@ -44,7 +65,7 @@ impl ToolContext {
                         return Err(AiError::Policy(format!(
                             "{reason}. DataBrain asks the user before this, and {}. {}",
                             self.host.cannot_ask_reason(),
-                            mcp_ask_help(&self.profile.name)
+                            mcp_ask_help(&(approvers.help_for)())
                         )));
                     }
                 }
@@ -69,7 +90,7 @@ impl ToolContext {
                         Err(AiError::Policy(format!(
                             "{reason}. DataBrain asked the user through this MCP client, but {}. {}",
                             self.host.cannot_ask_reason(),
-                            mcp_ask_help(&self.profile.name)
+                            mcp_ask_help(&(approvers.help_for)())
                         )))
                     }
                     None => {

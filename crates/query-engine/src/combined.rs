@@ -168,12 +168,13 @@ impl QueryEngine {
         // refusal names none (the assistant sees no connection's name).
         // A job's steps are its user's (who owns its connections), as `dbr`'s;
         // a notebook's cells too. A dashboard's chart pins one connection.
-        // The assistant's own (docs/design/combined-phase4.md §2): with a
-        // scope, only parts naming an id in it (it resolved and checked
-        // them), anything else refused as without one.
+        // The assistant's own (docs/design/combined-phase4.md §2), and an
+        // MCP client's through it (§3): with a scope, only parts naming an
+        // id in it (it resolved and checked them), anything else refused as
+        // without one.
         let elsewhere = match origin {
             Origin::User | Origin::Cli | Origin::Job => session_key.starts_with("dash:").then_some("a dashboard"),
-            Origin::Ai if scope.is_some() => None,
+            Origin::Ai | Origin::Mcp if scope.is_some() => None,
             o => Some(o.as_str()),
         };
         // A stand-in for every name, so the answer never depends on which

@@ -1,7 +1,8 @@
-//! The assistant's combined query (docs/design/combined-phase4.md §2):
-//! `run_query` over parts on several connections, each under its own
-//! connection's rules, asked once, its rows masked and shared as the parts'
-//! connections say. Every allowed case next to its refused one.
+//! The assistant's combined query (docs/design/combined-phase4.md §2, and
+//! an MCP client's, §3): `run_query` over parts on several connections,
+//! each under its own connection's rules, asked once, its rows masked and
+//! shared as the parts' connections say. Every allowed case next to its
+//! refused one.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -253,12 +254,339 @@ async fn parts_are_checked_on_their_own_connections() {
     fx.ws.save_connection(p).unwrap();
     let o = run(JOIN.replace("@CRM", "@\"Prod CRM\""), None).await;
     assert!(o.contains("returned 3 rows"), "{o}");
-    // Only one statement, and not over MCP yet.
+    // Only one statement.
     let o = run(format!("select 1; {JOIN}"), None).await;
     assert!(o.contains("on its own: one statement"), "{o}");
-    let mcp = ToolContext { caller: Caller::Mcp, ..fx.ctx(host.clone(), None) };
-    let o = mcp.call("run_query", &json!({"sql": JOIN})).await.content;
-    assert!(o.starts_with("ERROR") && o.contains("not over MCP yet"), "{o}");
+}
+
+/// Shared with MCP, reading without asking.
+fn mcp_open() -> AiPolicy {
+    AiPolicy { mcp_enabled: true, ..open() }
+}
+
+/// An MCP client that can't carry DataBrain's question (no elicitation).
+struct Mute(AtomicUsize);
+#[async_trait::async_trait]
+impl ToolHost for Mute {
+    async fn approve(&self, _tool: &str, _summary: &str, _detail: &Value) -> Option<Value> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+    fn can_ask(&self) -> bool {
+        false
+    }
+}
+
+impl Fx {
+    /// An MCP client's call on the Shop connection.
+    fn mcp(&self, host: Arc<dyn ToolHost>) -> ToolContext {
+        ToolContext { caller: Caller::Mcp, session_id: None, ..self.ctx(host, None) }
+    }
+
+    /// The two latest audit decisions of `run_query`, newest first: the
+    /// approval's and then "executed", or the refusal's after the gate's.
+    fn last_decisions(&self) -> (String, String) {
+        let mut d = self.ws.list_audit(50).unwrap().into_iter().filter(|a| a.tool == "run_query").map(|a| a.decision);
+        let newest = d.next().unwrap_or_default();
+        (newest, d.next().unwrap_or_default())
+    }
+
+    fn set_policy(&self, id: &str, f: impl FnOnce(&mut AiPolicy)) {
+        let mut p = self.ws.get_connection(id).unwrap();
+        f(&mut p.ai_policy);
+        self.ws.save_connection(p).unwrap();
+    }
+}
+
+/// An MCP client that can carry DataBrain's question: records each one and
+/// answers it as `answer` says.
+struct Client {
+    questions: Mutex<Vec<String>>,
+    answer: Answer,
+    quiet: std::sync::atomic::AtomicBool,
+}
+#[derive(Clone, Copy)]
+enum Answer {
+    Yes,
+    No,
+    /// No answer, and none to come (a timeout, or the client went away).
+    Quiet,
+    /// Never answers: the call waits until it is stopped.
+    Wait,
+}
+impl Client {
+    fn new(answer: Answer) -> Arc<Self> {
+        Arc::new(Self { questions: Mutex::new(vec![]), answer, quiet: Default::default() })
+    }
+    fn asked(&self) -> usize {
+        self.questions.lock().len()
+    }
+}
+#[async_trait::async_trait]
+impl ToolHost for Client {
+    async fn approve(&self, _tool: &str, summary: &str, detail: &Value) -> Option<Value> {
+        self.questions.lock().push(summary.to_string());
+        match self.answer {
+            Answer::Yes => Some(detail.clone()),
+            Answer::No => None,
+            Answer::Quiet => {
+                self.quiet.store(true, Ordering::SeqCst);
+                None
+            }
+            Answer::Wait => std::future::pending().await,
+        }
+    }
+    fn can_ask(&self) -> bool {
+        !self.quiet.load(Ordering::SeqCst)
+    }
+    fn cannot_ask_reason(&self) -> String {
+        "this MCP client didn't answer DataBrain's question".into()
+    }
+}
+
+/// Over MCP (§3) a combined query is approved once, as in the chat (each
+/// part is read whole, a plain read is capped): by the client's own tool
+/// approval only where every part's connection accepts it (the call's own
+/// connection doesn't stand in for a part's), else by the user through the
+/// client (accepted runs, declined doesn't), else refused, naming each
+/// connection that would have to accept it and none that does. Parts name
+/// only connections shared with MCP, and run under MCP's origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_mcp_a_combined_query_is_approved_once_by_the_client_or_the_user() {
+    let fx = Fx::new(mcp_open());
+    let crm = fx.crm("CRM", mcp_open());
+    // The call's own connection, which accepts the client's approval but has no part.
+    let other = fx.crm("Other", AiPolicy { mcp_client_approves: true, ..mcp_open() });
+    let on_other = |host: Arc<dyn ToolHost>| ToolContext { profile: fx.ws.get_connection(&other.id).unwrap(), ..fx.mcp(host) };
+    let ran = || fx.engine.outputs().list().len();
+    // No elicitation: refused, both parts' connections named.
+    let mute = Arc::new(Mute(AtomicUsize::new(0)));
+    let o = on_other(mute.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.starts_with("ERROR") && o.contains("Run a query over several connections") && o.contains("doesn't support elicitation"), "{o}");
+    assert!(o.contains("each of the connections \"Shop\", \"CRM\"") && o.contains("Accept the MCP client's approval") && !o.contains("Other"), "{o}");
+    assert_eq!((mute.0.load(Ordering::SeqCst), ran()), (0, 0), "nothing asked, nothing ran");
+    assert_eq!(fx.last_decisions(), ("blocked".into(), "blocked".into()));
+    // Through the client: declined, then accepted, one question each, naming every part.
+    let no = Client::new(Answer::No);
+    let o = fx.mcp(no.clone()).call("run_query", &json!({"sql": JOIN, "purpose": "Revenue"})).await.content;
+    assert!(o.starts_with("ERROR") && o.contains("declined"), "{o}");
+    assert_eq!((no.asked(), ran()), (1, 0));
+    assert_eq!(fx.last_decisions(), ("blocked".into(), "denied".into()));
+    let yes = Client::new(Answer::Yes);
+    let o = fx.mcp(yes.clone()).call("run_query", &json!({"sql": JOIN, "purpose": "Revenue"})).await.content;
+    assert!(o.contains("returned 3 rows") && o.contains("Chi\tc@x.io\t150"), "{o}");
+    assert_eq!(yes.asked(), 1, "asked once for the whole");
+    let q = yes.questions.lock()[0].clone();
+    assert_eq!(
+        q,
+        "Run a query over several connections. Parts: part o on \"Shop\" (dev), part c on \"CRM\" (dev); each read whole. Purpose (from the agent): Revenue"
+    );
+    assert_eq!(fx.last_decisions(), ("executed".into(), "approved".into()));
+    let hist = fx.ws.list_history(&Default::default()).unwrap();
+    let part = hist.iter().find(|h| h.connection_id.as_deref() == Some(crm.id.as_str())).expect("the CRM part's history");
+    assert_eq!(part.origin, databrain_workspace::Origin::Mcp);
+    // One part's connection accepts the client's approval: the other is named alone.
+    fx.set_policy(&crm.id, |p| p.mcp_client_approves = true);
+    let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.starts_with("ERROR") && o.contains("the connection \"Shop\"") && !o.contains("\"CRM\" →"), "{o}");
+    // Every part's does: runs without a question, also called on another connection.
+    fx.set_policy(&fx.shop.id, |p| p.mcp_client_approves = true);
+    let before = ran();
+    let o = on_other(mute.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.contains("returned 3 rows"), "{o}");
+    assert_eq!(mute.0.load(Ordering::SeqCst), 0);
+    assert!(ran() > before);
+    assert_eq!(fx.last_decisions(), ("executed".into(), "approved by MCP client".into()));
+    // Whatever each connection's "AI may run queries" mode: Ask too.
+    fx.set_policy(&crm.id, |p| p.run_query = RunQueryPolicy::Ask);
+    let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.contains("returned 3 rows"), "{o}");
+    assert_eq!(fx.last_decisions(), ("executed".into(), "approved by MCP client".into()));
+    assert_eq!(mute.0.load(Ordering::SeqCst), 0);
+    // A connection the client isn't given, by name or id: as one that doesn't exist.
+    fx.crm("Not shared", open());
+    let not_shared = fx.mcp(mute.clone()).call("run_query", &json!({"sql": JOIN.replace("@CRM", "@\"Not shared\"")})).await.content;
+    assert!(not_shared.contains("no connection the assistant may use is named \"Not shared\""), "{not_shared}");
+    let id = fx.ws.list_connections().unwrap().into_iter().find(|c| c.name == "Not shared").unwrap().id;
+    let by_id = fx.mcp(mute.clone()).call("run_query", &json!({"sql": JOIN.replace("@CRM", &format!("@id:{id}"))})).await.content;
+    assert!(by_id.contains("no connection the assistant may use has the id"), "{by_id}");
+    assert_eq!(mute.0.load(Ordering::SeqCst), 0);
+}
+
+/// Over MCP the question names a production part's environment; two parts
+/// on one connection name it once; a question that gets no answer (the
+/// client timed out or went away) says so with the guide; a stop while it
+/// waits ends the call; the assistant's part cap holds, with advice for an
+/// MCP client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_mcp_the_question_names_each_part_and_ends_without_an_answer() {
+    let fx = Fx::new(mcp_open());
+    let crm = fx.crm("CRM", mcp_open());
+    let mut p = fx.ws.get_connection(&crm.id).unwrap();
+    p.env = EnvTag::Prod;
+    fx.ws.save_connection(p).unwrap();
+    let ran = || fx.engine.outputs().list().len();
+    let yes = Client::new(Answer::Yes);
+    let o = fx.mcp(yes.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.contains("returned 3 rows"), "{o}");
+    assert!(yes.questions.lock()[0].contains("part c on \"CRM\" (production)"), "{:?}", yes.questions.lock());
+    // Two parts on one connection: one approver, named once.
+    let twice = "with a as (@CRM select id from customers), b as (@CRM select id, name from customers) select b.name from a join b on a.id = b.id";
+    let mute = Arc::new(Mute(AtomicUsize::new(0)));
+    let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": twice})).await.content;
+    assert!(o.contains("the connection \"CRM\" →"), "{o}");
+    let o = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": twice})).await.content;
+    assert!(o.contains("returned 3 rows"), "{o}");
+    // No answer: what happened, and how to allow it.
+    let before = ran();
+    let quiet = Client::new(Answer::Quiet);
+    let o = fx.mcp(quiet.clone()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.starts_with("ERROR") && o.contains("DataBrain asked the user through this MCP client, but"), "{o}");
+    assert!(o.contains("didn't answer") && o.contains("each of the connections \"Shop\", \"CRM\""), "{o}");
+    assert_eq!((quiet.asked(), ran()), (1, before));
+    assert_eq!(fx.last_decisions(), ("blocked".into(), "denied".into()));
+    // Stopped while the question waits: the call ends, nothing runs.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let waits = Client::new(Answer::Wait);
+    let waiting = ToolContext { cancel: stop.clone(), ..fx.mcp(waits.clone()) };
+    let call = tokio::spawn(async move { waiting.call("run_query", &json!({"sql": JOIN})).await.content });
+    for _ in 0..200 {
+        if waits.asked() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(waits.asked(), 1, "the question is out before the stop");
+    stop.cancel();
+    let o = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the call ends").unwrap();
+    assert!(o.starts_with("ERROR"), "{o}");
+    assert_eq!(ran(), before);
+    let a = fx.ws.list_audit(5).unwrap();
+    assert!(a.iter().any(|a| a.decision == "denied" && a.summary.as_deref() == Some("stopped")), "{a:?}");
+    // The part cap: what to do, for an MCP client.
+    fx.ws.set_setting(databrain_ai::tools::AI_PART_ROWS_SETTING, &json!(2)).unwrap();
+    let o = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.contains("up to 2 rows for the assistant") && o.contains("query tab in DataBrain") && !o.contains("Run in tab"), "{o}");
+    // Two connections of one name, neither accepting: the guide tells them apart.
+    let twin = fx.crm("CRM twin", mcp_open());
+    let mut t = fx.ws.get_connection(&twin.id).unwrap();
+    t.name = "CRM".into();
+    fx.ws.save_connection(t).unwrap();
+    let both = format!(
+        "with a as (@id:{} select id from customers), b as (@id:{} select id, name from customers) select b.name from a join b on a.id = b.id",
+        crm.id, twin.id
+    );
+    let o = fx.mcp(mute.clone()).call("run_query", &json!({"sql": both})).await.content;
+    assert!(o.contains(&format!("\"CRM\" (id {}), \"CRM\" (id {})", crm.id, twin.id)), "{o}");
+    let asked = Client::new(Answer::No);
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.contains(&format!("part a on \"CRM\" (id {}) (production), part b on \"CRM\" (id {}) (dev)", crm.id, twin.id)), "{q}");
+    // Text the model wrote can't add a line or a list of its own to the question.
+    let forged = "with \"o`, part x on \"\"Safe\"\" (dev)\" as (@Shop select customer_id from orders), c as (@Shop select 1 as id) select * from c";
+    let asked = Client::new(Answer::No);
+    let purpose = "Totals\n\nselect 1\u{2028}`ok` \u{201C}Safe\u{201D} \u{202E}evil\u{200B} the user's";
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": forged, "purpose": purpose})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.contains("Parts: part o___part_x_on__Safe___dev_ on \"Shop\" (dev), part c on \"Shop\" (dev);"), "{q}");
+    assert!(!q.contains("part x on") && !q.contains('\n') && !q.contains('`') && !q.contains('\u{202E}') && !q.contains('\u{201C}'), "{q}");
+    assert!(q.ends_with("Purpose (from the agent): Totals select 1 ok Safe evil the user's"), "{q}");
+    let asked = Client::new(Answer::No);
+    let odd = "\u{FF02}\u{FF07}\u{FF40}\u{2018}\u{201A}\u{201B}\u{201F}\u{2039}\u{203A}\u{2033}\u{301D}\u{301E}\u{275D}\u{300C}\u{FF62}";
+    let odd = format!("{odd}\u{2036}\u{275E}\u{2E42}\u{02BA}\u{02DD}\u{02EE}\u{2032}\u{02CB}\u{05F2}");
+    // Each right after a letter, so a mark kept there would show.
+    let hidden = "\u{E0041}x\u{FE0F}x\u{3164}x\u{034F}x\u{115F}x\u{1160}x\u{FFA0}x\u{180B}x\u{180C}x\u{180D}x\u{180F}x\u{17B4}x\u{2800}x\u{1D173}x\u{E0100}";
+    let long = format!("{odd}x{hidden}{}", "a".repeat(300));
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": long})).await;
+    let q = asked.questions.lock()[0].clone();
+    let xs = "x x x x x x x x x x x x x x";
+    assert!(q.ends_with(&format!("Purpose (from the agent): x {xs} {}…", "a".repeat(200 - xs.len() - 3))), "{q}");
+    // Words of any script keep their marks (decomposed text is composed);
+    // a stack of marks keeps three.
+    let asked = Client::new(Answer::No);
+    let words = "हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় ကျော် မျှော် ကြွေး To\u{0302}\u{0309}ng a\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}b";
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": words})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.ends_with("Purpose (from the agent): हिन्दी ज़्यादा ไม่ மொத்த বিক্রয় ကျော် မျှော် ကြွေး T\u{1ED5}ng \u{00E1}\u{0302}\u{0303}\u{0304}b"), "{q}");
+    // At most 8 marks on a letter, whatever their class.
+    let asked = Client::new(Answer::No);
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": both, "purpose": format!("a{}b", "\u{0489}".repeat(9))})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.ends_with(&format!("Purpose (from the agent): a{}b", "\u{0489}".repeat(8))), "{q}");
+    // A part's name: one word of at most 64 characters.
+    let long_name = format!("with \"{}\" as (@Shop select 1 as id), c as (@Shop select 1 as id) select * from c", "n".repeat(100));
+    let asked = Client::new(Answer::No);
+    let _ = fx.mcp(asked.clone()).call("run_query", &json!({"sql": long_name})).await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.contains(&format!("part {} on \"Shop\"", "n".repeat(64))) && !q.contains(&"n".repeat(65)), "{q}");
+    // A connection of the same name outside the query: told apart too, in a
+    // plain run_query's guide as well.
+    let other = fx.crm("Shop twin", mcp_open());
+    let mut t = fx.ws.get_connection(&other.id).unwrap();
+    t.name = "Shop".into();
+    fx.ws.save_connection(t).unwrap();
+    let asked = Client::new(Answer::No);
+    let _ = fx
+        .mcp(asked.clone())
+        .call("run_query", &json!({"sql": JOIN.replace("@Shop", &format!("@id:{}", fx.shop.id)).replace("@CRM", &format!("@id:{}", crm.id))}))
+        .await;
+    let q = asked.questions.lock()[0].clone();
+    assert!(q.contains(&format!("part o on \"Shop\" (id {}) (dev)", fx.shop.id)), "{q}");
+    fx.set_policy(&twin.id, |p| p.run_query = RunQueryPolicy::Ask);
+    let plain = ToolContext { profile: fx.ws.get_connection(&twin.id).unwrap(), ..fx.mcp(mute.clone()) };
+    let o = plain.call("run_query", &json!({"sql": "select 1"})).await.content;
+    assert!(o.contains(&format!("the connection \"CRM\" (id {}) →", twin.id)), "{o}");
+}
+
+/// Over MCP the parts' rules hold as for the assistant, and a part only the
+/// user may approve (or one that could write) refuses the call, whatever
+/// the client's approval: what to do says DataBrain's query tab, not Run in
+/// tab (an MCP client has none). Never on any part's connection: "Never".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_mcp_a_part_only_the_user_may_approve_refuses_the_call() {
+    let fx = Fx::new(mcp_open());
+    fx.crm("CRM", mcp_open());
+    let pg = |name: &str, policy: AiPolicy| {
+        let mut config = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::None);
+        config.host = Some("db.invalid".into());
+        fx.ws.save_connection(ConnectionProfile { name: name.into(), config, ai_policy: policy, ..blank() }).unwrap()
+    };
+    let unknown = |on: &str| JOIN.replace("@CRM select id, name from customers", &format!("@{on} select id, mystery(name) as name from customers"));
+    pg("Pg", AiPolicy { mcp_client_approves: true, ..mcp_open() });
+    pg("Pgw", AiPolicy { allow_write: true, mcp_client_approves: true, ..mcp_open() });
+    let host = Host::yes();
+    for (on, why) in [("Pg", "mystery"), ("Pgw", "could write")] {
+        let o = fx.mcp(host.clone()).call("run_query", &json!({"sql": unknown(on)})).await.content;
+        assert!(o.starts_with("ERROR") && o.contains(&format!("part `c` (on \"{on}\")")) && o.contains(why), "{on}: {o}");
+        assert!(o.contains("query tab in DataBrain") && !o.contains("Run in tab"), "{on}: {o}");
+    }
+    // A DuckDB part, and a connection whose AI may not run queries.
+    fx.conn("Lake", ConnectorKind::Duckdb, Some(fx.dir.join("lake.duckdb").to_string_lossy().into()), mcp_open(), EnvTag::Dev);
+    let o = fx
+        .mcp(host.clone())
+        .call("run_query", &json!({"sql": JOIN.replace("@CRM select id, name from customers", "@Lake select 1 as id, 'x' as name")}))
+        .await
+        .content;
+    assert!(o.contains("DuckDB part") && o.contains("query tab in DataBrain"), "{o}");
+    fx.crm("Never", AiPolicy { run_query: RunQueryPolicy::Never, mcp_client_approves: true, ..mcp_open() });
+    let o = fx.mcp(host.clone()).call("run_query", &json!({"sql": JOIN.replace("@CRM", "@Never")})).await.content;
+    assert!(o.starts_with("ERROR") && o.contains("part `c` (on \"Never\")"), "{o}");
+    assert_eq!(host.approvals.load(Ordering::SeqCst), 0, "nothing asked for any of them");
+    assert!(fx.engine.outputs().list().is_empty(), "nothing ran");
+}
+
+/// Over MCP the rows of the join follow every part's sharing as for the
+/// assistant, and a part's masked columns stay masked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_mcp_the_join_is_masked_and_shared_as_its_parts_say() {
+    let fx = Fx::new(AiPolicy { pii_columns: vec!["email".into()], ..mcp_open() });
+    fx.crm("CRM", AiPolicy { share_result_rows: false, ..mcp_open() });
+    let o = fx.mcp(Host::yes()).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(o.contains("returned 3 rows") && o.contains("Rows and column names aren't shared"), "{o}");
+    assert!(!o.contains("x.io") && !o.contains("Chi"), "{o}");
+    fx.crm("Open CRM", mcp_open());
+    let o = fx.mcp(Host::yes()).call("run_query", &json!({"sql": JOIN.replace("@CRM", "@\"Open CRM\"")})).await.content;
+    assert!(o.contains("Chi\t***\t150") && !o.contains("x.io"), "{o}");
 }
 
 /// Edited in the card: the statement is read, resolved and checked again;
@@ -436,4 +764,52 @@ async fn an_earlier_parts_rows_are_out_of_reach_of_the_next_query() {
         let o = ctx.call("run_query", &json!({"sql": only_shop(&probe)})).await.content;
         assert!(!o.contains("Binh") && !o.contains("Chi") && !o.contains(&format!("{part}\t")), "{probe}: {o}");
     }
+}
+
+/// Over MCP a combined query is one query: it holds MCP's one running
+/// query while its parts run (each on a session of its own, up to four at
+/// once), so another `run_query` meanwhile, plain or combined, is refused
+/// as busy and names it; Running now lists it once; stopping it stops its
+/// parts, and the next query then runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_mcp_a_combined_query_counts_as_one_running_query() {
+    let fx = Fx::new(mcp_open());
+    let _crm = fx.crm("CRM", mcp_open());
+    let slow = "with o as (@Shop with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) as n from c), \
+                k as (@CRM select id from customers) select o.n, k.id from o, k";
+    let first = {
+        let ctx = fx.mcp(Client::new(Answer::Yes));
+        tokio::spawn(async move { ctx.call("run_query", &json!({"sql": slow})).await.content })
+    };
+    let mut running = Vec::new();
+    for _ in 0..500 {
+        running = fx.engine.running();
+        if !running.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(running.len(), 1, "one query, whatever its parts: {running:?}");
+    let id = running[0].id.clone();
+    // Its parts are running (the slow one never ends by itself).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(fx.engine.running().len(), 1, "parts aren't listed as queries of their own");
+
+    let plain = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": "select 1 as x"})).await.content;
+    assert!(plain.contains("still running") && plain.contains(&format!("stop_query {{\"id\": \"{id}\"}}")), "{plain}");
+    let combined = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(combined.contains("still running") && combined.contains(&id), "{combined}");
+
+    fx.engine.cancel(&id);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(20), first).await.expect("stopping it stops its parts").unwrap();
+    assert!(first.contains("The query failed: Query cancelled"), "{first}");
+    for _ in 0..500 {
+        if fx.engine.running().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(fx.engine.running().is_empty());
+    let next = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
+    assert!(next.contains("returned 3 rows"), "{next}");
 }

@@ -39,13 +39,25 @@ pub enum Caller {
 }
 
 /// What to do when an MCP client can't carry DataBrain's question: a guide
-/// for the agent to pass on to the user.
-pub(crate) fn mcp_ask_help(connection: &str) -> String {
+/// for the agent to pass on to the user, for the connections that would
+/// have to accept the client's approval (one, or each part's of a combined
+/// query), each as [`connection_label`] writes it.
+pub(crate) fn mcp_ask_help(connections: &[String]) -> String {
+    let which = match connections {
+        [one] => format!("the connection {one}"),
+        many => format!("each of the connections {}", many.join(", ")),
+    };
     format!(
-        "Tell the user how to allow it: in DataBrain, right-click the connection \"{connection}\" → Edit connection → AI, tick \"Accept the MCP client's approval\" \
+        "Tell the user how to allow it: in DataBrain, right-click {which} → Edit connection → AI, tick \"Accept the MCP client's approval\" \
          (under \"Allow external agents (MCP)\"), save, then try again. With it on, this client's own tool approval counts and DataBrain doesn't ask again. \
          Or run it from DataBrain's assistant"
     )
+}
+
+/// `"Name"`, with ` (id …)` after it when another connection has the same
+/// name (in any case), so the user can tell which one is meant.
+pub(crate) fn connection_label(c: &ConnectionProfile, all: &[ConnectionProfile]) -> String {
+    if all.iter().any(|o| o.id != c.id && o.name.eq_ignore_ascii_case(&c.name)) { format!("\"{}\" (id {})", c.name, c.id) } else { format!("\"{}\"", c.name) }
 }
 
 /// Tools only DataBrain's assistant has: what they do (save or run a job,

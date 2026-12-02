@@ -1,17 +1,18 @@
-//! The assistant's combined query (docs/design/combined-phase4.md §2):
-//! `run_query` with one statement whose parts run on other connections
-//! (`@connection`), each part under its own connection's AI rules, asked
-//! once, read whole up to the assistant's cap, its rows masked as its
-//! connection says before the outer query reads them.
+//! The assistant's combined query (docs/design/combined-phase4.md §2, and
+//! over MCP §3): `run_query` with one statement whose parts run on other
+//! connections (`@connection`), each part under its own connection's AI
+//! rules, asked once, read whole up to the assistant's cap, its rows masked
+//! as its connection says before the outer query reads them.
 
 use std::sync::Arc;
 
 use databrain_connector_core::ConnectorKind;
 use databrain_connector_core::sql::{ConnectionRef, looks_combined, parse_combined, split_statements_with_parts};
 use databrain_query_engine::{AiParts, PART_TOO_LARGE, RunRequest};
-use databrain_workspace::{AiPolicy, ConnectionProfile, Origin, find_connection};
+use databrain_workspace::{AiPolicy, ConnectionProfile, EnvTag, Origin, find_connection};
 use serde_json::{Value, json};
 
+use super::gate::McpApprovers;
 use super::{Caller, ToolContext, ToolOutput, out};
 use crate::policy::{self, Decision};
 use crate::types::{AiError, Result};
@@ -28,6 +29,8 @@ const JOIN_ROWS: usize = 1000;
 
 /// What to do instead when the assistant may not run a part.
 const IN_A_TAB: &str = "run it from a tab instead (Run in tab under the SQL)";
+/// [`IN_A_TAB`] for an MCP client, which has no Run in tab.
+const IN_DATABRAIN: &str = "the user can run it from a query tab in DataBrain instead";
 
 /// A part, resolved.
 struct Part {
@@ -47,6 +50,11 @@ struct Prepared {
 }
 
 impl ToolContext {
+    /// What to do instead when the caller may not run a part.
+    fn instead(&self) -> &'static str {
+        if self.caller == Caller::Mcp { IN_DATABRAIN } else { IN_A_TAB }
+    }
+
     /// Whether the assistant may name `c` in a part: its connections for
     /// this caller (as `list_connections` shows them), not Results.
     fn part_connection(&self, c: &ConnectionProfile, results: &str) -> bool {
@@ -102,7 +110,8 @@ impl ToolContext {
             let on = format!("part `{}` (on \"{}\")", p.name, c.name);
             if c.config.kind == ConnectorKind::Duckdb {
                 return Err(AiError::Policy(format!(
-                    "{on}: a DuckDB part could read results.<name> without their masks, so the assistant doesn't run it; {IN_A_TAB}"
+                    "{on}: a DuckDB part could read results.<name> without their masks, so the assistant doesn't run it; {}",
+                    self.instead()
                 )));
             }
             self.provider_allowed(&c).map_err(|e| AiError::Policy(format!("{on}: {e}")))?;
@@ -111,9 +120,9 @@ impl ToolContext {
             match &review.decision {
                 Decision::Deny(r) => return Err(AiError::Policy(format!("{on}: {r}"))),
                 // Only the user may approve it (it may write through a function): never in one card with others.
-                Decision::Confirm(r) => return Err(AiError::Policy(format!("{on}: {r}; {IN_A_TAB}"))),
+                Decision::Confirm(r) => return Err(AiError::Policy(format!("{on}: {r}; {}", self.instead()))),
                 Decision::Ask(r) if review.could_write || !review.kind.is_read() => {
-                    return Err(AiError::Policy(format!("{on}: {r}, and a part must only read; {IN_A_TAB}")));
+                    return Err(AiError::Policy(format!("{on}: {r}, and a part must only read; {}", self.instead())));
                 }
                 _ => {}
             }
@@ -133,26 +142,17 @@ impl ToolContext {
     }
 
     /// `run_query` with a combined statement: `None` when `sql` isn't one
-    /// the assistant runs (not combined, or over MCP for now: the engine
-    /// then refuses it as before).
+    /// (any statement of it may be: `looks_combined` reads a statement, not
+    /// a script).
     pub(super) async fn run_combined_query(&self, args: &Value, sql: &str) -> Result<Option<ToolOutput>> {
-        // Any statement of it may be one (`looks_combined` reads a statement, not a script).
         if !sql.contains('@') {
-            return Ok(None);
-        }
-        // Over MCP not yet (the client's approval per part comes first, phase 4 §3).
-        if self.caller == Caller::Mcp {
-            if databrain_connector_core::sql::split_statements(sql, ConnectorKind::Duckdb).iter().any(|s| looks_combined(&s.sql)) {
-                return Err(AiError::Policy(
-                    "a query over several connections runs from DataBrain's assistant, not over MCP yet: the user can run it from a query tab".into(),
-                ));
-            }
             return Ok(None);
         }
         let Some(prep) = self.prepare_combined(sql).await? else { return Ok(None) };
         let purpose = args.get("purpose").and_then(|p| p.as_str()).unwrap_or("");
-        // One card, always: an assistant allowed to read alone could never
-        // read several connections' worth at once before.
+        // One approval, always (an MCP client's too): an assistant allowed
+        // to read alone could never read several connections' worth at
+        // once before (a part is read whole, a plain read is capped).
         let detail = |p: &Prepared| {
             json!({
                 "sql": p.sql,
@@ -166,15 +166,12 @@ impl ToolContext {
             })
         };
         let names: Vec<String> = prep.parts.iter().map(|p| format!("\"{}\"", p.profile.name)).collect();
-        let approved = self
-            .gate(
-                "run_query",
-                &prep.results.id,
-                Decision::Ask("Run a query over several connections".into()),
-                &format!("{purpose} (parts on {})", names.join(", ")),
-                &detail(&prep),
-            )
-            .await?;
+        let summary = format!("{purpose} (parts on {})", names.join(", "));
+        let approved = if self.caller == Caller::Mcp {
+            self.gate_parts_over_mcp(&prep, purpose, &detail(&prep)).await?
+        } else {
+            self.gate("run_query", &prep.results.id, Decision::Ask("Run a query over several connections".into()), &summary, &detail(&prep)).await?
+        };
         // Edited in the card: read, resolved and checked again, whole.
         let edited = approved.get("sql").and_then(|s| s.as_str()).unwrap_or(&prep.sql);
         let prep = if edited == prep.sql {
@@ -214,7 +211,7 @@ impl ToolContext {
                     base_offset: 0,
                     row_limit: Some(JOIN_ROWS),
                     confirmed: true,
-                    origin: Origin::Ai,
+                    origin: if self.caller == Caller::Mcp { Origin::Mcp } else { Origin::Ai },
                     session_key: None,
                     output_name: None,
                     params: Default::default(),
@@ -250,7 +247,11 @@ impl ToolContext {
                     )
                 } else if e.code.as_deref() == Some(PART_TOO_LARGE) {
                     let part = e.message.split_once("): ").map_or(e.message.as_str(), |(p, _)| p);
-                    format!("{part}): a part is read whole, up to {} rows for the assistant: filter it in the part, or {IN_A_TAB}", group_digits(part_rows))
+                    format!(
+                        "{part}): a part is read whole, up to {} rows for the assistant: filter it in the part, or {}",
+                        group_digits(part_rows),
+                        self.instead()
+                    )
                 } else {
                     format!("{}{}", e.message, super::running::stopped_note(e))
                 };
@@ -280,6 +281,47 @@ impl ToolContext {
             Some(text.lines().next().unwrap_or("")),
         );
         Ok(Some(out(text, json!({"sql": prep.sql, "statements": display, "connection_id": prep.results.id, "combined": true}))))
+    }
+
+    /// Over MCP (§3), the one approval of §2: the client's own tool approval
+    /// stands in only where every part's connection accepts it
+    /// (`mcp_client_approves`; the call's own connection counts only as a
+    /// part's), else the user through the client (elicitation), else it is
+    /// refused, naming the connections that would have to accept it. The
+    /// question lists each part's connection (with its id where another
+    /// connection has its name) and environment, the SQL naming them by id,
+    /// then the purpose the model wrote, on one line; part names and the
+    /// purpose lose what could forge another line or list (newlines, quotes,
+    /// backticks). A part only the user may approve was refused already.
+    async fn gate_parts_over_mcp(&self, prep: &Prepared, purpose: &str, detail: &Value) -> Result<Value> {
+        let all = self.engine.workspace().list_connections()?;
+        let mut refusing: Vec<&ConnectionProfile> = Vec::new();
+        for p in prep.parts.iter().filter(|p| !p.profile.ai_policy.mcp_client_approves) {
+            if !refusing.iter().any(|c| c.id == p.profile.id) {
+                refusing.push(&p.profile);
+            }
+        }
+        let help_for: Vec<String> = refusing.iter().map(|c| super::connection_label(c, &all)).collect();
+        let parts: Vec<String> = prep
+            .parts
+            .iter()
+            .map(|p| {
+                let on = super::connection_label(&p.profile, &all);
+                match env_word(p.profile.env) {
+                    Some(env) => format!("part {} on {on} ({env})", name_word(&p.name)),
+                    None => format!("part {} on {on}", name_word(&p.name)),
+                }
+            })
+            .collect();
+        let mut summary = format!("Parts: {}; each read whole.", parts.join(", "));
+        if !purpose.trim().is_empty() {
+            summary.push_str(&format!(" Purpose (from the agent): {}", plain(purpose)));
+        }
+        // No part (the parser never gives one): nobody stands in.
+        let client_approves = !prep.parts.is_empty() && help_for.is_empty();
+        let guide = move || help_for.clone();
+        let approvers = McpApprovers { client_approves, help_for: &guide };
+        self.gate_as("run_query", &prep.results.id, Decision::Ask("Run a query over several connections".into()), &summary, detail, &approvers).await
     }
 
     /// What the assistant is told of the join `result_id`: its rows only when
@@ -320,6 +362,87 @@ impl ToolContext {
         // and the other outputs' it reads, given to DuckDB, which refuses an
         // input it has none for): not traced through the join again.
         self.summarize_as(result_id, &strictest, true)
+    }
+}
+
+/// Text the model wrote, for DataBrain's question, on one line: letters and
+/// digits of any script (with their combining marks, after NFC: see
+/// [`clean`]), spaces and ASCII punctuation other than
+/// double quotes and backticks (DataBrain's list uses them); anything else
+/// (quotes of every kind, invisible characters, ones that turn the text
+/// around) is a space. At most 200 characters (`…` where it was cut).
+fn plain(text: &str) -> String {
+    let t = clean(text, |c| c.is_ascii_punctuation() && !matches!(c, '"' | '`'), ' ');
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > 200 { format!("{}…", t.chars().take(200).collect::<String>()) } else { t }
+}
+
+/// A part's name in DataBrain's question: one word of letters (with their
+/// marks), digits, `_` and `$` (anything else is `_`), at most 64
+/// characters, so a quoted CTE name can't read as more of the list.
+fn name_word(name: &str) -> String {
+    let w: String = clean(name, |c| matches!(c, '_' | '$'), '_').chars().take(64).collect();
+    if w.is_empty() { "_".into() } else { w }
+}
+
+/// `text` in NFC with what [`plain`] and [`name_word`] keep: letters and
+/// digits (not [`look_alike`]), the combining marks after one, and what
+/// `also` allows; anything else is `other`. A letter keeps at most 3 marks
+/// that stack (a nonzero combining class: accents) and 8 in all (Burmese
+/// puts 4 of class 0 on one consonant); a mark past that, or after
+/// anything else, is dropped.
+fn clean(text: &str, also: impl Fn(char) -> bool, other: char) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
+    let mut out = String::new();
+    let (mut letter, mut stacked, mut marks) = (false, 0, 0);
+    for c in text.nfc() {
+        if is_combining_mark(c) && !look_alike(c) {
+            let stacks = canonical_combining_class(c) != 0;
+            if letter && marks < 8 && !(stacks && stacked >= 3) {
+                out.push(c);
+                marks += 1;
+                stacked += usize::from(stacks);
+            }
+            continue;
+        }
+        letter = c.is_alphanumeric() && !look_alike(c);
+        (stacked, marks) = (0, 0);
+        out.push(if letter || also(c) { c } else { other });
+    }
+    out
+}
+
+/// Characters `is_alphanumeric` or `is_combining_mark` accept that show
+/// nothing (Hangul fillers, variation selectors, Mongolian free variation
+/// selectors, the combining grapheme joiner) or read as a quote or a
+/// backtick (ʺ ˮ ײ ˋ).
+fn look_alike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{02BA}'
+            | '\u{02CB}'
+            | '\u{02EE}'
+            | '\u{05F2}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFA0}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// The environment a question names, none when the connection has none.
+fn env_word(env: EnvTag) -> Option<&'static str> {
+    match env {
+        EnvTag::None => None,
+        EnvTag::Dev => Some("dev"),
+        EnvTag::Staging => Some("staging"),
+        EnvTag::Prod => Some("production"),
     }
 }
 

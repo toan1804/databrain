@@ -173,7 +173,8 @@ impl ToolHost for McpHost {
         }
         let mut message = format!("DataBrain asks before running {tool}: {summary}");
         if let Some(sql) = detail.get("sql").and_then(|v| v.as_str()) {
-            message.push_str(&format!("\n\n{sql}"));
+            let label = if tool == "run_query" { "SQL (runs as written)" } else { "SQL" };
+            message.push_str(&format!("\n\n{label}:\n{sql}"));
         }
         if let Some(token) = &self.progress {
             self.peer.notify(

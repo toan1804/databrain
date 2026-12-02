@@ -30,6 +30,9 @@ tokio = { version = "1.53.1", features = ["rt", "sync", "macros", "time", "net",
 tokio-util = "0.7.19"
 uuid = { version = "1.26.1", features = ["v4"] }
 tracing = "0.1"
+# NFC and combining marks for text the model writes into DataBrain's
+# questions; already in the app through stringprep (postgres, mongodb).
+unicode-normalization = "0.1.25"
 ts-rs = { version = "11.1", features = ["serde-json-impl", "no-serde-warnings"] }
 
 [dev-dependencies]
