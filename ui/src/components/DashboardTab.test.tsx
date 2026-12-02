@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChartPin, Dashboard } from "../lib/charts";
 import { useStore } from "../store";
@@ -45,14 +45,17 @@ describe("dashboard tab", () => {
     expect(runSql).not.toHaveBeenCalled();
   });
 
-  it("a chart whose connection was deleted says so instead of running forever", () => {
+  it("a chart whose connection was deleted says so and isn't run, on opening or on Refresh all", () => {
     useStore.setState({ connections: [conn("pg", "Sales PG")] as never });
     render(<DashboardTab tabId="t1" visible />);
     const card = screen.getByRole("region", { name: "Chart b" });
     expect(card.textContent).toContain("Its connection no longer exists.");
     expect(card.textContent).not.toContain("Running…");
-    // The other chart still runs.
-    expect(runSql.mock.calls.map((c) => c[0])).toContain("dash:d1:a");
+    // Only the other chart runs.
+    expect(runSql.mock.calls.map((c) => c[0])).toEqual(["dash:d1:a"]);
+    fireEvent.click(screen.getByRole("button", { name: /Refresh all/ }));
+    expect(runSql.mock.calls.map((c) => c[0])).toEqual(["dash:d1:a", "dash:d1:a"]);
+    expect((within(card).getByRole("button", { name: "Refresh chart" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("shows a chart's failed query as its error", () => {
