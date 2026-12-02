@@ -1272,12 +1272,18 @@ async fn a_combined_statement_is_one_group_in_history() {
     let m = s.st.workspace.history_groups(&[latest.group_id.clone().unwrap()]).unwrap();
     assert_eq!(m.len(), 2, "the join and the final attempt's part: {m:?}");
 
-    // A part run alone by a name the statement doesn't have: refused, no group.
+    // A part run alone by a name the statement doesn't have: refused before it runs, nothing written.
     let mut bad = req(&s.sales, "g7", JOIN);
     bad.only_part = Some("nope".into());
     let before = hist(&s).len();
-    let _ = s.run(bad).await;
-    assert!(hist(&s).iter().take(hist(&s).len() - before).all(|h| h.group_id.is_none()));
+    assert!(s.run(bad).await.is_err_and(|e| e.message.contains("nope")));
+    assert_eq!(hist(&s).len(), before);
+    // One that fails on its server: its row, in no group.
+    let mut failed = req(&s.sales, "g7", failing);
+    failed.only_part = Some("a".into());
+    assert!(s.run(failed).await.unwrap()[0].error.is_some());
+    assert_eq!(hist(&s).len(), before + 1);
+    assert_eq!((hist(&s)[0].sql.as_str(), hist(&s)[0].group_id.as_deref()), ("select nope from customers", None));
 
     // Deleting a group deletes its join and parts, nothing else.
     let n = hist(&s).len();

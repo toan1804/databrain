@@ -153,6 +153,11 @@ describe("History → a combined statement", () => {
     await screen.findByText(/count\(\*\) from o/);
     await waitFor(() => expect(groups).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("button", { name: /part/ })).toBeNull();
+    // Deleting it still deletes the whole group (its parts weren't fetched).
+    const delGroup = vi.spyOn(api, "deleteHistoryGroup").mockImplementation(async () => {});
+    vi.spyOn(useStore.getState(), "refreshOutputs").mockImplementation(async () => {});
+    await userEvent.setup().click(screen.getByRole("button", { name: "Delete this query from history" }));
+    await waitFor(() => expect(delGroup).toHaveBeenCalledWith("job:0"));
   });
 });
 
