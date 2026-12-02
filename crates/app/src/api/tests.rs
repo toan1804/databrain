@@ -1447,6 +1447,10 @@ fn job_saves_follow_the_version_and_copies_keep_the_ai_mark() {
     assert!(!saved.nodes.iter().find(|n| n.id == "a_copy").unwrap().ai_sql);
 }
 
+/// Tests that set the Oracle driver's process-wide folder and manifest.
+#[cfg(feature = "oracle")]
+static ORACLE_GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The saved Instant Client folder is checked at launch like the thin
 /// driver's helper: a folder saved before manifests were kept is hashed
 /// once, then its libraries must stay the same to be loaded.
@@ -1454,6 +1458,7 @@ fn job_saves_follow_the_version_and_copies_keep_the_ai_mark() {
 #[tokio::test]
 async fn oracle_client_folder_is_checked_at_launch() {
     use databrain_connector_oracle::client;
+    let _g = ORACLE_GLOBALS.lock().await;
     let (st, _sink, dir) = state();
     let ic = dir.path().join("instantclient_23_26");
     std::fs::create_dir_all(&ic).unwrap();
@@ -1485,6 +1490,73 @@ async fn oracle_client_folder_is_checked_at_launch() {
     assert_eq!(st.workspace.get_setting(ORACLE_CLIENT_MANIFEST_SETTING).unwrap(), Some(saved), "not re-hashed over");
     client::set_trusted(None);
     client::set_default_dir(None);
+}
+
+/// The MCP server outlives changes made in the app: the Instant Client
+/// folder installed or chosen there after it started is used on its next
+/// connect, checked against the app's saved manifest, or hashed in memory
+/// when the app saved none (never written over the app's). A folder changed
+/// since it was hashed is refused; with nothing saved, nothing is loaded.
+#[cfg(feature = "oracle")]
+#[tokio::test]
+async fn the_mcp_server_follows_the_instant_client_folder_saved_by_the_app() {
+    use databrain_connector_oracle::client;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            client::set_reload(None);
+            client::set_trusted(None);
+            client::set_default_dir(None);
+        }
+    }
+    let _g = ORACLE_GLOBALS.lock().await;
+    let _reset = Reset;
+    if client::loaded() {
+        return; // a real Instant Client is loaded: nothing is tried again
+    }
+    let (st, _sink, dir) = state();
+    follow_oracle_client_setting(&st.workspace);
+    match client::init_client(None, &[]) {
+        Err(client::InitError::Load(e)) => assert!(e.contains("choose its folder or install it"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(client::default_dir(), None);
+
+    // The app installs Instant Client meanwhile, its hash saved.
+    let ic = dir.path().join("instantclient_23_26");
+    std::fs::create_dir_all(&ic).unwrap();
+    std::fs::write(ic.join(client::library_name()), b"oci").unwrap();
+    let d = ic.to_string_lossy().into_owned();
+    trust_oracle_client(&st.workspace, &d).unwrap();
+    st.workspace.set_setting(ORACLE_CLIENT_SETTING, &serde_json::json!(d)).unwrap();
+    let saved = st.workspace.get_setting(ORACLE_CLIENT_MANIFEST_SETTING).unwrap();
+    client::set_trusted(None);
+    match client::init_client(None, &[]) {
+        Err(client::InitError::Broken(e)) => assert!(e.contains(&d), "tried from the saved folder: {e}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(client::default_dir().as_deref(), Some(d.as_str()), "read before the load");
+
+    // Its libraries changed since the app hashed them: refused before anything loads.
+    std::fs::write(ic.join(client::library_name()), b"replaced").unwrap();
+    match client::init_client(None, &[]) {
+        Err(client::InitError::Changed(e)) => assert!(e.contains(client::library_name()), "{e}"),
+        other => panic!("{other:?}"),
+    }
+
+    // A folder the app saved without a hash: hashed here, in memory only.
+    let other = dir.path().join("instantclient_19_8");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join(client::library_name()), b"oci 19").unwrap();
+    let o = other.to_string_lossy().into_owned();
+    st.workspace.set_setting(ORACLE_CLIENT_SETTING, &serde_json::json!(o)).unwrap();
+    assert!(matches!(client::init_client(None, &[]), Err(client::InitError::Broken(e)) if e.contains(&o)));
+    assert_eq!(st.workspace.get_setting(ORACLE_CLIENT_MANIFEST_SETTING).unwrap(), saved, "the app's saved hash is kept");
+
+    // The folder removed in the app: back to nothing chosen.
+    st.workspace.set_setting(ORACLE_CLIENT_SETTING, &serde_json::json!("")).unwrap();
+    assert!(matches!(client::init_client(None, &[]), Err(client::InitError::Load(e)) if e.contains("choose its folder")));
+    assert_eq!(client::default_dir(), None);
 }
 
 /// A password in a MongoDB/Neo4j connection string goes to the secret store

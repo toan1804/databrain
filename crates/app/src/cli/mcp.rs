@@ -55,7 +55,10 @@ async fn serve() -> ExitCode {
     if let Some(e) = crate::api::load_duckdb_engine_from_settings(&ws).error {
         tracing::warn!("DuckDB engine not loaded ({e}); DuckDB connections and outputs won't work");
     }
-    let engine = QueryEngine::new(crate::api::registry_with_outputs(Some(slot.clone())), ws, secrets, Arc::new(ResultStore::new()), hub.clone());
+    // The Instant Client folder the app installed or chose, also when that
+    // happens while this server runs (read before each load).
+    crate::api::follow_oracle_client_setting(&ws);
+    let engine = QueryEngine::new(crate::api::registry_with_outputs(Some(slot.clone())), ws.clone(), secrets, Arc::new(ResultStore::new()), hub.clone());
     slot.set(engine.external_tables());
     // Listed in the app (History → Running now) as the MCP server's, and stoppable from there.
     engine.set_owner_kind("mcp");
@@ -69,9 +72,8 @@ async fn serve() -> ExitCode {
         #[cfg(feature = "duckdb")]
         databrain_connector_duckdb::set_extension_dir(Some(dir.join("duckdb_extensions").to_string_lossy().into_owned()));
 
-        // The thin Oracle driver downloaded by the app.
-        #[cfg(feature = "oracle")]
-        databrain_connector_oracle::agent::set_dir(Some(dir.join("oracle-agent")));
+        // The thin Oracle driver downloaded by the app, and where it comes from.
+        crate::api::oracle_agent_settings(&ws, dir);
     }
     let server = McpServer { engine: engine.clone(), hub };
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
