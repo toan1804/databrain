@@ -21,9 +21,15 @@ pub mod query;
 pub async fn as_process<T>(engine: &databrain_query_engine::QueryEngine, kind: &str, work: impl std::future::Future<Output = T>) -> T {
     engine.set_owner_kind(kind);
     let out = work.await;
+    end_process(engine);
+    out
+}
+
+/// A process that ran queries ends: they leave the other processes'
+/// Running now, and the results it kept on disk are deleted.
+pub fn end_process(engine: &databrain_query_engine::QueryEngine) {
     engine.unpublish();
     crate::api::remove_spill_folders(engine);
-    out
 }
 
 #[derive(Debug, PartialEq, Eq)]

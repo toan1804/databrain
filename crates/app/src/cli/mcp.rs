@@ -48,8 +48,8 @@ where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let server = McpServer { engine: engine.clone(), hub };
-    super::as_process(&engine, "mcp", server.serve(reader, writer)).await
+    engine.set_owner_kind("mcp");
+    serve_until_closed(&McpServer { engine, hub }, reader, writer).await
 }
 
 /// Serve MCP on stdin/stdout until the client closes it.
@@ -81,4 +81,17 @@ async fn serve() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Serve MCP on `reader` / `writer` until the client closes its end, then
+/// leave nothing behind: the server's queries leave the app's Running now,
+/// and its results and DuckDB work kept on disk are deleted.
+pub async fn serve_until_closed<R, W>(server: &McpServer, reader: R, writer: W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let served = server.serve(reader, writer).await;
+    super::end_process(&server.engine);
+    served
 }

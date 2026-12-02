@@ -2932,3 +2932,84 @@ async fn running_queries_are_listed_and_stopped_from_history() {
     }
     assert!(heard("elsewhere"));
 }
+
+/// The assistant's questions to the UI (approvals, edit proposals): only
+/// `"approved": true` approves, an answer to a request nothing waits for is
+/// refused, and a question nobody answers is declined when its wait ends,
+/// leaving nothing pending.
+#[tokio::test]
+async fn ui_questions_are_declined_unless_clearly_approved() {
+    use databrain_ai::ToolHost;
+    let (st, _sink, _dir) = state();
+    let ui = Arc::new(TestUi::default());
+    let host = |wait: Duration| crate::ai_api::UiHost {
+        ui: ui.clone(),
+        ai: st.ai.clone(),
+        run_id: "run".into(),
+        result_id: None,
+        tab_id: None,
+        jobs: st.job_ctx(),
+        wait,
+    };
+    // The request id of the latest question the UI was sent.
+    let asked = || async {
+        for _ in 0..500 {
+            if let Some((_, p)) = ui.0.lock().last()
+                && let Some(id) = p["request_id"].as_str()
+                && st.ai.pending.lock().contains_key(id)
+            {
+                return id.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no question was sent")
+    };
+    let detail = serde_json::json!({"sql": "select 1"});
+    let st_ = &st;
+    let answer = |body: serde_json::Value| {
+        let h = host(Duration::from_secs(30));
+        let detail = detail.clone();
+        let st = st_;
+        async move {
+            let wait = tokio::spawn(async move { h.approve("run_query", "q", &detail).await });
+            let id = asked().await;
+            assert!(crate::ai_api::ai_respond(st, &id, body));
+            // Answered once: a second answer finds nothing waiting.
+            assert!(!crate::ai_api::ai_respond(st, &id, serde_json::json!({"approved": true})));
+            (wait.await.unwrap(), id)
+        }
+    };
+    for declined in [serde_json::json!({"approved": "true"}), serde_json::json!({}), serde_json::json!({"approved": 1}), serde_json::json!({"approved": false})]
+    {
+        let (got, id) = answer(declined.clone()).await;
+        assert_eq!(got, None, "{declined}");
+        assert!(!st.ai.pending.lock().contains_key(&id));
+    }
+    let (got, _) = answer(serde_json::json!({"approved": true})).await;
+    assert_eq!(got, Some(detail.clone()), "approved as shown");
+    let (got, _) = answer(serde_json::json!({"approved": true, "detail": {"sql": "select 2"}})).await;
+    assert_eq!(got, Some(serde_json::json!({"sql": "select 2"})), "approved as the user edited it");
+    let (_, p) = ui.0.lock().last().cloned().unwrap();
+    assert_eq!((p["type"].as_str(), p["run_id"].as_str(), p["tool"].as_str()), (Some("approval_request"), Some("run"), Some("run_query")));
+
+    // An answer to a request that was never asked.
+    assert!(!crate::ai_api::ai_respond(&st, "no-such-request", serde_json::json!({"approved": true})));
+
+    // Nobody answers: declined when the wait ends, and forgotten.
+    let quick = host(Duration::from_millis(50));
+    assert_eq!(quick.approve("run_query", "q", &detail).await, None);
+    assert!(!quick.propose_edit(&serde_json::json!({"sql": "select 1", "mode": "replace_all"})).await);
+    assert!(st.ai.pending.lock().is_empty(), "nothing waits after the timeout");
+    let late = ui.0.lock().last().unwrap().1["request_id"].as_str().unwrap().to_string();
+    assert!(!crate::ai_api::ai_respond(&st, &late, serde_json::json!({"accepted": true})), "an answer after the wait finds nothing");
+
+    // An edit proposal: only `"accepted": true` applies.
+    for (body, want) in [(serde_json::json!({"accepted": "true"}), false), (serde_json::json!({}), false), (serde_json::json!({"accepted": true}), true)] {
+        let h = host(Duration::from_secs(30));
+        let wait = tokio::spawn(async move { h.propose_edit(&serde_json::json!({"sql": "select 1"})).await });
+        let id = asked().await;
+        assert!(crate::ai_api::ai_respond(&st, &id, body.clone()));
+        assert_eq!(wait.await.unwrap(), want, "{body}");
+    }
+    assert!(st.ai.pending.lock().is_empty());
+}
