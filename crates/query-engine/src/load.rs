@@ -62,6 +62,15 @@ pub struct LoadSpec {
     pub confirmed: bool,
     /// Rows go in INSERTs only: no bulk path (Postgres `COPY`).
     pub insert_only: bool,
+    /// "No rows empties the table": with no rows, Delete rows then insert,
+    /// Replace table and Sync go ahead and leave the table empty. Off, they
+    /// are refused (no rows is almost always an upstream mistake).
+    pub empty_clears: bool,
+    /// A refusal for key values held by more than one row names those
+    /// values. Off, the error leaves them out (it is kept with the job's
+    /// run, which the assistant reads) and they go only to the run log's
+    /// info lines.
+    pub key_values_in_error: bool,
 }
 
 /// Outcome of a load.
@@ -234,6 +243,8 @@ enum ActKind {
     Remove,
     /// Other DML (delete all rows).
     Dml,
+    /// A session setting the load makes for its rows (MySQL's time zone).
+    Session,
 }
 
 #[derive(Debug, Clone)]
@@ -246,13 +257,57 @@ enum Act {
     Insert { label: String, table: String, target: bool },
     /// Can't be built (no rows to plan with).
     Skip { label: String, reason: String },
+    /// A query on the staged rows that must return nothing: key values held
+    /// by more than one row (`keys`, the key columns), which `mode` would
+    /// write into `table` ambiguously.
+    DuplicateKeys { label: String, sql: String, keys: Vec<String>, mode: LoadMode, table: String },
 }
 
 impl Act {
     fn label(&self) -> &str {
         match self {
-            Act::User { label, .. } | Act::Sql { label, .. } | Act::Insert { label, .. } | Act::Skip { label, .. } => label,
+            Act::User { label, .. } | Act::Sql { label, .. } | Act::Insert { label, .. } | Act::Skip { label, .. } | Act::DuplicateKeys { label, .. } => label,
         }
+    }
+}
+
+/// MySQL reads a TIMESTAMP's text in the session's time zone: the rows'
+/// UTC times ([`LoadTraits::utc_timestamps`]) go in with it set to UTC,
+/// between the `before` user statements that start `plan` and the `after`
+/// ones that end it, which keep the session's own (`NOW()` as the user
+/// expects). The zone is put back from a user variable, also when the
+/// before SQL changed it. Inside the load's transaction: no implicit commit.
+///
+/// [`LoadTraits::utc_timestamps`]: databrain_connector_core::traits::LoadTraits::utc_timestamps
+fn utc_session(plan: &mut Vec<Act>, before: usize, after: usize) {
+    plan.insert(
+        before,
+        Act::Sql {
+            label: "Session time zone UTC".into(),
+            sql: "SET @databrain_time_zone = @@session.time_zone, time_zone = '+00:00'".into(),
+            kind: ActKind::Session,
+        },
+    );
+    let at = plan.len() - after;
+    plan.insert(at, Act::Sql { label: "Session time zone back".into(), sql: "SET time_zone = @databrain_time_zone".into(), kind: ActKind::Session });
+}
+
+/// The load setting that lets a run with no rows empty the table.
+pub const EMPTY_CLEARS: &str = "No rows empties the table";
+
+/// No rows would empty the table (Sync: delete every row; Delete rows then
+/// insert; Replace table): almost always an upstream mistake, so refused
+/// unless the load says no rows empties it ([`LoadSpec::empty_clears`]).
+/// A missing table loses nothing. What the load would do, when refused.
+fn empty_refusal(spec: &LoadSpec, exists: bool, rows: Option<&LoadRows>) -> Option<&'static str> {
+    if spec.empty_clears || !exists || !rows.is_some_and(|r| r.count() == 0) {
+        return None;
+    }
+    match spec.mode {
+        LoadMode::Sync => Some("Sync would delete every row of"),
+        LoadMode::Truncate => Some("\"Delete rows, then insert\" would delete every row of"),
+        LoadMode::Replace => Some("Replace table would leave empty"),
+        _ => None,
     }
 }
 
@@ -302,12 +357,19 @@ struct Prepared {
     /// Staging table that is a real table (dropped after a failure too).
     permanent_stage: Option<String>,
     notices: Vec<String>,
+    /// What the user should know before it runs: decimal places the
+    /// created table's columns round off.
+    warnings: Vec<String>,
+    /// The schema the table is created from (Append/Truncate creating it, Replace).
+    created: Option<SchemaRef>,
     /// Before/after SQL calls something that may commit on its own (a
     /// procedure): a dry run doesn't run the plan, and a failure can't
     /// promise that nothing was kept.
     may_commit: bool,
     /// [`LoadSpec::insert_only`].
     insert_only: bool,
+    /// [`LoadSpec::key_values_in_error`].
+    key_values_in_error: bool,
     /// The step set its own rows or KB per INSERT: they cap array calls too.
     batch_from_step: bool,
 }
@@ -637,7 +699,7 @@ impl QueryEngine {
         obs: &dyn LoadObserver,
     ) -> Result<LoadReport> {
         // Preparing only reads (the target, its columns); the before SQL runs in the plan.
-        let p = self.prepare_load(connection_id, tab, spec, Some(rows), false).await.map_err(|e| before_writing(obs, e))?;
+        let p = self.prepare_load(connection_id, tab, spec, Some(rows), false, rest.is_some()).await.map_err(|e| before_writing(obs, e))?;
         // Rows read from its database before the load ends may be out of date.
         let _written = self.write_mark(connection_id);
         obs.event(LoadEvent::Info(format!(
@@ -668,6 +730,9 @@ impl QueryEngine {
         // Warnings go into the report too (the step, the dialog), not only the log.
         let noting = Noting { obs, warnings: Default::default() };
         let obs: &dyn LoadObserver = &noting;
+        for w in &p.warnings {
+            obs.event(LoadEvent::Warning(w.clone()));
+        }
         let result = async {
             let n = run_plan(&p, rows, rest.as_deref_mut(), expected, cancel, None, obs).await?;
             if let Some(tx) = &p.tx {
@@ -745,7 +810,7 @@ impl QueryEngine {
             ..Default::default()
         };
         let cancel = CancellationToken::new();
-        let p = match self.prepare_load(connection_id, tab, spec, rows, true).await {
+        let p = match self.prepare_load(connection_id, tab, spec, rows, true, false).await {
             Ok(p) => p,
             Err(e) => {
                 report.checks.push(LoadCheck { label: "Plan".into(), sql: String::new(), status: "error".into(), message: Some(e.message) });
@@ -757,6 +822,11 @@ impl QueryEngine {
         report.creates_table = p.creates;
         report.notices = p.notices.clone();
         report.batch = Some(p.batch);
+        let rounded: Vec<LoadCheck> = p
+            .warnings
+            .iter()
+            .map(|w| LoadCheck { label: "Decimal places".into(), sql: String::new(), status: "warning".into(), message: Some(w.clone()) })
+            .collect();
         let empty = LoadRows { schema: Arc::new(Schema::empty()), batches: vec![] };
         let data = rows.unwrap_or(&empty);
         let mut checks = Vec::new();
@@ -785,7 +855,7 @@ impl QueryEngine {
             }
         }
         report.ok = !checks.iter().any(|c| c.status == "error") && report.rows_error.is_none();
-        report.checks = checks;
+        report.checks = rounded.into_iter().chain(checks).collect();
         // Nothing of the check stays around (temporary tables, locks).
         self.drop_session(connection_id, tab);
         report
@@ -997,7 +1067,8 @@ impl QueryEngine {
     }
 
     /// Validate the spec, probe the table and build the statements.
-    async fn prepare_load(&self, connection_id: &str, tab: &str, spec: &LoadSpec, rows: Option<&LoadRows>, dry: bool) -> Result<Prepared> {
+    /// `streaming`: `rows` are a stream's first batch, more follow.
+    async fn prepare_load(&self, connection_id: &str, tab: &str, spec: &LoadSpec, rows: Option<&LoadRows>, dry: bool, streaming: bool) -> Result<Prepared> {
         let table = spec.table.trim().to_string();
         if table.is_empty() {
             return Err(EngineError::new("invalid", "Choose the table to write into"));
@@ -1120,9 +1191,22 @@ impl QueryEngine {
             vec![]
         };
 
+        // The rows at hand (all of them, or a stream's first batch): a new
+        // table's decimals get room for their digits.
+        let held: &[RecordBatch] = rows.map_or(&[], |r| &r.batches);
+        let create_from = |s: &SchemaRef| sqlgen::create_schema(dialect, s, held, streaming);
+        let mut created: Option<SchemaRef> = None;
         let mut plan = Vec::new();
         for (i, s) in before.iter().enumerate() {
             plan.push(Act::User { label: format!("Before SQL {}", i + 1), sql: s.clone() });
+        }
+        if let Some(would) = empty_refusal(spec, exists, rows) {
+            return Err(EngineError::new(
+                "invalid",
+                format!(
+                    "The step has no rows: {would} {table} in {conn}. If no rows should empty the table, turn on \"{EMPTY_CLEARS}\" in the load's settings."
+                ),
+            ));
         }
         let mut creates = false;
         let mut permanent_stage = None;
@@ -1144,7 +1228,10 @@ impl QueryEngine {
                             .push(format!("{table} doesn't exist in {conn}: {} creates it from the rows' columns.", if dry { "the run" } else { "this run" }));
                         plan.push(match &schema {
                             Some(s) => {
-                                Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_if_missing_sql(dialect, &table, s), kind: ActKind::Ddl }
+                                let c = create_from(s);
+                                let sql = sqlgen::create_table_if_missing_sql(dialect, &table, &c);
+                                created = Some(c);
+                                Act::Sql { label: "Create table".into(), sql, kind: ActKind::Ddl }
                             }
                             None => no_rows("Create table"),
                         });
@@ -1162,7 +1249,9 @@ impl QueryEngine {
                 plan.push(Act::Sql { label: "Drop table".into(), sql: sqlgen::drop_table_sql(dialect, &table), kind: ActKind::Ddl });
                 match &schema {
                     Some(s) => {
-                        plan.push(Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_sql(dialect, &table, s), kind: ActKind::Ddl });
+                        let c = create_from(s);
+                        plan.push(Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_sql(dialect, &table, &c), kind: ActKind::Ddl });
+                        created = Some(c);
                         plan.push(Act::Insert { label: "Insert rows".into(), table: table.clone(), target: true });
                     }
                     None => plan.push(no_rows("Create table and insert rows")),
@@ -1174,15 +1263,6 @@ impl QueryEngine {
                     LoadMode::Merge => "Merge",
                     _ => "Sync",
                 };
-                // No rows would delete the whole table: almost always an upstream mistake.
-                if spec.mode == LoadMode::Sync && rows.is_some_and(|r| r.count() == 0) {
-                    return Err(EngineError::new(
-                        "invalid",
-                        format!(
-                            "The step has no rows: Sync would delete every row of {table} in {conn}. Use \"Delete rows, then insert\" to empty it on purpose."
-                        ),
-                    ));
-                }
                 if !exists {
                     if before.is_empty() {
                         return Err(EngineError::new("invalid", format!("{what} needs an existing table: {table} doesn't exist in {conn}{}.", reason())));
@@ -1205,6 +1285,13 @@ impl QueryEngine {
                             kind: ActKind::Stage,
                         });
                         plan.push(Act::Insert { label: "Stage rows".into(), table: stage.clone(), target: false });
+                        plan.push(Act::DuplicateKeys {
+                            label: "Check the keys are unique".into(),
+                            sql: sqlgen::duplicate_keys_sql(dialect, &stage, &keys),
+                            keys: keys.clone(),
+                            mode: spec.mode,
+                            table: table.clone(),
+                        });
                         let nullable = if exists { self.nullable_keys(connection_id, &table, &keys).await } else { keys.clone() };
                         let keys = sqlgen::Keys { all: &keys, nullable: &nullable };
                         let writes = if spec.mode == LoadMode::Update {
@@ -1239,6 +1326,29 @@ impl QueryEngine {
         for (i, s) in after.iter().enumerate() {
             plan.push(Act::User { label: format!("After SQL {}", i + 1), sql: s.clone() });
         }
+        if dialect.traits().load.is_some_and(|l| l.utc_timestamps)
+            && let Some(s) = &schema
+        {
+            let zoned: Vec<&str> = s
+                .fields()
+                .iter()
+                .filter(|f| matches!(f.data_type(), databrain_connector_core::arrow::datatypes::DataType::Timestamp(_, Some(_))))
+                .map(|f| f.name().as_str())
+                .collect();
+            if !zoned.is_empty() {
+                utc_session(&mut plan, before.len(), after.len());
+                notices.push(format!(
+                    "{} has no type that keeps a time zone: {} {} written as UTC times, with the session's time zone set to UTC while the rows are written (a TIMESTAMP column holds the same instants; a DATETIME column holds their UTC time, without the offset). The before and after SQL run in the session's own time zone.",
+                    engine_name(dialect),
+                    zoned.join(", "),
+                    if zoned.len() == 1 { "is" } else { "are" }
+                ));
+            }
+        }
+        let warnings = match (&schema, &created) {
+            (Some(s), Some(c)) => sqlgen::rounded_decimals(dialect, s, c, held),
+            _ => vec![],
+        };
         let (mut batch, lowered) = sqlgen::batch_limits(dialect).resolve(spec.batch_rows, spec.batch_kb);
         notices.extend(lowered);
         if dialect == ConnectorKind::Mysql {
@@ -1271,8 +1381,11 @@ impl QueryEngine {
             batch,
             permanent_stage,
             notices,
+            warnings,
+            created,
             may_commit,
             insert_only,
+            key_values_in_error: spec.key_values_in_error,
             batch_from_step: spec.batch_rows.is_some_and(|r| r > 0) || spec.batch_kb.is_some_and(|k| k > 0),
         })
     }
@@ -1302,8 +1415,9 @@ fn fit_packet(batch: &mut sqlgen::BatchSize, packet: Option<usize>, user_set: bo
 }
 
 fn created_notice(p: &Prepared, rows: &LoadRows) -> String {
-    let cols: Vec<String> = rows.schema.fields().iter().take(12).map(|f| format!("{} {}", f.name(), sqlgen::column_type(p.dialect, f))).collect();
-    let more = rows.schema.fields().len().saturating_sub(12);
+    let schema = p.created.clone().unwrap_or_else(|| rows.schema.clone());
+    let cols: Vec<String> = schema.fields().iter().take(12).map(|f| format!("{} {}", f.name(), sqlgen::column_type(p.dialect, f))).collect();
+    let more = schema.fields().len().saturating_sub(12);
     format!(
         "Created table {} in {} from the rows' columns: {}{}",
         p.table,
@@ -2473,6 +2587,30 @@ async fn run_plan(
                     rec.push(LoadCheck { label: label.clone(), sql: String::new(), status: "unchecked".into(), message: Some(reason.clone()) });
                 }
             }
+            Act::DuplicateKeys { label, sql, keys, mode, table } => {
+                let started = std::time::Instant::now();
+                let r = first_rows(&p.session, sql, 6, cancel).await.and_then(|dups| match dups.is_empty() {
+                    true => Ok(()),
+                    false => {
+                        // The values go to the run log's info lines, which
+                        // the assistant doesn't read; the error names them
+                        // only where it isn't kept with a job's run.
+                        let values = duplicate_key_values(&dups, keys);
+                        obs.event(LoadEvent::Info(format!("{label}: key values held by more than one row: {values}")));
+                        let shown = p.key_values_in_error.then_some(values.as_str());
+                        Err(EngineError::new("invalid", duplicate_keys_message(shown, keys, *mode, table)))
+                    }
+                });
+                obs.event(LoadEvent::Statement {
+                    label: label.clone(),
+                    sql: sql.clone(),
+                    rows: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: r.as_ref().err().map(|e| e.message.clone()),
+                });
+                push(&mut record, label, sql, &r, None);
+                r?;
+            }
         }
     }
     let written = if staged > 0 || p.plan.iter().any(|a| matches!(a, Act::Insert { target: false, .. })) { affected.unwrap_or(staged) } else { inserted };
@@ -2493,6 +2631,8 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
             }
             Act::User { label, sql } => (label.clone(), sql.sql().to_string(), false),
             Act::Sql { label, sql, kind } => (label.clone(), sql.clone(), created_before && *kind != ActKind::Ddl),
+            // It reads the staging table, which the plan creates.
+            Act::DuplicateKeys { label, sql, .. } => (label.clone(), sql.clone(), true),
             Act::Insert { label, table, target } => {
                 let schema = p.schema.clone().unwrap_or_else(|| rows.schema.clone());
                 let b = sqlgen::InsertSql::new(p.dialect, table, &schema, p.batch);
@@ -2536,6 +2676,84 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
         }
         checks.push(c);
     }
+}
+
+/// The first `n` rows of `sql` as text (NULL as `None`); the rest isn't read.
+async fn first_rows(session: &Arc<dyn Session>, sql: &str, n: usize, cancel: &CancellationToken) -> Result<Vec<Vec<Option<String>>>> {
+    use databrain_connector_core::arrow::array::Array;
+    use databrain_connector_core::arrow::util::display::{ArrayFormatter, FormatOptions};
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("cancelled", "Cancelled"));
+    }
+    // Dropped once `n` rows are read: the stream ends.
+    let opts = ExecOptions { cancel: cancel.clone(), max_rows: Some(n), ..Default::default() };
+    let mut stream = session.execute(Statement::internal(sql), opts).await?;
+    let mut out = Vec::new();
+    while out.len() < n {
+        match stream.next().await {
+            Some(Ok(StreamEvent::Batch(b))) => {
+                let fmts = b
+                    .columns()
+                    .iter()
+                    .map(|a| ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| EngineError::new("internal", e.to_string()))?;
+                for i in 0..b.num_rows().min(n - out.len()) {
+                    out.push(b.columns().iter().zip(&fmts).map(|(a, f)| (!a.is_null(i)).then(|| f.value(i).to_string())).collect());
+                }
+            }
+            Some(Ok(StreamEvent::Done(_))) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("cancelled", "Cancelled"));
+    }
+    Ok(out)
+}
+
+/// The key values `dups` (key columns, then the count of rows) as text: at
+/// most 5, and "and more" for a sixth.
+fn duplicate_key_values(dups: &[Vec<Option<String>>], keys: &[String]) -> String {
+    let shown: Vec<String> = dups
+        .iter()
+        .take(5)
+        .map(|row| {
+            let key = keys
+                .iter()
+                .zip(row)
+                .map(|(k, v)| match v.as_deref() {
+                    None => format!("{k} NULL"),
+                    Some(v) if v.parse::<f64>().is_ok() => format!("{k} = {v}"),
+                    Some(v) => format!("{k} = '{v}'"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = row.get(keys.len()).cloned().flatten().unwrap_or_default();
+            format!("{key} ({n} rows)")
+        })
+        .collect();
+    let more = if dups.len() > 5 { "; and more" } else { "" };
+    format!("{}{more}", shown.join("; "))
+}
+
+/// Why a load by key on `keys` is refused: more than one row has the same
+/// key. `values` ([`duplicate_key_values`]) are named when given, else the
+/// message says where they are listed.
+fn duplicate_keys_message(values: Option<&str>, keys: &[String], mode: LoadMode, table: &str) -> String {
+    let what = match mode {
+        LoadMode::Update => format!("Update would set each matching row of {table} from one of them, picked at random"),
+        LoadMode::Sync => format!("Sync would insert them all into {table}, or set a row of it from one of them picked at random"),
+        _ => format!("Merge would insert them all into {table}, or set a row of it from one of them picked at random"),
+    };
+    let which = match values {
+        Some(v) => format!(": {v}"),
+        None => format!(" ({}; the run log lists the values)", keys.join(", ")),
+    };
+    format!(
+        "More than one of the rows has the same key{which}. {what}. Remove the duplicates in the rows (DISTINCT, GROUP BY) or choose key columns that identify one row; nothing was written into {table}."
+    )
 }
 
 /// `SELECT … WHERE 1 = 0` on `table`: (exists, its columns, why not).
@@ -2721,8 +2939,11 @@ mod tests {
             batch: sqlgen::BatchSize { rows, bytes: 16 * 1024 * 1024 },
             permanent_stage: None,
             notices: vec![],
+            warnings: vec![],
+            created: None,
             may_commit: false,
             insert_only: false,
+            key_values_in_error: false,
             batch_from_step: false,
         }
     }
@@ -3437,6 +3658,81 @@ mod tests {
         // Snowflake: an append runs in one; any DDL, a staging table too, commits.
         assert!(transaction(ConnectorKind::Snowflake, std::slice::from_ref(&ins)).is_some());
         assert!(transaction(ConnectorKind::Snowflake, &[stage, ins]).is_none());
+    }
+
+    /// MySQL: the rows go in with the session's time zone at UTC (a
+    /// TIMESTAMP reads the UTC text as the same instant whatever the zone),
+    /// set after the before SQL and put back before the after SQL, within
+    /// the load's transaction.
+    #[test]
+    fn mysql_rows_go_in_with_the_session_in_utc() {
+        let user = |sql: &str| Act::User { label: sql.into(), sql: Checked::new(sql, ConnectorKind::Mysql) };
+        let ins = Act::Insert { label: "Insert rows".into(), table: "t".into(), target: true };
+        let mut plan = vec![user("SET time_zone = '+05:00'"), user("delete from t where id = 1"), ins, user("update t set seen = now()")];
+        utc_session(&mut plan, 2, 1);
+        let sql: Vec<String> = plan
+            .iter()
+            .map(|a| match a {
+                Act::User { sql, .. } => sql.sql().to_string(),
+                Act::Sql { sql, kind, .. } => {
+                    assert_eq!(*kind, ActKind::Session);
+                    sql.clone()
+                }
+                Act::Insert { .. } => "INSERT".into(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                "SET time_zone = '+05:00'",
+                "delete from t where id = 1",
+                "SET @databrain_time_zone = @@session.time_zone, time_zone = '+00:00'",
+                "INSERT",
+                "SET time_zone = @databrain_time_zone",
+                "update t set seen = now()",
+            ]
+        );
+        assert!(transaction(ConnectorKind::Mysql, &plan).is_some(), "setting the time zone doesn't commit");
+        // Without before or after SQL: around the rows.
+        let mut plan = vec![Act::Insert { label: String::new(), table: "t".into(), target: true }];
+        utc_session(&mut plan, 0, 0);
+        assert!(matches!(&plan[..], [Act::Sql { .. }, Act::Insert { .. }, Act::Sql { .. }]));
+    }
+
+    /// No rows into an existing table: Delete rows then insert, Replace
+    /// table and Sync are refused unless "No rows empties the table" is on;
+    /// Insert, Update and Merge lose nothing, nor does a missing table.
+    #[test]
+    fn no_rows_is_refused_where_it_would_empty_the_table() {
+        let empty = LoadRows { schema: Arc::new(Schema::empty()), batches: vec![] };
+        let spec = |mode, empty_clears| LoadSpec { table: "t".into(), mode, empty_clears, ..Default::default() };
+        for mode in [LoadMode::Truncate, LoadMode::Replace, LoadMode::Sync] {
+            assert!(empty_refusal(&spec(mode, false), true, Some(&empty)).is_some(), "{mode:?}");
+            assert!(empty_refusal(&spec(mode, true), true, Some(&empty)).is_none(), "{mode:?} with the setting");
+            assert!(empty_refusal(&spec(mode, false), false, Some(&empty)).is_none(), "{mode:?} into a missing table");
+            assert!(empty_refusal(&spec(mode, false), true, None).is_none(), "{mode:?}: rows not known (dry run)");
+        }
+        for mode in [LoadMode::Append, LoadMode::Update, LoadMode::Merge] {
+            assert!(empty_refusal(&spec(mode, false), true, Some(&empty)).is_none(), "{mode:?}");
+        }
+    }
+
+    /// The refusal of two rows with one key names the values only when
+    /// asked to (a grid load), else the key columns and where the values are.
+    #[test]
+    fn duplicate_key_values_are_named_only_when_asked() {
+        let keys = vec!["id".to_string(), "email".to_string()];
+        let dups: Vec<Vec<Option<String>>> = (0..6).map(|i| vec![Some(i.to_string()), Some(format!("u{i}@x.org")), Some("2".into())]).collect();
+        let values = duplicate_key_values(&dups, &keys);
+        assert!(values.starts_with("id = 0, email = 'u0@x.org' (2 rows); id = 1") && values.ends_with("; and more"), "{values}");
+        assert!(!values.contains("u5@"), "five at most: {values}");
+        let shown = duplicate_keys_message(Some(&values), &keys, LoadMode::Merge, "people");
+        assert!(shown.starts_with("More than one of the rows has the same key: id = 0, email = 'u0@x.org' (2 rows)"), "{shown}");
+        assert!(shown.ends_with("nothing was written into people."), "{shown}");
+        let hidden = duplicate_keys_message(None, &keys, LoadMode::Update, "people");
+        assert!(hidden.starts_with("More than one of the rows has the same key (id, email; the run log lists the values). Update would"), "{hidden}");
+        assert!(!hidden.contains("@x.org") && hidden.ends_with("nothing was written into people."), "{hidden}");
     }
 
     #[test]

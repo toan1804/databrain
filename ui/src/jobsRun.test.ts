@@ -51,3 +51,35 @@ describe("job Stop button", () => {
     expect(useJobs.getState().running.k).toBeFalsy();
   });
 });
+
+describe("job list refresh", () => {
+  it("ends a run the app saved as finished when its event never came", async () => {
+    const { useJobs } = await import("./jobsStore");
+    const mocked = (await import("./lib/api")).api as unknown as { listJobs: () => Promise<unknown> };
+    const before = mocked.listJobs;
+    const saved = { ...run("error"), id: 5, job_id: "j5" };
+    try {
+      useJobs.setState({ runs: { j5: { ...run("running"), id: 5, job_id: "j5" } }, running: { j5: true } });
+      // Still live in the app (or elsewhere): stays running whatever was saved.
+      mocked.listJobs = async () => ({ jobs: [{ id: "j5", last_run: saved }], running: ["j5"], elsewhere: [] });
+      await useJobs.getState().refresh();
+      expect(useJobs.getState().runs.j5.status).toBe("running");
+      expect(useJobs.getState().running.j5).toBe(true);
+      mocked.listJobs = async () => ({ jobs: [{ id: "j5", last_run: saved }], running: [], elsewhere: ["j5"] });
+      await useJobs.getState().refresh();
+      expect(useJobs.getState().runs.j5.status).toBe("running");
+      // Not live anywhere: the saved end stands, the run no longer shows as running.
+      mocked.listJobs = async () => ({ jobs: [{ id: "j5", last_run: saved }], running: [], elsewhere: [] });
+      await useJobs.getState().refresh();
+      expect(useJobs.getState().runs.j5.status).toBe("error");
+      expect(useJobs.getState().runs.j5.id).toBe(5);
+      expect(useJobs.getState().running.j5).toBeFalsy();
+      // An older saved run doesn't end a newer one.
+      useJobs.setState({ runs: { j5: { ...run("running"), id: 6, job_id: "j5" } }, running: { j5: true } });
+      await useJobs.getState().refresh();
+      expect(useJobs.getState().runs.j5.status).toBe("running");
+    } finally {
+      mocked.listJobs = before;
+    }
+  });
+});

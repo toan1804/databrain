@@ -191,12 +191,12 @@ Code that removes rows from the `ResultStore` directly (`api::release_result`, t
 
 `load_rows` / `write_output` (`load.rs`) write rows into a table on the session `tab` (its own: `__load__:…` or `job:…:load`).
 
-1. `prepare_load`: read-only check, probe the table (`SELECT … WHERE 1 = 0`), match columns by name, `check_load_target` when it is missing, build the plan (`Act`): before SQL, create / drop / delete, INSERTs (or staging table + `MERGE` / `UPDATE` + `INSERT`), Sync's delete, after SQL.
+1. `prepare_load`: read-only check, probe the table (`SELECT … WHERE 1 = 0`), match columns by name, `check_load_target` when it is missing, build the plan (`Act`): before SQL, create / drop / delete, INSERTs (or staging table, the check that no two staged rows share a key (`Act::DuplicateKeys`; the error names the values for a grid load, a job's run log lists them in an info line, which the assistant doesn't read), `MERGE` / `UPDATE` + `INSERT`), Sync's delete, after SQL. A new table's columns come from `sqlgen::create_schema` (exact decimals sized for the rows at hand) and `column_type`; past a dialect's limits the digits before the point are kept and decimal places dropped, and `sqlgen::rounded_decimals` turns each column that rounds into a load warning. On MySQL, with a zoned timestamp among the rows, the rows go in with the session's `time_zone` at `+00:00` (`utc_session`: set after the before SQL, put back before the after SQL), so an existing `TIMESTAMP` column gets the same instant.
 2. `transaction(dialect, plan)`: one transaction when `traits().load.transactions` has one and, on MySQL, nothing in the plan is DDL. Else statements commit one by one and the report says so.
 3. `run_plan` sends the statements; INSERT text is built batch by batch (`sqlgen::InsertSql`). Progress goes to a `LoadObserver`.
 4. On failure `abandon` rolls back, drops a real staging table and drops the session.
 
-Modes (`LoadMode`): Append, Truncate (delete rows, insert), Replace (drop, create, insert), Update, Merge, Sync (merge, then delete rows whose key is not among the rows; refused with no rows).
+Modes (`LoadMode`): Append, Truncate (delete rows, insert), Replace (drop, create, insert), Update, Merge, Sync (merge, then delete rows whose key is not among the rows). With no rows, Sync, Truncate and Replace into an existing table are refused (they would empty it) unless the load has "No rows empties the table" (`LoadSpec::empty_clears`, a job step's `load_empty_clears`).
 
 `dry_run_load`: with a transaction the plan really runs on the sample rows and is rolled back; without one each read or DML statement is checked with `Session::check_sql` and the rest is listed as unchecked. The session is dropped afterwards.
 

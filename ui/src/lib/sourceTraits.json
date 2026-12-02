@@ -38,13 +38,15 @@
         "boolean": "BOOL",
         "date": "DATE",
         "decimal": "BIGNUMERIC",
+        "decimal_sized": null,
         "float": "FLOAT64",
         "integer": "INT64",
         "text": "STRING",
         "time": "TIME",
         "timestamp": "DATETIME",
         "timestamp_tz": "TIMESTAMP"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "BigQuery",
@@ -126,13 +128,19 @@
         "boolean": "Bool",
         "date": "Date32",
         "decimal": "Decimal(38, 10)",
+        "decimal_sized": {
+          "max_precision": 76,
+          "max_scale": 76,
+          "name": "Decimal"
+        },
         "float": "Float64",
         "integer": "Int64",
         "text": "String",
         "time": "String",
         "timestamp": "DateTime64(6)",
         "timestamp_tz": "DateTime64(6, 'UTC')"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "ClickHouse",
@@ -212,13 +220,19 @@
         "boolean": "BOOLEAN",
         "date": "DATE",
         "decimal": "DECIMAL(38, 10)",
+        "decimal_sized": {
+          "max_precision": 38,
+          "max_scale": 38,
+          "name": "DECIMAL"
+        },
         "float": "DOUBLE",
         "integer": "BIGINT",
         "text": "STRING",
         "time": "TIME",
         "timestamp": "TIMESTAMP",
         "timestamp_tz": "TIMESTAMP"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "Databricks",
@@ -297,14 +311,20 @@
         "binary": "BLOB",
         "boolean": "BOOLEAN",
         "date": "DATE",
-        "decimal": "NUMERIC",
+        "decimal": "DECIMAL(38, 10)",
+        "decimal_sized": {
+          "max_precision": 38,
+          "max_scale": 38,
+          "name": "DECIMAL"
+        },
         "float": "DOUBLE",
         "integer": "BIGINT",
         "text": "TEXT",
         "time": "TIME",
         "timestamp": "TIMESTAMP",
         "timestamp_tz": "TIMESTAMPTZ"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": true,
     "name": "DuckDB",
@@ -441,14 +461,20 @@
         "binary": "VARBINARY(MAX)",
         "boolean": "BIT",
         "date": "DATE",
-        "decimal": "NUMERIC",
+        "decimal": "DECIMAL(38, 10)",
+        "decimal_sized": {
+          "max_precision": 38,
+          "max_scale": 38,
+          "name": "DECIMAL"
+        },
         "float": "FLOAT",
         "integer": "BIGINT",
         "text": "NVARCHAR(MAX)",
         "time": "TIME",
         "timestamp": "DATETIME2",
         "timestamp_tz": "DATETIMEOFFSET"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "SQL Server",
@@ -543,14 +569,20 @@
         "binary": "BLOB",
         "boolean": "BOOLEAN",
         "date": "DATE",
-        "decimal": "NUMERIC",
+        "decimal": "DECIMAL(65, 30)",
+        "decimal_sized": {
+          "max_precision": 65,
+          "max_scale": 30,
+          "name": "DECIMAL"
+        },
         "float": "DOUBLE",
         "integer": "BIGINT",
         "text": "TEXT",
         "time": "TIME",
         "timestamp": "DATETIME(6)",
         "timestamp_tz": "DATETIME(6)"
-      }
+      },
+      "utc_timestamps": true
     },
     "local": false,
     "name": "MySQL",
@@ -696,13 +728,19 @@
         "boolean": "NUMBER(1)",
         "date": "DATE",
         "decimal": "NUMBER",
+        "decimal_sized": {
+          "max_precision": 38,
+          "max_scale": 127,
+          "name": "NUMBER"
+        },
         "float": "BINARY_DOUBLE",
         "integer": "NUMBER(19)",
         "text": "CLOB",
         "time": "VARCHAR2(32)",
         "timestamp": "TIMESTAMP",
         "timestamp_tz": "TIMESTAMP WITH TIME ZONE"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "Oracle",
@@ -791,13 +829,19 @@
         "boolean": "BOOLEAN",
         "date": "DATE",
         "decimal": "NUMERIC",
+        "decimal_sized": {
+          "max_precision": 1000,
+          "max_scale": 1000,
+          "name": "NUMERIC"
+        },
         "float": "DOUBLE PRECISION",
         "integer": "BIGINT",
         "text": "TEXT",
         "time": "TIME",
         "timestamp": "TIMESTAMP",
         "timestamp_tz": "TIMESTAMPTZ"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "PostgreSQL",
@@ -890,13 +934,19 @@
         "boolean": "BOOLEAN",
         "date": "DATE",
         "decimal": "DECIMAL(38, 10)",
+        "decimal_sized": {
+          "max_precision": 38,
+          "max_scale": 37,
+          "name": "DECIMAL"
+        },
         "float": "DOUBLE",
         "integer": "BIGINT",
         "text": "VARCHAR",
         "time": "TIME",
         "timestamp": "TIMESTAMP",
         "timestamp_tz": "TIMESTAMP_TZ"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": false,
     "name": "Snowflake",
@@ -986,13 +1036,15 @@
         "boolean": "BOOLEAN",
         "date": "DATE",
         "decimal": "NUMERIC",
+        "decimal_sized": null,
         "float": "REAL",
         "integer": "INTEGER",
         "text": "TEXT",
         "time": "TIME",
         "timestamp": "TIMESTAMP",
         "timestamp_tz": "TIMESTAMP"
-      }
+      },
+      "utc_timestamps": false
     },
     "local": true,
     "name": "SQLite",

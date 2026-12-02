@@ -228,6 +228,11 @@ fn fits(t: ColType, v: &Value) -> bool {
     }
 }
 
+/// Names and declared types of a statement's columns.
+fn column_meta(stmt: &rusqlite::Statement<'_>) -> Vec<(String, String)> {
+    stmt.columns().map(|c| (c.name().to_string(), c.decl_type().unwrap_or("").to_string())).collect()
+}
+
 /// Runs on a blocking thread; streams rows through `tx`. Returns the
 /// summary to send as `Done` once the connection is let go (`None`: the
 /// reader went away).
@@ -239,14 +244,17 @@ fn run_query(conn: &rusqlite::Connection, sql: &str, opts: &ExecOptions, tx: &St
         return Ok(Some(ExecSummary { rows_affected: Some(n as u64) }));
     }
 
-    let meta: Vec<(String, String)> = stmt.columns().map(|c| (c.name().to_string(), c.decl_type().unwrap_or("").to_string())).collect();
-
     let batch_size = opts.batch_size.max(1);
     let mut rows = stmt.raw_query();
 
     // Buffer the first batch to infer types for columns without affinity.
+    // The columns are read at the first step, not before: SQLite prepares
+    // against the schema it last read, and sees a table another connection
+    // changed (other columns, in another order) only when the statement
+    // runs, preparing it again.
     let mut first: Vec<Vec<Value>> = Vec::with_capacity(batch_size);
-    let mut kinds: Vec<Vec<ValueKind>> = vec![Vec::new(); ncols];
+    let mut meta: Option<Vec<(String, String)>> = None;
+    let mut kinds: Vec<Vec<ValueKind>> = Vec::new();
     let mut exhausted = false;
     // The row limit: SQLite makes rows as they're read, so it stops there.
     let max = opts.max_rows.unwrap_or(usize::MAX);
@@ -261,7 +269,9 @@ fn run_query(conn: &rusqlite::Connection, sql: &str, opts: &ExecOptions, tx: &St
         }
         match rows.next().map_err(map_err)? {
             Some(row) => {
-                let mut r = Vec::with_capacity(ncols);
+                let n = meta.get_or_insert_with(|| column_meta(row.as_ref())).len();
+                kinds.resize_with(n, Vec::new);
+                let mut r = Vec::with_capacity(n);
                 for (i, k) in kinds.iter_mut().enumerate() {
                     let (v, kind) = to_value(row.get_ref(i).map_err(map_err)?);
                     k.push(kind);
@@ -275,6 +285,17 @@ fn run_query(conn: &rusqlite::Connection, sql: &str, opts: &ExecOptions, tx: &St
             }
         }
     }
+    // No row: the statement ran (and was prepared again if it had to be),
+    // or no row was asked for.
+    let (meta, mut rows) = match meta {
+        Some(m) => (m, Some(rows)),
+        None => {
+            drop(rows);
+            (column_meta(&stmt), None)
+        }
+    };
+    kinds.resize_with(meta.len(), Vec::new);
+    let ncols = meta.len();
 
     let columns: Vec<Column> = meta
         .iter()
@@ -310,6 +331,7 @@ fn run_query(conn: &rusqlite::Connection, sql: &str, opts: &ExecOptions, tx: &St
             if opts.cancel.is_cancelled() {
                 return Err(ConnectorError::cancelled());
             }
+            let Some(rows) = rows.as_mut() else { break };
             match rows.next().map_err(map_err)? {
                 Some(row) => {
                     let mut r = Vec::with_capacity(ncols);
@@ -617,6 +639,44 @@ mod tests {
 
     async fn exec(s: &dyn Session, sql: &str) -> databrain_connector_core::Collected {
         s.execute(databrain_connector_core::Statement::internal(sql), ExecOptions::default()).await.unwrap().collect().await.unwrap()
+    }
+
+    /// A table another connection changed (dropped and made again with its
+    /// columns in another order, or with one more): the columns come with
+    /// the table's new names, order and count, with rows or without. SQLite
+    /// prepares against the schema it last read and sees the change only
+    /// at the first step: columns read before it were the old ones (a
+    /// combined query then pushed a filter onto the wrong column).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_follow_a_table_another_connection_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db").to_string_lossy().into_owned();
+        let creds = || Arc::new(InlineCredentialSource::new(AuthMethod::None, None));
+        let a = SqliteConnector.connect(&cfg(&path), creds()).await.unwrap();
+        let b = SqliteConnector.connect(&cfg(&path), creds()).await.unwrap();
+        exec(b.as_ref(), "create table pair (a integer, b text)").await;
+        exec(b.as_ref(), "insert into pair values (1, 'x')").await;
+        let names = |c: &databrain_connector_core::Collected| c.schema.as_ref().unwrap().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        assert_eq!(names(&exec(a.as_ref(), "select * from pair").await), ["a", "b"]);
+        exec(b.as_ref(), "drop table pair").await;
+        exec(b.as_ref(), "create table pair (b text, a integer, c integer)").await;
+        // No rows: the new columns all the same.
+        assert_eq!(names(&exec(a.as_ref(), "select * from pair").await), ["b", "a", "c"]);
+        assert_eq!(names(&exec(a.as_ref(), "select * from pair where 0").await), ["b", "a", "c"]);
+        exec(b.as_ref(), "insert into pair values ('y', 2, 3)").await;
+        let got = exec(a.as_ref(), "select * from pair").await;
+        assert_eq!(names(&got), ["b", "a", "c"]);
+        let batch = &got.batches[0];
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "y");
+        assert_eq!(batch.column(1).as_primitive::<Int64Type>().value(0), 2);
+        assert_eq!(batch.column(2).as_primitive::<Int64Type>().value(0), 3);
+        // Fewer columns again.
+        exec(b.as_ref(), "drop table pair").await;
+        exec(b.as_ref(), "create table pair (z integer)").await;
+        exec(b.as_ref(), "insert into pair values (7)").await;
+        let got = exec(a.as_ref(), "select * from pair").await;
+        assert_eq!(names(&got), ["z"]);
+        assert_eq!(got.batches[0].column(0).as_primitive::<Int64Type>().value(0), 7);
     }
 
     /// A statement that has ended has let the connection go: the

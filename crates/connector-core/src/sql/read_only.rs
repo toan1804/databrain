@@ -387,12 +387,140 @@ pub fn unknown_functions(sql: &str, kind: ConnectorKind) -> Vec<String> {
     if !kind.traits().language.is_sql() {
         return vec![];
     }
-    functions_in(&Parse::of(sql, kind))
+    functions_in(sql, kind, &Parse::of(sql, kind))
+}
+
+/// Postgres operators that are built in, as Postgres lexes them: every
+/// `oprname` of `pg_operator.dat` from PostgreSQL 12 to 17 (`!` until 13),
+/// `!=` (read as `<>`), `=>` (named arguments) and CockroachDB's `//`
+/// (floor division; a CockroachDB connection is a Postgres one here, and
+/// Postgres has no `//`). Any other operator was made with `CREATE
+/// OPERATOR` (an extension's: pgvector `<=>`, pg_trgm `<%`) and calls its
+/// creator's function.
+const PG_OPERATORS: &[&str] = &[
+    "+", "-", "*", "/", "%", "^", "=", "<>", "!=", "<", ">", "<=", ">=", "=>", "||", "|/", "||/", "!", "!!", "@", "&", "|", "#", "~", "<<", ">>", "&&", "<<=",
+    ">>=", "@>", "<@", "->", "->>", "#>", "#>>", "#-", "?", "?|", "?&", "@?", "@@", "@@@", "~~", "!~~", "~~*", "!~~*", "~*", "!~", "!~*", "^@", "<->", "<<|",
+    "|>>", "&<", "&>", "&<|", "|&>", "<^", ">^", "?#", "?-", "?-|", "?||", "~=", "-|-", "@-@", "##", "~<~", "~<=~", "~>=~", "~>~", "*=", "*<>", "*<", "*<=",
+    "*>", "*>=", "//",
+];
+
+/// Where each operator of Postgres `sql` is (byte ranges), as Postgres
+/// lexes them: each run of operator characters outside strings, names and
+/// comments, split so that a multi-character operator ends in `+` or `-`
+/// only when it also has one of ``~!@#%^&|`?`` (`+++` is three `+`).
+fn pg_operators(sql: &str) -> Vec<(usize, usize)> {
+    const OP: &[u8] = b"+-*/<>=~!@#%^&|`?";
+    let syntax = ConnectorKind::Postgres.traits().syntax;
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some((end, _)) = super::skip_token(sql, i, &syntax) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !OP.contains(&b[i]) {
+            i += 1;
+            continue;
+        }
+        // A run of operator characters, up to a comment that starts in it (`a+--x`).
+        let mut end = i + 1;
+        while end < b.len() && OP.contains(&b[end]) && super::skip_token(sql, end, &syntax).is_none() {
+            end += 1;
+        }
+        let mut s = i;
+        while s < end {
+            let mut e = end;
+            while e - s > 1 && matches!(b[e - 1], b'+' | b'-') && !b[s..e].iter().any(|c| b"~!@#%^&|`?".contains(c)) {
+                e -= 1;
+            }
+            out.push((s, e));
+            s = e;
+        }
+        i = end;
+    }
+    out
+}
+
+/// Whether `sql` may hold two operator characters side by side, or a
+/// backtick: without, every operator in it is one character, built in.
+fn may_have_long_operators(sql: &str) -> bool {
+    const OP: &[u8] = b"+-*/<>=~!@#%^&|`?";
+    sql.contains('`') || sql.as_bytes().windows(2).any(|w| OP.contains(&w[0]) && OP.contains(&w[1]))
+}
+
+/// Operators in Postgres `sql` that are not built in, as `operator ###`:
+/// each run of operator characters outside strings and comments, split as
+/// [`pg_operators`] does (read from [`super::code_text`], which is faster
+/// than finding where each one is).
+fn pg_custom_operators(sql: &str) -> Vec<String> {
+    const OP: &[u8] = b"+-*/<>=~!@#%^&|`?";
+    if !may_have_long_operators(sql) {
+        return vec![];
+    }
+    let code = super::code_text(sql, ConnectorKind::Postgres);
+    let b = code.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !OP.contains(&b[i]) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < b.len() && OP.contains(&b[end]) {
+            end += 1;
+        }
+        let mut s = i;
+        while s < end {
+            let mut e = end;
+            while e - s > 1 && matches!(b[e - 1], b'+' | b'-') && !b[s..e].iter().any(|c| b"~!@#%^&|`?".contains(c)) {
+                e -= 1;
+            }
+            let op = &code[s..e];
+            if !PG_OPERATORS.contains(&op) {
+                let name = format!("operator {op}");
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            s = e;
+        }
+        i = end;
+    }
+    out
+}
+
+/// Built-in Postgres operators sqlparser can't read (the record-image
+/// `*=`, `*<>`, `*<`, `*<=`, `*>`, `*>=`, CockroachDB's `//`) written as
+/// the comparison or division it reads, padded to the same length so
+/// positions stay; `None` when there are none. What the statement does
+/// and which functions and tables it uses don't change.
+pub(crate) fn pg_parsable_operators(sql: &str) -> Option<String> {
+    let b = sql.as_bytes();
+    if !b.windows(2).any(|w| (w[0] == b'*' && matches!(w[1], b'=' | b'<' | b'>')) || w == b"//") {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    for (s, e) in pg_operators(sql) {
+        let with = match &sql[s..e] {
+            "*=" => " =",
+            "*<>" => " <>",
+            "*<" => " <",
+            "*<=" => " <=",
+            "*>" => " >",
+            "*>=" => " >=",
+            "//" => " /",
+            _ => continue,
+        };
+        out.get_or_insert_with(|| sql.to_string()).replace_range(s..e, with);
+    }
+    out
 }
 
 /// [`unknown_functions`] of a text the parser has read.
-pub(crate) fn functions_in(parse: &Parse) -> Vec<String> {
-    use sqlparser::ast::{Expr, ObjectName, TableFactor, Visit, Visitor};
+pub(crate) fn functions_in(sql: &str, kind: ConnectorKind, parse: &Parse) -> Vec<String> {
+    use sqlparser::ast::{BinaryOperator, Expr, ObjectName, TableFactor, Visit, Visitor};
     use std::ops::ControlFlow;
     struct V(Vec<String>);
     impl V {
@@ -407,8 +535,21 @@ pub(crate) fn functions_in(parse: &Parse) -> Vec<String> {
     impl Visitor for V {
         type Break = ();
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            if let Expr::Function(f) = e {
-                self.check(&f.name);
+            match e {
+                Expr::Function(f) => self.check(&f.name),
+                // Postgres `a OPERATOR(myschema.+) b`: whoever made it; a
+                // built-in one in `pg_catalog` (as `pg_get_viewdef` and
+                // pg_dump write them) or without a schema is the built-in.
+                Expr::BinaryOp { op: BinaryOperator::PGCustomBinaryOperator(parts), .. }
+                    if matches!(parts.as_slice(), [op] | [_, op] if PG_OPERATORS.contains(&op.as_str())
+                        && (parts.len() == 1 || parts[0].eq_ignore_ascii_case("pg_catalog"))) => {}
+                Expr::BinaryOp { op: op @ BinaryOperator::PGCustomBinaryOperator(_), .. } => {
+                    let n = op.to_string().replace(' ', "").to_ascii_lowercase();
+                    if !self.0.contains(&n) {
+                        self.0.push(n);
+                    }
+                }
+                _ => {}
             }
             ControlFlow::Continue(())
         }
@@ -424,6 +565,13 @@ pub(crate) fn functions_in(parse: &Parse) -> Vec<String> {
         Ok(stmts) => {
             let mut v = V(vec![]);
             let _ = stmts.visit(&mut v);
+            if kind == ConnectorKind::Postgres {
+                for op in pg_custom_operators(sql) {
+                    if !v.0.contains(&op) {
+                        v.0.push(op);
+                    }
+                }
+            }
             v.0
         }
         // Can't tell: assume the worst.
@@ -520,5 +668,62 @@ mod read_only_tests {
         assert_eq!(unknown_functions("select * from t where id in (select pkg.f() from dual)", Oracle), vec!["pkg.f"]);
         assert_eq!(unknown_functions("selec f(", Mssql), vec!["(SQL that could not be parsed)"]);
         assert!(unknown_functions("db.c.find({})", Mongodb).is_empty(), "not SQL");
+    }
+
+    /// A Postgres operator that isn't built in calls a function of its
+    /// creator's (`CREATE OPERATOR ### (function = …)`), which may write.
+    /// Operators are read as Postgres lexes them, outside strings and comments.
+    #[test]
+    fn postgres_operators_that_are_not_built_ins_count_as_functions() {
+        for sql in [
+            "select 1 + 2, a || b, j ->> 'k', j -> 'k', j #>> '{a}', a @> b, a <@ b, x ~~ y, x !~* y, a <-> b from t",
+            "select count(*), -1, a=-1, b<>-2, x::int, 2^3 % 4, |/ 9, a && b, t @@ q, a -|- b, j ? 'k', j ?| array['a'], j #- '{a}' from t",
+            "select concat(a => 1), a <= b, a >= b, a != b, a << b, a >> b, a & b, a | b, a # b, ~a, a ^@ 'x', a @? '$.x' from t",
+            // `+++` is `+ + +` to Postgres (an operator can't end in `+` without one of ~!@#%^&|`?).
+            "select 1 +++ 2, 3 --- 4\n, 5",
+            "select '###' as a, \"x###\", $$ ### $$ from t -- ###\n /* ### */",
+        ] {
+            assert!(unknown_functions(sql, Postgres).is_empty(), "{sql}: {:?}", unknown_functions(sql, Postgres));
+        }
+        // Every built-in, from pg_operator: geometry, network, text search,
+        // ranges, JSON, text patterns (`~<~`), record images (`*=`).
+        for sql in [
+            "select a ~<~ b, a ~<=~ b, a ~>=~ b, a ~>~ b from t",
+            "select r *= s, r *<> s, r *< s, r *<= s, r *> s, r *>= s from t",
+            "select b && c, b &< c, b &> c, b <<| c, b |>> c, b &<| c, b |&> c, b <^ c, b >^ c, b ?# c, b ~= c, @-@ p, @@ b, # p, b ## c from t",
+            "select ?- l, ?| l, l ?-| m, l ?|| m, p <-> q from t",
+            "select i << n, i <<= n, i >> n, i >>= n, i && n, ~i, i & n, i | n, i + 1, i - n from t",
+            "select v @@ q, v @@@ q, q && r, !! q, q || r, q @> r, q <@ r from t",
+            "select r -|- s, r && s, r << s, r >> s, r &< s, r &> s, r @> 1, 1 <@ r, r + s, r * s, r - s from t",
+            "select j -> 'a', j ->> 'a', j #> '{a}', j #>> '{a}', j #- '{a}', j @> k, j <@ k, j ? 'a', j ?| a, j ?& a, j @? '$.a', j @@ '$.a == 1', j || k from t",
+            "select a ^@ 'x', a ~~ b, a ~~* b, a !~~ b, a !~~* b, a ~ b, a ~* b, a !~ b, a !~* b from t",
+            // `OPERATOR(pg_catalog.…)`, as pg_get_viewdef and pg_dump write them, and without a schema.
+            "select a operator(pg_catalog.~~) b, a OPERATOR(pg_catalog.=) b, a operator(+) b from t",
+            // CockroachDB connects as Postgres: `//` is its floor division.
+            "select 7 // 2, a // b from t",
+        ] {
+            assert!(unknown_functions(sql, Postgres).is_empty(), "{sql}: {:?}", unknown_functions(sql, Postgres));
+        }
+        // sqlparser can't read `*=` or `//`: they are read as `=` and `/`, so such a read stays a read.
+        for sql in ["select r *= s, r *<> s from t where r *>= s", "select 7 // 2 from t"] {
+            assert_eq!(classify(sql, Postgres).kind, crate::sql::StatementKind::Read, "{sql}");
+        }
+        assert_eq!(classify("delete from t where r *= s", Postgres).kind, crate::sql::StatementKind::Dml);
+        assert_eq!(classify("select '*=', \"a//b\" from t -- //", Postgres).kind, crate::sql::StatementKind::Read);
+        assert_eq!(unknown_functions("select f(r) *= s, 1 // g(2) from t", Postgres), vec!["f", "g"], "functions around them still count");
+        assert_eq!(
+            unknown_functions("select a operator(pg_catalog.###) b from t", Postgres),
+            vec!["operator(pg_catalog.###)", "operator ###"],
+            "not a built-in"
+        );
+        assert_eq!(unknown_functions("select a operator(public.~~) b from t", Postgres), vec!["operator(public.~~)"], "a built-in's name elsewhere");
+        assert_eq!(unknown_functions("select a <% b, a <#> b from t", Postgres), vec!["operator <%", "operator <#>"], "extensions' (pg_trgm, pgvector)");
+        assert_eq!(unknown_functions("select 1 ### 2", Postgres), vec!["operator ###"]);
+        assert_eq!(unknown_functions("select a <<->> b, c ~~~ d from t", Postgres), vec!["operator <<->>", "operator ~~~"]);
+        assert_eq!(unknown_functions("select a @@@@ b from t", Postgres), vec!["operator @@@@"]);
+        assert_eq!(unknown_functions("select a <=> b from t", Postgres), vec!["operator <=>"], "an extension's (pgvector) is not built in");
+        assert_eq!(unknown_functions("select 1 operator(public.+) 2", Postgres), vec!["operator(public.+)"]);
+        // Other engines have no user operators.
+        assert!(unknown_functions("select 1 <=> 2", Mysql).is_empty());
     }
 }

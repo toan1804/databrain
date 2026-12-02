@@ -403,6 +403,76 @@ async fn rows_come_while_the_query_runs() {
     drop(tap);
 }
 
+/// What `dbr --csv` is handed is the stored result exactly: for a result
+/// that moved to disk (every row, in order, as `for_each_batch` reads it),
+/// and for one cut by the row limit (never more rows than it keeps).
+#[tokio::test(flavor = "multi_thread")]
+async fn tapped_rows_are_the_stored_result() {
+    use databrain_connector_core::arrow::compute::concat_batches;
+    let st = state();
+    let dir = tempfile::tempdir().unwrap();
+    api::set_results_spill(&st.engine, dir.path());
+    st.engine.outputs().set_budget(0); // the 16 MB floor: 8 MB per result
+    sqlite(&st, "Big", &dir.path().join("big.db"), EnvTag::None, false);
+    let conn = st.workspace.list_connections().unwrap().into_iter().find(|c| c.name == "Big").unwrap();
+    // About 22 MB: past a result's 8 MB, so it continues on disk.
+    let sql = "with recursive c(i) as (select 1 union all select i + 1 from c where i < 200000) \
+               select i, substr(replace(hex(zeroblob(50)), '0', 'x'), 1, 100) || i as s from c";
+    for (n, limit) in [(200_000, None), (1234, Some(1234))] {
+        let tab = format!("cli:tapped{n}");
+        let (tap, mut rx) = st.engine.tap_rows(&tab);
+        let req = databrain_query_engine::RunRequest {
+            connection_id: conn.id.clone(),
+            tab_id: tab.clone(),
+            sql: sql.into(),
+            base_offset: 0,
+            row_limit: limit,
+            confirmed: false,
+            origin: Origin::Cli,
+            session_key: None,
+            output_name: None,
+            params: Default::default(),
+            output_masks: None,
+            part_rows: None,
+            pushdown: None,
+            only_part: None,
+            reuse_parts: false,
+            ai_parts: None,
+        };
+        let run = {
+            let (engine, hub) = (st.engine.clone(), st.hub.clone());
+            tokio::spawn(async move { engine.run_and_wait(&hub, req, None).await })
+        };
+        let mut run = std::pin::pin!(run);
+        let mut tapped = Vec::new();
+        let out = loop {
+            tokio::select! {
+                b = rx.recv() => tapped.extend(b.map(|b| b.batch)),
+                out = &mut run => break out.unwrap().unwrap(),
+            }
+        };
+        while let Ok(b) = rx.try_recv() {
+            tapped.push(b.batch);
+        }
+        drop(tap);
+        let info = out[0].result.clone().unwrap_or_else(|| panic!("{:?}", out[0].error));
+        assert_eq!(info.on_disk, limit.is_none(), "{info:?}");
+        assert_eq!(info.total_rows, n);
+        assert_eq!(info.truncated, limit.is_some());
+        let rs = st.engine.results().get(&info.id).unwrap();
+        let schema = rs.lock().schema();
+        let mut stored = Vec::new();
+        databrain_result_store::for_each_batch(&rs, &Default::default(), 10_000, &mut |b| {
+            stored.push(b);
+            Ok(())
+        })
+        .unwrap();
+        let tapped_rows: usize = tapped.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(tapped_rows, info.total_rows, "{limit:?}: as many rows as the result keeps");
+        assert_eq!(concat_batches(&schema, &tapped).unwrap(), concat_batches(&schema, &stored).unwrap(), "{limit:?}");
+    }
+}
+
 /// A reader that goes away (`dbr --csv … | head`) stops the query, and
 /// dbr ends quietly (exit 0), as a pipe expects.
 #[tokio::test(flavor = "multi_thread")]

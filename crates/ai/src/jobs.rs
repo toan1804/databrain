@@ -529,7 +529,7 @@ pub fn describe(job: &Job, conns: &[ConnRef]) -> String {
         match n.kind {
             JobNodeKind::Query => t.push_str(&format!("- {} = query on \"{}\"{after}\n", n.name, conn_name(conns, n.connection_id.as_deref()))),
             JobNodeKind::Load => t.push_str(&format!(
-                "- {} = load into \"{}\" table {} ({:?}{}{}){after}\n",
+                "- {} = load into \"{}\" table {} ({:?}{}{}{}){after}\n",
                 n.name,
                 conn_name(conns, n.target_connection_id.as_deref()),
                 n.target_table.as_deref().unwrap_or("?"),
@@ -540,6 +540,7 @@ pub fn describe(job: &Job, conns: &[ConnRef]) -> String {
                 } else {
                     ""
                 },
+                if n.load_empty_clears { ", no rows empties the table" } else { "" },
             )),
             JobNodeKind::Export => t.push_str(&format!(
                 "- {} = save to a {} file {} in {}{after}\n",
@@ -748,6 +749,13 @@ pub fn changes(old: &Job, new: &Job) -> Vec<String> {
                         None => format!("step {}: no longer incremental (it reads all rows each run)", n.name),
                     });
                 }
+                if a.load_empty_clears != b.load_empty_clears {
+                    out.push(format!(
+                        "step {}: {}",
+                        n.name,
+                        if b.load_empty_clears { "no rows empties the table" } else { "no rows is refused (it would empty the table)" }
+                    ));
+                }
                 if a.load_insert_only != b.load_insert_only {
                     out.push(format!(
                         "step {}: {}",
@@ -924,6 +932,7 @@ pub fn merge_job(old: &Job, args: &Value, conns: &[ConnRef], taken: &HashSet<Str
                     n.batch_rows = o.batch_rows;
                     n.batch_kb = o.batch_kb;
                     n.load_insert_only = o.load_insert_only;
+                    n.load_empty_clears = o.load_empty_clears;
                 }
                 n.limits = o.limits.clone();
                 n.incremental_column = o.incremental_column.clone();
@@ -1042,8 +1051,9 @@ pub fn follower_problems(engine: &databrain_query_engine::QueryEngine, job: &Job
 }
 
 /// What a step changes when it runs, for the run approval: a load writes
-/// a table, an export a file, a query that isn't a plain read (the
-/// classifier's verdict on its own connection) may change data there.
+/// a table, an export a file, a query may change data on its connection
+/// unless it only reads there ([`databrain_query_engine::may_change_data`],
+/// whatever the connection's AI settings).
 pub fn step_writes(engine: &databrain_query_engine::QueryEngine, n: &JobNode) -> Option<String> {
     match n.kind {
         JobNodeKind::Load => Some(format!("{} loads into {}", n.name, n.target_table.as_deref().unwrap_or("a table"))),
@@ -1056,7 +1066,9 @@ pub fn step_writes(engine: &databrain_query_engine::QueryEngine, n: &JobNode) ->
             };
             // A combined query only reads (each part is checked as a read on its connection when it runs).
             let combined = step_parts(ws, n).is_ok_and(|p| !p.parts.is_empty() && p.plain.is_empty() && !p.loose);
-            let read = combined || profile.as_ref().is_some_and(|p| crate::policy::review_sql(p, &n.sql).kind.is_read());
+            // Nor a read, unless it calls a function that may write there
+            // (`select archive_orders()` on PostgreSQL), as a run marks it.
+            let read = combined || profile.as_ref().is_some_and(|p| !databrain_query_engine::may_change_data(&p.config, &n.sql));
             (!read).then(|| match profile {
                 Some(p) => format!("{} may change data on \"{}\"", n.name, p.name),
                 None => format!("{} may change data", n.name),
@@ -1355,6 +1367,7 @@ mod tests {
         old.nodes[0].incremental_column = Some("updated_at".into());
         old.nodes[0].incremental_start = Some("2026-01-01".into());
         old.nodes[1].load_insert_only = true;
+        old.nodes[1].load_empty_clears = true;
         old.nodes[1].batch_rows = Some(200);
         let mut spec = spec_of(&old, &c);
         spec["job"] = json!("j");
@@ -1365,18 +1378,20 @@ mod tests {
         let (new, _) = merge_job(&old, &spec, &c, &HashSet::new()).unwrap();
         assert_eq!(new.nodes[0].incremental_column.as_deref(), Some("updated_at"));
         assert_eq!(new.nodes[0].incremental_start.as_deref(), Some("2026-01-01"));
-        assert!(new.nodes[1].load_insert_only && new.nodes[1].batch_rows == Some(200));
+        assert!(new.nodes[1].load_insert_only && new.nodes[1].load_empty_clears && new.nodes[1].batch_rows == Some(200));
         assert_eq!(changes(&old, &new), vec!["changes step orders".to_string()]);
         // A step that stops loading drops the load's settings.
         spec["steps"][1] = json!({"name": "copy", "connection": "Results", "after": ["orders"], "sql": "select * from results.orders"});
         let (q, _) = merge_job(&old, &spec, &c, &HashSet::new()).unwrap();
-        assert!(!q.nodes[1].load_insert_only && q.nodes[1].batch_rows.is_none());
+        assert!(!q.nodes[1].load_insert_only && !q.nodes[1].load_empty_clears && q.nodes[1].batch_rows.is_none());
         // A change to them (made elsewhere) is listed.
         let mut other = old.clone();
         other.nodes[0].incremental_column = None;
         other.nodes[1].load_insert_only = false;
+        other.nodes[1].load_empty_clears = false;
         let ch = changes(&old, &other);
         assert!(ch.iter().any(|x| x.contains("no longer incremental")) && ch.iter().any(|x| x.contains("bulk load")), "{ch:?}");
+        assert!(ch.iter().any(|x| x == "step copy: no rows is refused (it would empty the table)"), "{ch:?}");
     }
 
     /// `{"off": true}` turns only the time schedule off: the user's times,
@@ -1797,6 +1812,80 @@ mod ai_sql_tests {
             ("another format", edit(&|j| j.nodes[2].export_format = databrain_workspace::FileFormat::Parquet)),
         ] {
             assert!(j.nodes[2].ai_sql, "{what}");
+        }
+    }
+
+    /// What a job says it changes: a query step that reads only built-ins
+    /// doesn't; one calling a function that could write does where a
+    /// function can write (PostgreSQL, MySQL, Oracle, unless the server
+    /// keeps the session read-only), as a run marks it, whatever the
+    /// connection's AI settings.
+    #[test]
+    fn a_read_calling_a_function_that_could_write_changes_data() {
+        use databrain_connector_core::{ConnectionConfig, ConnectorKind};
+        use databrain_query_engine::QueryEngine;
+        use databrain_workspace::{AiPolicy, RunQueryPolicy};
+        let ws = std::sync::Arc::new(databrain_workspace::Workspace::open_in_memory().unwrap());
+        let engine = QueryEngine::new(
+            databrain_connector_core::ConnectorRegistry::new(),
+            ws.clone(),
+            std::sync::Arc::new(databrain_auth::MemoryStore::default()),
+            std::sync::Arc::new(databrain_result_store::ResultStore::new()),
+            databrain_query_engine::EventHub::new(std::sync::Arc::new(databrain_query_engine::CollectingSink::default())),
+        );
+        let save = |name: &str, config: ConnectionConfig, ai_policy: AiPolicy| {
+            ws.save_connection(databrain_workspace::ConnectionProfile {
+                id: String::new(),
+                name: name.into(),
+                config,
+                color: None,
+                env: databrain_workspace::EnvTag::Dev,
+                folder_id: None,
+                has_secret: false,
+                ai_policy,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap()
+            .id
+        };
+        let config = |kind, read_only: bool| {
+            let mut c = ConnectionConfig::new(kind, databrain_auth::AuthMethod::Password { user: "u".into() });
+            c.read_only = read_only;
+            c
+        };
+        let step = |id: &str, sql: &str| -> JobNode {
+            serde_json::from_value(json!({"id": "q", "name": "q", "kind": "query", "connection_id": id, "sql": sql})).unwrap()
+        };
+        let policies = [
+            ("AutoRead", AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() }),
+            ("Ask", AiPolicy::default()),
+            ("Ask, writes allowed", AiPolicy { allow_write: true, ..Default::default() }),
+            ("Never", AiPolicy { run_query: RunQueryPolicy::Never, ..Default::default() }),
+            ("AI off", AiPolicy { ai_enabled: false, ..Default::default() }),
+        ];
+        let mut redshift = config(ConnectorKind::Postgres, true);
+        redshift.options.insert("flavor".into(), "redshift".into());
+        for (what, policy) in policies {
+            // Where a function called from a read can write: the step may change data.
+            for (name, c) in [("pg", config(ConnectorKind::Postgres, false)), ("my", config(ConnectorKind::Mysql, false)), ("rs", redshift.clone())] {
+                let id = save(&format!("{name} {what}"), c, policy.clone());
+                assert!(step_writes(&engine, &step(&id, "select archive_orders()")).is_some_and(|w| w.contains("may change data")), "{name}, {what}");
+                assert!(step_writes(&engine, &step(&id, "delete from orders where id = 1")).is_some(), "{name}, {what}");
+                assert_eq!(step_writes(&engine, &step(&id, "select count(*), lower(name) from orders")), None, "{name}, {what}");
+            }
+            // Where it can't (a read-only PostgreSQL session, engines without
+            // writing functions): a read only reads; a write still changes data.
+            for (name, c) in [
+                ("pg read-only", config(ConnectorKind::Postgres, true)),
+                ("duckdb", config(ConnectorKind::Duckdb, false)),
+                ("snowflake", config(ConnectorKind::Snowflake, false)),
+                ("sqlite", config(ConnectorKind::Sqlite, false)),
+            ] {
+                let id = save(&format!("{name} {what}"), c, policy.clone());
+                assert_eq!(step_writes(&engine, &step(&id, "select archive_orders()")), None, "{name}, {what}");
+                assert!(step_writes(&engine, &step(&id, "delete from orders where id = 1")).is_some(), "{name}, {what}");
+            }
         }
     }
 
