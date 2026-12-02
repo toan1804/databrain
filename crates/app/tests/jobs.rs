@@ -74,6 +74,7 @@ fn node(id: &str, name: &str, kind: JobNodeKind, conn: Option<&str>, sql: &str) 
         batch_rows: None,
         batch_kb: None,
         load_insert_only: false,
+        load_empty_clears: false,
         export_folder: None,
         export_file: None,
         export_format: FileFormat::Csv,
@@ -325,8 +326,11 @@ async fn load_into_server_databases() {
             load.target_connection_id = Some(id.clone());
             load.target_table = Some("databrain_job_load".into());
             load.load_mode = LoadMode::Replace;
-            let src = "select 1 as id, 'it''s \"x\"' as name, true as ok, 2.5 as amount, timestamp '2026-01-02 03:04:05' as at, null::varchar as missing \
-                   union all select 2, 'b', false, null, null, 'm'";
+            // `amount` is DECIMAL(6,5): a bare DECIMAL is (10,0) on MySQL. `at_tz` is
+            // 00:00 UTC: MySQL keeps it as that UTC time (no type keeps the offset).
+            let src = "select 1 as id, 'it''s \"x\"' as name, true as ok, 1.23456 as amount, timestamp '2026-01-02 03:04:05' as at, \
+                   timestamptz '2026-01-01 02:00:00+02:00' as at_tz, null::varchar as missing \
+                   union all select 2, 'b', false, null, null, null, 'm'";
             let job = st
                 .workspace
                 .save_job(Job {
@@ -360,10 +364,32 @@ async fn load_into_server_databases() {
                 let r = api::dry_run_job_step(&st, j, "b").await.unwrap();
                 assert!(r.batch.unwrap().bytes < packet, "{r:?}");
             }
-            let got = rows(&st, &id, "select id, name, amount, missing from databrain_job_load order by id").await;
+            let utc = if kind == ConnectorKind::Postgres {
+                "to_char(at_tz at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+            } else {
+                "date_format(at_tz, '%Y-%m-%d %H:%i:%s')"
+            };
+            let got = rows(&st, &id, &format!("select id, name, cast(amount as char(20)), missing, {utc} from databrain_job_load order by id")).await;
             assert_eq!(got.len(), 2, "{kind:?}: truncate kept 2 rows");
             assert_eq!(got[0][1], "it's \"x\"", "{kind:?}");
+            assert_eq!(got[0][2].trim(), "1.23456", "{kind:?}: every digit of the decimal");
             assert_eq!(got[1][3], "m");
+            assert_eq!(got[0][4], "2026-01-01 00:00:00", "{kind:?}: the instant, in UTC");
+            // Two rows with one key (the table has no unique key): Merge and
+            // Update are refused naming it, and nothing changes.
+            for mode in [LoadMode::Merge, LoadMode::Update] {
+                let mut j = st.workspace.get_job(&job.id).unwrap();
+                j.nodes[0].sql = "select 1 as id, 'p' as name union all select 1, 'q'".into();
+                j.nodes[1].load_mode = mode;
+                st.workspace.save_job(j).unwrap();
+                api::run_job(&st, &job.id, None).unwrap();
+                let run = finished(&st, &job.id).await;
+                assert_eq!(run.status, "error", "{kind:?} {mode:?}: {run:?}");
+                let err = step(&run, "loaded").error.unwrap_or_default();
+                assert!(err.contains("same key (id;"), "{kind:?} {mode:?}: {err}");
+                let names = rows(&st, &id, "select name from databrain_job_load order by id").await;
+                assert_eq!(names, vec![vec!["it's \"x\""], vec!["b"]], "{kind:?} {mode:?}: nothing changed");
+            }
             rows(&st, &id, "drop table databrain_job_load; select 1").await;
         }
     })
@@ -1178,6 +1204,41 @@ async fn failed_load_is_rolled_back() {
     .await;
 }
 
+/// A load whose upstream has no rows: Delete rows then insert, Replace
+/// table and Sync are refused by default (they would empty the table),
+/// naming the setting; with "No rows empties the table" on, the run
+/// succeeds and leaves the table empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_rows_empties_the_table_only_when_the_step_says_so() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let dst = sqlite(&st, "dst", &dir.path().join("dst.db"), false);
+        let none = "select 1 as id, 'x' as name where false";
+        for mode in [LoadMode::Truncate, LoadMode::Replace, LoadMode::Sync] {
+            rows(&st, &dst, "drop table if exists t; create table t (id integer, name text); insert into t values (1, 'a'), (2, 'b'); select 1").await;
+            let job = load_job(&st, &dst, "t", none, |n| {
+                n.load_mode = mode;
+                n.key_columns = vec!["id".into()];
+            });
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "error", "{mode:?}: {run:?}");
+            let err = step(&run, "loaded").error.unwrap();
+            assert!(err.contains("The step has no rows") && err.contains("turn on \"No rows empties the table\""), "{mode:?}: {err}");
+            assert_eq!(rows(&st, &dst, "select count(*) from t").await, vec![vec!["2"]], "{mode:?}: kept");
+
+            let mut j = st.workspace.get_job(&job.id).unwrap();
+            j.nodes.iter_mut().find(|n| n.kind == JobNodeKind::Load).unwrap().load_empty_clears = true;
+            let job = st.workspace.save_job(j).unwrap();
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "success", "{mode:?}: {run:?}");
+            assert_eq!(step(&run, "loaded").rows, Some(0), "{mode:?}");
+            assert_eq!(rows(&st, &dst, "select count(*) from t").await, vec![vec!["0"]], "{mode:?}: emptied");
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn update_and_merge_by_key_columns() {
     guarded(async {
@@ -1223,7 +1284,200 @@ async fn update_and_merge_by_key_columns() {
             n.key_columns = vec!["sku".into()];
         });
         assert!(step(&run_all(&st, &job).await, "loaded").error.unwrap().contains("Key column sku"));
+
+        // Rows with the same key, into a table without a unique key: Merge
+        // would insert both, Update set the row from one picked at random.
+        // Refused before anything is written, naming the key; no staging
+        // table is left.
+        rows(&st, &dst, "create table nokey (id integer, name text); insert into nokey values (1, 'x'), (2, 'y'); select 1").await;
+        let dups = "select 3 as id, 'a' as name union all select 3, 'b' union all select 1, 'p' union all select 1, 'q' union all select 2, 'z'";
+        for mode in [LoadMode::Merge, LoadMode::Update, LoadMode::Sync] {
+            let job = load_job(&st, &dst, "nokey", dups, |n| {
+                n.load_mode = mode;
+                n.key_columns = vec!["id".into()];
+            });
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "error", "{dst} {mode:?}: {run:?}");
+            let err = step(&run, "loaded").error.unwrap();
+            assert!(err.contains("More than one of the rows has the same key (id; the run log lists the values)"), "{mode:?}: {err}");
+            assert!(err.contains("nothing was written into nokey"), "{err}");
+            // The values are in the run log's info lines only: the error is
+            // kept with the run, and the assistant reads it (get_job).
+            assert!(!err.contains("id = 1") && !err.contains("id = 3"), "{mode:?}: {err}");
+            let log = api::job_run_log(&st, &job.id, run.id).unwrap();
+            let listed = log.iter().find(|l| l.message.contains("key values held by more than one row")).expect("values logged");
+            assert_eq!(listed.level, "info", "{listed:?}");
+            assert!(listed.message.contains("id = 1 (2 rows)") && listed.message.contains("id = 3 (2 rows)") && !listed.message.contains("id = 2"), "{listed:?}");
+            assert!(log.iter().filter(|l| l.level != "info").all(|l| !l.message.contains("id = 1")), "{log:?}");
+            let seen = databrain_ai::jobs::describe(&st.workspace.get_job(&job.id).unwrap(), &[]);
+            assert!(seen.contains("same key (id;") && !seen.contains("id = 1"), "{seen}");
+            assert_eq!(rows(&st, &dst, "select id, name from nokey order by id").await, vec![vec!["1", "x"], vec!["2", "y"]], "{mode:?}");
+            let stages = match st.workspace.get_connection(&dst).unwrap().config.kind {
+                ConnectorKind::Duckdb => "select count(*) from duckdb_tables() where table_name like 'databrain_stage%'",
+                _ => "select count(*) from sqlite_master where name like 'databrain_stage%'",
+            };
+            assert_eq!(rows(&st, &dst, stages).await, vec![vec!["0"]], "{mode:?}: no staging table left");
+        }
+        // NULL keys count as equal (as the merge matches them).
+        let job = load_job(&st, &dst, "nokey", "select null as id, 'a' as name union all select null, 'b'", |n| {
+            n.load_mode = LoadMode::Merge;
+            n.key_columns = vec!["id".into()];
+        });
+        let run = run_all(&st, &job).await;
+        assert!(step(&run, "loaded").error.unwrap().contains("same key (id;"));
+        let log = api::job_run_log(&st, &job.id, run.id).unwrap();
+        assert!(log.iter().any(|l| l.message.contains("id NULL (2 rows)")), "{log:?}");
+        // Two key columns: rows differing in either one are distinct keys and
+        // merge; two rows alike in both are refused.
+        rows(&st, &dst, "create table pairs (id integer, part text, qty integer); insert into pairs values (1, 'a', 0); select 1").await;
+        let pairs = |sql: &str| {
+            load_job(&st, &dst, "pairs", sql, |n| {
+                n.load_mode = LoadMode::Merge;
+                n.key_columns = vec!["id".into(), "part".into()];
+            })
+        };
+        let job = pairs("select 1 as id, 'a' as part, 10 as qty union all select 1, 'b', 20 union all select 2, 'a', 30");
+        let run = run_all(&st, &job).await;
+        assert_eq!(run.status, "success", "{dst}: {run:?}");
+        assert_eq!(rows(&st, &dst, "select id, part, qty from pairs order by id, part").await, vec![vec!["1", "a", "10"], vec!["1", "b", "20"], vec!["2", "a", "30"]]);
+        let job = pairs("select 1 as id, 'b' as part, 1 as qty union all select 1, 'b', 2 union all select 2, 'b', 3");
+        let run = run_all(&st, &job).await;
+        assert_eq!(run.status, "error", "{dst}: {run:?}");
+        assert!(step(&run, "loaded").error.unwrap().contains("same key (id, part;"), "{run:?}");
+        let log = api::job_run_log(&st, &job.id, run.id).unwrap();
+        assert!(log.iter().any(|l| l.message.contains("id = 1, part = 'b' (2 rows)") && !l.message.contains("part = 'a'")), "{log:?}");
+        assert_eq!(rows(&st, &dst, "select count(*) from pairs").await, vec![vec!["3"]], "nothing written");
+        // Unique keys merge as before.
+        let job = load_job(&st, &dst, "nokey", "select 3 as id, 'a' as name union all select 1, 'p'", |n| {
+            n.load_mode = LoadMode::Merge;
+            n.key_columns = vec!["id".into()];
+        });
+        assert_eq!(run_all(&st, &job).await.status, "success");
+        assert_eq!(rows(&st, &dst, "select id, name from nokey order by id").await, vec![vec!["1", "p"], vec!["2", "y"], vec!["3", "a"]]);
     }
+    })
+    .await;
+}
+
+/// A table a load creates keeps every digit of its exact decimals: their
+/// own precision and scale (DuckDB's `1.23456` is DECIMAL(6,5)), or for a
+/// decimal kept as text without them a type wide enough for its digits,
+/// never DuckDB's bare NUMERIC (DECIMAL(18,3), which read 1.23456 as 1.235).
+#[tokio::test(flavor = "multi_thread")]
+async fn created_tables_keep_every_decimal_digit() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        let targets = [duckdb(&st, "dk", &dir.path().join("dec.duckdb")), sqlite(&st, "sq", &dir.path().join("dec.db"), false)];
+        for dst in &targets {
+            let duck = st.workspace.get_connection(dst).unwrap().config.kind == ConnectorKind::Duckdb;
+            let src = "select 1 as id, 1.23456 as amount, 123456789012.123456789::decimal(30,9) as big union all select 2, null, -0.5";
+            let job = load_job(&st, dst, "amounts", src, |n| n.load_mode = LoadMode::Append);
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "success", "{run:?}");
+            let text = if duck {
+                "select amount::varchar, big::varchar from amounts order by id"
+            } else {
+                "select cast(amount as text), cast(big as text) from amounts order by id"
+            };
+            let got = rows(&st, dst, text).await;
+            assert_eq!(got[0][0], "1.23456", "{dst}: {got:?}");
+            assert_eq!(got[1][1].trim_end_matches('0'), "-0.5", "{dst}: {got:?}");
+            if duck {
+                assert_eq!(got[0][1], "123456789012.123456789", "{got:?}");
+                let types = rows(&st, dst, "select data_type from information_schema.columns where table_name = 'amounts' order by ordinal_position").await;
+                assert_eq!(types, vec![vec!["BIGINT"], vec!["DECIMAL(6,5)"], vec!["DECIMAL(30,9)"]]);
+            }
+        }
+
+        // Exact decimals kept as text (as from Postgres `numeric` without a
+        // precision): wide enough for the rows' digits.
+        use databrain_connector_core::arrow::array::{Int64Array, StringArray};
+        use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+        let meta = std::collections::HashMap::from([(databrain_connector_core::value::META_DB_TYPE.to_string(), "numeric".to_string())]);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("v", DataType::Utf8, true).with_metadata(meta)]));
+        let values = vec![Some("1.23456"), Some("-0.000000000001"), Some("98765432109876543210.5"), None];
+        let batch = databrain_connector_core::arrow::array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..4)), Arc::new(StringArray::from(values))],
+        )
+        .unwrap();
+        let rows_in = databrain_query_engine::LoadRows { schema, batches: vec![batch] };
+        let spec = databrain_query_engine::LoadSpec { table: "texts".into(), create_table: true, ..Default::default() };
+        let cancel = databrain_connector_core::CancellationToken::new();
+        let rep = st.engine.load_rows(&rows_in, &targets[0], "dec", &spec, &cancel, &databrain_query_engine::NoLoadObserver).await.unwrap();
+        assert!(rep.notices.iter().any(|n| n.contains("v DECIMAL(38, 12)")), "{:?}", rep.notices);
+        let got = rows(&st, &targets[0], "select v::varchar from texts order by id").await;
+        assert_eq!(got, vec![vec!["1.234560000000"], vec!["-0.000000000001"], vec!["98765432109876543210.500000000000"], vec![""]]);
+    })
+    .await;
+}
+
+/// Stop during a load into a local engine (INSERTs of one row, so the
+/// load is still writing when the first batch is in): the target keeps the
+/// rows it had, no staging table is left, and the incremental mark of the
+/// step it reads doesn't move. Append and Merge, into SQLite and DuckDB.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_local_load_keeps_nothing() {
+    guarded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = Arc::new(Recorder::default());
+        let st = AppState::new(Arc::new(Workspace::open_in_memory().unwrap()), Arc::new(MemoryStore::default()), Arc::new(Quiet), ui.clone());
+        let src = sqlite(&st, "src", &dir.path().join("src.db"), false);
+        rows(
+            &st,
+            &src,
+            "create table events (id integer, v text); \
+             insert into events with recursive n(i) as (select 1 union all select i + 1 from n where i < 200000) select i, 'v' || i from n; select 1",
+        )
+        .await;
+        let targets = [sqlite(&st, "sq", &dir.path().join("dst.db"), false), duckdb(&st, "dk", &dir.path().join("dst.duckdb"))];
+        for dst in &targets {
+            let kind = st.workspace.get_connection(dst).unwrap().config.kind;
+            rows(&st, dst, "create table t (id integer, v text); insert into t values (1, 'kept'), (2, 'kept'), (3, 'kept'); select 1").await;
+            for mode in [LoadMode::Append, LoadMode::Merge] {
+                for j in st.workspace.list_jobs().unwrap() {
+                    st.workspace.delete_job(&j.id).unwrap();
+                }
+                let mut read = node("a", "new_events", JobNodeKind::Query, Some(&src), "select id, v from events where id > :watermark");
+                read.incremental_column = Some("id".into());
+                read.incremental_start = Some("0".into());
+                let mut load = node("b", "loaded", JobNodeKind::Load, None, "");
+                load.target_connection_id = Some(dst.clone());
+                load.target_table = Some("t".into());
+                load.load_mode = mode;
+                load.key_columns = vec!["id".into()];
+                load.batch_rows = Some(1);
+                // DuckDB: INSERTs, not the appender (which takes 200,000 rows in a few calls).
+                load.load_insert_only = true;
+                let mut job = plain_job(&format!("stop {kind:?} {mode:?}"), vec![read, load]);
+                job.edges = vec![JobEdge { from: "a".into(), to: "b".into() }];
+                let job = st.workspace.save_job(job).unwrap();
+                ui.0.lock().clear();
+                api::run_job(&st, &job.id, None).unwrap();
+                // Stop once the load has written its first batch.
+                let wrote = || {
+                    ui.0.lock().iter().any(|(e, p)| {
+                        e == "job-run"
+                            && p["run"]["nodes"]
+                                .as_array()
+                                .is_some_and(|n| n.iter().any(|n| n["name"] == "loaded" && n["progress"]["done"].as_u64().is_some_and(|d| d > 0)))
+                    })
+                };
+                until("the load's first batch", 60, wrote).await;
+                assert!(api::cancel_job(&st, &job.id));
+                let run = finished(&st, &job.id).await;
+                assert_eq!(run.status, "cancelled", "{kind:?} {mode:?}: {run:?}");
+                assert_eq!(step(&run, "loaded").status, "cancelled", "{kind:?} {mode:?}: {run:?}");
+                assert_eq!(rows(&st, dst, "select count(*), min(v), max(v) from t").await, vec![vec!["3", "kept", "kept"]], "{kind:?} {mode:?}");
+                let stages = match kind {
+                    ConnectorKind::Duckdb => "select count(*) from duckdb_tables() where table_name like 'databrain_stage%'",
+                    _ => "select count(*) from sqlite_master where name like 'databrain_stage%'",
+                };
+                assert_eq!(rows(&st, dst, stages).await, vec![vec!["0"]], "{kind:?} {mode:?}: no staging table left");
+                assert_eq!(api::job_watermark(&st, &job.id, "a", "id").unwrap(), None, "{kind:?} {mode:?}: the mark didn't move");
+            }
+        }
     })
     .await;
 }
@@ -2864,6 +3118,36 @@ async fn job_outputs_have_their_own_memory() {
     .expect("in time");
 }
 
+/// An incremental step whose output moved to disk: its mark is the largest
+/// value over every row (the files too), not of the rows in memory; the
+/// next run reads only rows past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_marks_read_outputs_on_disk() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state();
+        st.engine.results().set_spill_root(dir.path().join("spill"));
+        // 16 MB: the job steps' share is 4 MB, the step's rows about 22 MB.
+        st.engine.outputs().set_budget(16 << 20);
+        let src = sqlite(&st, "src", &dir.path().join("src.db"), false);
+        let sql = format!("{} where i > :watermark", wide_rows(200_000));
+        let mut read = node("a", "wide_new", JobNodeKind::Query, Some(&src), &sql);
+        read.incremental_column = Some("i".into());
+        read.incremental_start = Some("0".into());
+        let job = st.workspace.save_job(plain_job("wide incremental", vec![read])).unwrap();
+        let run = run_all(&st, &job).await;
+        assert_eq!(run.status, "success", "{run:?}");
+        let out = st.engine.outputs().resolve("wide_new").unwrap();
+        assert!(out.spilled && out.rows == 200_000, "{out:?}");
+        assert_eq!(api::job_watermark(&st, &job.id, "a", "i").unwrap().map(|w| w.value).as_deref(), Some("200000"));
+        let run = run_all(&st, &job).await;
+        assert_eq!(step(&run, "wide_new").rows, Some(0), "{run:?}");
+        assert_eq!(api::job_watermark(&st, &job.id, "a", "i").unwrap().map(|w| w.value).as_deref(), Some("200000"));
+    })
+    .await
+    .expect("in time");
+}
+
 /// An incremental step: its SQL gets `:watermark`, the start value on the
 /// first run and then the largest value of its column; the mark moves only
 /// when the step and the load after it succeed; Reset starts over.
@@ -3680,6 +3964,39 @@ async fn marks_keep_their_columns_type() {
             let sql: Vec<String> = log.iter().filter_map(|l| l.sql.clone()).collect();
             assert!(sql.iter().any(|s| s.contains(want)), "{name}: {sql:#?}");
             assert_eq!(step(&second, name).rows, Some(0), "{name}: the largest row isn't read again");
+        }
+    })
+    .await;
+}
+
+/// Live (MySQL, MariaDB): a timestamp with a time zone loaded into an
+/// existing TIMESTAMP column keeps its instant when the session's time
+/// zone isn't UTC (here set by the before SQL), and a DATETIME column gets
+/// its UTC time; the after SQL runs in the session's own zone again.
+#[ignore = "live: needs DATABRAIN_MYSQL_HOST and DATABRAIN_MARIADB_HOST (cargo test -- --ignored)"]
+#[tokio::test(flavor = "multi_thread")]
+async fn live_mysql_timestamps_keep_their_instant_in_another_zone() {
+    guarded(async {
+        let st = state();
+        let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        for (env, port) in [("DATABRAIN_MYSQL", "3306"), ("DATABRAIN_MARIADB", "3307")] {
+            let conn = live_conn(&st, env, ConnectorKind::Mysql, "root", port, "mysql");
+            let table = format!("db_tz_{suffix}");
+            rows(&st, &conn, &format!("create table {table} (id int, at_ts timestamp(6) null, at_dt datetime(6) null, zone varchar(64) null); select 1")).await;
+            // 2026-01-01 00:00:00 UTC.
+            let src = "select 1 as id, timestamptz '2026-01-01 02:00:00+02:00' as at_ts, timestamptz '2026-01-01 02:00:00+02:00' as at_dt";
+            let job = load_job(&st, &conn, &table, src, |n| {
+                n.create_table = false;
+                n.load_before_sql = Some("SET time_zone = '+05:00'".into());
+                n.load_after_sql = Some(format!("update {table} set zone = @@session.time_zone"));
+            });
+            let run = run_all(&st, &job).await;
+            assert_eq!(run.status, "success", "{env}: {run:?}");
+            assert!(step(&run, "loaded").notices.iter().any(|n| n.contains("time zone set to UTC while the rows are written")), "{env}: {run:?}");
+            let got =
+                rows(&st, &conn, &format!("select cast(unix_timestamp(at_ts) as signed), date_format(at_dt, '%Y-%m-%d %H:%i:%s'), zone from {table}")).await;
+            assert_eq!(got, vec![vec!["1767225600", "2026-01-01 00:00:00", "+05:00"]], "{env}: the instant, the UTC time, the session's zone after");
+            rows(&st, &conn, &format!("drop table {table}; select 1")).await;
         }
     })
     .await;

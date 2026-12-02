@@ -242,6 +242,21 @@ fn ai_and_lineage(s: &mut Suite) {
     s.add("ghost_window_combined", "ghost text's window with a combined statement is checked part by part", 1, None, move || {
         databrain_ai::combined_text::refusal(&all, &window, ConnectorKind::Postgres, Some("p1"))
     });
+    // PII masking of a result's columns: table references, then lineage
+    // (two readings of the SQL), per result the assistant sees.
+    let pii = databrain_workspace::AiPolicy { pii_columns: vec!["crm.customers.name".into(), "sales.orders.total".into()], ..Default::default() };
+    let rule_columns: Vec<String> = pii.pii_columns.iter().map(|p| p.rsplit('.').next().unwrap_or("").to_string()).collect();
+    let columns: Vec<String> = ["name", "country", "orders", "revenue", "place", "tier"].map(String::from).to_vec();
+    s.add("pii_mask_query", "the columns of a result the assistant sees are checked against PII rules", 3, None, move || {
+        databrain_ai::pii::masked_columns(
+            QUERY,
+            ConnectorKind::Postgres,
+            &columns,
+            &rule_columns,
+            &|t, c| databrain_ai::policy::is_pii(&pii, t, c),
+            &databrain_ai::pii::NO_VIEWS,
+        )
+    });
 
     s.group("lineage");
     s.add("query", "lineage of the statement in the editor", 2, None, || {

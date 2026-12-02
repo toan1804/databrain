@@ -61,6 +61,10 @@ const POSITIONAL_SECRETS: &[(&str, &[usize], usize)] = &[
     ("mysql", &[4], 5),
     ("postgresql", &[4], 5),
     ("mongodb", &[4], 5),
+    // (host:port, key, structure, db index, password, …).
+    ("redis", &[4], 5),
+    // (proxy url, path, OAuth token, …).
+    ("ytsaurus", &[2], 3),
     // (addresses, db.table, user, password) or (addresses, db, table, user,
     // password): both places hidden when there are five.
     ("remote", &[3, 4], 4),
@@ -1303,6 +1307,55 @@ mod redaction_tests {
             "select * from mysql_table where password_changed_at > now()",
             "select replace(name, 'a', 'b') from t",
             "exec sp_addlinkedsrvlogin @rmtsrvname = 'S', @useself = 'true'",
+        ] {
+            assert_eq!(redact_text(keep), keep);
+        }
+    }
+
+    /// ClickHouse table functions that take credentials, by position or
+    /// inside a connection string or URL.
+    #[test]
+    fn redacts_clickhouse_table_function_credentials() {
+        for (sql, want) in [
+            ("select * from redis('h:6379','k','k String',0,'pw')", "select * from redis('h:6379','k','k String',0,'***')"),
+            ("select * from redis('h:6379', 'k', 'k String, v String', 3, 'pw', 10)", "select * from redis('h:6379', 'k', 'k String, v String', 3, '***', 10)"),
+            ("select * from ytsaurus('http://p:80', '//tmp/t', 'tok1', 'a UInt32')", "select * from ytsaurus('http://p:80', '//tmp/t', '***', 'a UInt32')"),
+            ("select * from mongodb('h:27017', 'db', 'c', 'u', 'pw', 'x String')", "select * from mongodb('h:27017', 'db', 'c', 'u', '***', 'x String')"),
+            ("select * from mongodb('mongodb://u:pw@h:27017/db', 'c', 'x String')", "select * from mongodb('mongodb://u:***@h:27017/db', 'c', 'x String')"),
+            (
+                "select * from gcs('https://storage.googleapis.com/b/k.csv', 'hk', 'hs', 'CSV')",
+                "select * from gcs('https://storage.googleapis.com/b/k.csv', 'hk', '***', 'CSV')",
+            ),
+            ("select * from s3Cluster('c', 'https://b.s3/k.csv', 'AKIA', 'sk')", "select * from s3Cluster('c', 'https://b.s3/k.csv', 'AKIA', '***')"),
+            // Five arguments: (addresses, db, table, user, password) or (addresses, db.table, user, password, key): both hidden.
+            ("select * from remoteSecure('h', 'db', 't', 'u', 'pw')", "select * from remoteSecure('h', 'db', 't', '***', '***')"),
+            ("select * from postgresql('h:5432', 'db', 't', 'u', 'pw')", "select * from postgresql('h:5432', 'db', 't', 'u', '***')"),
+            ("select * from icebergS3('https://b.s3/t/', 'AKIA', 'sk')", "select * from icebergS3('https://b.s3/t/', 'AKIA', '***')"),
+            ("select * from deltaLakeCluster('c', 'https://b.s3/t/', 'AKIA', 'sk')", "select * from deltaLakeCluster('c', 'https://b.s3/t/', 'AKIA', '***')"),
+            ("select * from hudi('https://b.s3/t/', 'AKIA', 'sk')", "select * from hudi('https://b.s3/t/', 'AKIA', '***')"),
+            (
+                "select * from azureBlobStorageCluster('c', 'https://a.blob.core.windows.net', 'ct', 'b.csv', 'acct', 'key1')",
+                "select * from azureBlobStorageCluster('c', 'https://a.blob.core.windows.net', 'ct', 'b.csv', 'acct', '***')",
+            ),
+            (
+                "select * from jdbc('jdbc:mysql://h:3306/?user=root&password=pw', 'db', 't')",
+                "select * from jdbc('jdbc:mysql://h:3306/?user=root&password=***', 'db', 't')",
+            ),
+            (
+                "select * from url('http://x/y.csv', CSV, headers('Authorization'='Bearer tok2'))",
+                "select * from url('http://x/y.csv', CSV, headers('Authorization'='***'))",
+            ),
+        ] {
+            assert_eq!(redact_text(sql), want, "{sql}");
+        }
+        // Kept: the same functions without a credential in that place.
+        for keep in [
+            "select * from redis('h:6379', 'k', 'k String')",
+            "select * from redis('h:6379', 'k', 'k String', 0)",
+            "select * from ytsaurus('http://p:80', '//tmp/t')",
+            "select * from hdfs('hdfs://h:9000/f', 'CSV', 'a String')",
+            "select * from cluster('c', db.t)",
+            "select * from sqlite('/x.db', 't')",
         ] {
             assert_eq!(redact_text(keep), keep);
         }

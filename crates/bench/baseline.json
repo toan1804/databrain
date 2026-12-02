@@ -2,6 +2,7 @@
   "machine": "macos aarch64 (8 cpus)",
   "ns": {
     "ai/ghost_window_combined": 35324,
+    "ai/pii_mask_query": 224300,
     "ai/review_query": 59541,
     "ai/review_query_read_only": 59401,
     "ai/review_script_100": 626208,

@@ -239,6 +239,12 @@ pub struct JobNode {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub load_insert_only: bool,
+    /// Load (Delete rows then insert, Replace table, Sync): a run with no
+    /// rows empties the table. Off (the default), such a run is refused, as
+    /// no rows is almost always an upstream mistake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub load_empty_clears: bool,
     /// Export: folder of the file (empty = Downloads).
     #[serde(default)]
     pub export_folder: Option<String>,
@@ -331,6 +337,7 @@ impl JobNode {
             self.batch_rows = None;
             self.batch_kb = None;
             self.load_insert_only = false;
+            self.load_empty_clears = false;
         } else if !self.load_mode.needs_keys() {
             self.key_columns.clear();
         }
