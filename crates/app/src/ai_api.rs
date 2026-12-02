@@ -39,7 +39,7 @@ pub const KNOWLEDGE_EVENT: &str = "knowledge-event";
 #[derive(Default, Clone)]
 pub struct AiState {
     /// Pending UI requests (approval / editor proposal / editor state).
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pub(crate) pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     /// Running agent turns, cancellable by run id.
     pub(crate) runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// Cancels the in-progress interactive sign-in.
@@ -336,13 +336,19 @@ impl AgentSink for UiSink {
     }
 }
 
-struct UiHost {
-    ui: Arc<dyn UiBridge>,
-    ai: AiState,
-    run_id: String,
-    result_id: Option<String>,
-    tab_id: Option<String>,
-    jobs: crate::jobs::JobCtx,
+/// How long an approval or an edit proposal waits for the user's answer
+/// before it counts as declined.
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(600);
+
+pub(crate) struct UiHost {
+    pub(crate) ui: Arc<dyn UiBridge>,
+    pub(crate) ai: AiState,
+    pub(crate) run_id: String,
+    pub(crate) result_id: Option<String>,
+    pub(crate) tab_id: Option<String>,
+    pub(crate) jobs: crate::jobs::JobCtx,
+    /// [`ANSWER_WAIT`] (shorter in tests).
+    pub(crate) wait: Duration,
 }
 
 #[async_trait]
@@ -356,13 +362,9 @@ impl ToolHost for UiHost {
     async fn approve(&self, tool: &str, summary: &str, detail: &Value) -> Option<Value> {
         let r = self
             .ai
-            .ask(
-                self.ui.as_ref(),
-                "approval_request",
-                json!({"run_id": self.run_id, "tool": tool, "summary": summary, "detail": detail}),
-                Duration::from_secs(600),
-            )
+            .ask(self.ui.as_ref(), "approval_request", json!({"run_id": self.run_id, "tool": tool, "summary": summary, "detail": detail}), self.wait)
             .await?;
+        // Only `"approved": true` approves (not "true", not a missing key).
         r.get("approved").and_then(|a| a.as_bool()).filter(|a| *a).map(|_| r.get("detail").cloned().unwrap_or_else(|| detail.clone()))
     }
     async fn editor_state(&self) -> Option<Value> {
@@ -370,7 +372,7 @@ impl ToolHost for UiHost {
     }
     async fn propose_edit(&self, proposal: &Value) -> bool {
         self.ai
-            .ask(self.ui.as_ref(), "edit_proposal", json!({"run_id": self.run_id, "tab_id": self.tab_id, "proposal": proposal}), Duration::from_secs(600))
+            .ask(self.ui.as_ref(), "edit_proposal", json!({"run_id": self.run_id, "tab_id": self.tab_id, "proposal": proposal}), self.wait)
             .await
             .and_then(|r| r.get("accepted").and_then(|a| a.as_bool()))
             .unwrap_or(false)
@@ -403,6 +405,7 @@ pub fn ai_send(state: &AppState, args: AiSendArgs) -> Result<String> {
         result_id: args.request.context.result_id.clone(),
         tab_id: args.tab_id.clone(),
         jobs: state.job_ctx(),
+        wait: ANSWER_WAIT,
     });
     let sink = Arc::new(UiSink(state.ui.clone()));
     let runs = state.ai.runs.clone();

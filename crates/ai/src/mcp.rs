@@ -258,8 +258,9 @@ fn tool_list() -> Vec<Value> {
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": annotations("list_connections"),
     })];
-    // Creating, changing and running jobs stays in DataBrain's assistant.
-    for t in specs(false).into_iter().filter(|t| !APP_ONLY_TOOLS.contains(&t.name.as_str())) {
+    // Creating, changing and running jobs stays in DataBrain's assistant;
+    // `list_connections` is the one above (MCP's own: no `connection`).
+    for t in specs(false).into_iter().filter(|t| !APP_ONLY_TOOLS.contains(&t.name.as_str()) && t.name != "list_connections") {
         // `save_query` and notes are allowed; every tool gets a `connection`
         // argument, but those over every connection (running queries).
         let mut schema = t.parameters.clone();
