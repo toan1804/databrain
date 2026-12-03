@@ -18,6 +18,15 @@ pub(crate) fn prod_needs_confirmation(p: &PlannedStatement) -> bool {
     }
 }
 
+/// How long a run waited on with [`QueryEngine::run_and_wait_within`] may
+/// take, and the reason it is stopped with after that (what its statements
+/// fail with and the history keeps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeLimit {
+    pub after: Duration,
+    pub reason: String,
+}
+
 impl QueryEngine {
     // -------------------------------------------------------------- jobs
 
@@ -242,15 +251,42 @@ impl QueryEngine {
         self.run_and_watch(hub, req, cancel, &|_, _| {}).await
     }
 
+    /// [`Self::run_and_wait`], stopped once it has run `limit.after`
+    /// (`None`: no limit): stopped as Stop does, through
+    /// [`Self::cancel_with`] with `limit.reason` (a combined query's parts
+    /// with it), so its statements fail with that reason (code
+    /// [`crate::STOPPED`]), the history keeps it, and this returns once the
+    /// run has ended (its tab and session free again).
+    pub async fn run_and_wait_within(
+        self: &Arc<Self>,
+        hub: &EventHub,
+        req: RunRequest,
+        cancel: Option<CancellationToken>,
+        limit: Option<&TimeLimit>,
+    ) -> Result<Vec<StatementOutcomeView>> {
+        self.run_watched(hub, req, cancel, limit, &|_, _| {}).await
+    }
+
     /// [`Self::run_and_wait`], telling `rows` how many rows the running
     /// statement has read so far and in how many ms (when the tab's
     /// progress goes out), so a job step reading a large table isn't just
     /// "running".
     pub async fn run_and_watch(
         self: &Arc<Self>,
+        hub: &EventHub,
+        req: RunRequest,
+        cancel: Option<CancellationToken>,
+        rows: &(dyn Fn(u64, u64) + Sync),
+    ) -> Result<Vec<StatementOutcomeView>> {
+        self.run_watched(hub, req, cancel, None, rows).await
+    }
+
+    async fn run_watched(
+        self: &Arc<Self>,
         _hub: &EventHub,
         req: RunRequest,
         cancel: Option<CancellationToken>,
+        limit: Option<&TimeLimit>,
         rows: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<Vec<StatementOutcomeView>> {
         let (waiter, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -283,12 +319,23 @@ impl QueryEngine {
         // Forwarded once: `cancelled()` stays ready, so selecting on it again
         // would spin and starve the task that interrupts the statement.
         let mut forwarded = false;
+        // From the start of the run (its statements' and parts' time alike).
+        let deadline = tokio::time::sleep(limit.map_or(Duration::MAX, |l| l.after));
+        tokio::pin!(deadline);
         loop {
             let ev = tokio::select! {
                 ev = rx.recv() => ev,
                 _ = cancel.cancelled(), if !forwarded => {
                     forwarded = true;
                     self.cancel(&job_id);
+                    continue;
+                }
+                _ = &mut deadline, if limit.is_some() && !forwarded => {
+                    forwarded = true;
+                    if let Some(l) = limit {
+                        let stopped = self.cancel_with(&job_id, &l.reason);
+                        tracing::info!(job = %job_id, stopped, ms = l.after.as_millis() as u64, "query time limit reached");
+                    }
                     continue;
                 }
             };

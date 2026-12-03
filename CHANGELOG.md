@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **A query time limit for the assistant and MCP clients** (Settings → Queries, default 10 minutes, 1 to 1440, unchecked for none): a query they run that takes longer is stopped on the server, a combined query with all its parts, so a query that would run for hours no longer holds the assistant or the MCP client. The assistant is told to narrow the query or ask you to raise the limit; Running now shows it ended and history says it was stopped by the limit. Stop still stops it sooner, and your own queries are not limited.
+
 ### Changed
 
 - **"Delete rows, then insert" and Replace table with no rows are refused:** they emptied an existing table without a word (Sync already refused this, as an empty upstream is almost always a mistake). Existing scheduled jobs whose Delete rows then insert or Replace step sometimes gets no rows will now fail on those runs, keeping the table as it was. To keep the old behaviour for such a step, turn on its new setting "No rows empties the table" (also in "Load into…", and for Sync); with it a run with no rows empties the table. A missing table is still created empty, and Insert, Update and Merge with no rows still succeed.

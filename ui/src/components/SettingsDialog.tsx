@@ -8,6 +8,7 @@ import { relativeTime } from "../lib/util";
 import { useStore } from "../store";
 import { useAi } from "../aiStore";
 import { ComboInput, Modal } from "./ui";
+import { AiQueryLimitSettings } from "./AiQueryLimitSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { EditorSettings } from "./EditorSettings";
 import { UsageDetails } from "./ProviderUsage";
@@ -156,6 +157,7 @@ function Queries() {
         connection session (the query keeps running) and lists ways to make it cheaper above the result. Faster queries get no tips. 0 turns
         tips off.
       </p>
+      <AiQueryLimitSettings />
       <ConnectTimeout />
       <IdleDisconnect />
       <ResultsMemorySettings />

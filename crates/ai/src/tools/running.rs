@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use databrain_query_engine::{EngineError, EventHub, QueryEngine, STOPPED};
+use databrain_query_engine::{EngineError, EventHub, QueryEngine, STOPPED, StatementOutcomeView, TimeLimit};
 use databrain_workspace::{ConnectionProfile, RunPlace, RunningQuery, now_ms};
 use serde_json::{Value, json};
 
@@ -27,6 +27,47 @@ const SQL_SHOWN: usize = 300;
 /// DataBrain's History, or by an assistant): not to run it again.
 pub(crate) fn stopped_note(e: &EngineError) -> &'static str {
     if e.code.as_deref() == Some(STOPPED) { " Don't run it again unless the user asks." } else { "" }
+}
+
+/// Why a query the assistant or an MCP client ran was stopped at its time
+/// limit (`after`): what the model can do next.
+pub(crate) fn time_limit_reason(after: std::time::Duration) -> String {
+    format!(
+        "Stopped after {} (the query time limit for the assistant and MCP clients, set in DataBrain's Settings > Queries). \
+         Try a narrower query (filter, LIMIT) or ask the user to raise the limit.",
+        duration_text(after)
+    )
+}
+
+/// A time limit as said: "10 min", "1 h 30 min", "45 s", "200 ms".
+fn duration_text(d: std::time::Duration) -> String {
+    let ms = d.as_millis();
+    let s = d.as_secs();
+    match () {
+        _ if ms < 1000 => format!("{ms} ms"),
+        _ if s < 60 || (s < 600 && !s.is_multiple_of(60)) => format!("{s} s"),
+        _ if s < 3600 => format!("{} min", s / 60),
+        _ if s % 3600 / 60 == 0 => format!("{} h", s / 3600),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Whether statement error `e` is the stop at `limit` (the engine's stop,
+/// code [`STOPPED`], with the limit's own reason).
+pub(super) fn is_limit_stop(e: &EngineError, limit: &TimeLimit) -> bool {
+    e.code.as_deref() == Some(STOPPED) && e.message == limit.reason
+}
+
+/// The limit a run waited on within was stopped at, if it was.
+pub(super) fn over_limit<'a>(limit: Option<&'a TimeLimit>, outcomes: &[StatementOutcomeView]) -> Option<&'a TimeLimit> {
+    limit.filter(|l| outcomes.iter().any(|o| o.error.as_ref().is_some_and(|e| is_limit_stop(e, l))))
+}
+
+/// The tool's answer for a run stopped at `limit`: an error (over MCP, the
+/// client's tool error), with what the statements before it returned.
+pub(super) fn limit_error(limit: &TimeLimit, before: &str) -> AiError {
+    let before = before.trim_end();
+    AiError::Internal(if before.is_empty() { limit.reason.clone() } else { format!("{}\nBefore it stopped:\n{before}", limit.reason) })
 }
 
 /// How long it has run: "12 s", "3 min", "1 h 5 min".
@@ -211,6 +252,14 @@ impl RunningScope {
 }
 
 impl ToolContext {
+    /// The time limit of a query this caller runs (the assistant's or an MCP
+    /// client's: one setting), read for each run so the MCP server follows
+    /// a change made in the app. `None`: no limit.
+    pub(super) fn time_limit(&self) -> Option<TimeLimit> {
+        let after = self.engine.workspace().ai_query_time_limit()?;
+        Some(TimeLimit { after, reason: time_limit_reason(after) })
+    }
+
     /// The scope of `list_running_queries` and `stop_query` for this chat.
     pub(super) fn running_scope(&self) -> RunningScope {
         RunningScope {
@@ -239,5 +288,25 @@ impl ToolContext {
             elapsed(now_ms() - r.started_at),
             r.id
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_time_limit_is_said_in_the_unit_it_was_set_in() {
+        let said = |ms: u64| duration_text(Duration::from_millis(ms));
+        assert_eq!(said(200), "200 ms");
+        assert_eq!(said(45_000), "45 s");
+        assert_eq!(said(90_000), "90 s");
+        assert_eq!(said(600_000), "10 min");
+        assert_eq!(said(3_600_000), "1 h");
+        assert_eq!(said(5_400_000), "1 h 30 min");
+        assert_eq!(said(86_400_000), "24 h");
+        let r = time_limit_reason(Duration::from_secs(600));
+        assert!(r.starts_with("Stopped after 10 min (") && r.contains("Settings > Queries") && r.contains("LIMIT"), "{r}");
     }
 }

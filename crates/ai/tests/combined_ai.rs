@@ -813,3 +813,97 @@ async fn over_mcp_a_combined_query_counts_as_one_running_query() {
     let next = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await.content;
     assert!(next.contains("returned 3 rows"), "{next}");
 }
+
+// ------------------------------------------------- the query time limit
+
+/// Never ends on its own (on SQLite).
+const SLOW: &str = "with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) as n from c";
+
+fn set_limit(fx: &Fx, secs: f64) {
+    fx.ws.set_setting(databrain_workspace::AI_QUERY_TIME_LIMIT_SETTING, &json!(secs)).unwrap();
+}
+
+async fn until_not_running(fx: &Fx) {
+    for _ in 0..500 {
+        if fx.engine.running().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("still running: {:?}", fx.engine.running());
+}
+
+/// The assistant's query within the time limit returns its rows; one over
+/// it is stopped on the server (not running once the tool answers), the
+/// tool's error says what to do next, the history says why, and the next
+/// query runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_assistants_query_stops_at_the_time_limit() {
+    let fx = Fx::new(open());
+    set_limit(&fx, 0.2);
+    let ctx = fx.ctx(Host::yes(), None);
+    let o = ctx.call("run_query", &json!({"sql": "select id from orders"})).await;
+    assert!(o.content.contains("returned 3 rows"), "{}", o.content);
+
+    let t0 = std::time::Instant::now();
+    let o = ctx.call("run_query", &json!({"sql": SLOW})).await;
+    assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{:?}", t0.elapsed());
+    assert!(o.content.starts_with("ERROR: Stopped after 200 ms (the query time limit"), "{}", o.content);
+    assert!(o.content.contains("Settings > Queries") && o.content.contains("narrower query (filter, LIMIT)"), "{}", o.content);
+    assert!(!o.content.contains("Don't run it again"), "{}", o.content);
+    assert!(fx.engine.running().is_empty(), "stopped on the server: {:?}", fx.engine.running());
+    let h = fx.ws.list_history(&Default::default()).unwrap();
+    assert_eq!(h[0].status, databrain_workspace::RunStatus::Cancelled);
+    assert!(h[0].error.as_deref().is_some_and(|e| e.starts_with("Stopped after 200 ms")), "{:?}", h[0].error);
+    let a = fx.ws.list_audit(10).unwrap().into_iter().find(|a| a.tool == "run_query").unwrap();
+    assert_eq!(a.decision, "error");
+
+    let o = ctx.call("run_query", &json!({"sql": "select id from orders"})).await;
+    assert!(o.content.contains("returned 3 rows"), "{}", o.content);
+}
+
+/// A combined query is one query for the limit: the whole statement, its
+/// parts and the query around them; at the limit every part is stopped and
+/// says why in the history. Over MCP the client's one running query is free
+/// for the next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_combined_query_stops_at_the_time_limit_with_its_parts() {
+    let fx = Fx::new(mcp_open());
+    let _crm = fx.crm("CRM", mcp_open());
+    set_limit(&fx, 0.3);
+    let slow = format!("with o as (@Shop {SLOW}), k as (@CRM select id from customers) select o.n, k.id from o, k");
+    let o = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": slow})).await;
+    assert!(o.content.starts_with("ERROR: Stopped after 300 ms (the query time limit"), "{}", o.content);
+    until_not_running(&fx).await;
+    let h = fx.ws.list_history(&Default::default()).unwrap();
+    let shop_part = h.iter().find(|e| e.connection_id.as_deref() == Some(fx.shop.id.as_str())).expect("the slow part's row");
+    assert_eq!(shop_part.status, databrain_workspace::RunStatus::Cancelled);
+    assert!(shop_part.error.as_deref().is_some_and(|e| e.starts_with("Stopped after 300 ms")), "{shop_part:?}");
+    let join = h.iter().find(|e| e.group_join).expect("the join's row");
+    assert!(join.error.as_deref().is_some_and(|e| e.starts_with("Stopped after 300 ms")), "{join:?}");
+
+    // The slot is free: the next query runs, plain and combined.
+    let next = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": "select 1 as x"})).await;
+    assert!(next.content.contains("returned 1 rows"), "{}", next.content);
+    let next = fx.mcp(Client::new(Answer::Yes)).call("run_query", &json!({"sql": JOIN})).await;
+    assert!(next.content.contains("returned 3 rows"), "{}", next.content);
+}
+
+/// 0 is no limit: the query runs on until the chat's Stop, which still
+/// stops it at once while a limit is set too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_limit_the_query_runs_on_and_stop_still_stops_it() {
+    let fx = Fx::new(open());
+    for secs in [0.0, 600.0] {
+        set_limit(&fx, secs);
+        let ctx = fx.ctx(Host::yes(), None);
+        let stop = ctx.cancel.clone();
+        let call = tokio::spawn(async move { ctx.call("run_query", &json!({"sql": SLOW})).await.content });
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(fx.engine.running().len(), 1, "still running (limit {secs} s)");
+        stop.cancel();
+        let content = tokio::time::timeout(std::time::Duration::from_secs(20), call).await.expect("Stop stops it").unwrap();
+        assert!(!content.contains("Stopped after"), "{content}");
+        until_not_running(&fx).await;
+    }
+}

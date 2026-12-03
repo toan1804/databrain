@@ -2213,6 +2213,54 @@ async fn a_waiter_sees_the_reason_on_statements_not_run() {
     assert!(out[1].error.is_none());
 }
 
+/// A run waited on within a time limit (the assistant's, MCP's): one that
+/// ends in time returns its rows; one that doesn't is stopped on the server
+/// with the limit's reason (the statements it didn't get to too), is no
+/// longer running when the wait returns, and the history says why. Without
+/// a limit it runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_over_its_time_limit_is_stopped_with_the_reason() {
+    let f = fixture(EnvTag::None);
+    let hub = EventHub::new(Arc::new(CollectingSink::default()));
+    let limit = TimeLimit { after: Duration::from_millis(200), reason: "Stopped after 200 ms (the limit)".into() };
+    let ai = |sql: &str| {
+        let mut r = req(&f, sql);
+        (r.row_limit, r.confirmed, r.tab_id, r.origin) = (None, true, "ai:chat".into(), Origin::Ai);
+        r
+    };
+
+    let out = f.engine.run_and_wait_within(&hub, ai("select 1 as x"), None, Some(&limit)).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    assert_eq!(out[0].result.as_ref().map(|r| r.total_rows), Some(1));
+
+    let t0 = std::time::Instant::now();
+    let out = f.engine.run_and_wait_within(&hub, ai(&format!("{SLOW}; select 2")), None, Some(&limit)).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(20), "stopped, not left to run: {:?}", t0.elapsed());
+    let why = |i: usize| out[i].error.as_ref().map(|e| (e.kind.clone(), e.code.clone(), e.message.clone()));
+    let stopped = Some(("cancelled".to_string(), Some(crate::STOPPED.to_string()), limit.reason.clone()));
+    assert_eq!(why(0), stopped);
+    assert_eq!(why(1), stopped, "the statement it didn't get to");
+    assert!(f.engine.running().is_empty(), "not running once the wait returns");
+    let h = f.ws.list_history(&Default::default()).unwrap();
+    assert_eq!((h[0].status, h[0].error.as_deref()), (RunStatus::Cancelled, Some(limit.reason.as_str())));
+    // The tab is free for the next run.
+    let out = f.engine.run_and_wait_within(&hub, ai("select 3 as y"), None, Some(&limit)).await.unwrap();
+    assert_eq!(out[0].result.as_ref().map(|r| r.total_rows), Some(1));
+
+    // No limit: still running well past it, until stopped.
+    let token = CancellationToken::new();
+    let waiting = {
+        let (engine, t, r) = (f.engine.clone(), token.clone(), ai(SLOW));
+        tokio::spawn(async move { engine.run_and_wait_within(&EventHub::new(Arc::new(CollectingSink::default())), r, Some(t), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(f.engine.running().len(), 1, "runs on without a limit");
+    assert!(!waiting.is_finished());
+    token.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(20), waiting).await.unwrap().unwrap().unwrap();
+    assert_eq!(out[0].error.as_ref().map(|e| (e.kind.as_str(), e.code.is_none())), Some(("cancelled", true)));
+}
+
 /// Two engines on one workspace file (the app and the MCP server): a run
 /// that lasts is published and listed by the other, which stops it through
 /// the file; one that ends at once is never written.
