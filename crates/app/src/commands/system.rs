@@ -195,10 +195,10 @@ pub(crate) async fn install_update(app: AppHandle) -> R<()> {
         .download_and_install(
             |chunk, total| {
                 downloaded += chunk as u64;
-                let _ = ui.emit(updates::UPDATE_EVENT, serde_json::json!({"downloaded": downloaded, "total": total}));
+                let _ = ui.emit(updates::UPDATE_EVENT, crate::events::UpdateProgress::Downloading { downloaded, total });
             },
             || {
-                let _ = ui.emit(updates::UPDATE_EVENT, serde_json::json!({"finished": true}));
+                let _ = ui.emit(updates::UPDATE_EVENT, crate::events::UpdateProgress::Finished { finished: true });
             },
         )
         .await

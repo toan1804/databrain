@@ -341,14 +341,14 @@ async fn run(args: Vec<String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // What its job steps run is listed (History → Running now) as the background runner's.
-    state.engine.set_owner_kind("jobs");
-    let code = command(cmd, &args, &state).await;
-    // Its queries leave the app's Running now with it.
-    state.engine.unpublish();
-    // Results and DuckDB work kept on disk don't outlive the run.
-    crate::api::remove_spill_folders(&state.engine);
-    code
+    command_in(&state, cmd, &args).await
+}
+
+/// A jobs command (`tick`, `run <job>`…) as the background runner's process:
+/// what its job steps run is listed in the app (History → Running now) as
+/// the runner's until it ends.
+pub async fn command_in(state: &crate::api::AppState, cmd: &str, args: &[String]) -> ExitCode {
+    super::as_process(&state.engine, "jobs", command(cmd, args, state)).await
 }
 
 async fn command(cmd: &str, args: &[String], state: &crate::api::AppState) -> ExitCode {

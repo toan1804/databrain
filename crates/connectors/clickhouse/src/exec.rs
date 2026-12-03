@@ -5,9 +5,10 @@ use crate::SESSION_TIMEOUT;
 use crate::error::ended_early;
 use crate::error::net_err;
 use crate::error::server_error;
-use crate::types::cell;
+use crate::types::cell_bytes;
 use crate::types::col_type;
 use crate::types::split_tsv;
+use crate::types::split_tsv_bytes;
 use databrain_connector_core::BatchBuilder;
 use databrain_connector_core::ColType;
 use databrain_connector_core::Column;
@@ -230,8 +231,8 @@ impl Inner {
                     ready.push(line.to_vec());
                 }
                 for line in ready {
-                    let cells = split_tsv(&line);
-                    b.push_row(types.iter().enumerate().map(|(i, t)| cell(*t, cells.get(i).cloned().flatten())));
+                    let cells = split_tsv_bytes(&line);
+                    b.push_row(types.iter().enumerate().map(|(i, t)| cell_bytes(*t, cells.get(i).cloned().flatten())));
                     rows += 1;
                     if b.is_full() && !tx.send(StreamEvent::Batch(b.finish()?)).await {
                         drop(resp);

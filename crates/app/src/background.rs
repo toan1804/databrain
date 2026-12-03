@@ -64,16 +64,8 @@ pub fn headless_state(dir: &Path) -> Result<AppState> {
     state.jobs = Arc::new(crate::jobs::JobsState::new("cli"));
     state.set_credential_store(store, dir.to_path_buf());
     state.set_snapshot_dir(dir.join("outputs"));
-    api::apply_results_memory(&state);
-    api::set_duckdb_spill_dir(dir);
-    api::set_results_spill(&state.engine, dir);
-    api::apply_oracle_client_setting(&state);
-    api::setup_oracle_agent(&state, dir);
-    #[cfg(feature = "duckdb-engine")]
-    let _ = api::load_duckdb_engine_from_settings(&state.workspace);
-    // Extensions the app copied from its bundle.
-    #[cfg(feature = "duckdb")]
-    databrain_connector_duckdb::set_extension_dir(Some(dir.join("duckdb_extensions").to_string_lossy().into_owned()));
+    api::setup_drivers(&state.engine, &state.workspace, dir, api::OracleClientSetting::AtStart);
+    api::setup_oracle_agent(&state);
     Ok(state)
 }
 

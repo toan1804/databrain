@@ -704,4 +704,52 @@ mod tests {
         let p = parse("db.t.find({note: 'ObjectId(\"x\")'})", None).unwrap();
         assert_eq!(p.command.get_document("filter").unwrap().get_str("note").unwrap(), "ObjectId(\"x\")");
     }
+
+    /// A combined query's MongoDB part ends where this parser's command
+    /// does (connector-core reads it by hand, `sql/combined.rs` `part`):
+    /// over strings, comments and brackets holding `)`, the part is the
+    /// whole command, which this parser accepts, and nothing after it.
+    #[test]
+    fn combined_parts_end_where_the_command_does() {
+        use databrain_connector_core::ConnectorKind;
+        use databrain_connector_core::sql::{ConnectionRef, parse_combined};
+        let corpus = [
+            r#"db.orders.find({note: ")"})"#,
+            r#"db.orders.find({t: 'it\'s )'})"#,
+            r#"db.orders.find({a: "\")"})"#,
+            r#"db.orders.find({a: "\\"}, {_id: 0})"#,
+            r#"db.orders.find({a: 'x"y)'})"#,
+            "db.orders.find({a: 1} /* ) */, {_id: 0})",
+            "db.orders.find({a: 1} /* it's ( */)",
+            "db.orders.find({a: 1}, // ) it's\n {_id: 0})",
+            "db.orders.find({a: 1} // (\n)",
+            r#"db.orders.find({a: "/* not a comment )"})"#,
+            r#"db.orders.find({a: "// not a comment )"})"#,
+            r#"db.orders.aggregate([{$match: {a: "("}}, {$group: {_id: "$a", n: {$sum: 1}}}])"#,
+            r#"db.orders.find({a: {$in: ["]", "}", ")"]}}).sort({at: -1}).limit(5)"#,
+            r#"db.getCollection("my (orders)").find({})"#,
+            r#"db["odd)name"].find({})"#,
+            r#"db.getSiblingDB("shop").orders.countDocuments({a: "))"})"#,
+            r#"{"find": "orders", "filter": {"a": ")"}}"#,
+            r#"{find: 'orders', filter: {a: '(', b: [1, 2, {c: ")"}]}}"#,
+            r#"db.orders.find({at: ISODate("2024-01-01T00:00:00Z"), id: ObjectId('65a1b2c3d4e5f60718293a4b')})"#,
+            "use shop\ndb.orders.find({a: ')'})",
+            r#"db.khách.find({ghi_chú: "đã xong )"})"#,
+        ];
+        for command in corpus {
+            let text = format!("with o as (@mongo {command}), p as (@pg select ')' as x) select * from o, p");
+            let mut kinds = |r: &ConnectionRef| match r {
+                ConnectionRef::Name(n) if n == "mongo" => Ok(ConnectorKind::Mongodb),
+                _ => Ok(ConnectorKind::Postgres),
+            };
+            let combined = parse_combined(&text, &mut kinds).unwrap_or_else(|e| panic!("{command}: {e:?}")).expect(command);
+            let part = &combined.parts[0];
+            assert_eq!(part.sql, command, "the part isn't the command");
+            // The `)` closing the part comes right after the command.
+            let start = text.find(command).unwrap();
+            assert_eq!(part.body_span.end, start + command.len() + 1, "{command}: the part ends elsewhere");
+            assert_eq!(combined.parts[1].sql, "select ')' as x", "{command}: the next part moved");
+            parse(&part.sql, None).unwrap_or_else(|e| panic!("{command}: the parser refuses the part: {e}"));
+        }
+    }
 }

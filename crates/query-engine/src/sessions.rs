@@ -113,6 +113,7 @@ impl QueryEngine {
                 Arc::from(s)
             }
             Err(e) => {
+                let e = crate::connect::through_tunnel(e, tunnel.as_deref());
                 tracing::warn!(connection = connection_id, ?kind, tab = tab_id, error = %e.message, "connection failed");
                 return Err(e.into());
             }

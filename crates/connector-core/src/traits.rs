@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::types::ConnectorKind;
 
 /// Query language typed in the editor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryLanguage {
     Sql,
@@ -38,7 +38,7 @@ impl QueryLanguage {
 }
 
 /// sqlparser dialect used to classify statements and trace lineage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SqlParser {
     Generic,
@@ -55,7 +55,7 @@ pub enum SqlParser {
 }
 
 /// How identifiers are quoted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentQuote {
     /// `"name"`, `""` inside.
@@ -69,7 +69,7 @@ pub enum IdentQuote {
 }
 
 /// Levels of names above a table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum NameLevels {
     /// `schema.table`.
@@ -81,7 +81,7 @@ pub enum NameLevels {
 }
 
 /// How a query is capped to N rows (AI queries, previews).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum RowLimit {
     /// `… LIMIT n`.
@@ -93,7 +93,7 @@ pub enum RowLimit {
 }
 
 /// `$…$` quoting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum DollarQuotes {
     None,
@@ -104,7 +104,7 @@ pub enum DollarQuotes {
 }
 
 /// How a procedural block containing `;` ends, and which statements start one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockEnd {
     /// No procedural blocks: `;` ends every statement.
@@ -118,7 +118,7 @@ pub enum BlockEnd {
 }
 
 /// Lexical rules the statement splitter and parameter finder use.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct SqlSyntax {
     /// `\'` escapes inside `'…'`.
     pub backslash_escapes: bool,
@@ -138,7 +138,8 @@ pub struct SqlSyntax {
     /// …where `]]` is an escaped `]` (SQL Server; SQLite's brackets have no
     /// escape).
     pub bracket_doubling: bool,
-    /// `/* a /* b */ c */` is one comment (SQL Server, DuckDB). Off where
+    /// A block comment opened inside a block comment must be closed too:
+    /// `/* a /* b` needs two `*` `/` to end (SQL Server, DuckDB). Off where
     /// unsure: reading a nesting the server doesn't do would take code
     /// that runs for a comment. Off for the `Postgres` kind, which also
     /// connects Redshift, CockroachDB and Greenplum.
@@ -178,7 +179,7 @@ pub struct SqlSyntax {
 }
 
 /// Column types for `CREATE TABLE` from Arrow types.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct TypeNames {
     pub boolean: &'static str,
     pub integer: &'static str,
@@ -204,7 +205,7 @@ pub struct TypeNames {
 
 /// `name(p, s)` for an exact decimal of known precision and scale, at most
 /// `max_precision` digits, `max_scale` of them after the point.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct DecimalSized {
     pub name: &'static str,
     pub max_precision: u16,
@@ -212,7 +213,7 @@ pub struct DecimalSized {
 }
 
 /// Text literal style.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TextLiteral {
     /// `'it''s'`.
@@ -224,7 +225,7 @@ pub enum TextLiteral {
 }
 
 /// `CREATE TABLE` that does nothing when the table exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CreateIfMissing {
     IfNotExists,
@@ -235,7 +236,7 @@ pub enum CreateIfMissing {
 }
 
 /// How the empty staging table of Update/Merge is created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum StageTable {
     /// `CREATE TEMP TABLE s AS SELECT … WHERE 1 = 0`.
@@ -253,7 +254,7 @@ pub enum StageTable {
 }
 
 /// How Update/Merge by key is written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeStyle {
     /// `MERGE INTO t AS tg USING s AS src ON …`.
@@ -271,7 +272,7 @@ pub enum MergeStyle {
 }
 
 /// When DDL ends a transaction by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub enum DdlCommits {
     /// DDL runs inside a transaction.
     No,
@@ -284,7 +285,7 @@ pub enum DdlCommits {
 /// How DataBrain opens and ends a transaction on this database: loads,
 /// grid edits, manual commit and the Commit/Rollback buttons all use this.
 /// `None` on [`SourceTraits::transactions`]: DataBrain doesn't open one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub struct TxDialect {
     pub begin: &'static str,
     pub commit: &'static str,
@@ -310,7 +311,7 @@ const STANDARD_TX: TxDialect = TxDialect {
 
 /// How DataBrain writes rows into this database (job load steps, export as
 /// INSERTs). `None` on [`SourceTraits::load`] = not a load target.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct LoadTraits {
     pub types: TypeNames,
     pub default_rows: usize,
@@ -357,7 +358,7 @@ pub struct LoadTraits {
 }
 
 /// How "first rows of a table" is written (explorer preview, AI samples).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Preview {
     /// `SELECT * FROM t` with the row limit syntax.
@@ -371,7 +372,7 @@ pub enum Preview {
 
 /// Where the first network hop of a connection goes (the quick DNS + TCP
 /// check before connecting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkTarget {
     /// `host` + `port` (or the default port).
@@ -383,7 +384,8 @@ pub enum NetworkTarget {
 }
 
 /// Static facts about a source type. Served to the UI with each connector.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct SourceTraits {
     /// Short name in messages (`SQL Server`).
     pub name: &'static str,

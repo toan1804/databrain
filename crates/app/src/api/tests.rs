@@ -517,6 +517,170 @@ fn secrets_are_stored_in_secret_store_only() {
     assert!(st.secrets.get(&SecretRef::slot(&saved.id, "bogus")).unwrap().is_none());
 }
 
+/// No secret reaches workspace.db or its WAL as bytes: the password, an SSH
+/// password, an SSH key's passphrase, a key-pair passphrase, an option
+/// whose name says it holds a secret (`token`, `api_secret`) and a password
+/// in a connection string (moved to the keychain for MongoDB, cut out of
+/// any other option's URL). The keychain has the ones it should.
+#[test]
+fn secrets_never_reach_the_workspace_files() {
+    use databrain_connector_core::{SshAuth, SshConfig};
+    use secrecy::ExposeSecret;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("workspace.db");
+    let ws = Arc::new(Workspace::open(&db).unwrap());
+    let st = AppState::new(ws, Arc::new(MemoryStore::default()), Arc::new(CollectingSink::default()), Arc::new(TestUi::default()));
+    let profile = |name: &str, config: ConnectionConfig| ConnectionProfile {
+        id: String::new(),
+        name: name.into(),
+        config,
+        color: None,
+        env: EnvTag::None,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: Default::default(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let save = |p: ConnectionProfile, secret: Option<&str>, extra: &[(&str, &str)]| {
+        save_connection(
+            &st,
+            SaveConnectionArgs {
+                profile: p,
+                secret: secret.map(str::to_string),
+                clear_secret: false,
+                extra_secrets: extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            },
+        )
+        .unwrap()
+    };
+    // Postgres through an SSH bastion signed in with a password, with secret options.
+    let mut pg = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "me".into() });
+    pg.host = Some("db.internal".into());
+    pg.ssh = Some(SshConfig { host: "bastion".into(), port: 22, user: "jump".into(), auth: SshAuth::Password, host_key_fingerprint: None });
+    pg.options.insert("token".into(), "tok-SECRET-55".into());
+    pg.options.insert("api_secret".into(), "api-SECRET-56".into());
+    pg.options.insert("proxy_url".into(), "http://px:url-SECRET-57@proxy:3128".into());
+    pg.options.insert("mirror_url".into(), "http://px:pa/ss-SECRET-63@mirror/x".into());
+    pg.options.insert("application_name".into(), "kept".into());
+    let pg = save(profile("PG", pg), Some("hunter2"), &[("ssh", "ssh-SECRET-58")]);
+    // An SSH key with a passphrase (the `ssh` slot).
+    let mut keyed = ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::Password { user: "me".into() });
+    keyed.host = Some("db.internal".into());
+    keyed.ssh = Some(SshConfig {
+        host: "bastion".into(),
+        port: 22,
+        user: "jump".into(),
+        auth: SshAuth::Key { path: "~/.ssh/id_ed25519".into() },
+        host_key_fingerprint: None,
+    });
+    let keyed = save(profile("MySQL", keyed), Some("hunter2"), &[("ssh", "keypass-SECRET-59")]);
+    // A Snowflake key pair with a passphrase (the `passphrase` slot).
+    let mut sf = ConnectionConfig::new(ConnectorKind::Snowflake, AuthMethod::KeyPair { user: "me".into() });
+    sf.options.insert("account".into(), "xy12345".into());
+    let sf = save(profile("SF", sf), Some("-----BEGIN ENCRYPTED PRIVATE KEY-----key-SECRET-60"), &[("passphrase", "kp-SECRET-61")]);
+    // A password in a MongoDB connection string.
+    let mut mongo = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::Password { user: "ann".into() });
+    mongo.options.insert("uri".into(), "mongodb://ann:uri-SECRET-62@mongo.internal/db".into());
+    let mongo = save(profile("Mongo", mongo), None, &[]);
+
+    // What the app keeps of them, on disk, as bytes.
+    let mut bytes = std::fs::read(&db).unwrap();
+    for ext in ["-wal", "-shm", "-journal"] {
+        if let Ok(b) = std::fs::read(dir.path().join(format!("workspace.db{ext}"))) {
+            bytes.extend(b);
+        }
+    }
+    assert!(bytes.windows(4).any(|w| w == b"kept"), "the files hold the settings");
+    let found = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+    for secret in ["hunter2", "SECRET"] {
+        assert!(!found(secret), "{secret} is in workspace.db");
+    }
+    let rec = st.workspace.get_connection(&pg.id).unwrap();
+    assert_eq!(rec.config.options.get("application_name").map(String::as_str), Some("kept"));
+    assert_eq!(rec.config.options.get("proxy_url").map(String::as_str), Some("http://px@proxy:3128"));
+    assert_eq!(rec.config.options.get("mirror_url").map(String::as_str), Some("http://px:***@mirror/x"));
+    let m = st.workspace.get_connection(&mongo.id).unwrap();
+    assert_eq!(m.config.options.get("uri").map(String::as_str), Some("mongodb://mongo.internal/db"));
+    assert_eq!(m.config.auth, AuthMethod::Password { user: "ann".into() });
+
+    // The keychain has them.
+    let get = |r: SecretRef| st.secrets.get(&r).unwrap().map(|s| s.expose_secret().to_string());
+    assert_eq!(get(SecretRef::for_connection(&pg.id)).as_deref(), Some("hunter2"));
+    assert_eq!(get(SecretRef::slot(&pg.id, "ssh")).as_deref(), Some("ssh-SECRET-58"));
+    assert_eq!(get(SecretRef::slot(&keyed.id, "ssh")).as_deref(), Some("keypass-SECRET-59"));
+    assert_eq!(get(SecretRef::slot(&sf.id, "passphrase")).as_deref(), Some("kp-SECRET-61"));
+    assert_eq!(get(SecretRef::for_connection(&mongo.id)).as_deref(), Some("uri-SECRET-62"));
+}
+
+/// A connection that fails (nothing listening, a malformed connection
+/// string, an SSH server that refuses) never says the password it was
+/// given: not the sign-in's, not one in a MongoDB or Neo4j string, not
+/// the SSH password. Each connector's error and the tunnel's.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_connections_never_say_the_password() {
+    use databrain_connector_core::{SshAuth, SshConfig};
+    let (st, _sink, _dir) = state();
+    st.engine.workspace().set_setting("connect_timeout_secs", &serde_json::json!(5)).unwrap();
+    // Takes the connection and closes it: past the reachability check, the
+    // driver's own error.
+    let closer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = closer.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = closer.accept().await {
+            drop(s);
+        }
+    });
+    let server = |kind: ConnectorKind| {
+        let mut c = ConnectionConfig::new(kind, AuthMethod::Password { user: "ann".into() });
+        c.host = Some("127.0.0.1".into());
+        c.port = Some(closed);
+        c.ssl_mode = databrain_connector_core::SslMode::Disable;
+        c
+    };
+    let with_uri = |kind: ConnectorKind, uri: String| {
+        let mut c = ConnectionConfig::new(kind, AuthMethod::Password { user: "ann".into() });
+        c.options.insert("uri".into(), uri);
+        c
+    };
+    let mut cases = vec![];
+    for kind in [ConnectorKind::Postgres, ConnectorKind::Mysql, ConnectorKind::Mssql, ConnectorKind::Clickhouse, ConnectorKind::Neo4j] {
+        cases.push((format!("{kind:?}"), server(kind), Some("Pw-SECRET-1"), None));
+    }
+    for uri in [
+        format!("mongodb://ann:Uri-SECRET-2@127.0.0.1:{closed}/?serverSelectionTimeoutMS=300&connectTimeoutMS=300"),
+        "mongodb://ann:Uri-SECRET-2@".to_string(),
+        format!("mongodb://ann:Uri-SECRET-2@127.0.0.1:{closed}/?authMechanism=NOPE"),
+        format!("mongodb://ann:Uri%ZZ-SECRET-2@127.0.0.1:{closed}/"),
+        format!("mongodb://ann:a@b/c-SECRET-2@127.0.0.1:{closed}/"),
+        "mongodb://ann:Uri-SECRET-2@127.0.0.1:notaport/".to_string(),
+        "mongodb+srv://ann:Uri-SECRET-2@db.invalid:27017/".to_string(),
+    ] {
+        cases.push((uri.clone(), with_uri(ConnectorKind::Mongodb, uri), None, None));
+    }
+    for uri in [
+        format!("neo4j://neo4j:Uri-SECRET-3@127.0.0.1:{closed}"),
+        format!("bogus://neo4j:Uri-SECRET-3@127.0.0.1:{closed}"),
+        "neo4j://neo4j:Uri-SECRET-3@[bad".to_string(),
+    ] {
+        cases.push((uri.clone(), with_uri(ConnectorKind::Neo4j, uri), Some("Pw-SECRET-1"), None));
+    }
+    // An SSH server that isn't there, with an SSH password.
+    let mut ssh = server(ConnectorKind::Postgres);
+    ssh.ssh =
+        Some(SshConfig { host: "127.0.0.1".into(), port: closed, user: "jump".into(), auth: SshAuth::Password, host_key_fingerprint: Some("SHA256:x".into()) });
+    cases.push(("ssh".into(), ssh, Some("Pw-SECRET-1"), Some("Ssh-SECRET-4")));
+    for (what, cfg, secret, ssh_secret) in cases {
+        let r =
+            tokio::time::timeout(Duration::from_secs(30), test_connection(&st, cfg, secret.map(str::to_string), None, ssh_secret.map(str::to_string), None))
+                .await
+                .unwrap_or_else(|_| panic!("{what}: no answer"));
+        let e = r.err().unwrap_or_else(|| panic!("{what}: connected"));
+        let text = format!("{} {:?}", e.message, e.code);
+        assert!(!text.contains("SECRET"), "{what}: {text}");
+    }
+}
+
 /// A server that accepts TCP but never answers (what makes drivers hang):
 /// Test gives up after the connect timeout, and Cancel stops it at once.
 /// A closed port fails right away.
@@ -1561,6 +1725,56 @@ async fn the_mcp_server_follows_the_instant_client_folder_saved_by_the_app() {
     st.workspace.set_setting(ORACLE_CLIENT_SETTING, &serde_json::json!("")).unwrap();
     assert!(matches!(client::init_client(None, &[]), Err(client::InitError::Load(e)) if e.contains("choose its folder")));
     assert_eq!(client::default_dir(), None);
+}
+
+/// `dbr` and the job runner (`headless_state`) and the MCP server set up
+/// their drivers from the settings saved in the app, as the app does
+/// (`setup_drivers`): the results' memory budget chosen, and the Instant
+/// Client folder (read at start, or followed before each load).
+#[cfg(feature = "oracle")]
+#[tokio::test]
+async fn every_process_sets_up_drivers_from_the_saved_settings() {
+    use databrain_connector_oracle::client;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            client::set_reload(None);
+            client::set_trusted(None);
+            client::set_default_dir(None);
+        }
+    }
+    let _g = ORACLE_GLOBALS.lock().await;
+    let _reset = Reset;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let ic = dir.path().join("instantclient_23_26");
+    std::fs::create_dir_all(&ic).unwrap();
+    std::fs::write(ic.join(client::library_name()), b"oci").unwrap();
+    let d = ic.to_string_lossy().into_owned();
+    {
+        // Saved in the app.
+        let ws = Workspace::open(&path).unwrap();
+        ws.set_setting(RESULTS_MEMORY_SETTING, &serde_json::json!(300)).unwrap();
+        trust_oracle_client(&ws, &d).unwrap();
+        ws.set_setting(ORACLE_CLIENT_SETTING, &serde_json::json!(d)).unwrap();
+        client::set_trusted(None);
+    }
+
+    let st = crate::background::headless_state(dir.path()).unwrap();
+    assert_eq!(st.engine.outputs().budget(), 300 << 20, "dbr and the job runner: the chosen results memory");
+    assert_eq!(client::default_dir().as_deref(), Some(d.as_str()), "dbr and the job runner: the Instant Client folder");
+    remove_spill_folders(&st.engine);
+    client::set_default_dir(None);
+
+    let (engine, _hub) = crate::cli::mcp::engine(&path, Arc::new(Workspace::open(&path).unwrap()));
+    assert_eq!(engine.outputs().budget(), 300 << 20, "MCP: the chosen results memory");
+    if !client::loaded() {
+        // Read before the load, from the setting.
+        assert_eq!(client::default_dir(), None);
+        assert!(matches!(client::init_client(None, &[]), Err(client::InitError::Broken(e)) if e.contains(&d)));
+        assert_eq!(client::default_dir().as_deref(), Some(d.as_str()), "MCP: the Instant Client folder followed");
+    }
+    remove_spill_folders(&engine);
 }
 
 /// A password in a MongoDB/Neo4j connection string goes to the secret store
@@ -2881,4 +3095,85 @@ async fn running_queries_are_listed_and_stopped_from_history() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(heard("elsewhere"));
+}
+
+/// The assistant's questions to the UI (approvals, edit proposals): only
+/// `"approved": true` approves, an answer to a request nothing waits for is
+/// refused, and a question nobody answers is declined when its wait ends,
+/// leaving nothing pending.
+#[tokio::test]
+async fn ui_questions_are_declined_unless_clearly_approved() {
+    use databrain_ai::ToolHost;
+    let (st, _sink, _dir) = state();
+    let ui = Arc::new(TestUi::default());
+    let host = |wait: Duration| crate::ai_api::UiHost {
+        ui: ui.clone(),
+        ai: st.ai.clone(),
+        run_id: "run".into(),
+        result_id: None,
+        tab_id: None,
+        jobs: st.job_ctx(),
+        wait,
+    };
+    // The request id of the latest question the UI was sent.
+    let asked = || async {
+        for _ in 0..500 {
+            if let Some((_, p)) = ui.0.lock().last()
+                && let Some(id) = p["request_id"].as_str()
+                && st.ai.pending.lock().contains_key(id)
+            {
+                return id.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no question was sent")
+    };
+    let detail = serde_json::json!({"sql": "select 1"});
+    let st_ = &st;
+    let answer = |body: serde_json::Value| {
+        let h = host(Duration::from_secs(30));
+        let detail = detail.clone();
+        let st = st_;
+        async move {
+            let wait = tokio::spawn(async move { h.approve("run_query", "q", &detail).await });
+            let id = asked().await;
+            assert!(crate::ai_api::ai_respond(st, &id, body));
+            // Answered once: a second answer finds nothing waiting.
+            assert!(!crate::ai_api::ai_respond(st, &id, serde_json::json!({"approved": true})));
+            (wait.await.unwrap(), id)
+        }
+    };
+    for declined in [serde_json::json!({"approved": "true"}), serde_json::json!({}), serde_json::json!({"approved": 1}), serde_json::json!({"approved": false})]
+    {
+        let (got, id) = answer(declined.clone()).await;
+        assert_eq!(got, None, "{declined}");
+        assert!(!st.ai.pending.lock().contains_key(&id));
+    }
+    let (got, _) = answer(serde_json::json!({"approved": true})).await;
+    assert_eq!(got, Some(detail.clone()), "approved as shown");
+    let (got, _) = answer(serde_json::json!({"approved": true, "detail": {"sql": "select 2"}})).await;
+    assert_eq!(got, Some(serde_json::json!({"sql": "select 2"})), "approved as the user edited it");
+    let (_, p) = ui.0.lock().last().cloned().unwrap();
+    assert_eq!((p["type"].as_str(), p["run_id"].as_str(), p["tool"].as_str()), (Some("approval_request"), Some("run"), Some("run_query")));
+
+    // An answer to a request that was never asked.
+    assert!(!crate::ai_api::ai_respond(&st, "no-such-request", serde_json::json!({"approved": true})));
+
+    // Nobody answers: declined when the wait ends, and forgotten.
+    let quick = host(Duration::from_millis(50));
+    assert_eq!(quick.approve("run_query", "q", &detail).await, None);
+    assert!(!quick.propose_edit(&serde_json::json!({"sql": "select 1", "mode": "replace_all"})).await);
+    assert!(st.ai.pending.lock().is_empty(), "nothing waits after the timeout");
+    let late = ui.0.lock().last().unwrap().1["request_id"].as_str().unwrap().to_string();
+    assert!(!crate::ai_api::ai_respond(&st, &late, serde_json::json!({"accepted": true})), "an answer after the wait finds nothing");
+
+    // An edit proposal: only `"accepted": true` applies.
+    for (body, want) in [(serde_json::json!({"accepted": "true"}), false), (serde_json::json!({}), false), (serde_json::json!({"accepted": true}), true)] {
+        let h = host(Duration::from_secs(30));
+        let wait = tokio::spawn(async move { h.propose_edit(&serde_json::json!({"sql": "select 1"})).await });
+        let id = asked().await;
+        assert!(crate::ai_api::ai_respond(&st, &id, body.clone()));
+        assert_eq!(wait.await.unwrap(), want, "{body}");
+    }
+    assert!(st.ai.pending.lock().is_empty());
 }

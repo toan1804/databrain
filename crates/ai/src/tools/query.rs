@@ -60,6 +60,17 @@ fn view_catalog<'a>(
     }
 }
 
+/// How much approval a decision needs: none, the user's or a host's
+/// (Auto-approve, an MCP client), the user's own only. A refusal is above all.
+fn strictness(d: &Decision) -> u8 {
+    match d {
+        Decision::Allow => 0,
+        Decision::Ask(_) => 1,
+        Decision::Confirm(_) => 2,
+        Decision::Deny(_) => 3,
+    }
+}
+
 impl ToolContext {
     pub(super) async fn run_query(&self, args: &Value) -> Result<ToolOutput> {
         let sql = arg(args, "sql")?.to_string();
@@ -83,24 +94,41 @@ impl ToolContext {
         let purpose = args.get("purpose").and_then(|p| p.as_str()).unwrap_or("");
         // Table rules complete unqualified names with the server's current schema.
         crate::access::learn_defaults(&self.engine, &target).await;
-        let review = policy::review_sql(&target, &sql);
+        let mut review = policy::review_sql(&target, &sql);
         let on = if target.id == self.profile.id { String::new() } else { format!(" (on \"{}\")", target.name) };
-        let approved = self
-            .gate(
-                "run_query",
-                &target.id,
-                review.decision.clone(),
-                &format!("{purpose}{on}"),
-                &json!({"sql": sql, "purpose": purpose, "kind": review.kind, "connection": target.name, "connection_id": target.id}),
-            )
-            .await?;
-        let sql = approved.get("sql").and_then(|s| s.as_str()).unwrap_or(&sql).to_string();
-        // Re-review edited SQL (and the outputs it reads): what runs is
-        // capped as what it is now, not as what was first proposed.
-        let review = policy::review_sql(&target, &sql);
-        if let Decision::Deny(r) = review.decision {
-            return Err(AiError::Policy(r));
+        let detail = |sql: &str, kind: databrain_connector_core::sql::StatementKind| json!({"sql": sql, "purpose": purpose, "kind": kind, "connection": target.name, "connection_id": target.id});
+        let mut approved = self.gate("run_query", &target.id, review.decision.clone(), &format!("{purpose}{on}"), &detail(&sql, review.kind)).await?;
+        let mut sql = sql;
+        // The answer may carry SQL the user edited in the card: it runs as
+        // what it is now. What the policy refuses is refused; what needs a
+        // stronger approval than the one given (only the user's own, where
+        // the card could be approved by Auto-approve) is asked again, about
+        // the edited SQL. The approval was given for the SQL the card
+        // showed, which was the edited one, so an edit needing no more than
+        // that runs on it.
+        while let Some(edited) = approved.get("sql").and_then(|s| s.as_str()).filter(|e| *e != sql).map(str::to_string) {
+            // Parts on other connections are checked only as a combined
+            // query the assistant proposes, each on its own connection.
+            if databrain_connector_core::sql::looks_combined(&edited) {
+                return Err(AiError::Policy(
+                    "the edited SQL reads other connections (@ parts): ask the assistant to run it, so each part's connection is checked".into(),
+                ));
+            }
+            let again = policy::review_sql(&target, &edited);
+            if let Decision::Deny(r) = &again.decision {
+                return Err(AiError::Policy(format!("the edited SQL can't run: {r}")));
+            }
+            let stronger = strictness(&again.decision) > strictness(&review.decision);
+            sql = edited;
+            review = again;
+            if !stronger {
+                break;
+            }
+            approved = self
+                .gate("run_query", &target.id, review.decision.clone(), &format!("The SQL was edited{on}; run it as it is now?"), &detail(&sql, review.kind))
+                .await?;
         }
+        // The outputs the SQL reads, as it runs.
         if duckdb {
             self.check_output_sources(&sql)?;
         }
