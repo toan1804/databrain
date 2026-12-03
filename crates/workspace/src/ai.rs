@@ -286,13 +286,15 @@ impl Workspace {
         args: &serde_json::Value,
         decision: &str,
         summary: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let summary = summary.map(databrain_connector_core::sql::redact_text);
-        self.conn.lock().execute(
+        let c = self.conn.lock();
+        c.execute(
             "INSERT INTO ai_audit (session_id, connection_id, tool, args_json, decision, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![session_id, connection_id, tool, serde_json::to_string(&redact_json(args))?, decision, summary, now_ms()],
         )?;
-        Ok(())
+        // The row's id, for the trace step that links to it.
+        Ok(c.last_insert_rowid())
     }
 
     pub fn list_audit(&self, limit: u32) -> Result<Vec<AuditEntry>> {
@@ -426,9 +428,13 @@ mod tests {
         assert_eq!(kept[0]["text"], "Connect with postgres://ann:***@db/app and run create user bob identified by '***'");
         assert_eq!(kept[1]["tool_calls"][0]["arguments"], serde_json::json!({"sql": "ALTER ROLE r PASSWORD '***'", "n": 3}), "structure and other values kept");
         assert_eq!(kept[2]["tool_call_id"], "c1");
-        ws.add_audit(Some(&s.id), None, "run_query", &serde_json::json!({"sql": "attach 'mysql://root:pw4@h/db'"}), "approved", Some("password 'pw5'"))
+        let id = ws
+            .add_audit(Some(&s.id), None, "run_query", &serde_json::json!({"sql": "attach 'mysql://root:pw4@h/db'"}), "approved", Some("password 'pw5'"))
             .unwrap();
         let a = &ws.list_audit(1).unwrap()[0];
+        assert_eq!(a.id, id, "add_audit returns the row's id");
+        let next = ws.add_audit(None, None, "list_connections", &serde_json::json!({}), "allowed", None).unwrap();
+        assert!(next > id);
         assert_eq!(a.args["sql"], "attach 'mysql://root:***@h/db'");
         assert_eq!(a.summary.as_deref(), Some("password '***'"));
     }

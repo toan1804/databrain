@@ -168,7 +168,7 @@ impl ToolContext {
             let o =
                 crate::catalog::AiTables::with_profile(ws, &self.profile).get(table)?.ok_or_else(|| AiError::Policy(crate::knowledge::not_available(table)))?;
             let full = o.full_name();
-            access::check_read_table(&self.profile, &full).map_err(AiError::Policy)?;
+            access::read_table_refusal(&self.profile, &full).map_err(super::refused)?;
             let names: Vec<&str> = args.get(c).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
             if names.is_empty() {
                 return Err(AiError::Policy(format!("{c} must list the join columns of {full}")));

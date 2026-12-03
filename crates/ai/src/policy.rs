@@ -17,9 +17,114 @@ pub enum Decision {
     Deny(String),
 }
 
+/// Which rule decided a tool call, as a code (the decision's text is for the
+/// model): recorded with the call for its trace, never read to decide.
+/// Set at the same branch that makes the decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum Rule {
+    /// AI is off for the connection.
+    AiOff,
+    /// "AI may run queries: never".
+    RunQueryNever,
+    /// The text has no statement.
+    NoSql,
+    /// A read-only connection refused a statement (`keyword`: its first word).
+    ReadOnly { keyword: String },
+    /// "Allow write statements" is off (`kind`: the riskiest statement's).
+    WritesOff { kind: StatementKind },
+    /// The AI may not write on a production connection.
+    Production,
+    /// A write, asked (writes are allowed here).
+    AskWrite { missing_where: bool },
+    /// A session or transaction statement, asked.
+    AskSession,
+    /// A read, asked ("AI may run queries: ask").
+    AskRead,
+    /// A read, run without asking ("AI may run queries: reads").
+    AutoRead,
+    /// A read calling functions DataBrain doesn't know only read: asked, or
+    /// for the user only (the decision says which).
+    UnknownFunctions { names: Vec<String> },
+    /// A table the access rules refuse, by the list that refused it.
+    TableDenied { table: String, list: TableList },
+    /// Access rules are set and the tables can't be told.
+    TablesUnknown { cause: TablesUnknownCause, table: Option<String> },
+    /// The connection doesn't allow this conversation's AI provider.
+    ProviderNotAllowed { connection_id: String },
+    /// The tool's `connection` argument named another connection, whose
+    /// policy applied (the rules after it are that connection's).
+    OtherConnection { connection_id: String },
+    /// Over MCP: the connection isn't shared with MCP.
+    McpNotShared { connection_id: String },
+    /// Over MCP: a tool only DataBrain's assistant has (jobs).
+    AppOnlyTool,
+    /// Over MCP: a tool on the app's editor.
+    EditorTool,
+    /// The arguments aren't a complete JSON object (cut off).
+    Malformed,
+    /// A combined query's part, by its own connection's rule.
+    Part { name: String, connection_id: String, rule: Box<Rule> },
+    /// A combined query always takes one approval for all its parts.
+    CombinedOneApproval,
+    /// A combined query's outer query (DuckDB, on Results), by its rule.
+    Outer { rule: Box<Rule> },
+    /// A combined query refused by a rule of combined queries (`part`: the
+    /// part's name, `None` for the outer query or the whole).
+    CombinedRefused { part: Option<String>, why: CombinedWhy },
+    /// An output (a result) the call reads, refused by its source's rule.
+    Output { handle: String, rule: Box<Rule> },
+    /// The output's source connection is gone, or an input is no longer kept.
+    SourceGone,
+    /// The source connection doesn't share result rows with the assistant.
+    RowsNotShared { connection_id: String },
+    /// A tool that only reads (`query_outputs`) was given SQL that doesn't.
+    ReadsOnly,
+}
+
+/// The rules of combined queries, besides each part's own connection's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombinedWhy {
+    /// A DuckDB part could read outputs without their masks.
+    DuckdbPart,
+    /// A part only the user may approve (it may write through a function).
+    NeedsUser,
+    /// A part, or the outer query, that doesn't only read.
+    MustRead,
+    /// SQL edited in the card into one with parts: the assistant must propose it.
+    EditedParts,
+}
+
+/// The access list that refused a table: its deny list, or an allow list it isn't on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableList {
+    ReadDeny,
+    ReadAllow,
+    WriteDeny,
+    WriteAllow,
+}
+
+/// Why access rules can't tell the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TablesUnknownCause {
+    /// `USE`, `SET search_path`: later names resolve elsewhere.
+    DefaultChanged,
+    /// Tables named in text, at run time, or in another query's results.
+    Hidden,
+    /// A statement whose tables can't be read (`COPY`, `CALL`…).
+    Opaque,
+    /// A name without its catalog or schema, where the rules need them.
+    NotQualified,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SqlReview {
     pub decision: Decision,
+    /// The rule behind `decision`.
+    pub rule: Rule,
     pub statements: Vec<Classification>,
     /// Highest-risk classification across statements.
     pub kind: StatementKind,
@@ -37,21 +142,21 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
     let pieces = parse_script(sql, kind);
     let stmts: Vec<Classification> = pieces.iter().map(|p| p.classification().clone()).collect();
     let worst = stmts.iter().map(|c| c.kind).max().unwrap_or(StatementKind::Unknown);
-    let mut decision = decide(profile, policy, &stmts, worst);
+    let (mut decision, mut rule) = decide(profile, policy, &stmts, worst);
     let mut writes_through = false;
     if profile.config.read_only && !matches!(decision, Decision::Deny(_)) {
-        if let Some(d) = read_only_decision(profile, &pieces) {
+        if let Some((d, r)) = read_only_decision(profile, &pieces) {
             writes_through = matches!(d, Decision::Confirm(_));
-            decision = d;
+            (decision, rule) = (d, r);
         }
     } else if !matches!(decision, Decision::Deny(_)) {
         match write_denied(profile) {
             // The AI may not write here (writes off, production…): a "read"
             // calling a user function can still write through it.
             Some(why) => {
-                if let Some(d) = function_writes(profile, &pieces, &why) {
+                if let Some((d, r)) = function_writes(profile, &pieces, &why) {
                     writes_through = true;
-                    decision = d;
+                    (decision, rule) = (d, r);
                 }
             }
             // It may: writes always ask, so a "read" that could write
@@ -61,6 +166,7 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
                 if !fns.is_empty() {
                     writes_through = true;
                     decision = Decision::Ask(format!("This query calls {}, which could write", fns.join(", ")));
+                    rule = Rule::UnknownFunctions { names: fns };
                 }
             }
             None => {}
@@ -69,47 +175,52 @@ pub fn review_sql(profile: &ConnectionProfile, sql: &str) -> SqlReview {
     // Tables the AI may read / write (checked after the connection-wide rules,
     // so their reasons come first).
     if !matches!(decision, Decision::Deny(_))
-        && let Err(reason) = crate::access::check_parsed(profile, sql, &pieces)
+        && let Err(refusal) = crate::access::check_parsed(profile, sql, &pieces)
     {
-        decision = Decision::Deny(reason);
+        decision = Decision::Deny(refusal.reason);
+        rule = refusal.rule;
     }
-    SqlReview { decision, statements: stmts, kind: worst, could_write: writes_through }
+    SqlReview { decision, rule, statements: stmts, kind: worst, could_write: writes_through }
 }
 
-fn decide(profile: &ConnectionProfile, policy: &AiPolicy, stmts: &[Classification], worst: StatementKind) -> Decision {
+fn decide(profile: &ConnectionProfile, policy: &AiPolicy, stmts: &[Classification], worst: StatementKind) -> (Decision, Rule) {
     if !policy.ai_enabled {
-        return Decision::Deny("AI is disabled for this connection".into());
+        return (Decision::Deny("AI is disabled for this connection".into()), Rule::AiOff);
     }
     if stmts.is_empty() {
-        return Decision::Deny("no SQL statement".into());
+        return (Decision::Deny("no SQL statement".into()), Rule::NoSql);
     }
     if policy.run_query == RunQueryPolicy::Never {
-        return Decision::Deny("running queries is disabled for the AI on this connection; propose the SQL instead".into());
+        return (Decision::Deny("running queries is disabled for the AI on this connection; propose the SQL instead".into()), Rule::RunQueryNever);
     }
     let all_read = stmts.iter().all(|c| c.kind.is_read());
     if !all_read {
-        let writes = stmts.iter().any(|c| c.kind.is_write() || c.kind == StatementKind::Unknown || c.kind == StatementKind::Other);
-        if writes {
+        let is_write = |c: &&Classification| c.kind.is_write() || c.kind == StatementKind::Unknown || c.kind == StatementKind::Other;
+        if let Some(first) = stmts.iter().find(is_write) {
             if profile.config.read_only {
-                return Decision::Deny("the connection is read-only".into());
+                return (Decision::Deny("the connection is read-only".into()), Rule::ReadOnly { keyword: first.keyword.clone() });
             }
             if !policy.allow_write {
-                return Decision::Deny(format!(
-                    "{worst:?} statements are not allowed for the AI on this connection; write the SQL into the editor for the user to run"
-                ));
+                return (
+                    Decision::Deny(format!(
+                        "{worst:?} statements are not allowed for the AI on this connection; write the SQL into the editor for the user to run"
+                    )),
+                    Rule::WritesOff { kind: worst },
+                );
             }
             if profile.env == EnvTag::Prod {
-                return Decision::Deny("the AI may not modify a production connection".into());
+                return (Decision::Deny("the AI may not modify a production connection".into()), Rule::Production);
             }
             let mw = stmts.iter().any(|c| c.missing_where);
-            return Decision::Ask(if mw { "Writes data without a WHERE clause".into() } else { "Modifies data or schema".into() });
+            let reason = if mw { "Writes data without a WHERE clause" } else { "Modifies data or schema" };
+            return (Decision::Ask(reason.into()), Rule::AskWrite { missing_where: mw });
         }
         // Session / transaction statements.
-        return Decision::Ask("Changes session or transaction state".into());
+        return (Decision::Ask("Changes session or transaction state".into()), Rule::AskSession);
     }
     match policy.run_query {
-        RunQueryPolicy::AutoRead => Decision::Allow,
-        _ => Decision::Ask("Run read-only query".into()),
+        RunQueryPolicy::AutoRead => (Decision::Allow, Rule::AutoRead),
+        _ => (Decision::Ask("Run read-only query".into()), Rule::AskRead),
     }
 }
 
@@ -141,9 +252,10 @@ pub fn write_denied(profile: &ConnectionProfile) -> Option<String> {
 ///   default_transaction_read_only = off`, `BEGIN READ WRITE`), except a
 ///   harmless `USE` or `SET` (see `read_only_allows`).
 /// - Functions that could write need the user (see [`function_writes`]).
-fn read_only_decision(profile: &ConnectionProfile, pieces: &[ParsedStatement]) -> Option<Decision> {
+fn read_only_decision(profile: &ConnectionProfile, pieces: &[ParsedStatement]) -> Option<(Decision, Rule)> {
     if let Some(p) = pieces.iter().find(|p| !p.read_only_allows()) {
-        return Some(Decision::Deny(format!("the connection is read-only: {} statements are not run on it", p.classification().keyword)));
+        let keyword = p.classification().keyword.clone();
+        return Some((Decision::Deny(format!("the connection is read-only: {keyword} statements are not run on it")), Rule::ReadOnly { keyword }));
     }
     function_writes(profile, pieces, "the connection is read-only")
 }
@@ -205,7 +317,7 @@ fn outside_read_only(f: &str) -> bool {
 /// ClickHouse) stops writes in functions, but only on a connection set to
 /// read-only: elsewhere the session can write, so every unknown function
 /// counts. Functions acting outside that mode count even then.
-fn function_writes(profile: &ConnectionProfile, pieces: &[ParsedStatement], why: &str) -> Option<Decision> {
+fn function_writes(profile: &ConnectionProfile, pieces: &[ParsedStatement], why: &str) -> Option<(Decision, Rule)> {
     let kind = profile.config.kind;
     // Not Redshift: its read-only session isn't known to be enforced.
     let server_read_only = profile.config.server_read_only();
@@ -226,7 +338,7 @@ fn function_writes(profile: &ConnectionProfile, pieces: &[ParsedStatement], why:
             let name = if profile.config.is_redshift() { "Amazon Redshift" } else { kind.traits().name };
             format!("{name} has no read-only mode on the server, and this query calls {}, which could write ({why})", fns.join(", "))
         };
-        Decision::Confirm(reason)
+        (Decision::Confirm(reason), Rule::UnknownFunctions { names: fns })
     })
 }
 
@@ -437,6 +549,103 @@ mod tests {
 
     fn auto_read() -> AiPolicy {
         AiPolicy { run_query: RunQueryPolicy::AutoRead, ..Default::default() }
+    }
+
+    /// Every decision says which rule made it: a table of SQL × policy, one
+    /// row per rule, allowed and refused. The decisions are the ones the
+    /// other tests check; only the code is new.
+    #[test]
+    fn each_decision_reports_its_rule() {
+        use ConnectorKind::*;
+        let dev = |policy: AiPolicy| on(Postgres, false, policy);
+        let writer = AiPolicy { allow_write: true, ..auto_read() };
+        let mut prod = dev(writer.clone());
+        prod.env = EnvTag::Prod;
+        let rules = |read_allow: &[&str], read_deny: &[&str], write_allow: &[&str], write_deny: &[&str]| AiPolicy {
+            read_allow: read_allow.iter().map(|s| s.to_string()).collect(),
+            read_deny: read_deny.iter().map(|s| s.to_string()).collect(),
+            write_allow: write_allow.iter().map(|s| s.to_string()).collect(),
+            write_deny: write_deny.iter().map(|s| s.to_string()).collect(),
+            ..writer.clone()
+        };
+        // Snowflake without a database: the catalog of `hr.pay` is unknown.
+        let mut known = dev(rules(&[], &["public.hr_pay"], &[], &["public.audit"]));
+        known.config.database = Some("app".into());
+        let mut allow = dev(rules(&["public.orders"], &[], &["public.orders"], &[]));
+        allow.config.database = Some("app".into());
+        let funcs = |names: &[&str]| Rule::UnknownFunctions { names: names.iter().map(|s| s.to_string()).collect() };
+        let denied = |table: &str, list| Rule::TableDenied { table: table.into(), list };
+        let unknown = |cause, table: Option<&str>| Rule::TablesUnknown { cause, table: table.map(String::from) };
+        let cases: Vec<(&str, ConnectionProfile, &str, &str, Rule)> = vec![
+            ("read, auto-read", dev(auto_read()), "select 1", "allow", Rule::AutoRead),
+            ("read, ask", dev(AiPolicy::default()), "select 1", "ask", Rule::AskRead),
+            ("AI off", dev(AiPolicy { ai_enabled: false, ..auto_read() }), "select 1", "deny", Rule::AiOff),
+            ("no SQL", dev(auto_read()), "-- nothing", "deny", Rule::NoSql),
+            ("queries never", dev(AiPolicy { run_query: RunQueryPolicy::Never, ..auto_read() }), "select 1", "deny", Rule::RunQueryNever),
+            ("write, writes off", dev(auto_read()), "delete from t where id = 1", "deny", Rule::WritesOff { kind: StatementKind::Dml }),
+            ("write, read-only", on(Postgres, true, writer.clone()), "delete from t where id = 1", "deny", Rule::ReadOnly { keyword: "DELETE".into() }),
+            ("session, read-only", on(Postgres, true, auto_read()), "begin read write", "deny", Rule::ReadOnly { keyword: "BEGIN".into() }),
+            ("write, production", prod.clone(), "update t set a = 1 where id = 1", "deny", Rule::Production),
+            ("write, asked", dev(writer.clone()), "update t set a = 1 where id = 1", "ask", Rule::AskWrite { missing_where: false }),
+            ("write without WHERE, asked", dev(writer.clone()), "update t set a = 1", "ask", Rule::AskWrite { missing_where: true }),
+            ("session, asked", dev(writer.clone()), "set search_path = sales", "ask", Rule::AskSession),
+            ("unknown function, writes off", dev(auto_read()), "select mystery(id) from t", "confirm", funcs(&["mystery"])),
+            ("unknown function, production", prod.clone(), "select mystery(id) from t", "confirm", funcs(&["mystery"])),
+            ("unknown function, writes allowed", dev(writer.clone()), "select mystery(id) from t", "ask", funcs(&["mystery"])),
+            ("read-only session stops it", on(Postgres, true, auto_read()), "select mystery(id) from t", "allow", Rule::AutoRead),
+            ("read-only session can't stop it", on(Postgres, true, auto_read()), "select pg_read_file('postgresql.conf')", "confirm", funcs(&["pg_read_file"])),
+            ("table rules, allowed read", known.clone(), "select * from public.orders", "allow", Rule::AutoRead),
+            ("read deny list", known.clone(), "select * from hr_pay", "deny", denied("app.public.hr_pay", TableList::ReadDeny)),
+            ("write deny list", known.clone(), "insert into public.audit values (1)", "deny", denied("app.public.audit", TableList::WriteDeny)),
+            ("read allow list, on it", allow.clone(), "select * from orders", "allow", Rule::AutoRead),
+            ("read allow list, not on it", allow.clone(), "select * from customers", "deny", denied("app.public.customers", TableList::ReadAllow)),
+            ("write allow list, not on it", allow.clone(), "delete from customers where id = 1", "deny", denied("app.public.customers", TableList::WriteAllow)),
+            ("write allow list, on it", allow.clone(), "delete from orders where id = 1", "ask", Rule::AskWrite { missing_where: false }),
+            (
+                "catalog unknown",
+                on(Snowflake, false, rules(&[], &["db.hr.%"], &[], &[])),
+                "select * from hr.pay",
+                "deny",
+                unknown(TablesUnknownCause::NotQualified, Some("hr.pay")),
+            ),
+            ("default changed", known.clone(), "set search_path = hr", "deny", unknown(TablesUnknownCause::DefaultChanged, None)),
+            ("opaque statement", known.clone(), "copy public.orders to stdout", "deny", unknown(TablesUnknownCause::Opaque, None)),
+            (
+                "tables in text",
+                known.clone(),
+                "select query_to_xml('select * from hr.pay', true, false, '')",
+                "deny",
+                unknown(TablesUnknownCause::Hidden, None),
+            ),
+        ];
+        for (what, p, sql, want, rule) in cases {
+            let r = review_sql(&p, sql);
+            let got = match r.decision {
+                Decision::Allow => "allow",
+                Decision::Ask(_) => "ask",
+                Decision::Confirm(_) => "confirm",
+                Decision::Deny(_) => "deny",
+            };
+            assert_eq!(got, want, "{what}: {sql}: {:?}", r.decision);
+            assert_eq!(r.rule, rule, "{what}: {sql}: {:?}", r.decision);
+        }
+    }
+
+    /// The rule is a code for the trace: snake case, tagged, nested for a part.
+    #[test]
+    fn rules_serialize_as_codes() {
+        let part = Rule::Part { name: "o".into(), connection_id: "c1".into(), rule: Box::new(Rule::AskRead) };
+        assert_eq!(serde_json::to_value(&part).unwrap(), serde_json::json!({"code": "part", "name": "o", "connection_id": "c1", "rule": {"code": "ask_read"}}));
+        let denied = Rule::TableDenied { table: "app.hr.pay".into(), list: TableList::ReadDeny };
+        assert_eq!(serde_json::to_value(&denied).unwrap(), serde_json::json!({"code": "table_denied", "table": "app.hr.pay", "list": "read_deny"}));
+        assert_eq!(serde_json::to_value(Rule::WritesOff { kind: StatementKind::Dml }).unwrap(), serde_json::json!({"code": "writes_off", "kind": "dml"}));
+        let refused = Rule::CombinedRefused { part: Some("c".into()), why: CombinedWhy::MustRead };
+        assert_eq!(serde_json::to_value(&refused).unwrap(), serde_json::json!({"code": "combined_refused", "part": "c", "why": "must_read"}));
+        let output = Rule::Output { handle: "r2".into(), rule: Box::new(Rule::RowsNotShared { connection_id: "c2".into() }) };
+        assert_eq!(
+            serde_json::to_value(&output).unwrap(),
+            serde_json::json!({"code": "output", "handle": "r2", "rule": {"code": "rows_not_shared", "connection_id": "c2"}})
+        );
     }
 
     /// `SELECT dbo.write_fn()` parses as a read; where the server has no

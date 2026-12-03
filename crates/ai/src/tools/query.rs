@@ -5,7 +5,7 @@ use databrain_workspace::Origin;
 use serde_json::{Value, json};
 
 use super::{Caller, ToolContext, ToolOutput, arg, out, trunc};
-use crate::policy::{self, Decision, is_pii};
+use crate::policy::{self, Decision, Rule, is_pii};
 use crate::resultsql;
 use crate::types::{AiError, Result};
 
@@ -71,7 +71,17 @@ fn strictness(d: &Decision) -> u8 {
     }
 }
 
+/// Record the rule that refused an output the call reads.
+fn note_output(handle: &str, rule: Rule) {
+    super::note_rule(Rule::Output { handle: handle.to_string(), rule: Box::new(rule) });
+}
+
 impl ToolContext {
+    /// [`ToolContext::provider_allowed`] for an output's source, recorded as the output's.
+    fn output_provider_allowed(&self, handle: &str, src: &databrain_workspace::ConnectionProfile) -> Result<()> {
+        super::unrecorded(|| self.provider_allowed(src)).inspect_err(|_| note_output(handle, Rule::ProviderNotAllowed { connection_id: src.id.clone() }))
+    }
+
     pub(super) async fn run_query(&self, args: &Value) -> Result<ToolOutput> {
         let sql = arg(args, "sql")?.to_string();
         // A query over several connections: each part under its own connection's rules.
@@ -95,6 +105,7 @@ impl ToolContext {
         // Table rules complete unqualified names with the server's current schema.
         crate::access::learn_defaults(&self.engine, &target).await;
         let mut review = policy::review_sql(&target, &sql);
+        super::note_rule(review.rule.clone());
         let on = if target.id == self.profile.id { String::new() } else { format!(" (on \"{}\")", target.name) };
         let detail = |sql: &str, kind: databrain_connector_core::sql::StatementKind| json!({"sql": sql, "purpose": purpose, "kind": kind, "connection": target.name, "connection_id": target.id});
         let mut approved = self.gate("run_query", &target.id, review.decision.clone(), &format!("{purpose}{on}"), &detail(&sql, review.kind)).await?;
@@ -110,11 +121,13 @@ impl ToolContext {
             // Parts on other connections are checked only as a combined
             // query the assistant proposes, each on its own connection.
             if databrain_connector_core::sql::looks_combined(&edited) {
+                super::note_rule(Rule::CombinedRefused { part: None, why: policy::CombinedWhy::EditedParts });
                 return Err(AiError::Policy(
                     "the edited SQL reads other connections (@ parts): ask the assistant to run it, so each part's connection is checked".into(),
                 ));
             }
             let again = policy::review_sql(&target, &edited);
+            super::note_rule(again.rule.clone());
             if let Decision::Deny(r) = &again.decision {
                 return Err(AiError::Policy(format!("the edited SQL can't run: {r}")));
             }
@@ -224,18 +237,19 @@ impl ToolContext {
         if o.connection_id == self.profile.id {
             return Ok(self.policy().clone());
         }
-        let src = self
-            .engine
-            .workspace()
-            .get_connection(&o.connection_id)
-            .map_err(|_| AiError::Policy(format!("source connection of {} no longer exists", o.handle)))?;
+        let src = self.engine.workspace().get_connection(&o.connection_id).map_err(|_| {
+            note_output(&o.handle, Rule::SourceGone);
+            AiError::Policy(format!("source connection of {} no longer exists", o.handle))
+        })?;
         if !src.ai_policy.ai_enabled {
+            note_output(&o.handle, Rule::AiOff);
             return Err(AiError::Policy(format!("{} comes from \"{}\", where AI is disabled", o.handle, src.name)));
         }
         if self.caller == Caller::Mcp && !src.ai_policy.mcp_enabled {
+            note_output(&o.handle, Rule::McpNotShared { connection_id: src.id.clone() });
             return Err(AiError::Policy(format!("{} comes from \"{}\", which is not shared with MCP", o.handle, src.name)));
         }
-        self.provider_allowed(&src)?;
+        self.output_provider_allowed(&o.handle, &src)?;
         Ok(src.ai_policy)
     }
 
@@ -245,26 +259,30 @@ impl ToolContext {
         let src = if o.connection_id == self.profile.id {
             self.profile.clone()
         } else {
-            self.engine
-                .workspace()
-                .get_connection(&o.connection_id)
-                .map_err(|_| AiError::Policy(format!("source connection of {} no longer exists", o.handle)))?
+            self.engine.workspace().get_connection(&o.connection_id).map_err(|_| {
+                note_output(&o.handle, Rule::SourceGone);
+                AiError::Policy(format!("source connection of {} no longer exists", o.handle))
+            })?
         };
-        if let Err(r) = crate::access::check_sql(&src, &o.sql) {
-            return Err(AiError::Policy(format!("{} can't be shared with the assistant: {r}", o.handle)));
+        if let Err(r) = crate::access::check_sql_rule(&src, &o.sql) {
+            note_output(&o.handle, r.rule);
+            return Err(AiError::Policy(format!("{} can't be shared with the assistant: {}", o.handle, r.reason)));
         }
         // An input (a job step, a query on Results that reads another
         // output): its own connection's rules hold through the output built
         // on it, or a step on Results would open any connection's rows.
         if depth > 0 {
             if !src.ai_policy.ai_enabled {
+                note_output(&o.handle, Rule::AiOff);
                 return Err(AiError::Policy(format!("{} is built on rows from \"{}\", where AI is disabled", o.handle, src.name)));
             }
             if self.caller == Caller::Mcp && !src.ai_policy.mcp_enabled {
+                note_output(&o.handle, Rule::McpNotShared { connection_id: src.id.clone() });
                 return Err(AiError::Policy(format!("{} is built on rows from \"{}\", which is not shared with MCP", o.handle, src.name)));
             }
-            self.provider_allowed(&src)?;
+            self.output_provider_allowed(&o.handle, &src)?;
             if !src.ai_policy.share_result_rows && !self.allowed_result(&o.result_id) {
+                note_output(&o.handle, Rule::RowsNotShared { connection_id: src.id.clone() });
                 return Err(AiError::Policy(format!(
                     "{} is built on rows from \"{}\", which does not share result rows with the assistant; mention it with @ to allow it",
                     o.handle, src.name
@@ -290,6 +308,7 @@ impl ToolContext {
         let names = databrain_connector_core::external::referenced_results(sql);
         let inputs = self.engine.outputs().referenced(sql);
         if inputs.len() < names.len() {
+            super::note_rule(Rule::SourceGone);
             return Err(AiError::Policy(format!(
                 "{label} is built on a result that is no longer kept, so where its rows came from can't be checked; run its query again"
             )));
@@ -591,7 +610,7 @@ impl ToolContext {
         let mut lines = Vec::new();
         let mut shown = Vec::new();
         for o in self.engine.outputs().list() {
-            if o.state == databrain_query_engine::OutputState::Evicted || self.source_policy(&o.result_id).is_err() {
+            if o.state == databrain_query_engine::OutputState::Evicted || super::unrecorded(|| self.source_policy(&o.result_id)).is_err() {
                 continue;
             }
             let hay = format!("{} {} {} {}", o.handle, o.name.clone().unwrap_or_default(), o.connection_name, o.sql).to_lowercase();
@@ -665,6 +684,7 @@ impl ToolContext {
         // Local DuckDB, but still reads only.
         let results_conn = self.engine.results_connection().map_err(|e| AiError::Internal(e.message))?;
         if !policy::review_sql(&results_conn, &sql).kind.is_read() {
+            super::note_rule(Rule::ReadsOnly);
             return Err(AiError::Policy("query_outputs only runs read-only SQL".into()));
         }
         let limit = self.time_limit();
@@ -760,7 +780,7 @@ impl ToolContext {
         let n = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(5).clamp(1, 20) as usize;
         let kind = self.profile.config.kind;
         let full = o.full_name();
-        crate::access::check_read_table(&self.profile, &full).map_err(AiError::Policy)?;
+        crate::access::read_table_refusal(&self.profile, &full).map_err(super::refused)?;
         let sql = databrain_connector_core::traits::preview_query(kind, &o.schema, &o.name, n);
         // Sampling is a read the user enabled via policy; no approval prompt.
         let limit = self.time_limit();
