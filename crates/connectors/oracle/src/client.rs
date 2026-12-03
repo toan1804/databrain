@@ -238,12 +238,34 @@ pub fn init_client(dir: Option<&str>, extra: &[PathBuf]) -> Result<(), InitError
     // folder named here is the one tried this time.
     p.init().map(|_| ()).map_err(|e| {
         if has_lib(Path::new(&d)) {
-            let note = platform().note.map(|n| format!(" {n}")).unwrap_or_default();
+            let e = e.to_string();
+            let note =
+                search_path_hint(std::env::consts::OS, &e, Path::new(&d)).or(platform().note.map(str::to_string)).map(|n| format!(" {n}")).unwrap_or_default();
             InitError::Broken(format!("Oracle Instant Client in {d} could not be loaded.{note}\n\n{e}"))
         } else {
             InitError::Load(format!("{e} (in {d})"))
         }
     })
+}
+
+/// Linux: a library of Instant Client's own that `libclntsh.so` couldn't
+/// find (`libnnz.so: cannot open shared object file`), though it is in
+/// `dir`: its libraries carry no run path (and `libnnz.so` no soname, so
+/// loading it first doesn't help), so Linux looks for them only on the
+/// library search path, read when the process starts. What to do then.
+fn search_path_hint(os: &str, err: &str, dir: &Path) -> Option<String> {
+    if os != "linux" {
+        return None;
+    }
+    let (lib, _) = err.split_once(": cannot open shared object file")?;
+    let lib = lib.rsplit(['"', ' ', '\'']).next()?;
+    if lib.is_empty() || lib.contains('/') || !dir.join(lib).exists() {
+        return None;
+    }
+    let d = dir.display();
+    Some(format!(
+        "Linux finds Instant Client's libraries ({lib}) only on the library search path: add the folder to it and restart DataBrain (echo {d} | sudo tee /etc/ld.so.conf.d/oracle-instantclient.conf && sudo ldconfig), or start DataBrain with LD_LIBRARY_PATH={d}."
+    ))
 }
 
 /// Instant Client is loaded in this process (once loaded, it stays).
@@ -803,6 +825,29 @@ pub(crate) mod tests {
         let st = status(Some(&empty.to_string_lossy()), &[]);
         assert!(!st.installed && !st.broken, "{st:?}");
         assert_eq!(st.message.as_deref(), Some("Oracle Instant Client was not found on this computer."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod search_path_tests {
+    use super::*;
+
+    /// On Linux, a library of Instant Client's own that wasn't found is
+    /// told as the search path it must be on (with the commands); a
+    /// missing system library (libaio) or another system keeps the note.
+    #[test]
+    fn linux_says_to_put_the_folder_on_the_search_path() {
+        let dir = std::env::temp_dir().join(format!("dbtest-ic-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libnnz.so"), b"x").unwrap();
+        let e = "DPI-1047: Cannot locate a 64-bit Oracle Client library: \"libnnz.so: cannot open shared object file: No such file or directory\". See https://oracle.github.io/odpi/doc/installation.html#linux for help";
+        let h = search_path_hint("linux", e, &dir).expect("a hint");
+        assert!(h.contains("(libnnz.so)") && h.contains("ldconfig") && h.contains(&format!("LD_LIBRARY_PATH={}", dir.display())), "{h}");
+        assert_eq!(search_path_hint("macos", e, &dir), None);
+        let aio = "DPI-1047: Cannot locate a 64-bit Oracle Client library: \"libaio.so.1: cannot open shared object file: No such file or directory\"";
+        assert_eq!(search_path_hint("linux", aio, &dir), None, "not in the folder: libaio's note instead");
+        assert_eq!(search_path_hint("linux", "DPI-1047: wrong ELF class", &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

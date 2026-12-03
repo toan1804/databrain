@@ -231,6 +231,13 @@ jobs:
       DATABRAIN_CLICKHOUSE_PASSWORD: databrain
       DATABRAIN_MSSQL_HOST: 127.0.0.1
       DATABRAIN_MSSQL_PASSWORD: Databrain_1x
+      # The system user (it creates the users the password tests change).
+      DATABRAIN_ORACLE_HOST: 127.0.0.1
+      DATABRAIN_ORACLE_PORT: 1521
+      DATABRAIN_ORACLE_SERVICE: FREEPDB1
+      DATABRAIN_ORACLE_PASSWORD: pw
+      DATABRAIN_NEO4J_URI: bolt://127.0.0.1:7687
+      DATABRAIN_NEO4J_PASSWORD: databrain1
     services:
       postgres:
         image: postgres:16-alpine
@@ -270,13 +277,31 @@ jobs:
         options: >-
           --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Databrain_1x -Q 'SELECT 1'"
           --health-interval 10s --health-timeout 5s --health-retries 30
+      # Oracle Database Free 23ai, the slim image (no Oracle Text, Spatial
+      # or APEX); its own healthcheck.sh says when FREEPDB1 is open.
+      oracle:
+        image: gvenzl/oracle-free:23-slim
+        env:
+          ORACLE_PASSWORD: pw
+        ports: ["1521:1521"]
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 10s --health-timeout 5s --health-retries 30 --health-start-period 30s
+      neo4j:
+        image: neo4j:5-community
+        env:
+          NEO4J_AUTH: neo4j/databrain1
+        ports: ["7687:7687"]
+        options: >-
+          --health-cmd "wget -qO- http://localhost:7474"
+          --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@v7
 
-      - name: Linux system packages (Tauri)
+      - name: Linux system packages (Tauri, and libaio for Instant Client)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libaio1
 
       - uses: actions/setup-node@v7
         with:
@@ -285,6 +310,15 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
+
+      # The thin Oracle driver (a Go helper), built from this tree into
+      # target/oracle-agent, where the tests find it.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: crates/connectors/oracle/agent/go.mod
+          cache-dependency-path: crates/connectors/oracle/agent/go.sum
+      - name: Oracle thin driver
+        run: node scripts/build-oracle-agent.mjs --host
 
       # The Linux test job's cache (the same debug build of these crates),
       # never saved here: one copy of it, not two.
@@ -299,7 +333,28 @@ jobs:
         run: npm ci && npm run build
 
       # Redshift needs an AWS cluster (DATABRAIN_REDSHIFT_HOST): not here.
-      - name: Live tests (Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server)
+      # The whole workspace's test targets, as the test job builds them, so
+      # its cache is used (a set of packages unifies other features and
+      # builds most of it again); doc tests aren't live. The ignored tests
+      # that need a cloud account, an SSH server or Kiro, and the 2 GiB one,
+      # are skipped by name. Instant Client is installed first, as the app
+      # installs it (the install's own live test), so the Oracle tests run
+      # on both drivers; they take turns themselves. Linux finds Instant
+      # Client's libraries only on the search path the process starts with:
+      # its folder (named after the version the app downloads) is made
+      # empty first and put there.
+      - name: Live tests (Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server, Oracle, Neo4j)
         # Not here: Redshift (needs a cluster) and the MySQL CA file test (needs a
         # server certificate for 127.0.0.1 signed by a known CA; run it by hand).
-        run: cargo test -p databrain-connector-postgres -p databrain-connector-mysql -p databrain-connector-mongodb -p databrain-connector-clickhouse -p databrain-connector-mssql -p databrain-app --no-fail-fast -- --ignored --skip live_redshift --skip live_ca_file
+        env:
+          DATABRAIN_ORACLE_INSTALL_LIVE: ${{ runner.temp }}/oracle
+        run: |
+          v=$(grep -o 'instantclient-basic-linux.x64-[0-9]*\.[0-9]*' crates/connectors/oracle/src/client.rs | head -1 | sed 's/.*x64-//; s/\./_/')
+          export DATABRAIN_ORACLE_LIB_DIR="$DATABRAIN_ORACLE_INSTALL_LIVE/instantclient_$v"
+          mkdir -p "$DATABRAIN_ORACLE_LIB_DIR"
+          export LD_LIBRARY_PATH="$DATABRAIN_ORACLE_LIB_DIR"
+          cargo test --workspace --tests -- --ignored --exact client::live_install::install_live
+          test -e "$DATABRAIN_ORACLE_LIB_DIR/libclntsh.so"
+          cargo test --workspace --tests --no-fail-fast -- --ignored --skip install_live --skip live_redshift --skip live_ca_file \
+            --skip bigquery::tests::live_roundtrip --skip databricks::connector::tests::live_roundtrip --skip snowflake::tests::live_roundtrip \
+            --skip live_tunnel --skip kiro_live --skip over_2gib_of_text

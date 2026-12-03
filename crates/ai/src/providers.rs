@@ -525,7 +525,17 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
 }
 
 fn parse_call(id: String, name: String, args: &str) -> ToolCall {
-    let arguments = if args.trim().is_empty() { json!({}) } else { serde_json::from_str(args).unwrap_or_else(|_| json!({"_raw": args})) };
+    // Not a JSON object (cut off, or a bare value): kept as `_raw`, still an
+    // object, as every provider wants a call's arguments sent back (Anthropic
+    // refuses a later turn whose `input` isn't one).
+    let arguments = if args.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(args) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => json!({"_raw": args}),
+        }
+    };
     ToolCall { id: if id.is_empty() { uuid::Uuid::new_v4().to_string() } else { id }, name, arguments }
 }
 
@@ -819,7 +829,11 @@ pub fn gemini_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
                     out.push(Ok(ChatEvent::ToolCall(ToolCall {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: fc["name"].as_str().unwrap_or("").into(),
-                        arguments: fc.get("args").cloned().unwrap_or(json!({})),
+                        arguments: match fc.get("args") {
+                            Some(a @ Value::Object(_)) => a.clone(),
+                            None | Some(Value::Null) => json!({}),
+                            Some(other) => json!({"_raw": other.to_string()}),
+                        },
                     })));
                 }
             }
@@ -1022,6 +1036,110 @@ mod tests {
                 ToolCall { id: "b".into(), name: "list_tables".into(), arguments: json!({}) },
             ]
         );
+    }
+
+    /// Arguments cut off mid-stream, or a value that isn't an object, are
+    /// kept as `{"_raw": …}`: an object, as a later turn must send them back.
+    #[tokio::test]
+    async fn malformed_tool_arguments_stay_an_object() {
+        let s = openai_stream(bytes_stream(vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"run_query\",\"arguments\":\"{\\\"sql\\\":\\\"sel\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(calls, vec![ToolCall { id: "c1".into(), name: "run_query".into(), arguments: json!({"_raw": "{\"sql\":\"sel"}) }]);
+        // Anthropic: an `input` that is a string, then one that is an array.
+        let s = anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"run_query\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"select 1\\\"\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"list_tables\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[1]\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(calls.iter().map(|c| c.arguments.clone()).collect::<Vec<_>>(), [json!({"_raw": "\"select 1\""}), json!({"_raw": "[1]"})]);
+        // Sent back as an object.
+        let msgs = vec![Message::user("q"), Message::assistant("", calls.clone()), Message::tool(&calls[0], "r"), Message::tool(&calls[1], "r")];
+        let a = anthropic_messages(&msgs);
+        assert!(a[1]["content"].as_array().unwrap().iter().all(|b| b["input"].is_object()), "{a:?}");
+        // Gemini: `args` that aren't an object.
+        let s = gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"run_query\",\"args\":\"select 1\"}}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(calls[0].arguments, json!({"_raw": "\"select 1\""}));
+    }
+
+    /// A local server answering every request with `head` (status line and
+    /// headers) and `body`; the requests it got, as text.
+    async fn http_mock(head: &'static str, body: &'static str) -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let got = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                // The headers, then the body its length says.
+                while let Ok(k) = s.read(&mut buf[n..]).await {
+                    n += k;
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let done = text.find("\r\n\r\n").is_some_and(|h| {
+                        let len = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)));
+                        n >= h + 4 + len.unwrap_or(0)
+                    });
+                    if k == 0 || done {
+                        break;
+                    }
+                }
+                got.lock().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!("{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    /// A provider's error answers: a redirect isn't followed (the key would
+    /// go with it) and says where it pointed; 401/403 are sign-in errors; a
+    /// body that isn't JSON is cut to 400 characters.
+    #[tokio::test]
+    async fn provider_errors_redirects_and_long_bodies() {
+        let (elsewhere, reached) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: [DONE]\n\n").await;
+        let location: &'static str = Box::leak(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}/v1/chat/completions").into_boxed_str());
+        let (base, asked) = http_mock(location, "").await;
+        let chat =
+            || ChatRequest { model: "m".into(), system: "s".into(), messages: vec![Message::user("q")], tools: vec![], temperature: None, max_tokens: None };
+        let provider = |base: &str, kind: ProviderKind| {
+            build(kind, &ProviderConfig { base_url: Some(format!("{base}/v1")), ..Default::default() }, KeySource::Inline("sk-secret".into())).unwrap()
+        };
+        for kind in [ProviderKind::OpenaiCompatible, ProviderKind::Anthropic] {
+            let e = provider(&base, kind).chat_stream(chat()).await.err().expect("a redirect is an error");
+            assert!(matches!(&e, AiError::Config(m) if m.contains("redirects to") && m.contains(&elsewhere)), "{kind:?}: {e:?}");
+        }
+        assert_eq!(asked.lock().len(), 2);
+        assert!(asked.lock().iter().all(|r| r.contains("sk-secret")), "the key went to the configured server only");
+        assert!(reached.lock().is_empty(), "the redirect target was never contacted");
+
+        for (head, auth) in [("HTTP/1.1 401 Unauthorized", true), ("HTTP/1.1 403 Forbidden", true), ("HTTP/1.1 500 Internal Server Error", false)] {
+            let (base, _) = http_mock(head, "{\"error\":{\"message\":\"bad key\"}}").await;
+            let e = provider(&base, ProviderKind::OpenaiCompatible).chat_stream(chat()).await.err().unwrap();
+            match (&e, auth) {
+                (AiError::Auth(m), true) | (AiError::Provider(m), false) => assert!(m.contains("bad key"), "{m}"),
+                _ => panic!("{head}: {e:?}"),
+            }
+        }
+        let long: &'static str = Box::leak(format!("<html>{}</html>", "x".repeat(1000)).into_boxed_str());
+        let (base, _) = http_mock("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html", long).await;
+        let e = provider(&base, ProviderKind::OpenaiCompatible).chat_stream(chat()).await.err().unwrap();
+        let AiError::Provider(m) = e else { panic!("{e:?}") };
+        let said = m.split_once(": ").unwrap().1;
+        assert_eq!(said.chars().count(), 400, "{m}");
+        assert!(said.starts_with("<html>xxx"));
     }
 
     #[test]

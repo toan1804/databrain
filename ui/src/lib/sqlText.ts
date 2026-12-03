@@ -6,12 +6,13 @@
  *
  * It follows the backend's reading (`connector-core` `skip_token` and
  * `referenced_results`) for what the UI needs: `--` and `/* … *\/`
- * comments, `'…'` strings with `''` (and `\'` where backslashes escape),
- * `$tag$…$tag$` dollar quotes, `"…"` and `` `…` `` names with a doubled
- * quote inside.
+ * comments (nested where the dialect nests them), `'…'` strings with
+ * `''` (and `\'` where backslashes escape), `$tag$…$tag$` dollar quotes,
+ * `"…"` and `` `…` `` names with a doubled quote inside. Both run the
+ * corpus in `crates/connector-core/tests/corpus/results_refs.txt`.
  */
 
-import { traitsOf } from "./sourceTraits";
+import { type SourceTraits, traitsOf } from "./sourceTraits";
 import type { ConnectorKind } from "./types";
 
 /** A stretch of text that is not plain SQL: a comment, a string, or a quoted name. */
@@ -34,17 +35,24 @@ export interface LexOptions {
   dollar?: "none" | "plain" | "tagged";
   /** `E'…'` strings, where `\'` doesn't end them (Postgres, DuckDB). */
   escapeStrings?: boolean;
+  /** `/* /* … *\/ *\/`: a block comment ends where every `/*` in it is closed (DuckDB, SQL Server). */
+  nestedComments?: boolean;
 }
 
 /** DuckDB's: what `results.<name>` SQL is written in, and the reading when the dialect isn't known. */
-export const DUCKDB_LEX: LexOptions = { dollar: "tagged", escapeStrings: true };
+export const DUCKDB_LEX: LexOptions = { dollar: "tagged", escapeStrings: true, nestedComments: true };
 
 /** A dialect's reading, from its traits. */
 export function lexOptionsFor(kind: ConnectorKind | null | undefined): LexOptions {
   if (!kind) return DUCKDB_LEX;
-  const syntax = (traitsOf(kind) as unknown as { syntax?: { backslash_escapes?: boolean; dollar?: string; escape_strings?: boolean } }).syntax ?? {};
+  const syntax: Partial<SourceTraits["syntax"]> = (traitsOf(kind) as { syntax?: SourceTraits["syntax"] }).syntax ?? {};
   const dollar = syntax.dollar === "tagged" || syntax.dollar === "plain" ? syntax.dollar : "none";
-  return { backslash: syntax.backslash_escapes === true, dollar, escapeStrings: syntax.escape_strings === true };
+  return {
+    backslash: syntax.backslash_escapes === true,
+    dollar,
+    escapeStrings: syntax.escape_strings === true,
+    nestedComments: syntax.nested_block_comments === true,
+  };
 }
 
 const lex = (o: LexOptions | boolean | undefined): LexOptions => (typeof o === "boolean" ? { ...DUCKDB_LEX, backslash: o } : (o ?? DUCKDB_LEX));
@@ -54,7 +62,7 @@ const lex = (o: LexOptions | boolean | undefined): LexOptions => (typeof o === "
  * dialect does (`opts`; a boolean: DuckDB's reading with that backslash rule).
  */
 export function sqlSpans(sql: string, opts?: LexOptions | boolean): Span[] {
-  const { backslash = false, dollar = "tagged", escapeStrings = false } = lex(opts);
+  const { backslash = false, dollar = "tagged", escapeStrings = false, nestedComments = false } = lex(opts);
   const out: Span[] = [];
   const n = sql.length;
   let i = 0;
@@ -67,10 +75,20 @@ export function sqlSpans(sql: string, opts?: LexOptions | boolean): Span[] {
       out.push({ kind: "comment", start: i, end, closed: false });
       i = end;
     } else if (c === "/" && next === "*") {
-      const j = sql.indexOf("*/", i + 2);
-      const end = j < 0 ? n : j + 2;
-      out.push({ kind: "comment", start: i, end, closed: j >= 0 });
-      i = end;
+      // Closed at the first `*/`, or where the depth goes back to 0 when comments nest.
+      let depth = 1;
+      let j = i + 2;
+      while (j < n && depth > 0) {
+        if (sql.startsWith("*/", j)) {
+          depth--;
+          j += 2;
+        } else if (nestedComments && sql.startsWith("/*", j)) {
+          depth++;
+          j += 2;
+        } else j++;
+      }
+      out.push({ kind: "comment", start: i, end: j, closed: depth === 0 });
+      i = j;
     } else if (c === "'") {
       // `E'it\'s'`: an escape string (the E not part of a longer name).
       const esc = escapeStrings && (sql[i - 1] === "e" || sql[i - 1] === "E") && !/[\w$]/.test(sql[i - 2] ?? "");

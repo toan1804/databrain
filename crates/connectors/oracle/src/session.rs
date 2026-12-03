@@ -679,6 +679,24 @@ mod tests {
         Some(open(&cfg, creds).await.unwrap())
     }
 
+    /// The live tests make the same tables and users (both drivers' runs of
+    /// a check too): one at a time, whatever `--test-threads` says.
+    static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The drivers the live tests that take either run on:
+    /// `DATABRAIN_ORACLE_DRIVER` when set, else the thin one and, with
+    /// `DATABRAIN_ORACLE_LIB_DIR`, Instant Client (loaded from there).
+    fn live_drivers() -> Vec<String> {
+        if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
+            init_client(Some(&d)).unwrap();
+        }
+        match std::env::var("DATABRAIN_ORACLE_DRIVER") {
+            Ok(d) => vec![d],
+            Err(_) if std::env::var_os("DATABRAIN_ORACLE_LIB_DIR").is_some() => vec!["thin".into(), "instant_client".into()],
+            Err(_) => vec!["thin".into()],
+        }
+    }
+
     /// Live, thin driver: an expired password (ORA-28001) is refused as
     /// expired, and gets a new one as the user signs in (AUTH_NEWPASSWORD):
     /// with the current password only; then the new one signs in and the
@@ -686,6 +704,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_change_expired_password() {
+        let _one = LIVE.lock().await;
         change_expired_password("thin").await;
     }
 
@@ -693,6 +712,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_LIB_DIR (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_instant_client_change_expired_password() {
+        let _one = LIVE.lock().await;
         let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") else {
             panic!("live test: DATABRAIN_ORACLE_LIB_DIR not set (run with --ignored)");
         };
@@ -734,6 +754,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_driver() {
+        let _one = LIVE.lock().await;
         check_driver("thin").await;
     }
 
@@ -746,12 +767,15 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_xmltype_and_stop() {
+        let _one = LIVE.lock().await;
         use std::time::Duration;
         let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         if let Ok(q) = s.execute(databrain_connector_core::Statement::internal("drop table db_xml purge"), ExecOptions::default()).await {
             let _ = q.collect().await;
         }
-        run(&s, "create table db_xml (id number primary key, doc xmltype)").await;
+        // In USERS: XMLTYPE is kept in a SecureFiles LOB, which SYSTEM (the
+        // system user's default tablespace) can't hold (ORA-43853).
+        run(&s, "create table db_xml (id number primary key, doc xmltype) tablespace users").await;
         for (id, len) in [(1, 10), (2, 3_000), (3, 40_000), (4, 100_000)] {
             // A CLOB built in PL/SQL: past 4000 characters a string can't be concatenated.
             run(
@@ -824,6 +848,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_fingerprints_of_listed_owners() {
+        let _one = LIVE.lock().await;
         let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         let all = s.explorer_fingerprints().await.unwrap().unwrap();
         assert!(all.len() > 2, "{all:?}");
@@ -842,6 +867,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_LIB_DIR (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_instant_client_driver() {
+        let _one = LIVE.lock().await;
         let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") else {
             panic!("live test: DATABRAIN_ORACLE_LIB_DIR not set (run with --ignored)");
         };
@@ -1098,10 +1124,31 @@ mod tests {
         assert_eq!((f(10).as_str(), types[10].as_str()), ("42", "Int64"));
         assert_eq!(types[9], "Float64");
 
+        // Dates before 1970 and before year 1, a zone west of UTC, BOOLEAN (23ai).
+        let r = run("select timestamp '1969-12-31 23:59:59.250000' as a, date '-0044-03-15' as b, \
+                     timestamp '2024-01-02 03:04:05 -05:30' as c, true as d, to_char(date '-0044-03-15', 'SYYYY-MM-DD') as e from dual")
+        .await
+        .unwrap();
+        let b = &r.batches[0];
+        let f = |i: usize| {
+            databrain_connector_core::arrow::util::display::ArrayFormatter::try_new(b.column(i).as_ref(), &Default::default()).unwrap().value(0).to_string()
+        };
+        let types: Vec<String> = b.schema().fields().iter().map(|f| f.data_type().to_string()).collect();
+        assert_eq!(f(0), "1969-12-31T23:59:59.250", "{driver}");
+        // Oracle's own year label (it has no year 0: -44 is 44 BC), as Oracle shows it (docs/TODO.md).
+        assert_eq!((f(1).as_str(), f(4).as_str()), ("-0044-03-15T00:00:00", "-0044-03-15"), "{driver}");
+        assert_eq!((f(2).as_str(), types[2].as_str()), ("2024-01-02T08:34:05Z", "Timestamp(µs, \"UTC\")"), "{driver}");
+        // The thin driver's protocol level gets BOOLEAN as NUMBER from the server (docs/TODO.md).
+        let want = if driver == "thin" { ("1", "Utf8") } else { ("true", "Boolean") };
+        assert_eq!((f(3).as_str(), types[3].as_str()), want, "{driver}");
+
         // XMLTYPE table columns (stored as CLOB or binary XML): go-ora fails
         // on them ("invalid size for GetInt64"); the helper reads them as text.
         let _ = run("drop table kb_xml purge").await;
-        run("create table kb_xml (id number, x sys.xmltype, y xmltype) xmltype column x store as clob xmltype column y store as binary xml").await.unwrap();
+        // In USERS: SecureFiles LOBs can't be kept in SYSTEM (ORA-43853).
+        run("create table kb_xml (id number, x sys.xmltype, y xmltype) xmltype column x store as clob xmltype column y store as binary xml tablespace users")
+            .await
+            .unwrap();
         run("insert into kb_xml values (1, xmltype('<a>1</a>'), xmltype('<b>2</b>'))").await.unwrap();
         run("insert into kb_xml values (2, null, null)").await.unwrap();
         let x = run("select id, x, y from kb_xml order by id").await.unwrap();
@@ -1333,8 +1380,7 @@ mod tests {
         let _ = s.execute(databrain_connector_core::Statement::internal("drop table kb_ro purge"), ExecOptions::default()).await.unwrap().collect().await;
     }
 
-    /// Live: an array INSERT on each driver (DATABRAIN_ORACLE_DRIVER: thin
-    /// or instant_client, with DATABRAIN_ORACLE_LIB_DIR). In a session whose
+    /// Live: an array INSERT on each driver ([`live_drivers`]). In a session whose
     /// decimal separator is `,`, numbers written with it (as the load writes
     /// them) go into a NUMBER and a VARCHAR2 column as literals would, the
     /// session's settings stay as they were, every type goes in through its
@@ -1342,12 +1388,15 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_array_insert() {
-        use databrain_connector_core::{CancellationToken, Statement};
-        if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
-            init_client(Some(&d)).unwrap();
+        let _one = LIVE.lock().await;
+        for driver in live_drivers() {
+            array_insert(&driver).await;
         }
-        let driver = std::env::var("DATABRAIN_ORACLE_DRIVER").unwrap_or_else(|_| "thin".into());
-        let Some(s) = live(&driver).await else {
+    }
+
+    async fn array_insert(driver: &str) {
+        use databrain_connector_core::{CancellationToken, Statement};
+        let Some(s) = live(driver).await else {
             panic!("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         };
         let s = &s;
@@ -1414,7 +1463,13 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_change_password() {
-        let driver = std::env::var("DATABRAIN_ORACLE_DRIVER").unwrap_or_else(|_| "thin".into());
+        let _one = LIVE.lock().await;
+        for driver in live_drivers() {
+            change_password(driver).await;
+        }
+    }
+
+    async fn change_password(driver: String) {
         let Some(admin) = live_session(&driver, false).await else {
             panic!("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         };
@@ -1452,11 +1507,14 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_roundtrip() {
-        // DATABRAIN_ORACLE_DRIVER=instant_client tests the thick driver (+ DATABRAIN_ORACLE_LIB_DIR).
-        if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
-            init_client(Some(&d)).unwrap();
+        let _one = LIVE.lock().await;
+        for driver in live_drivers() {
+            roundtrip(&driver).await;
         }
-        let Some(s) = live(&std::env::var("DATABRAIN_ORACLE_DRIVER").unwrap_or_else(|_| "thin".into())).await else {
+    }
+
+    async fn roundtrip(driver: &str) {
+        let Some(s) = live(driver).await else {
             panic!("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         };
         let r = s

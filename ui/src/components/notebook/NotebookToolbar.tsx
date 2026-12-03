@@ -19,7 +19,9 @@ export type NotebookToolbarProps = {
   running: boolean;
   /** Some SQL cell has text (a job needs a step). */
   canCreateJob: boolean;
-  saving: "idle" | "pending" | "saving";
+  saving: "idle" | "pending" | "saving" | "failed";
+  /** Why the last save failed (shown on "Not saved"). */
+  saveError?: string | null;
   /** These must keep their identity across renders (`useEvent`), or the toolbar renders with the notebook. */
   onRename: (name: string) => void;
   onConnection: (id: string | null) => void;
@@ -38,6 +40,7 @@ export const NotebookToolbar = memo(function NotebookToolbar({
   running,
   canCreateJob,
   saving,
+  saveError,
   onRename,
   onConnection,
   onRunAll,
@@ -110,7 +113,17 @@ export const NotebookToolbar = memo(function NotebookToolbar({
         <Workflow size={13} /> <span className="group-data-compact:hidden">Create job</span>
       </button>
       <span className="ml-auto whitespace-nowrap pl-2 text-[11.5px] text-muted" aria-live="polite">
-        {saving === "saving" ? "Saving…" : saving === "pending" ? "Edited" : "Saved"}
+        {saving === "saving" ? (
+          "Saving…"
+        ) : saving === "pending" ? (
+          "Edited"
+        ) : saving === "failed" ? (
+          <span className="text-danger" title={saveError ?? undefined}>
+            Not saved
+          </span>
+        ) : (
+          "Saved"
+        )}
       </span>
     </div>
   );

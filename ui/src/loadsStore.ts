@@ -108,6 +108,12 @@ registerTabUser({
       .getState()
       .items.filter((l) => l.status === "running" && l.tabId === tabId)
       .map((l) => `the load into ${l.table}`),
+  // Every load: one reading the result already fetched has no tab, test data neither.
+  running: () =>
+    useLoads
+      .getState()
+      .items.filter((l) => l.status === "running")
+      .map((l) => (l.label ? `${l.label[0].toLowerCase()}${l.label.slice(1)}` : `the load into ${l.table}`)),
   closing: (tabId) =>
     useLoads.setState((s) => ({ items: s.items.map((l) => (l.status === "running" && l.tabId === tabId ? { ...l, stopReason: "its tab was closed" } : l)) })),
 });

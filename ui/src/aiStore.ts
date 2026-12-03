@@ -61,6 +61,9 @@ export type ChatItem =
       before: string;
       /** The editor when it was proposed: its selection (`null`: none) and whole text. */
       at?: { selection: string | null; doc: string };
+      /** The editor as the assistant last read it (its question's context, or get_editor):
+       * what Auto-approve applies onto, the user having seen nothing. */
+      seen?: { selection: string | null; doc: string };
       state: "pending" | "accepted" | "rejected" | "expired";
       /** Applied by "Auto-approve" rather than by hand. */
       auto?: boolean;
@@ -117,6 +120,8 @@ export interface Conversation {
   loading: boolean;
   /** Restored tab whose messages are read when it is shown. */
   needsLoad?: boolean;
+  /** The editor as the assistant last read it: an edit applied by Auto-approve lands only on that. */
+  seen?: { key: string; selection: string | null; doc: string } | null;
 }
 
 /** Fields of the shown conversation mirrored at the top of the store. */
@@ -360,6 +365,8 @@ export function autoApprovable(chatConnection: string | null, tool: string, deta
   return true;
 }
 
+const NOT_APPLIED_EDITED = "Not applied: the SQL this change was made for is no longer in the editor (it was edited since). Ask again.";
+
 function defaultTargetKey(): string | null {
   const st = useStore.getState();
   const focused = editorBridge.focused();
@@ -417,6 +424,19 @@ export const useAi = create<AiState>((set, get) => {
   const byRun = (runId: string) => get().chats.find((c) => c.runId === runId);
   /** A conversation waits for ai_send to return its run id. */
   const starting = () => get().chats.some((c) => c.running && c.runId === null);
+  /** Decline a request no conversation will answer (its run's was closed), so the backend doesn't wait. */
+  const decline = (r: AiUiRequest) =>
+    void api
+      .aiRespond(r.request_id, r.type === "edit_proposal" ? { accepted: false } : r.type === "editor_request" ? { sql: null, note: "The conversation was closed" } : { approved: false })
+      .catch(() => {});
+  /** Nothing is starting any more: what was kept for a run nobody claimed is for no conversation. */
+  const settleEarly = () => {
+    if (starting()) return;
+    const stale = earlyRequests;
+    early = [];
+    earlyRequests = [];
+    for (const r of stale) decline(r);
+  };
 
   /** Open tabs (saved conversations only), restored at the next start. */
   const persist = () => {
@@ -622,7 +642,7 @@ export const useAi = create<AiState>((set, get) => {
         return;
       }
       // Stale run: decline so the backend does not wait for the timeout.
-      void api.aiRespond(r.request_id, r.type === "edit_proposal" ? { accepted: false } : { approved: false });
+      decline(r);
       return;
     }
     const id = c.id;
@@ -635,6 +655,7 @@ export const useAi = create<AiState>((set, get) => {
         return;
       }
       const failed = ctx.failed?.sql.trim() ?? null;
+      if (key) update(id, () => ({ seen: { key, selection: snap.selection, doc: snap.sql } }));
       void leaveOutClosedParts({ editor: snap.sql, selection: snap.selection, failed }, snap, connectionForKey(key) ?? c.connectionId, get().providerId).then(
         ({ texts, why }) =>
           api.aiRespond(r.request_id, {
@@ -676,6 +697,7 @@ export const useAi = create<AiState>((set, get) => {
           before: target ? (editorBridge.snapshot(target)?.selection ?? editorBridge.snapshot(target)?.sql ?? "") : "",
           // The editor as the proposal saw it: applied only onto that.
           at: target ? { selection: editorBridge.snapshot(target)?.selection ?? null, doc: editorBridge.snapshot(target)?.sql ?? "" } : undefined,
+          seen: target && c.seen?.key === target ? { selection: c.seen.selection, doc: c.seen.doc } : undefined,
           state: "pending",
         },
       ],
@@ -925,6 +947,8 @@ export const useAi = create<AiState>((set, get) => {
         running: true,
         runId: null,
         lastInput: plain,
+        // What the assistant is shown of the editor (an edit it proposes is made for that).
+        seen: key && snap ? { key, selection: snap.selection, doc: snap.sql } : null,
         targetKey: key,
         connectionId: conn,
         unread: false,
@@ -959,12 +983,14 @@ export const useAi = create<AiState>((set, get) => {
         // Closed while starting: stop the run it started.
         if (!chat(id)) {
           void api.aiCancel(runId);
+          settleEarly();
           return;
         }
         // Stop pressed while it was starting: stopped now that it can be named.
         if (chat(id)?.stopAsked) {
           update(id, () => ({ runId, stopAsked: false }));
           void get().cancel(id);
+          settleEarly();
           return;
         }
         update(id, () => ({ runId }));
@@ -973,10 +999,7 @@ export const useAi = create<AiState>((set, get) => {
         const reqs = earlyRequests.filter((x) => x.run_id === runId);
         early = early.filter((x) => x.run_id !== runId);
         earlyRequests = earlyRequests.filter((x) => x.run_id !== runId);
-        if (!starting()) {
-          early = [];
-          earlyRequests = [];
-        }
+        settleEarly();
         for (const x of evs) handleAgent(x);
         for (const x of reqs) handleRequest(x);
       } catch (e) {
@@ -988,6 +1011,7 @@ export const useAi = create<AiState>((set, get) => {
           stopAsked: false,
           items: [...c.items, { id: uid(), kind: "error", text: err.message, providerId: needsProviderSettings(err) ? providerId : undefined, retry: plain }],
         }));
+        settleEarly();
       }
     },
 
@@ -1144,6 +1168,9 @@ export const useAi = create<AiState>((set, get) => {
       patchItem(c.id, itemId, { sending: true } as Partial<ChatItem>);
       const chatConn = c.connectionId;
       let ok = accepted;
+      // Applied unseen (Auto-approve): only onto the editor the assistant read;
+      // by the user's click: onto the editor the card was shown with.
+      const at = auto && item.seen ? item.seen : item.at;
       if (accepted) {
         // SQL over outputs (results.<name>) runs on the Results (DuckDB) connection.
         const readsOutputs = referencedOutputs(item.proposal.sql).length > 0;
@@ -1161,16 +1188,29 @@ export const useAi = create<AiState>((set, get) => {
           // The whole query tab becomes a query over outputs: switch it to Results.
           const results = await resultsConnection().catch(() => null);
           const sql = withDuckdbHeader(item.proposal.sql);
-          if (!editorBridge.apply(item.targetKey, { ...item.proposal, sql }, item.at)) {
-            st.toast("Not applied: the target editor was closed", "error");
+          if (!editorBridge.apply(item.targetKey, { ...item.proposal, sql }, at)) {
+            st.toast(editorBridge.get(item.targetKey) ? NOT_APPLIED_EDITED : "Not applied: the target editor was closed", "error");
             ok = false;
           } else if (results) {
-            st.updateTab(tab.id, { connection_id: results });
-            st.toast("This query reads outputs, so the tab now runs on Results (DuckDB)", "info");
+            // As the toolbar switches it: with a transaction open on the tab,
+            // the user commits or rolls back first. Not awaited: the assistant
+            // waits for this answer, and hears it now while the user decides.
+            void st
+              .setTabConnection(tab.id, results)
+              .then((moved) =>
+                useStore
+                  .getState()
+                  .toast(
+                    moved
+                      ? "This query reads outputs, so the tab now runs on Results (DuckDB)"
+                      : "This query reads outputs (results.<name>): run it on the Results (DuckDB) connection",
+                    "info",
+                  ),
+              );
           }
-        } else if (!editorBridge.apply(item.targetKey, item.proposal, item.at ?? (item.before ? { selection: item.before, doc: "" } : undefined))) {
+        } else if (!editorBridge.apply(item.targetKey, item.proposal, at ?? (item.before ? { selection: item.before, doc: "" } : undefined))) {
           useStore.getState().toast(
-            editorBridge.get(item.targetKey) ? "Not applied: the SQL this change was made for is no longer in the editor (it was edited since). Ask again." : "Not applied: the target editor was closed",
+            editorBridge.get(item.targetKey) ? NOT_APPLIED_EDITED : "Not applied: the target editor was closed",
             "error",
           );
           ok = false;
@@ -1178,6 +1218,9 @@ export const useAi = create<AiState>((set, get) => {
           st.toast("The inserted SQL reads outputs (results.<name>); run it on the Results (DuckDB) connection", "info");
         }
       }
+      // The assistant's next edit is made on top of this one.
+      const now = ok && item.targetKey ? editorBridge.snapshot(item.targetKey) : null;
+      if (now && item.targetKey) update(c.id, () => ({ seen: { key: item.targetKey!, selection: now.selection, doc: now.sql } }));
       // The editor change (if any) is done; tell the assistant, and say so when it stopped waiting.
       try {
         const delivered = await api.aiRespond(item.requestId, { accepted: ok });

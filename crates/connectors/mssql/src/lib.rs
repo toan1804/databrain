@@ -149,21 +149,33 @@ impl Connector for MssqlConnector {
             }
             _ => return Err(ConnectorError::unsupported("Only a SQL Server login's password can be changed from DataBrain")),
         }
-        let mut cfg = cfg.clone();
-        cfg.database = None;
-        let (mut c, use_browser) = tds_config(&cfg);
-        c.new_password(new);
-        let opener = Opener { config: c, use_browser, creds };
-        match opener.open().await {
-            Ok(conn) => {
-                drop(conn);
-                Ok(())
-            }
-            Err(e) if error::prefer_falls_back(cfg.ssl_mode, &e) => Err(ConnectorError::connection(
-                "The server can't encrypt the connection, so the new password isn't sent: set the connection's SSL mode to Disable to send it anyway",
-            )),
-            Err(e) => Err(e),
-        }
+        change_password_by(cfg, creds, new, |c, use_browser| async move { config::open(&c, use_browser).await.map(drop) }).await
+    }
+}
+
+/// A sign-in that sets the new password (LOGIN7's), made by `connect` from
+/// the config (the login, the new password and the server's settings).
+/// It signs in to the login's default database: one the connection names
+/// but the login can't open would fail the sign-in after the server had
+/// changed the password, and the app wouldn't save it. Under SSL Prefer a
+/// server that can't encrypt isn't tried again in plain, as connections
+/// are: LOGIN7 only obfuscates the password it carries.
+async fn change_password_by<F, Fut>(cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource>, new: &str, connect: F) -> Result<()>
+where
+    F: Fn(Config, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut cfg = cfg.clone();
+    cfg.database = None;
+    let (mut c, use_browser) = tds_config(&cfg);
+    c.new_password(new);
+    let opener = Opener { config: c, use_browser, creds };
+    match opener.open_by(|c| connect(c, use_browser)).await {
+        Ok(()) => Ok(()),
+        Err(e) if error::prefer_falls_back(cfg.ssl_mode, &e) => Err(ConnectorError::connection(
+            "The server can't encrypt the connection, so the new password isn't sent: set the connection's SSL mode to Disable to send it anyway",
+        )),
+        Err(e) => Err(e),
     }
 }
 
@@ -217,5 +229,148 @@ async fn open_or_plain(opener: &mut Opener, ssl: SslMode) -> Result<config::Conn
             opener.open().await
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use databrain_auth::{AuthMethod, InlineCredentialSource};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn login(pw: &str) -> Arc<dyn CredentialSource> {
+        Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "sa".into() }, Some(secrecy::SecretString::from(pw.to_string()))))
+    }
+
+    fn cfg(ssl: SslMode, port: Option<u16>) -> ConnectionConfig {
+        let mut c = ConnectionConfig::new(ConnectorKind::Mssql, AuthMethod::Password { user: "sa".into() });
+        c.host = Some("127.0.0.1".into());
+        c.port = port;
+        c.database = Some("sales".into());
+        c.ssl_mode = ssl;
+        c
+    }
+
+    fn no_tls() -> ConnectorError {
+        ConnectorError::connection("Server does not allow the requested encryption level.").with_code(error::TLS_UNAVAILABLE)
+    }
+
+    /// The change signs in once, to the login's default database (not the
+    /// connection's), asking for encryption and carrying the new password.
+    /// Under Prefer a server that can't encrypt gets no second, plain try:
+    /// the "isn't sent" error; under Disable the change is sent in plain.
+    #[tokio::test]
+    async fn a_password_change_is_never_sent_in_plain_under_prefer() {
+        let tries = AtomicUsize::new(0);
+        let seen = std::sync::Mutex::new(Vec::<String>::new());
+        let e = change_password_by(&cfg(SslMode::Prefer, Some(1433)), login("Old_pw_1"), "New_pw_2", |c, _| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(format!("{c:?}"));
+            async { Err(no_tls()) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "no plain retry");
+        assert!(e.message.contains("isn't sent") && e.message.contains("Disable"), "{}", e.message);
+        let c = seen.lock().unwrap()[0].clone();
+        assert!(c.contains("database: None"), "the login's default database: {c}");
+        assert!(c.contains("encryption: On"), "{c}");
+        assert!(c.contains("new_password: Some"), "{c}");
+
+        // Require: the server's own refusal, as for any connection.
+        let e = change_password_by(&cfg(SslMode::Require, None), login("p"), "n", |_, _| async { Err(no_tls()) }).await.unwrap_err();
+        assert_eq!(e.code.as_deref(), Some(error::TLS_UNAVAILABLE));
+        assert!(!e.message.contains("isn't sent"));
+
+        // Disable: sent without encryption, once.
+        let tries = AtomicUsize::new(0);
+        change_password_by(&cfg(SslMode::Disable, None), login("p"), "n", |c, _| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            let c = format!("{c:?}");
+            async move {
+                assert!(c.contains("encryption: NotSupported") && c.contains("database: None"), "{c}");
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+
+        // Other failures (a wrong current password) come back as they are.
+        let e = change_password_by(&cfg(SslMode::Prefer, None), login("p"), "n", |_, _| async {
+            Err(ConnectorError::query("Login failed for user 'sa'.").with_code("18456 (line 1)"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("18456 (line 1)"));
+    }
+
+    /// A server whose PRELOGIN answer says it can't encrypt (ENCRYPT_NOT_SUP),
+    /// counting connections and the packet types it gets after that answer.
+    async fn plain_only_server() -> (u16, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (conns, after) = (Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (c2, a2) = (conns.clone(), after.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                c2.fetch_add(1, Ordering::SeqCst);
+                let after = a2.clone();
+                tokio::spawn(async move {
+                    let mut first = true;
+                    loop {
+                        let mut h = [0u8; 8];
+                        if s.read_exact(&mut h).await.is_err() {
+                            return;
+                        }
+                        let len = u16::from_be_bytes([h[2], h[3]]) as usize;
+                        let mut body = vec![0; len.saturating_sub(8)];
+                        if s.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if !first {
+                            after.lock().unwrap().push(h[0]);
+                            return;
+                        }
+                        first = false;
+                        // VERSION (6 bytes at 11), ENCRYPTION (1 byte at 17): 2 = not supported.
+                        let payload = [0x00, 0, 11, 0, 6, 0x01, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 0x02];
+                        let mut p = vec![0x04, 0x01, 0, (8 + payload.len()) as u8, 0, 0, 1, 0];
+                        p.extend_from_slice(&payload);
+                        if s.write_all(&p).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, conns, after)
+    }
+
+    /// On the wire: against a server that can't encrypt, a password change
+    /// under Prefer makes one connection and sends no LOGIN7 (packet type
+    /// 0x10, which would carry both passwords); a plain sign-in under Prefer
+    /// does fall back and sends its LOGIN7 on a second connection.
+    #[tokio::test]
+    async fn no_login_packet_reaches_a_server_that_cant_encrypt() {
+        let (port, conns, after) = plain_only_server().await;
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            MssqlConnector.connect_changing_password(&cfg(SslMode::Prefer, Some(port)), login("Old_pw_1"), "New_pw_2"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(e.message.contains("isn't sent"), "{}", e.message);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        assert!(after.lock().unwrap().is_empty(), "packets after PRELOGIN: {:?}", after.lock().unwrap());
+
+        let (port, conns, after) = plain_only_server().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), MssqlConnector.connect(&cfg(SslMode::Prefer, Some(port)), login("p"))).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "a connection falls back to plain");
+        assert_eq!(after.lock().unwrap().as_slice(), &[0x10], "and signs in on it");
     }
 }

@@ -63,7 +63,8 @@ pub(crate) static FILE_DBS: std::sync::LazyLock<Mutex<std::collections::HashMap<
     std::sync::LazyLock::new(Default::default);
 
 /// How long a session waits for an instance of its file in the other access
-/// mode to close before it is refused.
+/// mode (or, for the assistant's sandbox, the user's instance, and the
+/// reverse) to close before it is refused.
 const OTHER_MODE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A new connection to the database file at `path`, opening it unless a
@@ -111,7 +112,10 @@ pub(crate) fn connect_file(
         // so a session opened right after waits a little for that before
         // the refusal below.
         let other_mode = dbs.keys().any(|k| k.0 == key.0 && k.2 == sandbox && k.1 != read_only);
-        if !closing && !(other_mode && closing_since.elapsed() < OTHER_MODE_GRACE) {
+        // The same for the sandboxed instance and the user's: a tab closed
+        // just before the assistant reads the file is still letting go.
+        let other_sandbox = dbs.keys().any(|k| k.0 == key.0 && k.2 != sandbox);
+        if !closing && !((other_mode || other_sandbox) && closing_since.elapsed() < OTHER_MODE_GRACE) {
             break dbs;
         }
         drop(dbs);
@@ -259,6 +263,46 @@ mod tests {
         let t = std::time::Instant::now();
         let e = connect(rw.clone()).await.err().expect("refused while open read-only");
         assert!(e.message.contains("open read-only"), "{}", e.message);
+        assert!(t.elapsed() >= super::OTHER_MODE_GRACE, "{:?}", t.elapsed());
+        drop(c);
+    }
+
+    /// The user's instance of a file lets go of it a moment after its last
+    /// session ends (on another thread): the assistant's sandboxed session
+    /// opened right then waits for that instead of being refused (CI flake
+    /// in `chats_sharing_a_sealed_file_see_only_the_outputs_they_name`); one
+    /// still open is refused after the wait, and the same the other way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sandbox_waits_a_moment_for_the_users_instance_to_close() {
+        use databrain_connector_core::Connector;
+        let dir = tempfile::tempdir().unwrap();
+        let mut user = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        user.file_path = Some(dir.path().join("lake.duckdb").to_string_lossy().into_owned());
+        let mut sealed = user.clone();
+        sealed.options.insert(databrain_connector_core::SANDBOX_OPTION.into(), "1".into());
+        let connect = |cfg: ConnectionConfig| async move {
+            crate::DuckdbConnector::new().connect(&cfg, std::sync::Arc::new(databrain_auth::InlineCredentialSource::new(AuthMethod::None, None))).await
+        };
+        let a = connect(user.clone()).await.unwrap();
+        q(&*a, "create table t as select 1 as x").await;
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(a);
+        });
+        let b = connect(sealed.clone()).await.expect("opened once the user's instance closed");
+        assert_eq!(q(&*b, "select * from t").await.num_rows(), 1);
+        later.join().unwrap();
+        // The sandbox still has it: the user's tab is refused, after the wait.
+        let t = std::time::Instant::now();
+        let e = connect(user.clone()).await.err().expect("refused while the assistant has it");
+        assert!(e.message.contains("The assistant is using"), "{}", e.message);
+        assert!(t.elapsed() >= super::OTHER_MODE_GRACE, "{:?}", t.elapsed());
+        drop(b);
+        // The user's tab still open: the sandbox is refused, after the wait.
+        let c = connect(user.clone()).await.unwrap();
+        let t = std::time::Instant::now();
+        let e = connect(sealed.clone()).await.err().expect("refused while open in a tab");
+        assert!(e.message.contains("is open in DataBrain"), "{}", e.message);
         assert!(t.elapsed() >= super::OTHER_MODE_GRACE, "{:?}", t.elapsed());
         drop(c);
     }

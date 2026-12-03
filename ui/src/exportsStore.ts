@@ -138,12 +138,18 @@ export function phaseLabel(p: ExportPhase): string {
   }
 }
 
+const exportLabel = (x: BackgroundExport) => `the export to ${x.fileName}`;
 registerTabUser({
   uses: (tabId) =>
     useExports
       .getState()
       .items.filter((x) => x.status === "running" && x.tabId === tabId)
-      .map((x) => `the export to ${x.fileName}`),
+      .map(exportLabel),
+  running: () =>
+    useExports
+      .getState()
+      .items.filter((x) => x.status === "running")
+      .map(exportLabel),
   closing: (tabId) =>
     useExports.setState((s) => ({ items: s.items.map((x) => (x.status === "running" && x.tabId === tabId ? { ...x, stopReason: "its tab was closed" } : x)) })),
 });

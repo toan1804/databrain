@@ -65,6 +65,10 @@ pub(crate) fn connection_label(c: &ConnectionProfile, all: &[ConnectionProfile])
 /// app, and an MCP client's tool approval doesn't stand in for it.
 pub(crate) const APP_ONLY_TOOLS: [&str; 3] = ["create_job", "update_job", "run_job"];
 
+/// Tools on the user's editor in the app (`specs(true)` only): an MCP
+/// client has no editor of DataBrain's to read or write.
+pub(crate) const EDITOR_TOOLS: [&str; 2] = ["get_editor", "write_editor"];
+
 /// Hooks into the host for tools that need the UI.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -186,7 +190,40 @@ impl ToolContext {
             self.audit(name, args, "blocked", Some(&e));
             return out(format!("ERROR: {e}"), json!({"error": e}));
         }
-        let r = match name {
+        if self.caller == Caller::Mcp && EDITOR_TOOLS.contains(&name) {
+            let e = format!("{name} works on the editor of DataBrain's assistant and is not available over MCP");
+            self.audit(name, args, "blocked", Some(&e));
+            return out(format!("ERROR: {e}"), json!({"error": e}));
+        }
+        // Arguments that aren't a JSON object (cut off mid-stream: the
+        // provider's text is kept as `_raw`): nothing is guessed from them.
+        let malformed = match args {
+            Value::Object(m) => m.len() == 1 && m.contains_key("_raw"),
+            Value::Null => false,
+            _ => true,
+        };
+        let r = if malformed {
+            let raw = args.get("_raw").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| args.to_string());
+            Err(AiError::Provider(format!(
+                "the arguments of {name} are not a complete JSON object (cut off?): {}; call it again with complete arguments",
+                trunc(&raw, 200)
+            )))
+        } else {
+            self.dispatch(name, args).await
+        };
+        match r {
+            Ok(o) => o,
+            Err(e) => {
+                let decision = if matches!(e, AiError::Policy(_)) { "blocked" } else { "error" };
+                self.audit_on(&self.connection_used(name, args), name, args, decision, Some(&e.to_string()));
+                out(format!("ERROR: {e}"), json!({"error": e.to_string()}))
+            }
+        }
+    }
+
+    /// The tool `name` itself.
+    async fn dispatch(&self, name: &str, args: &Value) -> Result<ToolOutput> {
+        match name {
             "search_schema" => self.search_schema(args),
             "describe_table" => self.describe_table(args).await,
             "find_join_path" => self.find_join_path(args),
@@ -217,14 +254,6 @@ impl ToolContext {
             },
             "write_editor" => self.write_editor(args).await,
             other => Err(AiError::Policy(format!("unknown tool `{other}`"))),
-        };
-        match r {
-            Ok(o) => o,
-            Err(e) => {
-                let decision = if matches!(e, AiError::Policy(_)) { "blocked" } else { "error" };
-                self.audit_on(&self.connection_used(name, args), name, args, decision, Some(&e.to_string()));
-                out(format!("ERROR: {e}"), json!({"error": e.to_string()}))
-            }
         }
     }
 
