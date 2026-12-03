@@ -362,9 +362,7 @@ mod tests {
         let (origin, log) = mock::serve("ok").await;
         let s = mock::session(&origin, false);
         let opts = ExecOptions { max_rows: Some(1001), ..Default::default() };
-        let t0 = std::time::Instant::now();
         let r = s.execute(databrain_connector_core::Statement::internal("SELECT * FROM big"), opts).await.unwrap().collect().await.unwrap();
-        let took = t0.elapsed();
         let n = mock::CHUNKS as i64;
         assert_eq!(ints(&r), (0..n * 2).collect::<Vec<_>>(), "rows in chunk order, n cast to BIGINT");
         assert_eq!(texts(&r)[..4], ["r0", "NULL", "r2", "NULL"]);
@@ -372,9 +370,9 @@ mod tests {
         assert_eq!(r.notices.len(), 1, "{:?}", r.notices);
         assert!(r.notices[0].starts_with(&format!("The data is large ({n} chunks), so it is downloaded from Databricks's external links")), "{}", r.notices[0]);
         let log = log.lock().unwrap();
+        // Overlap is counted by the mock, not timed: a loaded CI runner made a
+        // wall-clock bound fail now and then (macOS, 250e05a).
         assert!(log.max_in_flight >= 3, "downloads overlap: {}", log.max_in_flight);
-        // 6 chunks × 60 ms sequentially would be ≥ 360 ms.
-        assert!(took < std::time::Duration::from_millis(330), "took {took:?}");
         let post: serde_json::Value = serde_json::from_str(&log.requests[0].3).unwrap();
         assert_eq!((post["disposition"].as_str(), post["format"].as_str()), (Some("EXTERNAL_LINKS"), Some("ARROW_STREAM")));
         assert_eq!(post["row_limit"], 1001, "row cap passed to the server");
