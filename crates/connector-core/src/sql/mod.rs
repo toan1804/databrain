@@ -18,6 +18,7 @@ mod read_only;
 mod redact;
 mod splitter;
 mod statement;
+mod type_hints;
 
 pub(crate) use classify::keyword_kind;
 pub use classify::{Classification, StatementKind, classify, delta_describe};
@@ -34,6 +35,7 @@ pub use redact::{redact_key_values, redact_secrets, redact_text, redact_url_pass
 pub use splitter::{StatementSpan, code_text, leading_keyword, split_statements, split_statements_with_parts, split_with, statement_at};
 pub(crate) use splitter::{code_text_values, code_tokens, skip_token, words};
 pub use statement::{Checked, Statement};
+pub use type_hints::{TypeHint, TypeHintKind, TypeHints, TypedColumn, table_key, tables_read, type_hints, type_hints_supported};
 
 pub fn dialect_for(kind: ConnectorKind) -> Box<dyn Dialect> {
     dialect_of(kind.traits().parser)

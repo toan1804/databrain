@@ -61,7 +61,37 @@ export function warningsOf(n: PlanNode): string[] {
     if (ratio >= 10 || ratio <= 0.1) out.push(`Estimated ${fmtNum(n.rows)} rows, got ${fmtNum(n.actual_rows)} (${ratio >= 10 ? `${Math.round(ratio)}× more` : `${Math.round(1 / ratio)}× fewer`})`);
   }
   if (n.loops === 0) out.push("Never executed");
+  out.push(...conversionWarnings(n));
   return out;
+}
+
+/**
+ * Filters that convert a column on every row, as the plan shows them:
+ * Oracle's `TO_NUMBER("RECID")` (a text column compared with a number) or
+ * `SYS_OP_C2C("CODE")` (a CHAR / VARCHAR2 column compared with national
+ * text), SQL Server's `CONVERT_IMPLICIT(int,[db].[dbo].[t].[recid],0)`.
+ * An index on the column can't be used for them.
+ */
+export function conversionWarnings(n: PlanNode): string[] {
+  const out = new Set<string>();
+  for (const [k, v] of n.extra) {
+    if (k === "Access" || k === "Filter") {
+      for (const m of v.matchAll(/\b(TO_NUMBER|SYS_OP_C2C)\(\s*((?:"[^"]+"\.)?"[^"]+")\s*\)/g)) {
+        const col = m[2].split(".").pop()!.replace(/"/g, "");
+        out.add(
+          m[1] === "TO_NUMBER"
+            ? `Converts every row's ${col} to a number (${m[0]}): an index on ${col} can't be used. If ${col} is text, compare it with text (${col} = '123').`
+            : `Converts every row's ${col} to national text (${m[0]}): an index on ${col} can't be used. Compare it with CHAR / VARCHAR2 text.`,
+        );
+      }
+    } else if (k === "Argument") {
+      for (const m of v.matchAll(/CONVERT_IMPLICIT\(\s*([a-z0-9_]+(?:\([0-9a-z]+\))?)\s*,\s*((?:\[[^\]@]+\]\.)*\[[^\]@]+\])\s*,/gi)) {
+        const col = m[2].split(".").pop()!.replace(/[[\]]/g, "");
+        out.add(`Converts every row's ${col} to ${m[1]} (CONVERT_IMPLICIT): it scans instead of seeking an index on ${col}. Compare it with a value of its own type (for a varchar ${col}: ${col} = '123').`);
+      }
+    }
+  }
+  return [...out];
 }
 
 export function flattenPlan(roots: PlanNode[]): PlanRow[] {

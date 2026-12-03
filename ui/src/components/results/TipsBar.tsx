@@ -1,11 +1,33 @@
 import { useState } from "react";
-import { ChevronDown, ChevronRight, Lightbulb, Sparkles, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Lightbulb, Sparkles, WandSparkles, X } from "lucide-react";
 import { EditorView } from "@codemirror/view";
 import { useAi } from "../../aiStore";
 import { editorBridge } from "../../editorBridge";
 import { formatDuration } from "../../lib/util";
 import { useStore, type TabRun } from "../../store";
-import { optimizePrompt } from "../../queryTips";
+import { optimizePrompt, type RunRewrite } from "../../queryTips";
+
+/**
+ * Replace the statement in the editor with the type hints' rewrite (slow
+ * columns selected as text, filters that convert the column fixed), when
+ * the editor still has the statement as it ran. One undo puts it back.
+ */
+export function applyRewrite(rw: RunRewrite, tabId: string): boolean {
+  const v = editorBridge.get(tabId);
+  const end = rw.start + rw.sql.length;
+  if (!v || end > v.state.doc.length || v.state.doc.sliceString(rw.start, end) !== rw.sql) {
+    useStore.getState().toast("The statement was edited since it ran; run it again to get tips for the new version", "info");
+    return false;
+  }
+  v.dispatch({
+    changes: { from: rw.start, to: end, insert: rw.rewrite },
+    selection: { anchor: rw.start, head: rw.start + rw.rewrite.length },
+    effects: EditorView.scrollIntoView(rw.start, { y: "center" }),
+    userEvent: "input.rewrite",
+  });
+  v.focus();
+  return true;
+}
 
 /** Suggestions for the statement shown, from its tables' indexes / partitions / cluster keys. */
 /**
@@ -35,13 +57,17 @@ function askToOptimize(run: TabRun, tabId: string, index: number) {
 
 export function TipsBar({ run, tabId }: { run: TabRun; tabId: string }) {
   const [hidden, setHidden] = useState<string | null>(null);
-  const [open, setOpen] = useState(true);
+  // Collapsed for one run: the next run's tips open again.
+  const [closed, setClosed] = useState<string | null>(null);
+  const open = closed !== run.jobId;
+  const setOpen = (o: boolean) => setClosed(o ? null : run.jobId);
   // The active statement's tips, or (while a script runs) the running one's.
   const running = run.statements.find((s) => s.status === "running");
   const idx = run.activeIndex ?? running?.plan.index ?? null;
   const tips = (run.tips?.tips ?? []).filter((t) => idx === null || t.statementIndex === idx);
   if (!tips.length || hidden === run.jobId) return null;
   const stmt = idx !== null ? run.statements[idx] : undefined;
+  const rewrite = idx !== null ? run.tips?.rewrites?.find((r) => r.statementIndex === idx) : undefined;
   const warn = tips.some((t) => t.level === "warn");
   const show = (from: number, to: number) => {
     const v = editorBridge.get(tabId);
@@ -59,9 +85,18 @@ export function TipsBar({ run, tabId }: { run: TabRun; tabId: string }) {
           {stmt?.status !== "running" && stmt?.durationMs !== undefined && <span className="font-normal text-muted">· ran in {formatDuration(stmt.durationMs)}</span>}
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         </button>
-        {stmt && run.tips && (
+        {rewrite && (
           <button
             className="btn-ghost ml-auto py-0.5 text-[11.5px]"
+            title="Rewrite the statement in the editor as the tips say (slow columns selected as text, filters compared with values of the column's type)"
+            onClick={() => applyRewrite(rewrite, tabId)}
+          >
+            <WandSparkles size={12} /> Rewrite
+          </button>
+        )}
+        {stmt && run.tips && (
+          <button
+            className={`btn-ghost py-0.5 text-[11.5px] ${rewrite ? "" : "ml-auto"}`}
             title="Ask the AI to rewrite this statement, using only the statement, its tips and its tables' layouts"
             onClick={() => askToOptimize(run, tabId, stmt.plan.index)}
           >

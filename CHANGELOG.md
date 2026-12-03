@@ -7,6 +7,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 ### Added
 
 - **A query time limit for the assistant and MCP clients** (Settings → Queries, default 10 minutes, 1 to 1440, unchecked for none): a query they run that takes longer is stopped on the server, a combined query with all its parts, so a query that would run for hours no longer holds the assistant or the MCP client. The assistant is told to narrow the query or ask you to raise the limit; Running now shows it ended and history says it was stopped by the limit. Stop still stops it sooner, and your own queries are not limited.
+- **Column-type tips for slow Oracle queries:** when a statement runs past the slow-query threshold, columns of types slow to fetch (XMLTYPE, CLOB/NCLOB/BLOB, SDO_GEOMETRY, JSON; LONG, BFILE, ANYDATA and object types explained) get a tip with the conversion (`XMLSERIALIZE(CONTENT col AS CLOB)`, `DBMS_LOB.SUBSTR(col, 1000, 1)`…), and "Rewrite" puts it in the statement (`*` expanded). Filters that convert a text column on every row (`recid = 123`; Oracle, MySQL, SQL Server) get `recid = '123'`, Oracle dates compared with text a DATE literal, and plans show these conversions as warnings.
 
 ### Changed
 
