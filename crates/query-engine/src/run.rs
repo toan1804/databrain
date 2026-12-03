@@ -691,6 +691,7 @@ impl QueryEngine {
     ) -> Result<StatementOutcome> {
         use crate::trace::Phase;
         let got = Instant::now();
+        self.run_phase(job_id, "connecting");
         let mut how = crate::trace::SessionTrace::default();
         let session = tokio::select! {
             s = self.session_traced(&req.connection_id, req.session_key(), req.origin, &mut how) => s,
@@ -701,6 +702,10 @@ impl QueryEngine {
             clock.trace.session = Some(how);
         }
         let session = session?;
+        if clock.on() {
+            clock.trace.session_id = self.server_id_of(&(req.connection_id.clone(), req.session_key().to_string()));
+        }
+        self.run_phase(job_id, "on_server");
         let batch_size = limit.map(|l| l.clamp(1, 2000)).unwrap_or(2000);
         let submitted = Instant::now();
         let stream = session
@@ -799,7 +804,7 @@ impl QueryEngine {
                 return Err(EngineError::new("internal", "result stream ended unexpectedly"));
             };
             let now = Instant::now();
-            if !matches!(ev, Ok(StreamEvent::Downloading(_))) {
+            if !matches!(ev, Ok(StreamEvent::Downloading(_) | StreamEvent::Server(_))) {
                 stamps.event(now);
             }
             match ev {
@@ -807,7 +812,9 @@ impl QueryEngine {
                     result = Some(self.results.create(result_id.clone(), schema));
                 }
                 Ok(StreamEvent::Batch(mut batch)) => {
-                    stamps.batch(now);
+                    if stamps.batch(now) == 1 {
+                        self.run_phase(job_id, "fetching");
+                    }
                     let Some(rs) = &result else { continue };
                     if let Some(l) = limit {
                         let room = l.saturating_sub(rows);
@@ -940,10 +947,16 @@ impl QueryEngine {
                     }
                 }
                 Ok(StreamEvent::Notice(n)) => notices.push(n),
+                Ok(StreamEvent::Server(report)) => {
+                    if clock.on() {
+                        clock.trace.server.get_or_insert_with(Default::default).merge(report);
+                    }
+                }
                 Ok(StreamEvent::Downloading(notice)) => {
                     // From when it was sent: waiting for the session isn't the server's time.
                     let ms = submitted.elapsed().as_millis() as u64;
                     stamps.downloading(now);
+                    self.run_phase(job_id, "downloading");
                     server_ms = Some(ms); // last one: a fallback re-runs the statement
                     if let Some(n) = &notice {
                         notices.push(n.clone());

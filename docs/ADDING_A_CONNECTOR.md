@@ -97,6 +97,11 @@ Each part lists what drives the feature, what you implement or set, and how "not
   - `apply_style()`: the transaction that wraps the edits. Without an arm, edits commit statement by statement. Oracle uses a PL/SQL block.
   - Non-SQL kinds are refused with a message (`result_source`).
 
+### 3.4a Query traces
+
+- **What comes with the result:** send `StreamEvent::Server(ServerReport)` before `Done` with what the server gives for free: its id for the run (`query_id`), bytes scanned, rows read, a cache hit, requests sent again. Ids and numbers only, never SQL, a message or a value (a comment the user wrote in the query is their text). Test it with `QueryStream::collect_reported` on the connector's mock.
+- **The session's id on the server:** where the database has one that its statistics are keyed on (a pid, a thread id, a SID), add the query to `session_id_sql` in `crates/query-engine/src/sessions.rs`, and the database to `servers_say_their_session_id` (`crates/app/tests/table_rules_live.rs`) when CI's live job runs it.
+
 ### 3.5 Query plan
 
 - `plan_support()` in `crates/query-engine/src/plan.rs` says whether the kind has Explain and Analyze, and `explain_on` reads the plan. Without an arm the Plan tab returns "X has no query plan DataBrain can read".

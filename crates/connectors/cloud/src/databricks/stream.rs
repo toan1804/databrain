@@ -134,6 +134,7 @@ impl Inner {
     pub(super) async fn stream_arrow(&self, sql: &str, opts: &ExecOptions, tx: &StreamSender) -> std::result::Result<(), StreamFail> {
         use futures::StreamExt as _;
         let resp = self.run_statement(sql, opts, tx, Disposition::ArrowLinks).await?;
+        send_statement_id(&resp, tx).await;
         tx.send(StreamEvent::Downloading(links_notice(&resp))).await;
         let statement_id = resp["statement_id"].as_str().unwrap_or_default().to_string();
         let columns = manifest_columns(&resp);
@@ -198,6 +199,7 @@ impl Inner {
 
     pub(super) async fn stream_as(&self, sql: &str, opts: &ExecOptions, tx: &StreamSender, disposition: Disposition) -> std::result::Result<(), StreamFail> {
         let resp = self.run_statement(sql, opts, tx, disposition).await?;
+        send_statement_id(&resp, tx).await;
         tx.send(StreamEvent::Downloading(if disposition == Disposition::Inline { None } else { links_notice(&resp) })).await;
         let statement_id = resp["statement_id"].as_str().unwrap_or_default().to_string();
         let columns = manifest_columns(&resp);
@@ -335,6 +337,13 @@ pub(super) fn decode_arrow(bytes: &[u8], schema: &SchemaRef) -> Result<Vec<Recor
     Ok(out)
 }
 
+/// The statement's id on the warehouse, for its trace (Query History finds it).
+async fn send_statement_id(resp: &serde_json::Value, tx: &StreamSender) {
+    if let Some(id) = resp["statement_id"].as_str().filter(|s| !s.is_empty()) {
+        tx.send(StreamEvent::Server(databrain_connector_core::ServerReport::id(id))).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use databrain_connector_core::value::Column;
@@ -459,9 +468,16 @@ mod tests {
     async fn expired_link_is_renewed() {
         let (origin, log) = mock::serve("expire_once").await;
         let s = mock::session(&origin, false);
-        let r = s.execute(databrain_connector_core::Statement::internal("SELECT * FROM big"), ExecOptions::default()).await.unwrap().collect().await.unwrap();
+        let (r, report) = s
+            .execute(databrain_connector_core::Statement::internal("SELECT * FROM big"), ExecOptions::default())
+            .await
+            .unwrap()
+            .collect_reported()
+            .await
+            .unwrap();
         assert_eq!(r.num_rows(), mock::CHUNKS as usize * 2);
         assert!(log.lock().unwrap().requests.iter().any(|(_, p, _, _)| p == "/api/2.0/sql/statements/st1/result/chunks/0"), "fresh link requested");
+        assert_eq!(report.query_id.as_deref(), Some("st1"), "the statement's id, for its trace");
     }
 
     #[tokio::test]
@@ -543,7 +559,8 @@ mod tests {
         /// JSON-chunk path (`Disposition::ExternalLinks`), column `s` as text.
         async fn stream_json_for_test(&self, sql: &str) -> Vec<String> {
             use databrain_connector_core::arrow::util::display::{ArrayFormatter, FormatOptions};
-            let (tx, stream) = databrain_connector_core::QueryStream::channel(4);
+            // Read once the stream is written: room for every event.
+            let (tx, stream) = databrain_connector_core::QueryStream::channel(64);
             let opts = ExecOptions::default();
             let r = self.stream_as(sql, &opts, &tx, Disposition::ExternalLinks).await;
             assert!(r.is_ok());

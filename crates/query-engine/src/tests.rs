@@ -2558,3 +2558,99 @@ async fn a_confirmed_run_says_so() {
     wait_job(&f, &job).await;
     assert!(!traces(&f).pop().flatten().unwrap().confirmed);
 }
+
+/// What the server reports with the result goes into the trace, merged;
+/// the report isn't the server's answer (its time ends at the first rows).
+#[tokio::test]
+async fn the_servers_report_goes_into_the_trace() {
+    use crate::trace::{Clock, Phase};
+    use databrain_connector_core::arrow::array::{Int64Array, RecordBatch};
+    use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+    use databrain_connector_core::{ExecSummary, QueryStream, ServerReport, ServerRetry, StreamEvent};
+    let f = fixture(EnvTag::None);
+    let r = req(&f, "select 1");
+    let profile = f.ws.get_connection(&f.conn_id).unwrap();
+    let stmt = f.engine.plan(&profile, "select 1").remove(0);
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+    let (tx, stream) = QueryStream::channel(8);
+    tokio::spawn(async move {
+        tx.send(StreamEvent::Server(ServerReport::id("q-1"))).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(StreamEvent::Server(ServerReport {
+            bytes_scanned: Some(512),
+            retries: vec![ServerRetry { what: "connect".into(), ms: 3 }],
+            ..Default::default()
+        }))
+        .await;
+        tx.send(StreamEvent::Schema(schema)).await;
+        tx.send(StreamEvent::Batch(batch)).await;
+        tx.send(StreamEvent::Done(ExecSummary::default())).await;
+    });
+    let mut clock = Clock::new(true, Instant::now());
+    f.engine.collect_stream("rep", &r, &stmt, None, CancellationToken::new(), stream, &mut clock, Instant::now(), None, None).await.unwrap();
+    let t = clock.finish().unwrap();
+    let s = t.server.clone().expect("reported");
+    assert_eq!((s.query_id.as_deref(), s.bytes_scanned, s.retries.len()), (Some("q-1"), Some(512), 1));
+    assert!(t.phase(Phase::Server).unwrap().us >= 25_000, "the reports aren't the first answer: {:?}", t.phases);
+}
+
+/// "Find runs again on the server": off, no session's id is read; on, one
+/// read per session (not per statement), and each statement's trace has
+/// it; with traces off nothing is read. Server details' first click reads
+/// it on request, once.
+#[tokio::test]
+async fn a_sessions_server_id_is_read_only_when_asked() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = fixture(EnvTag::None);
+    let reads = |f: &Fixture| f.engine.session_id_reads.load(Relaxed);
+    let last = |f: &Fixture| traces(f).pop().flatten().unwrap();
+    let job = started(f.engine.run(req(&f, "select 1; select 2")).unwrap());
+    wait_job(&f, &job).await;
+    assert_eq!(reads(&f), 0, "off by default");
+    assert_eq!(last(&f).session_id, None);
+    // On demand (Server details): read once, then kept.
+    assert_eq!(f.engine.session_server_id(&f.conn_id, "tab1").await.unwrap().as_deref(), Some("4242"));
+    assert_eq!(f.engine.session_server_id(&f.conn_id, "tab1").await.unwrap().as_deref(), Some("4242"));
+    assert_eq!(reads(&f), 1);
+    assert_eq!(f.engine.session_server_id(&f.conn_id, "no-such-tab").await.unwrap(), None, "no session open there");
+
+    // On: read when a session opens, once for its statements.
+    f.ws.set_setting(databrain_workspace::TRACE_SESSION_IDS_SETTING, &serde_json::json!(true)).unwrap();
+    let mut r = req(&f, "select 1; select 2; select 3");
+    r.tab_id = "tab2".into();
+    let job = started(f.engine.run(r).unwrap());
+    wait_job(&f, &job).await;
+    assert_eq!(reads(&f), 2, "one read for the new session");
+    assert_eq!(last(&f).session_id.as_deref(), Some("4242"));
+
+    // Traces off: nothing read, even with the setting on.
+    f.ws.set_setting(databrain_workspace::TRACE_SETTING, &serde_json::json!(false)).unwrap();
+    *f.engine.trace_read.lock() = None;
+    let mut r = req(&f, "select 1");
+    r.tab_id = "tab3".into();
+    let job = started(f.engine.run(r).unwrap());
+    wait_job(&f, &job).await;
+    assert_eq!(reads(&f), 2);
+}
+
+/// Running now says where a running statement is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_now_says_where_the_statement_is() {
+    let f = fixture(EnvTag::None);
+    let mut r = req(&f, SLOW);
+    r.row_limit = None;
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    let mut phase = None;
+    for _ in 0..100 {
+        phase = f.engine.running().into_iter().find(|q| q.id == job).and_then(|q| q.phase);
+        if phase.as_deref() == Some("on_server") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(phase.as_deref(), Some("on_server"));
+    f.engine.cancel(&job);
+    wait_job(&f, &job).await;
+}

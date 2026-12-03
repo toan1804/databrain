@@ -257,6 +257,11 @@ async fn run(s: &MongoSession, text: &str, opts: &ExecOptions, tx: &StreamSender
     let db = s.db(plan.db.as_deref())?;
     let tags = *s.tags.get_or_init(|| takes_comments(&s.client)).await;
     tag_command(&mut plan.command, tag, tags);
+    // Its tag, for the trace (`system.profile` finds it). A comment the user
+    // wrote is their text: not kept.
+    if plan.command.get_str("comment") == Ok(tag) {
+        tx.send(StreamEvent::Server(databrain_connector_core::ServerReport::id(tag))).await;
+    }
     let mut rows = RowBatcher::new(opts.batch_size);
     let max = opts.max_rows.unwrap_or(usize::MAX);
     match plan.output {
@@ -662,6 +667,14 @@ mod tests {
         assert_eq!(schema.field(0).name(), "name");
         assert_eq!(schema.field(1).data_type(), &databrain_connector_core::arrow::datatypes::DataType::Float64);
         assert_eq!(q("db.people.countDocuments({age: {$gt: 35}})").await.unwrap().num_rows(), 1);
+        // The command's tag, for its trace (`system.profile` finds it); a comment the user wrote isn't kept.
+        let report = |t: &str| {
+            let t = t.to_string();
+            let s = &s;
+            async move { s.execute(databrain_connector_core::Statement::internal(&t), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap().1 }
+        };
+        assert!(report("db.people.find({})").await.query_id.is_some_and(|id| id.starts_with("databrain:")));
+        assert_eq!(report("db.people.find({}).comment('mine')").await.query_id, None);
         assert_eq!(q("db.people.updateMany({}, {$set: {ok: true}})").await.unwrap().summary.rows_affected, Some(2));
         assert!(s.list_schemas().await.unwrap().iter().any(|d| d.name == "databrain_test"));
         assert!(s.list_objects("databrain_test").await.unwrap().iter().any(|o| o.name == "people"));

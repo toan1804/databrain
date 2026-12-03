@@ -427,9 +427,13 @@ mod tests {
         // Ended at the limit: nothing to stop.
         let (port, seen) = recording_server(2, false);
         let s = fake_session(port).await;
-        let r = s.execute(databrain_connector_core::Statement::internal("SELECT number FROM numbers(2)"), opts()).await.unwrap().collect().await.unwrap();
+        let (r, report) =
+            s.execute(databrain_connector_core::Statement::internal("SELECT number FROM numbers(2)"), opts()).await.unwrap().collect_reported().await.unwrap();
         assert_eq!(r.num_rows(), 2);
         assert!(!seen.lock().unwrap().iter().any(|r| r.contains("KILL QUERY")));
+        // Its query id, as sent, for its trace (system.query_log finds it).
+        let sent = seen.lock().unwrap().iter().find(|r| r.contains("numbers(2)")).and_then(|r| query_id(r));
+        assert_eq!(report.query_id, sent);
     }
 
     /// Live test: set DATABRAIN_CLICKHOUSE_HOST (+ _PORT, _USER, _PASSWORD).

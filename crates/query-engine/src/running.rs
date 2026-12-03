@@ -35,6 +35,8 @@ pub(crate) struct RunInfo {
     pub(crate) stop_reason: Option<String>,
     /// Who asked it to stop, and when (the first ask), for its trace.
     pub(crate) stop_by: Option<(crate::trace::StopBy, std::time::Instant)>,
+    /// Where its running statement is (Running now's phase).
+    pub(crate) phase: Option<&'static str>,
 }
 
 /// This engine as a publisher of its runs.
@@ -128,6 +130,7 @@ impl QueryEngine {
                     sql_cut,
                     started_at: r.started_at,
                     stopping: r.stop_reason.is_some(),
+                    phase: r.phase.map(str::to_string),
                 }
             })
             .collect();
@@ -176,6 +179,14 @@ impl QueryEngine {
         }
     }
 
+    /// Run `job_id`'s statement is now at `phase` (Running now shows it).
+    /// A combined query's part (its own job id) leaves its run's as it is.
+    pub(crate) fn run_phase(&self, job_id: &str, phase: &'static str) {
+        if let Some(r) = self.jobs.lock().get_mut(job_id).and_then(|j| j.run.as_mut()) {
+            r.phase = Some(phase);
+        }
+    }
+
     /// Who asked run `job_id` to stop, and when.
     /// (The first who asked: [`JobHandle::asked_to_stop`].)
     pub(crate) fn stop_by(&self, job_id: &str) -> Option<(crate::trace::StopBy, std::time::Instant)> {
@@ -199,6 +210,7 @@ impl QueryEngine {
                 listed: None,
                 stop_reason: None,
                 stop_by: None,
+                phase: None,
             });
         }
         self.start_publisher();

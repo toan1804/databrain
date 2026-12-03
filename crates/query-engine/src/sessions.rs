@@ -149,10 +149,59 @@ impl QueryEngine {
                 return Err(e.into());
             }
         };
-        self.sessions
-            .lock()
-            .insert(key, Live { session: session.clone(), _tunnel: tunnel, sandboxed: sandbox, last_used: parking_lot::Mutex::new(Instant::now()) });
+        // "Find runs again on the server": the session's id there, read once
+        // now (traces on), so Server details finds its runs after it closes.
+        let server_id =
+            if self.traced() && crate::blocking(|| self.workspace.trace_session_ids()) { self.read_server_id(kind, session.as_ref()).await } else { None };
+        self.sessions.lock().insert(
+            key,
+            Live {
+                session: session.clone(),
+                _tunnel: tunnel,
+                sandboxed: sandbox,
+                last_used: parking_lot::Mutex::new(Instant::now()),
+                server_id: parking_lot::Mutex::new(server_id),
+            },
+        );
         Ok(session)
+    }
+
+    /// The id of session `key` on its server, when read (at open with "Find
+    /// runs again on the server", or by [`Self::session_server_id`]).
+    pub(crate) fn server_id_of(&self, key: &SessionKey) -> Option<String> {
+        self.sessions.lock().get(key).and_then(|l| l.server_id.lock().clone())
+    }
+
+    /// The id on the server of the session `session_key` of `connection_id`
+    /// uses, read now if it wasn't (Server details' first click). `None`:
+    /// no such session open, or the database has no such id.
+    pub async fn session_server_id(&self, connection_id: &str, session_key: &str) -> Result<Option<String>> {
+        let key = (connection_id.to_string(), session_key.to_string());
+        let Some(session) = self.sessions.lock().get(&key).map(|l| l.session.clone()) else { return Ok(None) };
+        if let Some(id) = self.server_id_of(&key) {
+            return Ok(Some(id));
+        }
+        let kind = self.workspace.get_connection(connection_id)?.config.kind;
+        let id = self.read_server_id(kind, session.as_ref()).await;
+        if let Some(l) = self.sessions.lock().get(&key) {
+            *l.server_id.lock() = id.clone();
+        }
+        Ok(id)
+    }
+
+    /// Read the session's id on the server: one small query, a few seconds
+    /// at most; `None` on any failure (nothing depends on it).
+    async fn read_server_id(&self, kind: databrain_connector_core::ConnectorKind, session: &dyn Session) -> Option<String> {
+        let sql = session_id_sql(kind)?;
+        #[cfg(test)]
+        self.session_id_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read = async {
+            let out = session.execute(Statement::internal(sql), ExecOptions::default()).await.ok()?.collect().await.ok()?;
+            let b = out.batches.first()?;
+            let col = databrain_connector_core::arrow::util::display::ArrayFormatter::try_new(b.column(0).as_ref(), &Default::default()).ok()?;
+            (b.num_rows() > 0).then(|| col.value(0).to_string()).filter(|v| !v.is_empty())
+        };
+        tokio::time::timeout(Duration::from_secs(5), read).await.ok().flatten()
     }
 
     /// Stored secrets are read before connecting, within the connect time
@@ -753,5 +802,23 @@ mod gate_tests {
             drop(b);
         }
         assert!(map.lock().is_empty());
+    }
+}
+
+/// The query that reads a session's id on its server (§4.2 of the trace
+/// design), where the database has one that Server details can match.
+pub(crate) fn session_id_sql(kind: databrain_connector_core::ConnectorKind) -> Option<&'static str> {
+    use databrain_connector_core::ConnectorKind as K;
+    match kind {
+        // PostgreSQL and Redshift: the backend's pid.
+        K::Postgres => Some("SELECT pg_backend_pid()"),
+        // MySQL and MariaDB: the thread id performance_schema keys on.
+        K::Mysql => Some("SELECT CONNECTION_ID()"),
+        K::Mssql => Some("SELECT @@SPID"),
+        K::Oracle => Some("SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual"),
+        // Tests read one on SQLite, which has none.
+        #[cfg(test)]
+        K::Sqlite => Some("SELECT 4242"),
+        _ => None,
     }
 }

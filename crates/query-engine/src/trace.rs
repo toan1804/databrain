@@ -44,6 +44,16 @@ pub struct QueryTrace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub stop: Option<StopTrace>,
+    /// What the server said about the run, as it came with the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub server: Option<databrain_connector_core::ServerReport>,
+    /// The session's id on the server (a PostgreSQL backend pid, a MySQL
+    /// connection id, a SQL Server SPID, an Oracle SID), when it was read
+    /// ("Find runs again on the server", or a Server details click).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
     /// A combined statement: its parts' traces are their own history rows
     /// (same `group_id`); this is the join's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,13 +333,15 @@ impl Stamps {
         self.downloading = Some(now);
     }
 
-    pub(crate) fn batch(&mut self, now: Instant) {
+    /// A batch arrived; how many have.
+    pub(crate) fn batch(&mut self, now: Instant) -> u32 {
         if let Some(last) = self.last_batch {
             self.longest_gap = self.longest_gap.max(now.saturating_duration_since(last));
         }
         self.first_batch.get_or_insert(now);
         self.last_batch = Some(now);
         self.batches += 1;
+        self.batches
     }
 
     pub(crate) fn spilled(&mut self, now: Instant) {

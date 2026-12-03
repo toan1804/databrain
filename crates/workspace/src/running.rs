@@ -119,6 +119,11 @@ pub struct RunningQuery {
     pub started_at: i64,
     /// Asked to stop, not ended yet.
     pub stopping: bool,
+    /// Where the running statement is: `connecting`, `on_server`,
+    /// `downloading` (the server is done, the result comes), `fetching`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub phase: Option<String>,
 }
 
 /// `sql` as a record keeps it: without passwords and keys (as history),
@@ -139,9 +144,9 @@ fn publish(c: &mut rusqlite::Connection, owner: &str, live: &[RunningQuery], now
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     {
         let mut up = tx.prepare_cached(
-            "INSERT INTO running_queries (id, owner, origin, run_key, connection_id, statement, statements, sql, sql_cut, started_at, heartbeat_at, stop_asked_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
-             ON CONFLICT(id) DO UPDATE SET statement = excluded.statement, statements = excluded.statements, sql = excluded.sql, sql_cut = excluded.sql_cut, \
+            "INSERT INTO running_queries (id, owner, origin, run_key, connection_id, statement, statements, sql, sql_cut, started_at, heartbeat_at, stop_asked_at, phase) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             ON CONFLICT(id) DO UPDATE SET statement = excluded.statement, statements = excluded.statements, sql = excluded.sql, sql_cut = excluded.sql_cut, phase = excluded.phase, \
              heartbeat_at = excluded.heartbeat_at, stop_asked_at = coalesce(running_queries.stop_asked_at, excluded.stop_asked_at)",
         )?;
         for r in live {
@@ -158,7 +163,8 @@ fn publish(c: &mut rusqlite::Connection, owner: &str, live: &[RunningQuery], now
                 r.sql_cut,
                 r.started_at,
                 now,
-                stopping
+                stopping,
+                r.phase
             ])?;
         }
     }
@@ -193,6 +199,7 @@ fn running_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunningQuery> {
         sql_cut: r.get(8)?,
         started_at: r.get(9)?,
         stopping: r.get::<_, Option<i64>>(10)?.is_some(),
+        phase: r.get(11)?,
     })
 }
 
@@ -227,7 +234,7 @@ impl Workspace {
     pub fn running_others(&self, owner: &str, now: i64) -> Result<Vec<RunningQuery>> {
         let c = self.conn.lock();
         let mut stmt = c.prepare_cached(
-            "SELECT id, owner, origin, run_key, connection_id, statement, statements, sql, sql_cut, started_at, stop_asked_at \
+            "SELECT id, owner, origin, run_key, connection_id, statement, statements, sql, sql_cut, started_at, stop_asked_at, phase \
              FROM running_queries WHERE owner <> ?1 AND heartbeat_at >= ?2 ORDER BY started_at, id",
         )?;
         let rows = stmt.query_map(params![owner, now - RUNNING_FRESH_MS], running_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -260,6 +267,7 @@ mod tests {
             sql_cut: false,
             started_at,
             stopping: false,
+            phase: None,
         }
     }
 

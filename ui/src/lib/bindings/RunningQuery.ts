@@ -31,4 +31,9 @@ sql: string, sql_cut: boolean, started_at: number,
 /**
  * Asked to stop, not ended yet.
  */
-stopping: boolean, };
+stopping: boolean, 
+/**
+ * Where the running statement is: `connecting`, `on_server`,
+ * `downloading` (the server is done, the result comes), `fetching`.
+ */
+phase?: string, };

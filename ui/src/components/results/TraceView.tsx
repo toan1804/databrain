@@ -1,5 +1,9 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { Copy } from "lucide-react";
 import type { QueryTrace } from "../../lib/bindings/QueryTrace";
-import { formatUs, slowestPhase, traceNotes, waterfall } from "../../lib/trace";
+import { toError } from "../../lib/api";
+import { formatUs, slowestPhase, traceIds, traceNotes, waterfall } from "../../lib/trace";
+import { useStore } from "../../store";
 
 /** A statement's trace: its phases on one time axis, then what they say. */
 export function TraceView({ trace, durationMs }: { trace: QueryTrace; durationMs?: number }) {
@@ -21,6 +25,24 @@ export function TraceView({ trace, durationMs }: { trace: QueryTrace; durationMs
           </li>
         ))}
       </ul>
+      {traceIds(trace).map((id) => (
+        <p key={id.label} className="flex items-center gap-1 text-muted">
+          {id.label}: <code className="select-text font-mono text-[11px] text-text">{id.value}</code>
+          <button
+            type="button"
+            className="icon-btn h-5 w-5"
+            aria-label={`Copy the ${id.label.toLowerCase()}`}
+            title="Copy"
+            onClick={() =>
+              void writeText(id.value)
+                .then(() => useStore.getState().toast("Copied", "success"))
+                .catch((e) => useStore.getState().toast(toError(e).message, "error"))
+            }
+          >
+            <Copy size={11} />
+          </button>
+        </p>
+      ))}
       {traceNotes(trace).map((n, i) => (
         <p key={i} className="text-muted">
           {n}

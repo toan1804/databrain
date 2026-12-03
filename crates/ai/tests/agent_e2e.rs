@@ -2853,6 +2853,7 @@ async fn running_queries_refused_cases() {
         sql_cut: cut,
         started_at: databrain_workspace::now_ms() - 5_000,
         stopping: false,
+        phase: None,
     };
     let rows = vec![
         row("other-chat", &f.conn, Origin::Ai, "ai:other-chat", "select 'theirs'", false),

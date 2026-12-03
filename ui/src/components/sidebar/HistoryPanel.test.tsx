@@ -243,7 +243,7 @@ describe("History → Running now", () => {
     const user = userEvent.setup();
     useRunning.setState({
       list: [
-        run("a", { statements: 3, statement: 2 }),
+        run("a", { statements: 3, statement: 2, phase: "downloading" }),
         run("b", { origin: "mcp", run_key: "ai:mcp", place: { kind: "mcp" }, owner: "mcp:2:beef" }),
         run("c", { origin: "job", run_key: "job:j1:n1", place: { kind: "job_step", job: "j1", node: "n1" } }),
         // Just started: not shown yet (it would flicker).
@@ -255,6 +255,7 @@ describe("History → Running now", () => {
     expect(section).toHaveTextContent("Running now · 3");
     expect(section).toHaveTextContent("Sales report");
     expect(section).toHaveTextContent("statement 2 of 3");
+    expect(section).toHaveTextContent("downloading");
     expect(section).toHaveTextContent("MCP client");
     expect(section).toHaveTextContent("Job Nightly · load orders");
     expect(section).not.toHaveTextContent("select d");
