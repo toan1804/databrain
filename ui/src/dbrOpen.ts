@@ -48,12 +48,17 @@ export async function applyDbrOpen(o: DbrOpen) {
       const tab = s.tabs.find((t) => t.id === id);
       if (!isQueryTab(tab)) continue;
       if (target && tab.connection_id !== target) {
+        // As the toolbar switches it: an open transaction is committed or
+        // rolled back first (asked); it stays, and doesn't run, otherwise.
+        if (!(await s.setTabConnection(id, target))) {
+          s.toast(`dbr: ${tab.title} stays on its connection${runs ? ", and didn't run" : ""}`, "info");
+          continue;
+        }
         if (tab.connection_id) s.toast(`dbr: ${tab.title} is now on ${conn?.name ?? "Local files"}`, "info");
-        s.updateTab(id, { connection_id: target });
       }
       for (const [name, v] of Object.entries(o.params)) if (v) s.setParam(id, name, v);
       if (!runs) continue;
-      if (s.runs[id]?.running) {
+      if (useStore.getState().runs[id]?.running) {
         s.toast(`dbr: ${tab.title} is already running`, "info");
         continue;
       }

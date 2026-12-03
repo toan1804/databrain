@@ -674,6 +674,17 @@ export function ConfirmDialog() {
           <button className="btn-ghost" onClick={close}>
             Cancel
           </button>
+          {confirm.alt && (
+            <button
+              className="btn-danger"
+              onClick={() => {
+                dismiss();
+                confirm.alt!.onConfirm();
+              }}
+            >
+              {confirm.alt.label}
+            </button>
+          )}
           <button
             className="btn-danger"
             onClick={() => {

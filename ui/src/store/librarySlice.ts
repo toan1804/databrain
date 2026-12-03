@@ -5,6 +5,7 @@ import type { Folder, FolderKind, NotebookSummary, SavedQuery } from "../lib/typ
 import { uid } from "../lib/util";
 import type { Dashboard } from "../lib/charts";
 import { persistTabs } from "./helpers";
+import { typedSince } from "./tabsSlice";
 import { isQueryTab, type State, type Tab } from "./types";
 
 export interface LibrarySlice {
@@ -107,7 +108,8 @@ export const createLibrarySlice: StateCreator<State, [], [], LibrarySlice> = (se
       title: q.name,
       sql: q.sql,
       saved_query_id: q.id,
-      connection_id: q.connection_id ?? s.tabs.find((t) => t.id === s.activeTabId)?.connection_id,
+      // Saved without one: none chosen (the user picks), not the active tab's, which may be production.
+      connection_id: q.connection_id ?? null,
     });
   },
   saveTabQuery: async (tabId) => {
@@ -128,7 +130,8 @@ export const createLibrarySlice: StateCreator<State, [], [], LibrarySlice> = (se
         sql: tab.sql,
         connection_id: tab.connection_id ?? null,
       });
-      s.updateTab(tabId, { dirty: false, title: saved.name });
+      // Typed while it saved: still unsaved.
+      s.updateTab(tabId, { dirty: typedSince(get().tabs.find((t) => t.id === tabId), tab.sql), title: saved.name });
       await get().refreshSavedQueries();
       get().toast(`Saved "${saved.name}"`, "success");
     } catch (e) {

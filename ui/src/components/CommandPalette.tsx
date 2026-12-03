@@ -113,7 +113,7 @@ function Palette() {
         label: c.name,
         detail: c.config.kind,
         icon: <ConnDot color={c.color} connected={c.connected} />,
-        run: () => active && st.updateTab(active.id, { connection_id: c.id }),
+        run: () => void (active && st.setTabConnection(active.id, c.id)),
       });
     }
     for (const n of st.notebooks) {

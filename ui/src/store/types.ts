@@ -1,4 +1,5 @@
-import type { AuthEvent, CompareSource, CompareSpec, EngineError, ObjectKind, OutputInfo, ParamValue, PlannedStatement, ResultInfo, RunStatus, TabState } from "../lib/types";
+import type { PendingEdits } from "../lib/gridEdits";
+import type { AuthEvent, CompareSource, CompareSpec, EditTarget, EngineError, ObjectKind, OutputInfo, ParamValue, PlannedStatement, ResultInfo, RunStatus, TabState } from "../lib/types";
 import type { RunTips } from "../queryTips";
 import type { AppSlice } from "./appSlice";
 import type { ConnectionsSlice } from "./connectionsSlice";
@@ -172,6 +173,19 @@ export interface ConfirmState {
   confirmLabel: string;
   onConfirm: () => void;
   onCancel?: () => void;
+  /** A second answer besides the confirm button (Commit or Roll back). */
+  alt?: { label: string; onConfirm: () => void };
+}
+
+/** A result grid in edit mode: the table it edits and the changes not saved yet. */
+export interface GridEditState {
+  target: EditTarget;
+  edits: PendingEdits;
+  /**
+   * A save of these changes is on its way: Save and the grid wait (here,
+   * not in the grid, which a tab or result switch mounts again meanwhile).
+   */
+  saving?: boolean;
 }
 
 export type SidebarPanel = "connections" | "saved" | "notebooks" | "jobs" | "outputs" | "history";

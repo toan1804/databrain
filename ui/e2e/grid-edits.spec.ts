@@ -19,8 +19,8 @@ const TARGET = { connection_id: SHOP.id, schema: "public", table: "customers", k
 /** Another connection, never production. */
 const SCRATCH = { ...SHOP, id: "conn-scratch", name: "Scratch", env: "dev" };
 
-/** A tab on Shop (as `env`) showing one result of ROWS. */
-async function showResult(page: Page, env = "dev") {
+/** A tab on Shop (as `env`) showing one result of ROWS (`results` of them: the last one shown). */
+async function showResult(page: Page, env = "dev", results = 1) {
   await openApp(
     page,
     backend({
@@ -29,7 +29,7 @@ async function showResult(page: Page, env = "dev") {
       run_query: {
         status: "started",
         job_id: "job-1",
-        statements: [{ index: 0, sql: "select * from customers", start: 0, end: 23, classification: { kind: "read", missing_where: false, keyword: "SELECT" } }],
+        statements: Array.from({ length: results }, (_, index) => ({ index, sql: "select * from customers", start: 0, end: 23, classification: { kind: "read", missing_where: false, keyword: "SELECT" } })),
       },
       fetch_page: { view_rows: ROWS.length, total_rows: ROWS.length, offset: 0, row_ids: ROWS.map((_, i) => i), rows: ROWS },
       edit_target: TARGET,
@@ -39,13 +39,37 @@ async function showResult(page: Page, env = "dev") {
     }),
   );
   await page.getByRole("button", { name: "Run all" }).click();
-  await emit(page, "job-event", {
+  for (let index = 0; index < results; index++) await emit(page, "job-event", finished(index));
+  await emit(page, "job-event", { type: "job_finished", job_id: "job-1", tab_id: "tab-1", status: "success", duration_ms: 5, in_transaction: false });
+  await expect(page.getByTestId("data-grid-canvas")).toBeVisible();
+  // The first page is in (the footer counts it) before cells are clicked.
+  await expect(page.getByText(`${ROWS.length} rows`, { exact: true })).toBeVisible();
+  await gridSettled(page);
+}
+
+/** React's dev mode mounts the grid twice, reading the first page twice (and clearing the selection each time): wait for the last read. */
+async function gridSettled(page: Page) {
+  let seen = -1;
+  await expect
+    .poll(async () => {
+      const n = (await calls(page, "fetch_page")).length;
+      const still = n > 0 && n === seen;
+      seen = n;
+      return still;
+    }, { intervals: [300] })
+    .toBe(true);
+}
+
+/** Statement `index` of the tab's run finished with a result of ROWS (`res-{index + 1}`). */
+function finished(index: number) {
+  const n = index + 1;
+  return {
     type: "statement_finished",
     job_id: "job-1",
     tab_id: "tab-1",
-    index: 0,
+    index,
     result: {
-      id: "res-1",
+      id: `res-${n}`,
       columns: COLUMNS.map((name) => ({ name, data_type: "Utf8", db_type: "text", family: "text" })),
       total_rows: ROWS.length,
       complete: true,
@@ -53,16 +77,16 @@ async function showResult(page: Page, env = "dev") {
       bytes: 100,
     },
     output: {
-      handle: "o1",
+      handle: `o${n}`,
       name: null,
       version_of: null,
-      result_id: "res-1",
+      result_id: `res-${n}`,
       connection_id: SHOP.id,
       connection_name: SHOP.name,
       kind: "postgres",
       sql: "select * from customers",
       tab_id: "tab-1",
-      statement_index: 0,
+      statement_index: index,
       created_at: Date.now(),
       rows: ROWS.length,
       columns: [],
@@ -80,22 +104,7 @@ async function showResult(page: Page, env = "dev") {
     rows_affected: null,
     duration_ms: 3,
     notices: [],
-  });
-  await emit(page, "job-event", { type: "job_finished", job_id: "job-1", tab_id: "tab-1", status: "success", duration_ms: 5, in_transaction: false });
-  await expect(page.getByTestId("data-grid-canvas")).toBeVisible();
-  // The first page is in (the footer counts it) before cells are clicked.
-  await expect(page.getByText(`${ROWS.length} rows`, { exact: true })).toBeVisible();
-  // React's dev mode mounts the grid twice, reading the first page twice (and
-  // clearing the selection each time): wait for the last read.
-  let seen = -1;
-  await expect
-    .poll(async () => {
-      const n = (await calls(page, "fetch_page")).length;
-      const still = n > 0 && n === seen;
-      seen = n;
-      return still;
-    }, { intervals: [300] })
-    .toBe(true);
+  };
 }
 
 /** Types `value` into the cell at (`col`, `row`) of a grid in edit mode. */
@@ -244,6 +253,97 @@ test.describe("result grid", () => {
     await page.getByRole("button", { name: /^Copy(?! with| as)/ }).click();
     await expect.poll(async () => (await calls(page, "copy_rows")).length).toBe(1);
     expect((await calls(page, "copy_rows"))[0]).toMatchObject({ resultId: "res-1", offset: 0, limit: 1, options: { columns: [1] } });
+  });
+
+  test("an unsaved change stays while another tab or another result is shown", async ({ page }) => {
+    await showResult(page, "dev", 2);
+    await editName(page, "Alicia");
+    const results = page.getByRole("tablist", { name: "Results" }).getByRole("tab");
+
+    // The other result: not in edit mode; back: the change is there.
+    await results.nth(0).click();
+    await expect(page.getByRole("button", { name: "Done editing" })).toHaveCount(0);
+    await results.nth(1).click();
+    await expect(page.getByText("· 1 change")).toBeVisible();
+
+    // Another editor tab and back.
+    await page.getByRole("button", { name: "New tab" }).click();
+    await expect(page.getByText("· 1 change")).toHaveCount(0);
+    await page.getByRole("tab", { name: /Query 1/ }).click();
+    await expect(page.getByText("· 1 change")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  });
+
+  test("a save on its way is sent once, even when another tab is shown meanwhile", async ({ page }) => {
+    await showResult(page);
+    // The database is slow to answer: the save waits until released.
+    await page.evaluate(() => {
+      const w = window as unknown as { __DB_MOCK__: { handlers: Record<string, unknown> }; __release?: () => void };
+      w.__DB_MOCK__.handlers.apply_edits = () => new Promise((r) => (w.__release = () => r({ rows: 1, in_open_transaction: false })));
+    });
+    await editName(page, "Alicia");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(async () => (await calls(page, "apply_edits")).length).toBe(1);
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+
+    // Another tab and back: the grid is mounted again, the save still on its way.
+    await page.getByRole("button", { name: "New tab" }).click();
+    await page.getByRole("tab", { name: /Query 1/ }).click();
+    await expect(page.getByText("· 1 change")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Discard", exact: true })).toBeDisabled();
+
+    // Saved: once, and the change is gone.
+    await page.evaluate(() => (window as unknown as { __release: () => void }).__release());
+    await expect(page.getByText("double-click a cell to change it")).toBeVisible();
+    expect(await calls(page, "apply_edits")).toHaveLength(1);
+  });
+
+  test("closing the window during the production confirmation of a save asks to quit, and Cancel gives Save back", async ({ page }) => {
+    await showResult(page, "prod");
+    await editName(page, "Alicia");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("Save 1 change on production?");
+
+    // The window's close button: the quit prompt takes the dialog's place, as its Cancel.
+    await emit(page, "tauri://close-requested", null);
+    await expect(dialog).toContainText("Quit DataBrain?");
+    await expect(dialog).toContainText("1 change in the result grid not saved to the database.");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // The save it interrupted ended unsent: Save works again.
+    expect(await calls(page, "apply_edits")).toHaveLength(0);
+    await expect(page.getByText("· 1 change")).toBeVisible();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("dialog")).toContainText("Save 1 change on production?");
+  });
+
+  test("running again or closing the tab asks before unsaved changes go", async ({ page }) => {
+    await showResult(page);
+    await editName(page, "Alicia");
+
+    // Run again: asked; Cancel runs nothing and keeps the change.
+    await page.getByRole("button", { name: "Run all" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("Discard 1 unsaved change in the result?");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(await calls(page, "run_query")).toHaveLength(1);
+    await expect(page.getByText("· 1 change")).toBeVisible();
+
+    // Close the tab: asked; Cancel keeps it.
+    await page.getByRole("button", { name: "Close Query 1" }).click();
+    await expect(dialog).toContainText("1 change in the result grid not saved to the database.");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("· 1 change")).toBeVisible();
+
+    // Run again and discard: it runs, and the change is gone.
+    await page.getByRole("button", { name: "Run all" }).click();
+    await dialog.getByRole("button", { name: "Discard and run" }).click();
+    await expect.poll(async () => (await calls(page, "run_query")).length).toBe(2);
+    await expect(page.getByText("· 1 change")).toHaveCount(0);
   });
 
   test("the first page is read once: the quick filter settling to the same filter doesn't read it again", async ({ page }) => {

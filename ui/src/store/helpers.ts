@@ -41,6 +41,27 @@ export function applyTheme(theme: Theme, appearance?: Appearance) {
 
 const TAB_SAVE_DELAY = 400;
 
+/** Saves waiting for a pause, by what they save: the latest of each runs. */
+const pendingSaves = new Map<string, { timer: ReturnType<typeof setTimeout>; save: () => Promise<unknown> }>();
+
+/** Save shortly (after TAB_SAVE_DELAY without another call for `key`), or at once on `flushPersist`. */
+function saveLater(key: string, save: () => Promise<unknown>) {
+  clearTimeout(pendingSaves.get(key)?.timer);
+  const timer = setTimeout(() => {
+    pendingSaves.delete(key);
+    void save().catch(() => {});
+  }, TAB_SAVE_DELAY);
+  pendingSaves.set(key, { timer, save });
+}
+
+/** Run every save still waiting for its pause now (the app is quitting). */
+export function flushPersist(): Promise<void> {
+  const saves = [...pendingSaves.values()];
+  pendingSaves.clear();
+  for (const p of saves) clearTimeout(p.timer);
+  return Promise.all(saves.map((p) => p.save().catch(() => {}))).then(() => {});
+}
+
 /** Notice shown on a result restored from the previous session. */
 export const RESTORED_NOTICE = "Restored from your last session. Run again for fresh data.";
 
@@ -84,14 +105,10 @@ export function shownStatement(run: TabRun): StatementRun | undefined {
   return i < 0 ? (run.kept?.find((s) => s.plan.index === i) ?? run.parts?.find((s) => s.plan.index === i)) : run.statements[i];
 }
 
-let tabSaveTimer: ReturnType<typeof setTimeout> | undefined;
-
 export function persistTabs(tabs: Tab[]) {
   if (!isTauri()) return;
-  clearTimeout(tabSaveTimer);
-  tabSaveTimer = setTimeout(() => {
-    api
-      .saveTabs(
+  saveLater("tabs", () =>
+    api.saveTabs(
         // DDL views are reloaded from the server on demand, not restored.
         tabs.filter((t) => !t.ddl && !t.table && !t.lineage && !t.job_id && !t.plan && !t.compare && !t.diff && !t.er && !t.dashboard_id).map((t) => ({
           id: t.id,
@@ -104,9 +121,8 @@ export function persistTabs(tabs: Tab[]) {
           auto_commit: t.auto_commit ?? null,
           file_path: t.file_path ?? null,
         })),
-      )
-      .catch(() => {});
-  }, TAB_SAVE_DELAY);
+    ),
+  );
 }
 
 /** File name of a path (either slash). */
@@ -141,11 +157,9 @@ export function parseAdded(v: unknown, tabIds: string[]): Record<string, AddedRe
   return out;
 }
 
-let addedSaveTimer: ReturnType<typeof setTimeout> | undefined;
 export function persistAdded(added: Record<string, AddedResult[]>) {
   if (!isTauri()) return;
-  clearTimeout(addedSaveTimer);
-  addedSaveTimer = setTimeout(() => void api.setSetting("editor_added_results", added).catch(() => {}), TAB_SAVE_DELAY);
+  saveLater("editor_added_results", () => api.setSetting("editor_added_results", added));
 }
 
 /** An output shown as a finished result of a tab (restored, kept or added). */
@@ -159,18 +173,14 @@ export function outputRun(o: OutputInfo, index: number, notices: string[] = []):
   };
 }
 
-let paramsSaveTimer: ReturnType<typeof setTimeout> | undefined;
 export function persistParams(params: Record<string, Record<string, ParamValue>>) {
   if (!isTauri()) return;
-  clearTimeout(paramsSaveTimer);
-  paramsSaveTimer = setTimeout(() => void api.setSetting("editor_params", params).catch(() => {}), TAB_SAVE_DELAY);
+  saveLater("editor_params", () => api.setSetting("editor_params", params));
 }
 
-let quickSaveTimer: ReturnType<typeof setTimeout> | undefined;
 export function persistQuickFilters(v: Record<string, QuickFilterEntry>) {
   if (!isTauri()) return;
-  clearTimeout(quickSaveTimer);
-  quickSaveTimer = setTimeout(() => void api.setSetting("grid_quick_filters", v).catch(() => {}), TAB_SAVE_DELAY);
+  saveLater("grid_quick_filters", () => api.setSetting("grid_quick_filters", v));
 }
 
 /** `explorer_schemas` setting: { connectionId: [schema ids] }. */

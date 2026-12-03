@@ -7,6 +7,8 @@
 export interface TabUser {
   /** What runs on tab `tabId`'s session now ("Export to all.csv"). */
   uses: (tabId: string) => string[];
+  /** Everything of it that runs now, on any session or none (quitting stops it all). */
+  running: () => string[];
   /** Tab `tabId` closes: what runs on it stops, and should say why. */
   closing: (tabId: string) => void;
 }
@@ -18,6 +20,9 @@ export function registerTabUser(u: TabUser) {
 }
 
 export const tabUses = (tabId: string): string[] => users.flatMap((u) => u.uses(tabId));
+
+/** What quitting stops: every export and load running, whichever tab (or none) it runs on. */
+export const runningWork = (): string[] => users.flatMap((u) => u.running());
 
 export function tabClosing(tabId: string) {
   for (const u of users) u.closing(tabId);

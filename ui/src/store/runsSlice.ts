@@ -8,7 +8,8 @@ import { outputLabel } from "../lib/dataflow";
 import { ddlEffect } from "./explorerSlice";
 import { keptIndex, outputRun, persistAdded, persistTabs, restoredRun } from "./helpers";
 import { uid } from "../lib/util";
-import { isQueryTab, type AddedResult, type RunInput, type State, type StatementRun, type TabRun } from "./types";
+import { editCount } from "../lib/gridEdits";
+import { isQueryTab, type AddedResult, type GridEditState, type RunInput, type State, type StatementRun, type TabRun } from "./types";
 
 /**
  * Job events that arrived before the `run_query` response told us the job id.
@@ -27,6 +28,58 @@ function bufferEarly(e: JobEvent) {
   const entry = earlyEvents.get(e.job_id) ?? { at: now, events: [] };
   entry.events.push(e);
   earlyEvents.set(e.job_id, entry);
+}
+
+/**
+ * Whether the grid edits kept under `runKey` / `resultId` belong to a result
+ * still on screen: one of the key's run (a statement's, a kept or a part's),
+ * or an output tab's (it shows its output, not a run).
+ */
+function resultStillShown(s: Pick<State, "runs" | "tabs">, runKey: string, resultId: string): boolean {
+  const r = s.runs[runKey];
+  if (r && [...r.statements, ...(r.kept ?? []), ...(r.parts ?? [])].some((x) => x.result?.id === resultId)) return true;
+  return s.tabs.some((t) => t.id === runKey && !!t.output_ref);
+}
+
+/**
+ * The grid edits of results still shown: those of a result that left (its
+ * output dropped, a kept result let go, replaced by a run) go with it.
+ * The same object when nothing went.
+ */
+export function liveGridEdits(s: Pick<State, "runs" | "tabs" | "gridEdits">): State["gridEdits"] {
+  let changed = false;
+  const out: State["gridEdits"] = {};
+  for (const [key, byResult] of Object.entries(s.gridEdits)) {
+    const kept = Object.entries(byResult).filter(([id]) => resultStillShown(s, key, id));
+    if (kept.length !== Object.keys(byResult).length) changed = true;
+    if (kept.length) out[key] = kept.length === Object.keys(byResult).length ? byResult : Object.fromEntries(kept);
+  }
+  return changed ? out : s.gridEdits;
+}
+
+/**
+ * Unsaved changes in result grids whose run key `match`es, only in the
+ * results `resultIds` when given. Only results still shown count: changes
+ * nobody can see or save are not asked about.
+ */
+export function gridChanges(s: State, match: (runKey: string) => boolean, resultIds?: Set<string>): number {
+  let n = 0;
+  for (const [key, byResult] of Object.entries(s.gridEdits)) {
+    if (!match(key)) continue;
+    for (const [id, e] of Object.entries(byResult)) if ((!resultIds || resultIds.has(id)) && resultStillShown(s, key, id)) n += editCount(e.edits);
+  }
+  return n;
+}
+
+/** The results a new run of `run` replaces: one output's (`replaces`), or all but the kept ones. */
+function replacedResults(run: TabRun | undefined, replaces?: string): Set<string> {
+  const ids = new Set<string>();
+  if (!run) return ids;
+  for (const x of [...run.statements, ...(run.parts ?? [])]) {
+    if (!x.result) continue;
+    if (replaces ? x.output?.handle === replaces : !x.output?.kept) ids.add(x.result.id);
+  }
+  return ids;
 }
 
 /** Test hook. */
@@ -70,6 +123,13 @@ export interface RunsSlice {
   forgetRuns: (keys: string[], prefix?: string) => void;
   /** Run keys whose owner is gone for good (a notebook cell deleted): their runs go, and a run of one still starting is stopped. */
   retireRunKeys: (keys: string[]) => void;
+  /**
+   * Result grids in edit mode, by run key and result id. Kept here, not in
+   * the grid: the changes stay while another tab or result is shown.
+   */
+  gridEdits: Record<string, Record<string, GridEditState>>;
+  /** Edit mode and changes of a grid (`null`: edit mode off, changes dropped). */
+  setGridEdit: (runKey: string, resultId: string, edit: GridEditState | null) => void;
   /** Tabs whose session has an open transaction → the connection it is on. */
   txOpen: Record<string, string>;
   /** Re-read whether the tab's session has an open transaction. */
@@ -255,7 +315,9 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
         addedResults = Object.fromEntries(Object.entries(addedResults).map(([k, l]) => [k, l.filter((a) => !gone.has(a.handle))]).filter(([, l]) => l.length));
         persistAdded(addedResults);
       }
-      return { runs, tabs, activeTabId, addedResults, outputs: s.outputs.filter((o) => !gone.has(o.handle)) };
+      // Grid changes of a result that left go with it (and quitting doesn't ask about them).
+      const gridEdits = liveGridEdits({ runs, tabs, gridEdits: s.gridEdits });
+      return { runs, tabs, activeTabId, addedResults, gridEdits, outputs: s.outputs.filter((o) => !gone.has(o.handle)) };
     }),
   applyOutput: (o) =>
     set((s) => {
@@ -279,15 +341,29 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     const of = (k: string) => keys.includes(k) || (prefix !== undefined && k.startsWith(prefix));
     const gone = Object.keys(get().runs).filter(of);
     const refused = Object.keys(get().preRunErrors).filter(of);
-    if (!gone.length && !refused.length) return;
+    const edited = Object.keys(get().gridEdits).filter(of);
+    if (!gone.length && !refused.length && !edited.length) return;
     set((s) => {
       const runs = { ...s.runs };
       for (const k of gone) delete runs[k];
       const preRunErrors = { ...s.preRunErrors };
       for (const k of refused) delete preRunErrors[k];
-      return { runs, preRunErrors };
+      const gridEdits = { ...s.gridEdits };
+      for (const k of edited) delete gridEdits[k];
+      return { runs, preRunErrors, gridEdits };
     });
   },
+  gridEdits: {},
+  setGridEdit: (runKey, resultId, edit) =>
+    set((s) => {
+      const mine = { ...s.gridEdits[runKey] };
+      if (edit) mine[resultId] = edit;
+      else delete mine[resultId];
+      const gridEdits = { ...s.gridEdits };
+      if (Object.keys(mine).length) gridEdits[runKey] = mine;
+      else delete gridEdits[runKey];
+      return { gridEdits };
+    }),
   txOpen: {},
   refreshTxState: async (tabId, connectionId) => {
     if (!isTauri()) return;
@@ -477,7 +553,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             }),
           );
         }
-        set((st) => {
+        const startedRun = (st: State): { runs: State["runs"] } => {
           const prev = st.runs[runKey];
           const at = resp.statements[0]?.index;
           // Where that statement is in the run: by its index, not as a
@@ -521,6 +597,13 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
               },
             },
           };
+        };
+        set((st) => {
+          const next = startedRun(st);
+          // The grid changes of the results it replaces go now, as it starts
+          // (not when "Discard and run" was clicked: a refusal or a Cancel
+          // of the production confirmation keeps them, and the old result).
+          return { ...next, gridEdits: liveGridEdits({ runs: next.runs, tabs: st.tabs, gridEdits: st.gridEdits }) };
         });
         const early = earlyEvents.get(resp.job_id);
         if (early) {
@@ -554,6 +637,22 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
         return false;
       }
     };
+    // Changes typed into a result this run replaces would be lost unsaved: asked first.
+    const replaced = replacedResults(get().runs[runKey], replaces);
+    const changes = gridChanges(get(), (k) => k === runKey, replaced);
+    if (changes) {
+      const discard = await new Promise<boolean>((resolve) =>
+        get().askConfirm({
+          title: `Discard ${changes} unsaved change${changes === 1 ? "" : "s"} in the result?`,
+          reasons: ["Running again replaces the result, and the changes typed into it are not saved to the database.", "Cancel to save them first (Save on the grid's editing bar)."],
+          confirmLabel: "Discard and run",
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false),
+        }),
+      );
+      // Dropped once the run starts (with the results they were typed into).
+      if (!discard) return false;
+    }
     return submit(false);
   },
   refreshResult: async (runKey, index) => {
@@ -609,7 +708,9 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
           const gone = run?.kept?.find((x) => x.output?.handle === o.handle);
           if (!run || !gone) return {};
           const shown = run.activeIndex === gone.plan.index ? lastShown(run.statements) : run.activeIndex;
-          return { runs: { ...s.runs, [tabId]: { ...run, kept: run.kept?.filter((x) => x !== gone), activeIndex: shown } } };
+          const runs = { ...s.runs, [tabId]: { ...run, kept: run.kept?.filter((x) => x !== gone), activeIndex: shown } };
+          // Its grid changes go with it.
+          return { runs, gridEdits: liveGridEdits({ runs, tabs: s.tabs, gridEdits: s.gridEdits }) };
         });
       }
     } catch (e) {
