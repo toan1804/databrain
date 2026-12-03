@@ -1,6 +1,6 @@
 # go1.27.1; upload target/oracle-agent/dist/*.gz to the release
-03d4161c9b05d391b9c36840f7825061481b0a5f02cbf298318e95a7ad218463  databrain-oracle-agent-darwin-arm64
-10ff7c183cdcfe8b51609eee5f0cca40d1bd30d643347b3fb1fdeb4b34bbdc9e  databrain-oracle-agent-darwin-amd64
-fdf23300e2735190bc13be2ca653339b682206e474b8fea971d153e93062e3b0  databrain-oracle-agent-linux-amd64
-e1140c7ac3095d831ed6e44a5f0b727b11c759eb502c409286fa6ba4c62a8721  databrain-oracle-agent-linux-arm64
-61f5b02eea74858ff3a4012e82055bfc43aec3d4a64e569d2ddbaa743534b36d  databrain-oracle-agent-windows-amd64.exe
+2f0f85d63da9c809edfc2a9895d5d6108ddf23964e39af009b92ac17ba672bdd  databrain-oracle-agent-darwin-arm64
+443197cece0f3b08d64e692fb035a269aa4f7a0289b72b0f515d1f19951c3a82  databrain-oracle-agent-darwin-amd64
+fdbada9c75fcdad84c70e1575be9c252def51b83085ce6c6e61d90e7e1bd1359  databrain-oracle-agent-linux-amd64
+dbc486de748c7246a624e3dc8c6c211971bae999e08839de6c7011c9c2239174  databrain-oracle-agent-linux-arm64
+6360b09de2b2a942c2afa734df0486432c30d7f03d6894f40144aca60005faa4  databrain-oracle-agent-windows-amd64.exe

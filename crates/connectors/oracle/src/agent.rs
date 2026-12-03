@@ -36,7 +36,10 @@ pub const PROTOCOL: &str = "1";
 /// 0.1.10: `change_password`, signing in with an expired password and
 ///        setting a new one (AUTH_NEWPASSWORD, a small addition to a vendored
 ///        go-ora: `agent/go-ora/DATABRAIN.md`).
-pub const RELEASE: &str = "0.1.10";
+/// 0.1.11: a converted query keeps the statement a view of its own
+///        (NO_MERGE): with an ORDER BY, Oracle converted every XMLTYPE value
+///        before the sort (minutes, or ORA-04036) instead of as rows are fetched.
+pub const RELEASE: &str = "0.1.11";
 /// Where releases are published: `{base}/v{RELEASE}/{file}.gz`.
 pub const DEFAULT_BASE_URL: &str = "https://github.com/toan1804/databrain/releases/download/oracle-agent";
 /// `sha256  file` lines of the uncompressed binaries of [`RELEASE`].
