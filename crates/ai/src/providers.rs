@@ -405,7 +405,7 @@ impl LlmProvider for OpenAi {
         }
         let resp = self.req(reqwest::Method::POST, &path).await?.json(&body).send().await.map_err(net)?;
         let resp = check(resp, self.kind.as_str()).await?;
-        Ok(openai_stream(resp.bytes_stream().boxed()))
+        Ok(with_headers(resp, openai_stream))
     }
 }
 
@@ -416,6 +416,16 @@ impl LlmProvider for OpenAi {
 pub(crate) fn openai_reasoning_model(model: &str) -> bool {
     let m = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
     ["o1", "o3", "o4", "gpt-5"].iter().any(|p| m.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', ':'])))
+}
+
+/// A response's events, after its headers' report (request id, rate limits).
+fn with_headers(
+    resp: reqwest::Response,
+    parse: fn(BoxStream<'static, reqwest::Result<bytes::Bytes>>) -> BoxStream<'static, Result<ChatEvent>>,
+) -> BoxStream<'static, Result<ChatEvent>> {
+    let r = ModelReport::from_headers(resp.headers());
+    let events = parse(resp.bytes_stream().boxed());
+    if r.is_empty() { events } else { futures::stream::once(async move { Ok(ChatEvent::Report(r)) }).chain(events).boxed() }
 }
 
 /// Ends a provider's stream with an error when it stopped without saying
@@ -482,6 +492,18 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
                     input: u["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                     output: u["completion_tokens"].as_u64().unwrap_or(0) as u32,
                 }));
+                // The model that answered and the generation's id (OpenRouter's
+                // request id), the cache, reasoning and cost where given.
+                out.push(Ok(ChatEvent::Report(ModelReport {
+                    request_id: v["id"].as_str().filter(|i| !i.is_empty()).map(str::to_string),
+                    model: v["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string),
+                    input_tokens: u["prompt_tokens"].as_u64().map(|n| n as u32),
+                    output_tokens: u["completion_tokens"].as_u64().map(|n| n as u32),
+                    cached_input_tokens: u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).map(|n| n as u32),
+                    reasoning_tokens: u.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).map(|n| n as u32),
+                    cost: u["cost"].as_f64(),
+                    ..Default::default()
+                })));
             }
             if let Some(choice) = v["choices"].get(0) {
                 let d = &choice["delta"];
@@ -630,7 +652,7 @@ impl LlmProvider for Anthropic {
             .await
             .map_err(net)?;
         let resp = check(resp, "Anthropic").await?;
-        Ok(anthropic_stream(resp.bytes_stream().boxed()))
+        Ok(with_headers(resp, anthropic_stream))
     }
 }
 
@@ -649,6 +671,13 @@ pub fn anthropic_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>
             match v["type"].as_str().unwrap_or("") {
                 "message_start" => {
                     input_tokens = v.pointer("/message/usage/input_tokens").and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+                    let cached = v.pointer("/message/usage/cache_read_input_tokens").and_then(Value::as_u64).map(|n| n as u32);
+                    out.push(Ok(ChatEvent::Report(ModelReport {
+                        model: v.pointer("/message/model").and_then(Value::as_str).map(str::to_string),
+                        input_tokens: Some(input_tokens),
+                        cached_input_tokens: cached,
+                        ..Default::default()
+                    })));
                 }
                 "content_block_start" => {
                     let idx = v["index"].as_u64().unwrap_or(0);
@@ -681,6 +710,7 @@ pub fn anthropic_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>
                     }
                     if let Some(o) = v.pointer("/usage/output_tokens").and_then(|t| t.as_u64()) {
                         out.push(Ok(ChatEvent::Usage { input: input_tokens, output: o as u32 }));
+                        out.push(Ok(ChatEvent::Report(ModelReport { output_tokens: Some(o as u32), ..Default::default() })));
                     }
                 }
                 "message_stop" => out.push(Ok(ChatEvent::Done { stop_reason: "stop".into() })),
@@ -799,7 +829,7 @@ impl LlmProvider for Gemini {
         body["generationConfig"] = gen_cfg;
         let r = self.auth(self.http.post(format!("{}/models/{}:streamGenerateContent?alt=sse", self.base, req.model))).await?;
         let resp = check(r.json(&body).send().await.map_err(net)?, "Gemini").await?;
-        Ok(gemini_stream(resp.bytes_stream().boxed()))
+        Ok(with_headers(resp, gemini_stream))
     }
 }
 
@@ -844,6 +874,15 @@ pub fn gemini_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
                     input: u["promptTokenCount"].as_u64().unwrap_or(0) as u32,
                     output: u["candidatesTokenCount"].as_u64().unwrap_or(0) as u32,
                 }));
+                out.push(Ok(ChatEvent::Report(ModelReport {
+                    request_id: v["responseId"].as_str().map(str::to_string),
+                    model: v["modelVersion"].as_str().map(str::to_string),
+                    input_tokens: u["promptTokenCount"].as_u64().map(|n| n as u32),
+                    output_tokens: u["candidatesTokenCount"].as_u64().map(|n| n as u32),
+                    cached_input_tokens: u["cachedContentTokenCount"].as_u64().map(|n| n as u32),
+                    reasoning_tokens: u["thoughtsTokenCount"].as_u64().map(|n| n as u32),
+                    ..Default::default()
+                })));
             }
             if let Some(r) = v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
                 out.push(Ok(ChatEvent::Done { stop_reason: r.to_lowercase() }));
@@ -919,7 +958,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"l\\\":\\\"select 1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
         ]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         assert_eq!(evs[0], ChatEvent::TextDelta("Hel".into()));
         assert_eq!(evs[2], ChatEvent::ToolCall(ToolCall { id: "c1".into(), name: "run_query".into(), arguments: json!({"sql": "select 1"}) }));
         assert_eq!(evs[3], ChatEvent::Done { stop_reason: "tool_calls".into() });
@@ -936,7 +975,7 @@ mod tests {
             "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"table\\\": \\\"users\\\"}\"}}\n\n",
             "data: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
         ]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         assert_eq!(evs[0], ChatEvent::TextDelta("Hi".into()));
         assert_eq!(evs[1], ChatEvent::ToolCall(ToolCall { id: "t1".into(), name: "describe_table".into(), arguments: json!({"table": "users"}) }));
         assert_eq!(evs[2], ChatEvent::Usage { input: 12, output: 7 });
@@ -991,7 +1030,9 @@ mod tests {
     /// end of a finished answer.
     #[tokio::test]
     async fn cut_off_and_failed_streams_are_errors() {
-        let all = |s: BoxStream<'static, Result<ChatEvent>>| async move { s.collect::<Vec<_>>().await };
+        let all = |s: BoxStream<'static, Result<ChatEvent>>| async move {
+            s.filter(|e| futures::future::ready(!matches!(e, Ok(ChatEvent::Report(_))))).collect::<Vec<_>>().await
+        };
         // Anthropic: text, then the connection closes before message_stop.
         let evs = all(anthropic_stream(bytes_stream(vec![
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Half an ans\"}}\n\n",
@@ -1158,12 +1199,115 @@ mod tests {
             "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n",
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
         ]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         let first = evs.iter().find_map(|e| if let ChatEvent::Done { stop_reason } = e { Some(stop_reason.as_str()) } else { None });
         assert_eq!(first, Some("refusal"), "{evs:?}");
         let s = openai_stream(bytes_stream(vec!["data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n"]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         let first = evs.iter().find_map(|e| if let ChatEvent::Done { stop_reason } = e { Some(stop_reason.as_str()) } else { None });
         assert_eq!(first, Some("content_filter"), "{evs:?}");
+    }
+
+    /// What each provider's stream says about the request, merged as the
+    /// agent merges it; a field the stream doesn't give stays empty.
+    #[tokio::test]
+    async fn each_provider_reports_what_its_api_gives() {
+        let report = |s: BoxStream<'static, Result<ChatEvent>>| async move {
+            let mut r = ModelReport::default();
+            for e in s.collect::<Vec<_>>().await.into_iter().flatten() {
+                if let ChatEvent::Report(x) = e {
+                    r.merge(x);
+                }
+            }
+            r
+        };
+        // OpenAI (and Azure, OpenRouter, Ollama… on the same adapter): the
+        // model, cache and reasoning tokens, OpenRouter's cost.
+        let r = report(openai_stream(bytes_stream(vec![
+            "data: {\"id\":\"gen-9\",\"model\":\"openai/gpt-5\",\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"gen-9\",\"model\":\"openai/gpt-5\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":9,\"cost\":0.0021,\"prompt_tokens_details\":{\"cached_tokens\":32},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\ndata: [DONE]\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                request_id: Some("gen-9".into()),
+                model: Some("openai/gpt-5".into()),
+                input_tokens: Some(50),
+                output_tokens: Some(9),
+                cached_input_tokens: Some(32),
+                reasoning_tokens: Some(5),
+                cost: Some(0.0021),
+                ..Default::default()
+            }
+        );
+        // A local server that sends only the usage: only that.
+        let r = report(openai_stream(bytes_stream(vec!["data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"])))
+            .await;
+        assert_eq!(r, ModelReport { input_tokens: Some(4), output_tokens: Some(2), ..Default::default() });
+        // A server that sends no usage at all: nothing.
+        assert!(report(openai_stream(bytes_stream(vec!["data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n"]))).await.is_empty());
+        // Anthropic: the model and cache reads from message_start, output at the end.
+        let r = report(anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":16}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                model: Some("claude-sonnet-4".into()),
+                input_tokens: Some(20),
+                output_tokens: Some(7),
+                cached_input_tokens: Some(16),
+                ..Default::default()
+            }
+        );
+        let r = report(anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        ])))
+        .await;
+        assert_eq!((r.model, r.cached_input_tokens, r.input_tokens), (None, None, Some(3)));
+        // Gemini: the response id, model version, cached and thinking tokens.
+        let r = report(gemini_stream(bytes_stream(vec![
+            "data: {\"responseId\":\"resp-3\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":3,\"cachedContentTokenCount\":8,\"thoughtsTokenCount\":40}}\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                request_id: Some("resp-3".into()),
+                model: Some("gemini-2.5-pro".into()),
+                input_tokens: Some(11),
+                output_tokens: Some(3),
+                cached_input_tokens: Some(8),
+                reasoning_tokens: Some(40),
+                ..Default::default()
+            }
+        );
+        let r = report(gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}\n\n",
+        ])))
+        .await;
+        assert_eq!((r.request_id, r.cached_input_tokens, r.reasoning_tokens), (None, None, None));
+    }
+
+    /// The request id and rate limits in each provider's headers.
+    #[test]
+    fn headers_give_the_request_id_and_rate_limits() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+            }
+            ModelReport::from_headers(&m)
+        };
+        let openai = h(&[("x-request-id", "req_1"), ("x-ratelimit-remaining-requests", "499"), ("x-ratelimit-remaining-tokens", "29000")]);
+        assert_eq!((openai.request_id.as_deref(), openai.requests_remaining, openai.tokens_remaining), (Some("req_1"), Some(499), Some(29000)));
+        assert_eq!(h(&[("apim-request-id", "az-2")]).request_id.as_deref(), Some("az-2"), "Azure");
+        let anthropic = h(&[("request-id", "req_011"), ("anthropic-ratelimit-requests-remaining", "49"), ("anthropic-ratelimit-tokens-remaining", "7000")]);
+        assert_eq!((anthropic.request_id.as_deref(), anthropic.requests_remaining, anthropic.tokens_remaining), (Some("req_011"), Some(49), Some(7000)));
+        assert!(h(&[("content-type", "text/event-stream")]).is_empty(), "none of them: nothing");
     }
 }

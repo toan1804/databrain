@@ -76,6 +76,7 @@ async fn run(st: &AppState, conn: &str, sql: &str, pushdown: Option<bool>) -> Ve
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let out = st.engine.run_and_wait(&st.hub, r, None).await.unwrap();
     if let Some(e) = out.iter().find_map(|o| o.error.as_ref()) {
@@ -315,6 +316,7 @@ async fn mongodb_parts_on_a_real_server() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             let out = st.engine.run_and_wait(&st.hub, r, None).await.unwrap();
             out.iter().find_map(|o| o.error.clone()).expect("the part fails")

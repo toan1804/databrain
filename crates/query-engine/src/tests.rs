@@ -70,6 +70,7 @@ fn req(f: &Fixture, sql: &str) -> RunRequest {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     }
 }
 
@@ -1778,6 +1779,7 @@ async fn a_table_is_described_once_for_callers_together() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let hub = crate::EventHub::new(Arc::new(CollectingSink::default()));
     assert!(engine.run_and_wait(&hub, r("select 1"), None).await.unwrap().iter().all(|o| o.error.is_none()));
@@ -2321,6 +2323,7 @@ async fn another_process_lists_and_stops_a_run() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     // Over at once: the other engine never sees it.
     let quick = started(mcp.run(run("select 1")).unwrap());

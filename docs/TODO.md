@@ -25,6 +25,9 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 
 ## Traces (docs/design/ai-and-query-trace.md)
 
+- Inline completion and test data's "Generate values with AI" get no trace (single calls counted in `ai_usage`, §3.5).
+- A provider's rate limit on a refused request (429 with Retry-After) is in the step's error text, not in its report.
+
 - A combined query's join trace has its parts and the join, not yet the pushdown describes or each part's load into DuckDB (§4.1).
 - Databricks' renewed result links and the Oracle thin helper's own exec and fetch times aren't in the trace's server report yet (§4.2): the download code has no way to the stream.
 - A write in manual-commit mode opens its session while sending `BEGIN`: its trace shows that as `begin`, and the session as open already.

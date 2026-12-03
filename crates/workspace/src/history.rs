@@ -85,6 +85,8 @@ pub struct NewHistory {
     /// The statement's trace (the engine's `QueryTrace` as JSON: numbers and
     /// codes, no SQL or error text); `None` when tracing is off.
     pub trace_json: Option<String>,
+    /// The assistant's (or MCP client's) trace step that ran it.
+    pub ai_step: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS)]
@@ -188,8 +190,8 @@ impl Workspace {
         h.error = h.error.map(|e| databrain_connector_core::sql::redact_text(&e));
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO query_history (connection_id, sql, started_at, duration_ms, rows, status, error, origin, output_handle, result_id, group_id, group_join, run_id, stmt_index, trace_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO query_history (connection_id, sql, started_at, duration_ms, rows, status, error, origin, output_handle, result_id, group_id, group_join, run_id, stmt_index, trace_json, ai_step) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 h.connection_id,
                 h.sql,
@@ -206,6 +208,7 @@ impl Workspace {
                 h.run_id,
                 h.stmt_index,
                 h.trace_json,
+                h.ai_step,
             ],
         )?;
         let id = c.last_insert_rowid();

@@ -104,6 +104,7 @@ impl RunningScope {
             cancel: self.cancel.clone(),
             results: parking_lot::Mutex::new(vec![]),
             provider_id: self.provider_id.clone(),
+            trace: None,
         }
     }
 
@@ -261,6 +262,7 @@ impl ToolContext {
     /// a change made in the app. `None`: no limit.
     pub(super) fn time_limit(&self) -> Option<TimeLimit> {
         let after = self.engine.workspace().ai_query_time_limit()?;
+        super::note(|r| r.time_limit_secs = Some(after.as_secs()));
         Some(TimeLimit { after, reason: time_limit_reason(after) })
     }
 

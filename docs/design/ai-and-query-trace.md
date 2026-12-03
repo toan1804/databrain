@@ -118,7 +118,7 @@ Each row has ordered steps (`ai_trace_steps`). Step kinds:
 |---|---|---|
 | `user` | `Agent::run` after `add_ai_message(user)` | message id, mode, @-mentioned outputs, extra connections, knowledge tables retrieved (count, names) |
 | `model` | around `provider.chat_stream` in the step loop (every HTTP provider) | the provider's `ModelReport` (§3.5): model, timings, tokens, request id; plus tool calls asked for, chars sent, tool results `fit_context` dropped, outcome: `ok`, `empty`, `cut_off`, `error` (redacted text, HTTP status), `cancelled` |
-| `agent_tool` | a provider that runs its own agent (Kiro's `tool_call` updates that aren't DataBrain tools) | the tool's title, input and output cut to 4 KB and redacted, duration, status; DataBrain doesn't decide these, the provider does |
+| `agent_tool` | a provider that runs its own agent (Kiro's `tool_call` updates that aren't DataBrain tools) | the tool's title, the length of its input and output (not their text: a shell or a file read can print data and secrets redaction can't tell), duration, status; DataBrain doesn't decide these, the provider does |
 | `tool` | `ToolContext::call` | tool, connection used (`connection_used`, never the model's argument), args (redacted, SQL cut at 8 KB), decision and **rule** (§3.2), audit id, approval (§3.3), time limit, history ids or group id of the query it ran, result summary (§3.4), error |
 | `answer` | where `AgentEvent::Finished` is sent | message id, characters |
 | `end` | every way out of `run` | `done`, `steps_limit` ("Stopped after 12 steps"), `stopped` (Stop, the chat closed, MCP `notifications/cancelled`), `failed` |

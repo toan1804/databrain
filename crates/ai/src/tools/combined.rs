@@ -241,6 +241,7 @@ impl ToolContext {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: Some(Arc::new(AiParts { scope, masks: Box::new(masks) })),
+                    ai_step: super::current_step(),
                 },
                 Some(self.cancel.clone()),
                 limit.as_ref(),

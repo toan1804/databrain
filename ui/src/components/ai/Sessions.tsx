@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { Trash2 } from "lucide-react";
+import { Activity, Trash2 } from "lucide-react";
 import { api, toError } from "../../lib/api";
 import type { AiSessionRecord } from "../../lib/types";
 import { relativeTime } from "../../lib/util";
 import { useStore } from "../../store";
 import { useAi } from "../../aiStore";
 import { ConnDot } from "../ui";
+import { ConversationTrace } from "./ConversationTrace";
 
 export function Sessions() {
   const version = useAi((s) => s.sessionsVersion);
@@ -16,6 +17,7 @@ export function Sessions() {
   const toast = useStore((s) => s.toast);
   const [items, setItems] = useState<AiSessionRecord[]>([]);
   const [q, setQ] = useState("");
+  const [tracing, setTracing] = useState<string | null>(null);
 
   const load = useCallback(
     () =>
@@ -58,6 +60,17 @@ export function Sessions() {
                 )}
                 <button
                   className="icon-btn hidden h-5 w-5 group-hover:flex"
+                  aria-label={`Trace of ${s.title}`}
+                  title="Conversation trace"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTracing(s.id);
+                  }}
+                >
+                  <Activity size={11} />
+                </button>
+                <button
+                  className="icon-btn hidden h-5 w-5 group-hover:flex"
                   aria-label={`Delete ${s.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -94,6 +107,7 @@ export function Sessions() {
           );
         })}
       </div>
+      {tracing && <ConversationTrace sessionId={tracing} onClose={() => setTracing(null)} />}
     </div>
   );
 }

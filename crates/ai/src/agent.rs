@@ -68,7 +68,16 @@ pub enum AgentEvent {
         run_id: String,
         error: AiError,
     },
+    /// A step of the turn's trace, as recorded (traces on).
+    TraceStep {
+        session_id: String,
+        run_id: String,
+        step: Box<databrain_workspace::AiTraceStep>,
+    },
 }
+
+/// Tool results longer than this are cut before the model sees them.
+pub(crate) const TOOL_RESULT_CHARS: usize = 16_000;
 
 pub trait AgentSink: Send + Sync {
     fn emit(&self, e: AgentEvent);
@@ -552,6 +561,30 @@ impl Agent {
         sink: Arc<dyn AgentSink>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<String> {
+        let mut trace = None;
+        let r = self.run_traced(req, run_id, host, sink, cancel, &mut trace).await;
+        // However the turn ended, its trace says so.
+        if let Some(t) = trace {
+            match &r {
+                Ok(text) if text.ends_with(&format!("(Stopped after {} steps.)", self.max_steps)) => t.end("steps_limit", None),
+                Ok(_) => t.end("done", None),
+                Err(AiError::Cancelled) => t.end("stopped", None),
+                Err(e) => t.end("failed", Some(&e.to_string())),
+            }
+        }
+        r
+    }
+
+    /// [`Self::run`]; `trace`: the turn's, once it has one.
+    async fn run_traced(
+        &self,
+        req: AgentRequest,
+        run_id: String,
+        host: Arc<dyn ToolHost>,
+        sink: Arc<dyn AgentSink>,
+        cancel: tokio_util::sync::CancellationToken,
+        trace: &mut Option<Arc<crate::trace::Tracer>>,
+    ) -> Result<String> {
         let ws = self.engine.workspace().clone();
         let profile = ws.get_connection(&req.connection_id)?;
         if !profile.ai_policy.ai_enabled {
@@ -689,8 +722,28 @@ impl Agent {
             turn_text.push_str(&connections_hint(&profile.name, &others));
         }
         let turn = Message::user(turn_text);
-        ws.add_ai_message(&sid, "user", &serde_json::to_value(&turn).unwrap_or_default(), (None, None))?;
+        let user_message = ws.add_ai_message(&sid, "user", &serde_json::to_value(&turn).unwrap_or_default(), (None, None))?;
         messages.push(turn);
+        let user_at = crate::trace::now_ms();
+        // The turn's trace (traces on): its steps from here.
+        if ws.trace_enabled() {
+            *trace = crate::trace::Tracer::open(
+                ws.clone(),
+                databrain_workspace::NewAiTrace {
+                    id: run_id.clone(),
+                    session_id: Some(sid.clone()),
+                    caller: "app".into(),
+                    owner: self.engine.owner(),
+                    client: None,
+                    provider_id: Some(rec.id.clone()),
+                    provider_kind: Some(rec.kind.clone()),
+                    model: Some(model.clone()),
+                    connection_id: Some(profile.id.clone()),
+                },
+                Some((sink.clone(), sid.clone(), run_id.clone())),
+            );
+        }
+        let tracer = trace.clone();
 
         // Context.
         let retrieval_q = format!("{} {}", req.message, req.context.selection.clone().or(req.context.editor_sql.clone()).unwrap_or_default());
@@ -715,6 +768,22 @@ impl Agent {
                 retrieved.learned_joins += r.learned_joins;
             }
         }
+        if let Some(t) = &tracer {
+            t.add(databrain_workspace::NewAiStep {
+                kind: "user".into(),
+                started_at: user_at,
+                message_id: Some(user_message),
+                data: json!({
+                    "mode": req.mode,
+                    "mentions": req.context.mentions,
+                    "connections": others.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                    "knowledge_tables": retrieved.tables.len(),
+                    "knowledge": retrieved.tables.iter().take(20).collect::<Vec<_>>(),
+                    "no_database": offline,
+                }),
+                ..Default::default()
+            });
+        }
         let (system, tools) = if offline {
             (NO_DATABASE_PROMPT.to_string(), vec![])
         } else {
@@ -733,6 +802,7 @@ impl Agent {
             cancel: cancel.clone(),
             results: parking_lot::Mutex::new(req.context.result_id.clone().into_iter().chain(mentioned_ids).collect()),
             provider_id: Some(rec.id.clone()),
+            trace: tracer.clone(),
         };
 
         if let Some(kiro) = provider.as_kiro() {
@@ -741,6 +811,8 @@ impl Agent {
             let ws2 = ws.clone();
             let prompt = format!("[DataBrain context]\n{system}\n[/DataBrain context]\n\n{}", messages.last().map(|m| m.text.clone()).unwrap_or_default());
             let meter = crate::meter::Meter::default();
+            // Kiro runs its own steps: one model step for the turn.
+            let model_step = crate::trace::ModelStep::start(prompt.len(), 0);
             let turn = kiro
                 .run_turn(crate::kiro::KiroTurn {
                     session_id: sid.clone(),
@@ -763,12 +835,26 @@ impl Agent {
             if let Err(e) = ws.record_ai_credits(&rec.id, "chat", meter.credits()) {
                 tracing::warn!("couldn't record AI usage: {e}");
             }
+            if let Some(t) = &tracer {
+                let (outcome, err) = match &turn {
+                    Ok(_) => ("ok", None),
+                    Err(AiError::Cancelled) => ("cancelled", None),
+                    Err(e) => ("error", Some(e.to_string())),
+                };
+                let mut step = model_step.step(outcome, None, err.as_deref(), &rec.kind, None);
+                step.data["credits"] = json!(meter.credits());
+                step.data["note"] = json!("Kiro runs its own steps; DataBrain sees the tools it calls and the credits");
+                t.add(step);
+            }
             let text = turn?;
             let assistant = Message::assistant(text.clone(), vec![]);
             // An empty turn would break the conversation on other providers.
-            if !providers::is_empty_turn(&assistant) {
-                ws.add_ai_message(&sid, "assistant", &serde_json::to_value(&assistant).unwrap_or_default(), (None, None))?;
-            }
+            let mid = if !providers::is_empty_turn(&assistant) {
+                Some(ws.add_ai_message(&sid, "assistant", &serde_json::to_value(&assistant).unwrap_or_default(), (None, None))?)
+            } else {
+                None
+            };
+            answer_step(&tracer, mid, &text);
             sink.emit(AgentEvent::Finished { session_id: sid, run_id, text: text.clone() });
             return Ok(text);
         }
@@ -776,6 +862,20 @@ impl Agent {
         let mut final_text = String::new();
         for _step in 0..self.max_steps {
             fit_context(&mut messages, CONTEXT_CHARS);
+            let dropped = messages.iter().filter(|m| m.role == Role::Tool && m.text == RESULT_DROPPED).count();
+            let mut step = crate::trace::ModelStep::start(system.len() + messages.iter().map(|m| m.text.len()).sum::<usize>(), dropped);
+            // The model step, however it ended.
+            let record = |step: &crate::trace::ModelStep, outcome: &str, stop: Option<&str>, err: Option<&AiError>, message: Option<i64>| {
+                if let Some(t) = &tracer {
+                    let outcome = match err {
+                        Some(AiError::Cancelled) => "cancelled",
+                        Some(e) if e.to_string().contains("cut off") => "cut_off",
+                        Some(_) => "error",
+                        None => outcome,
+                    };
+                    t.add(step.step(outcome, stop, err.map(|e| e.to_string()).as_deref(), &rec.kind, message));
+                }
+            };
             let chat = ChatRequest {
                 model: model.clone(),
                 system: system.clone(),
@@ -784,10 +884,18 @@ impl Agent {
                 temperature: Some(0.2),
                 max_tokens: cfg.max_output_tokens,
             };
-            let mut stream = tokio::select! {
-                s = provider.chat_stream(chat) => s?,
-                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+            let stream = tokio::select! {
+                s = provider.chat_stream(chat) => s,
+                _ = cancel.cancelled() => Err(AiError::Cancelled),
             };
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    record(&step, "error", None, Some(&e), None);
+                    return Err(e);
+                }
+            };
+            step.headers();
             let mut text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut usage = (None, None);
@@ -796,19 +904,35 @@ impl Agent {
             loop {
                 let ev = tokio::select! {
                     ev = stream.next() => ev,
-                    _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                    _ = cancel.cancelled() => Some(Err(AiError::Cancelled)),
                 };
                 let Some(ev) = ev else { break };
-                match ev? {
+                let ev = match ev {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        record(&step, "error", stop_reason.as_deref(), Some(&e), None);
+                        return Err(e);
+                    }
+                };
+                match ev {
                     ChatEvent::TextDelta(t) => {
+                        step.first();
+                        step.chars_received += t.len();
                         text.push_str(&t);
                         sink.emit(AgentEvent::TextDelta { session_id: sid.clone(), run_id: run_id.clone(), text: t });
                     }
-                    ChatEvent::ToolCall(c) => calls.push(c),
+                    ChatEvent::ToolCall(c) => {
+                        step.first();
+                        step.tool_calls += 1;
+                        calls.push(c)
+                    }
                     ChatEvent::Usage { input, output } => {
                         usage = (Some(input as i64), Some(output as i64));
+                        step.report.input_tokens.get_or_insert(input);
+                        step.report.output_tokens = Some(output);
                         sink.emit(AgentEvent::Usage { session_id: sid.clone(), run_id: run_id.clone(), input, output });
                     }
+                    ChatEvent::Report(r) => step.report.merge(r),
                     ChatEvent::Done { stop_reason: r } => {
                         stop_reason.get_or_insert(r);
                     }
@@ -819,18 +943,22 @@ impl Agent {
                 // Not saved: Anthropic and Gemini refuse every later turn
                 // after an empty one. After tools have run, the answer so far
                 // stands; otherwise the user is told why nothing came back.
+                record(&step, "empty", stop_reason.as_deref(), None, None);
                 if !final_text.trim().is_empty() && empty_reply_is_normal(stop_reason.as_deref()) {
+                    answer_step(&tracer, None, &final_text);
                     sink.emit(AgentEvent::Finished { session_id: sid.clone(), run_id: run_id.clone(), text: final_text.clone() });
                     return Ok(final_text);
                 }
                 return Err(empty_reply_error(stop_reason.as_deref()));
             }
-            ws.add_ai_message(&sid, "assistant", &serde_json::to_value(&assistant).unwrap_or_default(), usage)?;
+            let mid = ws.add_ai_message(&sid, "assistant", &serde_json::to_value(&assistant).unwrap_or_default(), usage)?;
+            record(&step, "ok", stop_reason.as_deref(), None, Some(mid));
             messages.push(assistant);
             if !text.is_empty() {
                 final_text = text;
             }
             if calls.is_empty() {
+                answer_step(&tracer, Some(mid), &final_text);
                 sink.emit(AgentEvent::Finished { session_id: sid.clone(), run_id: run_id.clone(), text: final_text.clone() });
                 return Ok(final_text);
             }
@@ -852,8 +980,11 @@ impl Agent {
                 });
                 let o = ctx.call(&c.name, &c.arguments).await;
                 // Keep tool results bounded in the context window.
-                let content: String = if o.content.len() > 16_000 {
-                    format!("{}…(truncated)", &o.content[..o.content.char_indices().take_while(|(i, _)| *i < 16_000).last().map(|(i, _)| i).unwrap_or(0)])
+                let content: String = if o.content.len() > TOOL_RESULT_CHARS {
+                    format!(
+                        "{}…(truncated)",
+                        &o.content[..o.content.char_indices().take_while(|(i, _)| *i < TOOL_RESULT_CHARS).last().map(|(i, _)| i).unwrap_or(0)]
+                    )
                 } else {
                     o.content
                 };
@@ -871,8 +1002,22 @@ impl Agent {
             }
         }
         let msg = format!("{final_text}\n\n(Stopped after {} steps.)", self.max_steps);
+        answer_step(&tracer, None, &msg);
         sink.emit(AgentEvent::Finished { session_id: sid, run_id, text: msg.clone() });
         Ok(msg)
+    }
+}
+
+/// The turn's answer, as a trace step (the text stays in the transcript).
+fn answer_step(trace: &Option<Arc<crate::trace::Tracer>>, message_id: Option<i64>, text: &str) {
+    if let Some(t) = trace {
+        t.add(databrain_workspace::NewAiStep {
+            kind: "answer".into(),
+            started_at: crate::trace::now_ms(),
+            message_id,
+            data: json!({"chars": text.chars().count()}),
+            ..Default::default()
+        });
     }
 }
 

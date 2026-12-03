@@ -124,6 +124,11 @@ pub struct RunRequest {
     #[serde(skip)]
     #[ts(skip)]
     pub ai_parts: Option<std::sync::Arc<AiParts>>,
+    /// The assistant's (or MCP client's) trace step that runs it: kept with
+    /// its history rows. Only in-process callers set it, never the UI.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub ai_step: Option<i64>,
 }
 
 /// What the assistant's combined query may use: parts only on these

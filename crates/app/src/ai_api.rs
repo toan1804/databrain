@@ -366,7 +366,15 @@ impl ToolHost for UiHost {
             .ask(self.ui.as_ref(), "approval_request", json!({"run_id": self.run_id, "tool": tool, "summary": summary, "detail": detail}), self.wait)
             .await?;
         // Only `"approved": true` approves (not "true", not a missing key).
-        r.get("approved").and_then(|a| a.as_bool()).filter(|a| *a).map(|_| r.get("detail").cloned().unwrap_or_else(|| detail.clone()))
+        let approved = r.get("approved").and_then(|a| a.as_bool()).filter(|a| *a).map(|_| r.get("detail").cloned().unwrap_or_else(|| detail.clone()));
+        // Auto-approve answered: said to the gate for the trace (it takes the key off).
+        match approved {
+            Some(Value::Object(mut m)) if r.get("auto").and_then(Value::as_bool) == Some(true) => {
+                m.insert("__auto".into(), Value::Bool(true));
+                Some(Value::Object(m))
+            }
+            a => a,
+        }
     }
     async fn editor_state(&self) -> Option<Value> {
         self.ai.ask(self.ui.as_ref(), "editor_request", json!({"run_id": self.run_id, "tab_id": self.tab_id}), Duration::from_secs(10)).await

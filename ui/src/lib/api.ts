@@ -147,6 +147,8 @@ import type { UpdateProgress } from "./bindings/UpdateProgress";
 import type { TypeHints } from "./bindings/TypeHints";
 import type { TypedColumn } from "./bindings/TypedColumn";
 import type { QueryTrace } from "./bindings/QueryTrace";
+import type { AiTrace } from "./bindings/AiTrace";
+import type { AiTraceStep } from "./bindings/AiTraceStep";
 export type { ExportPhase, ExportProgressEvent, LoadProgressEvent, OracleAgentEvent, UpdateProgress };
 
 export const isTauri = (): boolean =>
@@ -534,6 +536,9 @@ export const api = {
   aiRespond: (requestId: string, response: unknown) => call<boolean>("ai_respond", { requestId, response }),
   aiSessions: (connectionId: string | null) => call<AiSessionRecord[]>("ai_sessions", { connectionId }),
   aiSessionMessages: (sessionId: string) => call<AiMessageRecord[]>("ai_session_messages", { sessionId }),
+  aiTraces: (sessionId: string) => call<AiTrace[]>("ai_traces", { sessionId }),
+  aiTraceSteps: (traceId: string, beforeSeq?: number) => call<AiTraceStep[]>("ai_trace_steps", { traceId, beforeSeq: beforeSeq ?? null }),
+  aiStepHistory: (stepId: number) => call<HistoryEntry[]>("ai_step_history", { stepId }),
   aiDeleteSession: (id: string) => call<void>("ai_delete_session", { id }),
   /** A chat closed in the panel (kept in history): its outputs may be freed for memory. */
   aiLeaveSession: (id: string) => call<void>("ai_leave_session", { id }),

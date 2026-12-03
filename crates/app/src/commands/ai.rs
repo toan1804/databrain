@@ -101,6 +101,24 @@ pub(crate) async fn ai_session_messages(state: State<'_, AppState>, session_id: 
     ai_api::session_messages(&state, &session_id)
 }
 
+/// A conversation's turns' traces, in order (MCP: `session_id` is the trace's id).
+#[tauri::command]
+pub(crate) async fn ai_traces(state: State<'_, AppState>, session_id: String) -> R<Vec<databrain_workspace::AiTrace>> {
+    Ok(state.workspace.ai_traces_of_session(&session_id)?)
+}
+
+/// A page of a trace's steps (the newest 200 before `before_seq`).
+#[tauri::command]
+pub(crate) async fn ai_trace_steps(state: State<'_, AppState>, trace_id: String, before_seq: Option<u32>) -> R<Vec<databrain_workspace::AiTraceStep>> {
+    Ok(state.workspace.ai_trace_steps(&trace_id, before_seq, databrain_workspace::ai_trace::STEPS_PAGE)?)
+}
+
+/// The queries a trace step ran (their history entries).
+#[tauri::command]
+pub(crate) async fn ai_step_history(state: State<'_, AppState>, step_id: i64) -> R<Vec<databrain_workspace::HistoryEntry>> {
+    Ok(state.workspace.history_of_ai_step(step_id)?)
+}
+
 #[tauri::command]
 pub(crate) async fn ai_leave_session(state: State<'_, AppState>, id: String) -> R<()> {
     ai_api::leave_session(&state, &id);

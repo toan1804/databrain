@@ -70,7 +70,7 @@ impl Inner {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     waited = started.elapsed();
                 }
-                r => return r.map(|resp| (resp, (tries > 0).then(|| (tries, waited.as_millis() as u64)))),
+                r => return r.map(|resp| (resp, (tries > 0).then_some((tries, waited.as_millis() as u64)))),
             }
         }
     }

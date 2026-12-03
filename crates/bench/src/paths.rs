@@ -229,6 +229,11 @@ fn ai_and_lineage(s: &mut Suite) {
     s.add("review_script_100", "the assistant proposes a 100-statement script", 15, Some((100.0, "statements")), move || {
         databrain_ai::policy::review_sql(&p, &medium)
     });
+    // A tool step's data with a 4 KB SQL argument, redacted and cut as it is saved.
+    let big_sql = format!("{} -- postgres://u:pw@h/db", "select 1, ".repeat(400));
+    s.add("trace_step_redact", "a tool call's trace step redacted and cut before it is saved", 1, None, move || {
+        databrain_workspace::ai_trace::step_data(&serde_json::json!({"args": {"sql": big_sql}, "decisions": ["approved", "executed"]})).len()
+    });
     // Ghost text's window (4,000 + 1,500 characters) holding a combined
     // statement, checked part by part before it is sent.
     let all = vec![
@@ -500,6 +505,59 @@ fn workspace(s: &mut Suite) {
         let ws = ws.clone();
         move || ws.list_history(&HistoryQuery { connection_id: Some("c2".into()), limit: Some(50), ..Default::default() }).expect("history").len()
     });
+    // The assistant's trace: a model request and five tool calls, written
+    // as a turn writes them; a conversation of 40 turns read back.
+    let session = ws
+        .save_ai_session(databrain_workspace::AiSessionRecord {
+            id: String::new(),
+            title: "bench".into(),
+            connection_id: None,
+            provider_id: None,
+            model: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .expect("session");
+    let trace_step = |kind: &str, i: i64| databrain_workspace::NewAiStep {
+        kind: kind.into(),
+        started_at: i,
+        duration_ms: Some(12),
+        tool: (kind == "tool").then(|| "run_query".into()),
+        decision: Some("executed".into()),
+        rule: Some(serde_json::json!([{"code": "ask_read"}])),
+        data: serde_json::json!({"args": {"sql": QUERY}, "results": [{"rows": 1200, "rows_sent": 50, "masked": ["email"]}]}),
+        ..Default::default()
+    };
+    let sid = session.id.clone();
+    let turn = move |id: &str| databrain_workspace::NewAiTrace {
+        id: id.into(),
+        session_id: Some(sid.clone()),
+        caller: "app".into(),
+        owner: "app:bench".into(),
+        ..Default::default()
+    };
+    for t in 0..40 {
+        ws.ai_trace_open(&turn(&format!("turn-{t}"))).expect("trace");
+        let steps: Vec<_> = (0..10).map(|i| trace_step(if i % 2 == 0 { "model" } else { "tool" }, i)).collect();
+        ws.ai_trace_add_steps(&format!("turn-{t}"), &steps).expect("steps");
+    }
+    s.add("ai_trace_steps_write", "a turn's model request and five tool calls saved to its trace", 2, None, {
+        let (ws, mut n) = (ws.clone(), 0usize);
+        move || {
+            n += 1;
+            let id = format!("w-{n}");
+            ws.ai_trace_open(&turn(&id)).expect("trace");
+            let steps: Vec<_> = (0..6).map(|i| trace_step(if i == 0 { "model" } else { "tool" }, i)).collect();
+            ws.ai_trace_add_steps(&id, &steps).expect("steps").len()
+        }
+    });
+    s.add("ai_trace_load", "a conversation's trace opens: 40 turns, 400 steps", 20, None, {
+        let (ws, sid) = (ws.clone(), session.id.clone());
+        move || {
+            let turns = ws.ai_traces_of_session(&sid).expect("traces");
+            turns.iter().take(40).map(|t| ws.ai_trace_steps(&t.id, None, 200).expect("steps").len()).sum::<usize>()
+        }
+    });
     s.add("history_search_20k", "a search in 20,000 history entries", 60, None, {
         let ws = ws.clone();
         move || ws.list_history(&HistoryQuery { search: Some("orders_42 revenue".into()), limit: Some(200), ..Default::default() }).expect("history").len()
@@ -569,6 +627,7 @@ fn engine(s: &mut Suite) {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             match engine.run(req).expect("run") {
                 RunResponse::Started { statements, .. } => {

@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod ai;
 pub mod ai_scope;
+pub mod ai_trace;
 mod connection_lookup;
 mod connections;
 mod history;
@@ -28,6 +29,7 @@ mod tests;
 
 pub use ai::{AiMessageRecord, AiProviderRecord, AiSessionRecord, AuditEntry};
 pub use ai_scope::{AiCatalog, ScopeRule, scope_allows};
+pub use ai_trace::{AiTrace, AiTraceStep, NewAiStep, NewAiTrace};
 pub use jobs::{
     FileFormat, Job, JobEdge, JobNode, JobNodeKind, JobRun, JobSchedule, JobStopAsk, JobSummary, LoadMode, MissedRuns, NodeRunRecord, NodeRunSummary,
     PendingMark, RETRY_DELAY, RunLimits, RunLogEntry, ScheduleMode, StepLimits, StepOwner, StepProgress, Watermark, duration_text, retry_delay,

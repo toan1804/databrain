@@ -567,6 +567,7 @@ impl QueryEngine {
                     run_id: Some(job_id.clone()),
                     stmt_index: Some(stmt.index as i64),
                     trace_json: trace.as_ref().map(crate::QueryTrace::to_json),
+                    ai_step: req.ai_step,
                 })
             });
 

@@ -73,6 +73,7 @@ fn req(conn: &str, tab: &str, sql: &str) -> RunRequest {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     }
 }
 
