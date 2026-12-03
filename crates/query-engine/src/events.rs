@@ -107,7 +107,8 @@ pub trait EventSink: Send + Sync {
 }
 
 /// Stage of a full export ([`QueryEngine::export_query`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPhase {
     /// Opening a session of its own.

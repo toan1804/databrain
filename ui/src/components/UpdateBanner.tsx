@@ -56,7 +56,13 @@ function useInstall(info: UpdateInfo | null | undefined, onFresh?: (i: UpdateInf
       return void api.openLink(now.download ?? now.url);
     }
     setProgress({ done: 0, total: null, finished: false });
-    const off = await onUpdateEvent((e) => setProgress((p) => ({ done: e.downloaded ?? p?.done ?? 0, total: e.total ?? p?.total ?? null, finished: !!e.finished || !!p?.finished })));
+    const off = await onUpdateEvent((e) =>
+      setProgress((p) =>
+        "finished" in e
+          ? { done: p?.done ?? 0, total: p?.total ?? null, finished: true }
+          : { done: e.downloaded, total: e.total ?? p?.total ?? null, finished: !!p?.finished },
+      ),
+    );
     try {
       // Restarts the app when it worked.
       await api.installUpdate();

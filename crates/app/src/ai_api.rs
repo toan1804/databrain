@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::api::AppState;
+use crate::events::{AuthEvent, KnowledgeEvent, payload};
 
 /// Events pushed to the UI.
 pub trait UiBridge: Send + Sync {
@@ -90,16 +91,16 @@ impl AppInteraction {
 impl Interaction for AppInteraction {
     async fn open_url(&self, url: &str) -> std::result::Result<(), AuthError> {
         *self.cancel.lock() = CancellationToken::new();
-        self.ui.emit(AUTH_EVENT, json!({"type": "browser_opened", "url": url}));
+        self.ui.emit(AUTH_EVENT, payload(AuthEvent::BrowserOpened { url: url.to_string() }));
         self.ui.open_url(url).map_err(AuthError::Flow)
     }
     async fn device_code(&self, prompt: &DeviceCodePrompt) {
         *self.cancel.lock() = CancellationToken::new();
         let _ = self.ui.open_url(prompt.verification_uri_complete.as_deref().unwrap_or(&prompt.verification_uri));
-        self.ui.emit(AUTH_EVENT, json!({"type": "device_code", "prompt": prompt}));
+        self.ui.emit(AUTH_EVENT, payload(AuthEvent::DeviceCode { prompt: prompt.clone() }));
     }
     async fn finished(&self) {
-        self.ui.emit(AUTH_EVENT, json!({"type": "finished"}));
+        self.ui.emit(AUTH_EVENT, payload(AuthEvent::Finished));
     }
     fn cancel_token(&self) -> CancellationToken {
         self.cancel.lock().clone()
@@ -276,7 +277,7 @@ pub async fn provider_sign_in(state: &AppState, id: &str) -> Result<()> {
             let ui = state.ui.clone();
             let terminal = terminal_setting(state);
             kiro.sign_in_browser(cancel, &terminal, |l| ui.emit(AUTH_EVENT, launch_event(l, "kiro-cli login"))).await.map_err(ai_err)?;
-            state.ui.emit(AUTH_EVENT, json!({"type": "finished"}));
+            state.ui.emit(AUTH_EVENT, payload(AuthEvent::Finished));
             cfg.auth = ProviderAuth::KiroBrowser;
         }
         _ => return Err(EngineError::new("invalid", "browser sign-in is available for OpenRouter and Kiro; other providers use API keys")),
@@ -294,8 +295,8 @@ pub fn terminal_setting(state: &AppState) -> TerminalSetting {
 /// Sign-in dialog event: a terminal runs `command`, or the user must run it.
 fn launch_event(l: &Launch, short: &str) -> Value {
     match l {
-        Launch::Opened { terminal } => json!({"type": "terminal_opened", "command": short, "terminal": terminal}),
-        Launch::Manual { command, reason } => json!({"type": "run_command", "command": command, "reason": reason}),
+        Launch::Opened { terminal } => payload(AuthEvent::TerminalOpened { command: short.to_string(), terminal: terminal.clone() }),
+        Launch::Manual { command, reason } => payload(AuthEvent::RunCommand { command: command.clone(), reason: reason.clone() }),
     }
 }
 
@@ -703,7 +704,7 @@ pub fn index_knowledge(state: &AppState, connection_id: &str, scope: Option<Vec<
         let ui2 = ui.clone();
         let c2 = cid.clone();
         let progress = move |schema: &str, done: usize, total: usize| {
-            ui2.emit(KNOWLEDGE_EVENT, json!({"type": "progress", "connection_id": c2, "schema": schema, "done": done, "total": total}));
+            ui2.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Progress { connection_id: c2.clone(), schema: schema.to_string(), done, total }));
         };
         let r = databrain_ai::knowledge::index_connection_with(&engine, &cid, None, full, &progress, &cancel).await;
         {
@@ -723,15 +724,15 @@ pub fn index_knowledge(state: &AppState, connection_id: &str, scope: Option<Vec<
             })
             .await;
             if let Ok(Ok(report)) = learned {
-                ui.emit(KNOWLEDGE_EVENT, json!({"type": "learned", "connection_id": cid, "report": report}));
+                ui.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Learned { connection_id: cid.clone(), report }));
             }
         }
         ui.emit(
             KNOWLEDGE_EVENT,
             match r {
-                Ok(report) => json!({"type": "finished", "connection_id": cid, "report": report}),
-                Err(databrain_ai::AiError::Cancelled) => json!({"type": "cancelled", "connection_id": cid}),
-                Err(e) => json!({"type": "failed", "connection_id": cid, "error": e.to_string()}),
+                Ok(report) => payload(KnowledgeEvent::Finished { connection_id: cid, report }),
+                Err(databrain_ai::AiError::Cancelled) => payload(KnowledgeEvent::Cancelled { connection_id: cid }),
+                Err(e) => payload(KnowledgeEvent::Failed { connection_id: cid, error: e.to_string() }),
             },
         );
     });
@@ -916,7 +917,7 @@ pub async fn learn_loop(ws: Arc<databrain_workspace::Workspace>, ui: Arc<dyn UiB
         let w = ws.clone();
         if let Ok(reports) = tokio::task::spawn_blocking(move || learn_new_history(&w)).await {
             for (id, r) in reports.into_iter().filter(|(_, r)| r.joins > 0 || r.tables > 0) {
-                ui.emit(KNOWLEDGE_EVENT, json!({"type": "learned", "connection_id": id, "report": r}));
+                ui.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Learned { connection_id: id.clone(), report: r }));
             }
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -942,7 +943,7 @@ pub async fn relearn(state: &AppState, connection_id: &str) -> Result<LearnRepor
     .await
     .map_err(|e| EngineError::new("internal", e.to_string()))?
     .map_err(ai_err)?;
-    state.ui.emit(KNOWLEDGE_EVENT, json!({"type": "learned", "connection_id": connection_id, "report": r}));
+    state.ui.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Learned { connection_id: connection_id.to_string(), report: r.clone() }));
     Ok(r)
 }
 

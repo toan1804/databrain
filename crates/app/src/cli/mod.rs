@@ -14,6 +14,24 @@ pub mod jobs;
 pub mod mcp;
 pub mod query;
 
+/// `work` as a process that runs queries as `kind` (`cli`, `jobs`, `mcp`):
+/// what it runs is listed in the other processes' Running now under that
+/// name (and stoppable from there), and leaves it when `work` ends, with the
+/// results it kept on disk.
+pub async fn as_process<T>(engine: &databrain_query_engine::QueryEngine, kind: &str, work: impl std::future::Future<Output = T>) -> T {
+    engine.set_owner_kind(kind);
+    let out = work.await;
+    end_process(engine);
+    out
+}
+
+/// A process that ran queries ends: they leave the other processes'
+/// Running now, and the results it kept on disk are deleted.
+pub fn end_process(engine: &databrain_query_engine::QueryEngine) {
+    engine.unpublish();
+    crate::api::remove_spill_folders(engine);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode {
     App,

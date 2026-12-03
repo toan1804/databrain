@@ -148,8 +148,10 @@ pub fn referenced_results(sql: &str) -> Vec<String> {
     let syntax = &crate::traits::DUCKDB.syntax;
     let b = sql.as_bytes();
     let n = b.len();
-    // Identifier bytes: ASCII word characters and any UTF-8 byte.
+    // Identifier bytes: ASCII word characters and any UTF-8 byte; `$` too
+    // after the first (DuckDB reads `a$b` as one name).
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let ident_end = |from: usize| (from..n).find(|&k| !(ident(b[k]) || (k > from && b[k] == b'$'))).unwrap_or(n);
     // Where the next token may start after `j`: past whitespace and
     // comments. DuckDB reads `results /* x */ . sales` and `results -- x\n
     // .sales` as `results.sales`, so the scanner must too (or the name goes
@@ -200,9 +202,9 @@ pub fn referenced_results(sql: &str) -> Vec<String> {
         // The schema: `results` or `"results"`, not part of a longer name.
         let schema_end = if b[i] == b'"' && sql.get(i + 1..i + 9).is_some_and(|w| w.eq_ignore_ascii_case("results\"")) {
             Some(i + 9)
-        } else if (i == 0 || !(ident(b[i - 1]) || b[i - 1] == b'.'))
+        } else if (i == 0 || !(ident(b[i - 1]) || b[i - 1] == b'.' || b[i - 1] == b'$'))
             && sql.get(i..i + 7).is_some_and(|w| w.eq_ignore_ascii_case("results"))
-            && b.get(i + 7).is_none_or(|a| !ident(*a))
+            && b.get(i + 7).is_none_or(|a| !ident(*a) && *a != b'$')
         {
             Some(i + 7)
         } else {
@@ -211,7 +213,7 @@ pub fn referenced_results(sql: &str) -> Vec<String> {
         let Some(schema_end) = schema_end else {
             i = match crate::sql::skip_token(sql, i, syntax) {
                 Some((end, _)) => end,
-                None if ident(b[i]) => (i..n).find(|&k| !ident(b[k])).unwrap_or(n),
+                None if ident(b[i]) => ident_end(i),
                 None => i + 1,
             };
             continue;
@@ -242,8 +244,7 @@ pub fn referenced_results(sql: &str) -> Vec<String> {
                     }
                     name
                 } else {
-                    let end = (j..n).find(|&k| !ident(b[k])).unwrap_or(n);
-                    sql[j..end].to_string()
+                    sql[j..ident_end(j)].to_string()
                 };
                 if !name.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
                     out.push(name);

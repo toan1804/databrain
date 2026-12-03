@@ -1727,6 +1727,56 @@ async fn the_mcp_server_follows_the_instant_client_folder_saved_by_the_app() {
     assert_eq!(client::default_dir(), None);
 }
 
+/// `dbr` and the job runner (`headless_state`) and the MCP server set up
+/// their drivers from the settings saved in the app, as the app does
+/// (`setup_drivers`): the results' memory budget chosen, and the Instant
+/// Client folder (read at start, or followed before each load).
+#[cfg(feature = "oracle")]
+#[tokio::test]
+async fn every_process_sets_up_drivers_from_the_saved_settings() {
+    use databrain_connector_oracle::client;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            client::set_reload(None);
+            client::set_trusted(None);
+            client::set_default_dir(None);
+        }
+    }
+    let _g = ORACLE_GLOBALS.lock().await;
+    let _reset = Reset;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let ic = dir.path().join("instantclient_23_26");
+    std::fs::create_dir_all(&ic).unwrap();
+    std::fs::write(ic.join(client::library_name()), b"oci").unwrap();
+    let d = ic.to_string_lossy().into_owned();
+    {
+        // Saved in the app.
+        let ws = Workspace::open(&path).unwrap();
+        ws.set_setting(RESULTS_MEMORY_SETTING, &serde_json::json!(300)).unwrap();
+        trust_oracle_client(&ws, &d).unwrap();
+        ws.set_setting(ORACLE_CLIENT_SETTING, &serde_json::json!(d)).unwrap();
+        client::set_trusted(None);
+    }
+
+    let st = crate::background::headless_state(dir.path()).unwrap();
+    assert_eq!(st.engine.outputs().budget(), 300 << 20, "dbr and the job runner: the chosen results memory");
+    assert_eq!(client::default_dir().as_deref(), Some(d.as_str()), "dbr and the job runner: the Instant Client folder");
+    remove_spill_folders(&st.engine);
+    client::set_default_dir(None);
+
+    let (engine, _hub) = crate::cli::mcp::engine(&path, Arc::new(Workspace::open(&path).unwrap()));
+    assert_eq!(engine.outputs().budget(), 300 << 20, "MCP: the chosen results memory");
+    if !client::loaded() {
+        // Read before the load, from the setting.
+        assert_eq!(client::default_dir(), None);
+        assert!(matches!(client::init_client(None, &[]), Err(client::InitError::Broken(e)) if e.contains(&d)));
+        assert_eq!(client::default_dir().as_deref(), Some(d.as_str()), "MCP: the Instant Client folder followed");
+    }
+    remove_spill_folders(&engine);
+}
+
 /// A password in a MongoDB/Neo4j connection string goes to the secret store
 /// on save, and ones kept in workspace.db before are moved at launch.
 #[test]

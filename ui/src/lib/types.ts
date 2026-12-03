@@ -536,15 +536,9 @@ export type AiUiRequest =
 
 
 
-export type AuthEvent =
-  | { type: "browser_opened"; url: string }
-  | { type: "device_code"; prompt: DeviceCodePrompt }
-  | { type: "terminal_opened"; command: string; terminal?: string }
-  /** No terminal could be opened (or the user runs it): show the command. */
-  | { type: "run_command"; command: string; reason?: string | null }
-  | { type: "finished" };
-
-
+/** Generated from `crates/app/src/events.rs`. */
+export type { AuthEvent } from "./bindings/AuthEvent";
+export type { KnowledgeEvent } from "./bindings/KnowledgeEvent";
 
 export type TerminalLaunch = { type: "opened"; terminal: string } | { type: "manual"; command: string; reason?: string | null };
 
@@ -556,18 +550,6 @@ export type TerminalLaunch = { type: "opened"; terminal: string } | { type: "man
 
 
 
-
-export type KnowledgeEvent =
-  | { type: "progress"; connection_id: string; schema: string; done: number; total: number }
-  | {
-      type: "finished";
-      connection_id: string;
-      report: { schemas: number; objects: number; changed: number; removed: number; errors: string[]; cancelled: boolean; skipped?: number };
-    }
-  | { type: "cancelled"; connection_id: string }
-  | { type: "failed"; connection_id: string; error: string }
-  /** Joins or table usage learned from query history (no toast). */
-  | { type: "learned"; connection_id: string; report: LearnReport };
 
 export interface OracleClientStatus {
   installed: boolean;

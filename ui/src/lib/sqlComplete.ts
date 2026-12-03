@@ -4,7 +4,7 @@
 // without CodeMirror); see components/sqlAssist.ts for the editor adapter.
 import type { ConnectorKind, DbObject, SchemaInfo } from "./types";
 import { duckFilesPrefix, mayHaveCatalog, schemaLabel } from "./catalog";
-import { traitsOf } from "./sourceTraits";
+import { type SourceTraits, traitsOf } from "./sourceTraits";
 import { blankLiterals, lexOptionsFor } from "./sqlText";
 import { quoteIdent } from "./util";
 
@@ -88,7 +88,7 @@ const EXPR_KEYWORDS = new Set(["select", "where", "on", "and", "or", "by", "havi
 
 /** Whether this database reads `\` as an escape inside `'…'` (MySQL, BigQuery, ClickHouse…). */
 export function backslashEscapes(kind: ConnectorKind): boolean {
-  return (traitsOf(kind) as unknown as { syntax?: { backslash_escapes?: boolean } }).syntax?.backslash_escapes === true;
+  return (traitsOf(kind) as { syntax?: SourceTraits["syntax"] }).syntax?.backslash_escapes === true;
 }
 
 // The lexer is shared with the rest of the UI (lib/sqlText.ts).
