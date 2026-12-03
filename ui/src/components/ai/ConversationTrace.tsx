@@ -13,11 +13,21 @@ import { Modal } from "../ui";
 /** Tools whose step ran queries: their query traces open from the step. */
 const QUERY_TOOLS = new Set(["run_query", "query_outputs", "get_sample_rows"]);
 
-/** A conversation's trace: each turn's steps on its own time axis. */
-export function ConversationTrace({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
+/** How long an MCP server's open trace may go without a step before it reads as ended (its process killed). */
+const MCP_QUIET_MS = 60_000;
+
+/** An MCP server's trace still running: not ended, and a step within the last minute. */
+export function mcpRunning(t: AiTrace, lastStepAt: number | undefined, now = Date.now()): boolean {
+  return t.ended_at == null && now - (lastStepAt ?? t.started_at) < MCP_QUIET_MS;
+}
+
+/** A conversation's trace (`sessionId`), or an MCP server process's (`traceId`): each turn's steps on its own time axis. */
+export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?: string; traceId?: string; onClose: () => void }) {
   const [turns, setTurns] = useState<AiTrace[] | null>(null);
   const [steps, setSteps] = useState<Record<string, AiTraceStep[]>>({});
-  const tick = useAi((s) => s.traceTicks[sessionId] ?? 0);
+  const tick = useAi((s) => (sessionId ? (s.traceTicks[sessionId] ?? 0) : 0));
+  // An MCP server's trace is written by another process: read again every 2 s while it runs.
+  const [poll, setPoll] = useState(0);
   const connections = useStore((s) => s.connections);
   const name = (id: string) => connections.find((c) => c.id === id)?.name ?? id;
   // What is loaded of each turn, kept across reloads (earlier pages too).
@@ -25,7 +35,7 @@ export function ConversationTrace({ sessionId, onClose }: { sessionId: string; o
 
   const load = useCallback(async () => {
     try {
-      const t = await api.aiTraces(sessionId);
+      const t = sessionId ? await api.aiTraces(sessionId) : await api.aiTrace(traceId!).then((x) => (x ? [x] : []));
       const before = known.current;
       // Only a turn that is new or changed (a running one) is read again: its newest page, merged.
       const changed = t.filter((x) => {
@@ -46,11 +56,17 @@ export function ConversationTrace({ sessionId, onClose }: { sessionId: string; o
     } catch (e) {
       useStore.getState().toast(toError(e).message, "error");
     }
-  }, [sessionId]);
+  }, [sessionId, traceId]);
   // Again as the running turn records steps.
   useEffect(() => {
     void load();
-  }, [load, tick]);
+  }, [load, tick, poll]);
+  const live = !!traceId && !!turns?.[0] && mcpRunning(turns[0], steps[turns[0].id]?.at(-1)?.started_at);
+  useEffect(() => {
+    if (!live) return;
+    const t = setTimeout(() => setPoll((p) => p + 1), 2000);
+    return () => clearTimeout(t);
+  }, [live, poll]);
 
   const earlier = async (t: AiTrace) => {
     const have = steps[t.id] ?? [];
@@ -61,7 +77,7 @@ export function ConversationTrace({ sessionId, onClose }: { sessionId: string; o
   };
 
   return (
-    <Modal title="Conversation trace" onClose={onClose} width={720}>
+    <Modal title={traceId ? "MCP client trace" : "Conversation trace"} onClose={onClose} width={720}>
       {turns === null ? (
         <p className="text-[12px] text-muted">Loading…</p>
       ) : turns.length === 0 ? (
@@ -72,11 +88,13 @@ export function ConversationTrace({ sessionId, onClose }: { sessionId: string; o
             const list = steps[t.id] ?? [];
             const end = turnEnd(t, list);
             return (
-              <section key={t.id} aria-label={`Turn ${i + 1}`}>
+              <section key={t.id} aria-label={t.caller === "mcp" ? "MCP client" : `Turn ${i + 1}`}>
                 <h3 className="mb-1 flex items-center gap-2 text-[12.5px] font-medium">
-                  Turn {i + 1}
+                  {t.caller === "mcp" ? (t.client ?? "MCP client") : `Turn ${i + 1}`}
                   <span className="font-normal text-muted">
-                    {[t.provider_kind, t.model].filter(Boolean).join(" · ")} · {endedText(t)} · {formatDuration(end - t.started_at)}
+                    {t.caller === "mcp"
+                      ? `${t.ended_at != null ? endedText(t) : live ? "Running" : "Ended without saying (its process stopped)"} · ${formatDuration(end - t.started_at)} · the client's model is not visible to DataBrain`
+                      : `${[t.provider_kind, t.model].filter(Boolean).join(" · ")} · ${endedText(t)} · ${formatDuration(end - t.started_at)}`}
                   </span>
                 </h3>
                 {list.length > 0 && list[0].seq > 1 && (
@@ -111,7 +129,12 @@ function Step({ step, bar, lines }: { step: AiTraceStep; bar: { left: number; wi
       useStore.getState().toast(toError(e).message, "error");
     }
   };
-  const label = step.kind === "tool" || step.kind === "agent_tool" ? (step.tool ?? STEP_LABEL[step.kind]) : (STEP_LABEL[step.kind] ?? step.kind);
+  const label =
+    step.kind === "summary"
+      ? `${step.tool ?? ""} (earlier)`
+      : step.kind === "tool" || step.kind === "agent_tool"
+        ? (step.tool ?? STEP_LABEL[step.kind])
+        : (STEP_LABEL[step.kind] ?? step.kind);
   return (
     <li className="rounded-md px-1.5 py-1 hover:bg-hover/40" aria-label={label}>
       <div className="grid grid-cols-[8rem_1fr_4.5rem] items-center gap-2 text-[11.5px]">

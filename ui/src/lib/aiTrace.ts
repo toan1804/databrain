@@ -167,6 +167,19 @@ export function stepLines(s: AiTraceStep, name: (id: string) => string = (id) =>
     case "answer":
       out.push(`${formatCount(num(d.chars) ?? 0)} characters`);
       break;
+    case "summary": {
+      // Older steps folded together (a busy MCP client): counts only.
+      const by = Object.entries((d.approved_by as Record<string, number> | undefined) ?? {}).map(([k, n]) => `${BY[k] ?? k} ${formatCount(n)}`);
+      out.push(
+        [`${formatCount(num(d.calls) ?? 0)} calls`, num(d.refused) ? `${formatCount(num(d.refused)!)} refused` : "", num(d.errors) ? `${formatCount(num(d.errors)!)} failed` : "", num(d.time_limit) ? `${formatCount(num(d.time_limit)!)} stopped at the time limit` : ""]
+          .filter(Boolean)
+          .join(", "),
+      );
+      if (by.length) out.push(by.join(", "));
+      out.push(`${formatDuration(num(d.total_ms) ?? 0)} in all, the longest ${formatDuration(num(d.longest_ms) ?? 0)}`);
+      if (d.audit_from != null) out.push(`In the audit log: entries ${String(d.audit_from)} to ${String(d.audit_to)}`);
+      break;
+    }
     case "end":
       out.push(ENDED[String(d.status)] ?? String(d.status ?? ""));
       break;

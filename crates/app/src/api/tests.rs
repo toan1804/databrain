@@ -1865,7 +1865,7 @@ async fn mcp_two_connections_ask_through_elicitation() {
     b.ai_policy.mcp_enabled = true;
     save_profile_update(&st, b);
 
-    let server = Arc::new(McpServer { engine: st.engine.clone(), hub: st.hub.clone() });
+    let server = Arc::new(McpServer::new(st.engine.clone(), st.hub.clone()));
     let (client_rx, server_tx) = tokio::io::duplex(1 << 16);
     let (server_rx, mut client_tx) = tokio::io::duplex(1 << 16);
     let srv = tokio::spawn(async move { server.serve(BufReader::new(server_rx), server_tx).await });
@@ -1964,7 +1964,7 @@ async fn mcp_combined_query_is_asked_once_through_the_client() {
     save_profile_update(&st, b);
     let sql = "with a as (@alpha select id from t), b as (@beta select id, v from u) select b.v from a join b on a.id = b.id";
 
-    let server = Arc::new(McpServer { engine: st.engine.clone(), hub: st.hub.clone() });
+    let server = Arc::new(McpServer::new(st.engine.clone(), st.hub.clone()));
     // The client learns how to write one from the tool's description.
     let tools = server.handle(&serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"})).await.unwrap();
     let run_query = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run_query").unwrap();
@@ -2058,7 +2058,7 @@ async fn mcp_unanswered_question_ends_the_call_and_is_not_asked_again() {
     let mut p = save_profile(&st, "quiet", cfg, None);
     p.ai_policy.mcp_enabled = true;
     save_profile_update(&st, p);
-    let server = Arc::new(McpServer { engine: st.engine.clone(), hub: st.hub.clone() });
+    let server = Arc::new(McpServer::new(st.engine.clone(), st.hub.clone()));
     let (client_rx, server_tx) = tokio::io::duplex(1 << 16);
     let (server_rx, mut client_tx) = tokio::io::duplex(1 << 16);
     let srv = tokio::spawn(async move { server.serve(BufReader::new(server_rx), server_tx).await });
@@ -2171,7 +2171,7 @@ async fn mcp_cancelled_call_stops_waiting() {
     let mut p = save_profile(&st, "asks", cfg, None);
     p.ai_policy.mcp_enabled = true;
     save_profile_update(&st, p);
-    let server = Arc::new(McpServer { engine: st.engine.clone(), hub: st.hub.clone() });
+    let server = Arc::new(McpServer::new(st.engine.clone(), st.hub.clone()));
     let (client_rx, server_tx) = tokio::io::duplex(1 << 16);
     let (server_rx, mut client_tx) = tokio::io::duplex(1 << 16);
     let srv = tokio::spawn(async move { server.serve(BufReader::new(server_rx), server_tx).await });

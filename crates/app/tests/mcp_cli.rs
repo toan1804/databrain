@@ -58,7 +58,7 @@ async fn the_mcp_server_leaves_nothing_behind() {
     };
     api::save_connection(&st, SaveConnectionArgs { profile, secret: None, clear_secret: false, extra_secrets: Default::default() }).unwrap();
 
-    let server = McpServer { engine: st.engine.clone(), hub: st.hub.clone() };
+    let server = McpServer::new(st.engine.clone(), st.hub.clone());
     let (client, server_io) = tokio::io::duplex(1 << 16);
     let (server_r, server_w) = tokio::io::split(server_io);
     let serving = tokio::spawn(async move { databrain_app::cli::mcp::serve_until_closed(&server, BufReader::new(server_r), server_w).await });
@@ -132,7 +132,7 @@ async fn the_mcp_server_stops_a_query_at_the_time_limit_saved_by_the_app() {
     // The MCP server's own engine on the same file, as `databrain mcp` opens it.
     let mcp_ws = Arc::new(Workspace::open(&path).unwrap());
     let (engine, hub) = databrain_app::cli::mcp::engine(&path, mcp_ws);
-    let server = McpServer { engine: engine.clone(), hub };
+    let server = McpServer::new(engine.clone(), hub);
     let call = |id: u64, sql: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "Shop", "sql": sql}}});
     let text = |r: &Value| r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
 
@@ -153,4 +153,80 @@ async fn the_mcp_server_stops_a_query_at_the_time_limit_saved_by_the_app() {
     let r = server.handle(&call(3, SLOW)).await.unwrap();
     assert!(text(&r).starts_with("ERROR: Stopped after 400 ms"), "{r}");
     assert!(engine.running().is_empty());
+}
+
+/// An MCP server process keeps one trace for all its calls: opened when the
+/// client says who it is, each call a step with its rule, ended when the
+/// client closes it; the app reads it from the workspace. A killed process
+/// leaves its trace open (and every call in the audit).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mcp_process_keeps_one_trace_the_app_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = AppState::new(Arc::new(Workspace::open_in_memory().unwrap()), Arc::new(MemoryStore::default()), Arc::new(Quiet), Arc::new(NoUi));
+    let mut cfg = ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None);
+    cfg.file_path = Some(dir.path().join("shop.db").to_string_lossy().into_owned());
+    let profile = ConnectionProfile {
+        id: String::new(),
+        name: "Shop".into(),
+        config: cfg,
+        color: None,
+        env: EnvTag::Dev,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() },
+        created_at: 0,
+        updated_at: 0,
+    };
+    let shop = api::save_connection(&st, SaveConnectionArgs { profile, secret: None, clear_secret: false, extra_secrets: Default::default() }).unwrap();
+    let session = |end: bool| {
+        let (engine, hub) = (st.engine.clone(), st.hub.clone());
+        async move {
+            let (client, server_io) = tokio::io::duplex(1 << 16);
+            let (r, w) = tokio::io::split(server_io);
+            let serving = tokio::spawn(async move {
+                if end {
+                    databrain_app::cli::mcp::serve_on(engine, hub, BufReader::new(r), w).await
+                } else {
+                    // Killed: served, but its end never runs.
+                    let server = McpServer::new(engine, hub);
+                    let out = databrain_app::cli::mcp::serve_until_closed(&server, BufReader::new(r), w).await;
+                    std::mem::forget(server);
+                    out
+                }
+            });
+            let (cr, mut cw) = tokio::io::split(client);
+            let mut lines = BufReader::new(cr).lines();
+            for m in [
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "Claude Code", "version": "2.1"}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_connections", "arguments": {}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "Shop", "sql": "select 1 as one"}}}),
+            ] {
+                cw.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+                lines.next_line().await.unwrap().expect("an answer");
+            }
+            cw.shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), serving).await.expect("the server ends").unwrap().unwrap();
+        }
+    };
+    session(true).await;
+    let ws = &st.workspace;
+    let traces = ws.ai_mcp_traces(10).unwrap();
+    assert_eq!(traces.len(), 1);
+    let t = &traces[0];
+    assert_eq!((t.caller.as_str(), t.client.as_deref(), t.status.as_deref()), ("mcp", Some("Claude Code 2.1"), Some("done")));
+    assert!(t.owner.starts_with("mcp:"), "{}", t.owner);
+    let steps = ws.ai_trace_steps(&t.id, None, 200).unwrap();
+    let tools: Vec<_> = steps.iter().filter(|s| s.kind == "tool").map(|s| s.tool.clone().unwrap()).collect();
+    assert_eq!(tools, ["list_connections", "run_query"]);
+    let rq = steps.iter().find(|s| s.tool.as_deref() == Some("run_query")).unwrap();
+    assert_eq!((rq.rule.clone(), rq.connection_id.as_deref()), (Some(json!([{"code": "auto_read"}])), Some(shop.id.as_str())));
+    assert_eq!(ws.history_of_ai_step(rq.id).unwrap().len(), 1, "the query names its step");
+    assert_eq!(steps.last().unwrap().kind, "end");
+
+    // Killed (its end never ran): the trace stays open; every call is in the audit.
+    session(false).await;
+    let traces = ws.ai_mcp_traces(10).unwrap();
+    assert_eq!(traces.len(), 2);
+    assert_eq!((traces[0].status.as_deref(), traces[0].ended_at), (None, None));
+    assert_eq!(ws.list_audit(50).unwrap().iter().filter(|a| a.tool == "run_query").count(), 4, "allowed and executed, twice");
 }

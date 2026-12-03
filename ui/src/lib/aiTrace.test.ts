@@ -81,4 +81,20 @@ describe("the assistant's trace in words", () => {
     // Still running: its last step's end.
     expect(turnEnd(turn({ started_at: 1000 }), [step({ started_at: 1200, duration_ms: 800 })])).toBe(2000);
   });
+
+  it("says what older steps folded into a summary did, in counts", () => {
+    const lines = stepLines(
+      step({
+        kind: "summary",
+        tool: "run_query",
+        data: { calls: 1500, refused: 12, errors: 3, time_limit: 1, total_ms: 90_000, longest_ms: 4200, approved_by: { mcp_client: 1400 }, audit_from: 7, audit_to: 3007 },
+      }),
+    );
+    expect(lines).toEqual([
+      "1,500 calls, 12 refused, 3 failed, 1 stopped at the time limit",
+      "approved by the MCP client 1,400",
+      "1m 30s in all, the longest 4.20 s",
+      "In the audit log: entries 7 to 3007",
+    ]);
+  });
 });

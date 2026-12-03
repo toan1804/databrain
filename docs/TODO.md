@@ -32,7 +32,6 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 - Databricks' renewed result links and the Oracle thin helper's own exec and fetch times aren't in the trace's server report yet (§4.2): the download code has no way to the stream.
 - A write in manual-commit mode opens its session while sending `BEGIN`: its trace shows that as `begin`, and the session as open already.
 
-- Over MCP, `list_running_queries` and `stop_query` run through `RunningScope` outside `ToolContext::call` (`mcp.rs`), so they have no `CallRecord`: the MCP trace (PR 4) must give them one.
 - A table the access rules deny reads as missing in `describe_table`, `get_sample_rows` and notes (the catalog hides it before the check), so those calls record no rule: the trace says "not available", as the model is told.
 
 ## Running queries (docs/design/running-queries.md)

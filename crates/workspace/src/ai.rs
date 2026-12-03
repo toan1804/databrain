@@ -188,6 +188,8 @@ impl Workspace {
         for id in &ids {
             self.delete_ai_session(id)?;
         }
+        // MCP servers' traces (no conversation): by when they began.
+        self.prune_mcp_traces(cutoff)?;
         Ok(ids.len())
     }
 

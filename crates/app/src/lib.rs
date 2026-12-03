@@ -454,6 +454,8 @@ pub fn run() {
             commands::ai::ai_sessions,
             commands::ai::ai_session_messages,
             commands::ai::ai_traces,
+            commands::ai::ai_mcp_traces,
+            commands::ai::ai_trace,
             commands::ai::ai_trace_steps,
             commands::ai::ai_step_history,
             commands::ai::ai_delete_session,

@@ -49,7 +49,11 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     engine.set_owner_kind("mcp");
-    serve_until_closed(&McpServer { engine, hub }, reader, writer).await
+    let server = McpServer::new(engine, hub);
+    let r = serve_until_closed(&server, reader, writer).await;
+    // The client closed it: its trace ends (a killed process leaves it open; its audit stays).
+    server.end_trace("done");
+    r
 }
 
 /// Serve MCP on stdin/stdout until the client closes it.

@@ -5,7 +5,7 @@ import { useAi } from "../../aiStore";
 import { api } from "../../lib/api";
 import type { AiTraceStep } from "../../lib/bindings/AiTraceStep";
 import { useStore } from "../../store";
-import { ConversationTrace } from "./ConversationTrace";
+import { ConversationTrace, mcpRunning } from "./ConversationTrace";
 
 const step = (seq: number, s: Partial<AiTraceStep>): AiTraceStep =>
   ({ id: seq, trace_id: "run-1", seq, kind: "tool", started_at: 1000 + seq * 10, duration_ms: 5, tool: null, connection_id: null, decision: null, rule: null, audit_id: null, message_id: null, group_id: null, data: {}, ...s }) as AiTraceStep;
@@ -63,5 +63,22 @@ describe("the conversation trace", () => {
     useAi.setState({ traceTicks: { s1: 1, other: 5 } });
     await new Promise((r) => setTimeout(r, 30));
     expect(vi.mocked(api.aiTraces).mock.calls.length).toBe(calls + 1);
+  });
+
+  it("shows an MCP server's trace, read again while its process runs", async () => {
+    const now = Date.now();
+    const mcp = { id: "m1", session_id: null, caller: "mcp", owner: "mcp:9", client: "Claude Code 2.1", provider_id: null, provider_kind: null, model: null, connection_id: null, started_at: now - 5000, ended_at: null, status: null, end_reason: null, steps: 1 };
+    const read = vi.spyOn(api, "aiTrace").mockResolvedValue(mcp as never);
+    vi.spyOn(api, "aiTraceSteps").mockResolvedValue([step(1, { tool: "list_tables", started_at: now - 1000 })]);
+    render(<ConversationTrace traceId="m1" onClose={() => {}} />);
+    const section = await screen.findByRole("region", { name: "MCP client" });
+    expect(section).toHaveTextContent("Claude Code 2.1");
+    expect(section).toHaveTextContent("Running");
+    expect(section).toHaveTextContent("the client's model is not visible to DataBrain");
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(1), { timeout: 3500 });
+    // Quiet for a minute without an end: its process stopped.
+    expect(mcpRunning(mcp as never, now - 61_000, now)).toBe(false);
+    expect(mcpRunning({ ...mcp, ended_at: now } as never, now, now)).toBe(false);
+    expect(mcpRunning(mcp as never, now - 1000, now)).toBe(true);
   });
 });
