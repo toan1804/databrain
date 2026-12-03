@@ -679,6 +679,24 @@ mod tests {
         Some(open(&cfg, creds).await.unwrap())
     }
 
+    /// The live tests make the same tables and users (both drivers' runs of
+    /// a check too): one at a time, whatever `--test-threads` says.
+    static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The drivers the live tests that take either run on:
+    /// `DATABRAIN_ORACLE_DRIVER` when set, else the thin one and, with
+    /// `DATABRAIN_ORACLE_LIB_DIR`, Instant Client (loaded from there).
+    fn live_drivers() -> Vec<String> {
+        if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
+            init_client(Some(&d)).unwrap();
+        }
+        match std::env::var("DATABRAIN_ORACLE_DRIVER") {
+            Ok(d) => vec![d],
+            Err(_) if std::env::var_os("DATABRAIN_ORACLE_LIB_DIR").is_some() => vec!["thin".into(), "instant_client".into()],
+            Err(_) => vec!["thin".into()],
+        }
+    }
+
     /// Live, thin driver: an expired password (ORA-28001) is refused as
     /// expired, and gets a new one as the user signs in (AUTH_NEWPASSWORD):
     /// with the current password only; then the new one signs in and the
@@ -686,6 +704,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_change_expired_password() {
+        let _one = LIVE.lock().await;
         change_expired_password("thin").await;
     }
 
@@ -693,6 +712,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_LIB_DIR (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_instant_client_change_expired_password() {
+        let _one = LIVE.lock().await;
         let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") else {
             panic!("live test: DATABRAIN_ORACLE_LIB_DIR not set (run with --ignored)");
         };
@@ -734,6 +754,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_driver() {
+        let _one = LIVE.lock().await;
         check_driver("thin").await;
     }
 
@@ -746,6 +767,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_xmltype_and_stop() {
+        let _one = LIVE.lock().await;
         use std::time::Duration;
         let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         if let Ok(q) = s.execute(databrain_connector_core::Statement::internal("drop table db_xml purge"), ExecOptions::default()).await {
@@ -826,6 +848,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_fingerprints_of_listed_owners() {
+        let _one = LIVE.lock().await;
         let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         let all = s.explorer_fingerprints().await.unwrap().unwrap();
         assert!(all.len() > 2, "{all:?}");
@@ -844,6 +867,7 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_LIB_DIR (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_instant_client_driver() {
+        let _one = LIVE.lock().await;
         let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") else {
             panic!("live test: DATABRAIN_ORACLE_LIB_DIR not set (run with --ignored)");
         };
@@ -1356,8 +1380,7 @@ mod tests {
         let _ = s.execute(databrain_connector_core::Statement::internal("drop table kb_ro purge"), ExecOptions::default()).await.unwrap().collect().await;
     }
 
-    /// Live: an array INSERT on each driver (DATABRAIN_ORACLE_DRIVER: thin
-    /// or instant_client, with DATABRAIN_ORACLE_LIB_DIR). In a session whose
+    /// Live: an array INSERT on each driver ([`live_drivers`]). In a session whose
     /// decimal separator is `,`, numbers written with it (as the load writes
     /// them) go into a NUMBER and a VARCHAR2 column as literals would, the
     /// session's settings stay as they were, every type goes in through its
@@ -1365,12 +1388,15 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_array_insert() {
-        use databrain_connector_core::{CancellationToken, Statement};
-        if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
-            init_client(Some(&d)).unwrap();
+        let _one = LIVE.lock().await;
+        for driver in live_drivers() {
+            array_insert(&driver).await;
         }
-        let driver = std::env::var("DATABRAIN_ORACLE_DRIVER").unwrap_or_else(|_| "thin".into());
-        let Some(s) = live(&driver).await else {
+    }
+
+    async fn array_insert(driver: &str) {
+        use databrain_connector_core::{CancellationToken, Statement};
+        let Some(s) = live(driver).await else {
             panic!("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         };
         let s = &s;
@@ -1437,7 +1463,13 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_change_password() {
-        let driver = std::env::var("DATABRAIN_ORACLE_DRIVER").unwrap_or_else(|_| "thin".into());
+        let _one = LIVE.lock().await;
+        for driver in live_drivers() {
+            change_password(driver).await;
+        }
+    }
+
+    async fn change_password(driver: String) {
         let Some(admin) = live_session(&driver, false).await else {
             panic!("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         };
@@ -1475,11 +1507,14 @@ mod tests {
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_roundtrip() {
-        // DATABRAIN_ORACLE_DRIVER=instant_client tests the thick driver (+ DATABRAIN_ORACLE_LIB_DIR).
-        if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
-            init_client(Some(&d)).unwrap();
+        let _one = LIVE.lock().await;
+        for driver in live_drivers() {
+            roundtrip(&driver).await;
         }
-        let Some(s) = live(&std::env::var("DATABRAIN_ORACLE_DRIVER").unwrap_or_else(|_| "thin".into())).await else {
+    }
+
+    async fn roundtrip(driver: &str) {
+        let Some(s) = live(driver).await else {
             panic!("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         };
         let r = s

@@ -2053,6 +2053,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "libc",
  "oracle",
  "reqwest",
  "secrecy",

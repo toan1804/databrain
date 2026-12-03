@@ -25,5 +25,9 @@ sha2 = "0.10.9"
 tokio = { version = "1.53.1", features = ["rt", "sync", "macros", "time", "net", "process", "io-util"] }
 tracing = "0.1"
 
+# Instant Client's own libraries are loaded from its folder first (client.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.189"
+
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }

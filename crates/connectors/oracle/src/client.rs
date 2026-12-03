@@ -234,6 +234,7 @@ pub fn init_client(dir: Option<&str>, extra: &[PathBuf]) -> Result<(), InitError
     let mut p = oracle::InitParams::new();
     check_trusted(&d).map_err(InitError::Changed)?;
     p.oracle_client_lib_dir(d.as_str()).map_err(|e| InitError::Load(e.to_string()))?;
+    preload_dependencies(Path::new(&d));
     // ODPI-C repeats its first load failure's text on later ones: the
     // folder named here is the one tried this time.
     p.init().map(|_| ()).map_err(|e| {
@@ -245,6 +246,39 @@ pub fn init_client(dir: Option<&str>, extra: &[PathBuf]) -> Result<(), InitError
         }
     })
 }
+
+/// Linux: Instant Client's own libraries that `libclntsh.so` needs
+/// (`libclntshcore.so.23.1`, `libnnz.so`), loaded from `dir` first. Its
+/// libraries carry no run path, so loaded by its full path `libclntsh.so`
+/// still looks for them on the library search path (`LD_LIBRARY_PATH`,
+/// ldconfig) and fails (DPI-1047: libnnz.so not found) for a folder the
+/// user chose or DataBrain installed. Already loaded, they are found by
+/// name. Done after the folder's libraries were checked ([`check_trusted`]);
+/// one that doesn't load is left for the driver's own error.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn preload_dependencies(dir: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut libs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("libclntshcore.so") || n.starts_with("libnnz")))
+        .collect();
+    // The core first: libnnz needs it.
+    libs.sort_by_key(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("libclntshcore")));
+    for lib in libs {
+        let Ok(c) = std::ffi::CString::new(lib.as_os_str().as_bytes()) else { continue };
+        // SAFETY: a C string path; the handle is kept (never closed), as the client stays loaded.
+        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        if h.is_null() {
+            tracing::debug!(lib = %lib.display(), "an Instant Client library didn't preload");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preload_dependencies(_dir: &Path) {}
 
 /// Instant Client is loaded in this process (once loaded, it stays).
 pub fn loaded() -> bool {

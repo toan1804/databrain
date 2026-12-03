@@ -333,21 +333,17 @@ jobs:
         run: npm ci && npm run build
 
       # Redshift needs an AWS cluster (DATABRAIN_REDSHIFT_HOST): not here.
-      - name: Live tests (Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server)
+      # One set of packages for every cargo call (one build: another set
+      # unifies other features and builds again). Instant Client first,
+      # installed as the app installs it (the install's own live test), so
+      # the Oracle tests run on both drivers; they take turns themselves.
+      - name: Live tests (Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server, Oracle, Neo4j)
         # Not here: Redshift (needs a cluster) and the MySQL CA file test (needs a
         # server certificate for 127.0.0.1 signed by a known CA; run it by hand).
-        run: cargo test -p databrain-connector-postgres -p databrain-connector-mysql -p databrain-connector-mongodb -p databrain-connector-clickhouse -p databrain-connector-mssql -p databrain-app --no-fail-fast -- --ignored --skip live_redshift --skip live_ca_file
-
-      # Instant Client installed as the app installs it (the install's own
-      # live test), then every Oracle live test on both drivers: the thin
-      # one by default, then the ones that pick theirs (DATABRAIN_ORACLE_DRIVER)
-      # on Instant Client.
-      - name: Live tests (Oracle, Neo4j)
         env:
           DATABRAIN_ORACLE_INSTALL_LIVE: ${{ runner.temp }}/oracle
         run: |
-          cargo test -p databrain-connector-oracle --lib -- --ignored --exact client::live_install::install_live
+          pkgs="-p databrain-connector-postgres -p databrain-connector-mysql -p databrain-connector-mongodb -p databrain-connector-clickhouse -p databrain-connector-mssql -p databrain-connector-oracle -p databrain-connector-neo4j -p databrain-app"
+          cargo test $pkgs -- --ignored --exact client::live_install::install_live
           export DATABRAIN_ORACLE_LIB_DIR="$(ls -d "$DATABRAIN_ORACLE_INSTALL_LIVE"/instantclient_*)"
-          # One at a time: the tests of both drivers make the same tables and users.
-          cargo test -p databrain-connector-oracle -p databrain-connector-neo4j --no-fail-fast -- --ignored --skip install_live --test-threads=1
-          DATABRAIN_ORACLE_DRIVER=instant_client cargo test -p databrain-connector-oracle --no-fail-fast -- --ignored --test-threads=1 live_array_insert live_change_password live_roundtrip
+          cargo test $pkgs --no-fail-fast -- --ignored --skip live_redshift --skip live_ca_file --skip install_live
