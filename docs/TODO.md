@@ -23,6 +23,11 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 
 - A tool call refused after a long approval wait (`call()`'s error entry) looks its `connection` up again: renamed, or closed to the provider meanwhile, the entry goes to the conversation's connection (the approval's own entry stays right).
 
+## Traces (docs/design/ai-and-query-trace.md)
+
+- Over MCP, `list_running_queries` and `stop_query` run through `RunningScope` outside `ToolContext::call` (`mcp.rs`), so they have no `CallRecord`: the MCP trace (PR 4) must give them one.
+- A table the access rules deny reads as missing in `describe_table`, `get_sample_rows` and notes (the catalog hides it before the check), so those calls record no rule: the trace says "not available", as the model is told.
+
 ## Running queries (docs/design/running-queries.md)
 
 - Not listed: catalog calls (listing, describe, completion), full exports, "Load into…" loads, EXPLAIN ANALYZE and connection tests (none goes through `QueryEngine::start`; exports and loads have Stop in the activity bar).

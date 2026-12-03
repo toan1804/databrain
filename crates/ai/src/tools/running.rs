@@ -146,7 +146,9 @@ impl RunningScope {
         if crate::access::check_sql(p, &r.sql).is_err() {
             return Err("not shared: it reads tables the assistant may not read");
         }
-        if p.config.kind == databrain_connector_core::ConnectorKind::Duckdb && self.on(p.clone()).check_sql_inputs(&r.sql, None, 1, "This query").is_err() {
+        if p.config.kind == databrain_connector_core::ConnectorKind::Duckdb
+            && super::unrecorded(|| self.on(p.clone()).check_sql_inputs(&r.sql, None, 1, "This query")).is_err()
+        {
             return Err("not shared: it reads results the assistant may not read");
         }
         if r.sql.contains('@') {
@@ -177,7 +179,9 @@ impl RunningScope {
 
     fn audit(&self, connection: Option<&str>, tool: &str, args: &Value, decision: &str, summary: &str) {
         tracing::info!(tool, decision, caller = ?self.caller, "AI tool call");
-        let _ = self.engine.workspace().add_audit(self.session_id.as_deref(), connection, tool, args, decision, Some(summary));
+        if let Ok(id) = self.engine.workspace().add_audit(self.session_id.as_deref(), connection, tool, args, decision, Some(summary)) {
+            super::note_audit(id);
+        }
     }
 
     /// `list_running_queries`.

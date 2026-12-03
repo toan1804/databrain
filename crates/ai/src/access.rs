@@ -252,7 +252,7 @@ pub fn check_sql(profile: &ConnectionProfile, sql: &str) -> Result<(), String> {
 }
 
 /// [`check_sql`], with the rule that refused.
-fn check_sql_rule(profile: &ConnectionProfile, sql: &str) -> Result<(), Refusal> {
+pub fn check_sql_rule(profile: &ConnectionProfile, sql: &str) -> Result<(), Refusal> {
     if !has_rules(&profile.ai_policy) {
         return Ok(());
     }
@@ -323,11 +323,16 @@ pub fn check_write_table(profile: &ConnectionProfile, table: &str) -> Result<(),
 
 /// Check one table the AI would read by name (`catalog.schema.table`).
 pub fn check_read_table(profile: &ConnectionProfile, table: &str) -> Result<(), String> {
+    read_table_refusal(profile, table).map_err(String::from)
+}
+
+/// [`check_read_table`], with the rule that refused.
+pub fn read_table_refusal(profile: &ConnectionProfile, table: &str) -> Result<(), Refusal> {
     if !has_rules(&profile.ai_policy) {
         return Ok(());
     }
     let name: TableName = table.split('.').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-    allowed(profile, &name, false).map_err(String::from)
+    allowed(profile, &name, false)
 }
 
 #[cfg(test)]

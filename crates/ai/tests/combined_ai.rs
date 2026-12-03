@@ -943,3 +943,50 @@ async fn a_combined_call_records_each_parts_rule() {
     assert!(!o.record.rules.contains(&Rule::CombinedOneApproval));
     assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
 }
+
+/// Each combined-only refusal records why, next to the part's own rule;
+/// nothing is asked for any of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_combined_refusal_records_its_rule() {
+    use databrain_ai::policy::{CombinedWhy, Rule};
+    let fx = Fx::new(open());
+    fx.crm("CRM", open());
+    let host = Host::yes();
+    let run = |sql: String, provider: Option<&'static str>| {
+        let ctx = fx.ctx(host.clone(), provider);
+        async move {
+            let o = ctx.call("run_query", &json!({"sql": sql})).await;
+            assert!(o.content.starts_with("ERROR"), "{}", o.content);
+            o.record.rules
+        }
+    };
+    let refused = |part: &str, why| Rule::CombinedRefused { part: Some(part.into()), why };
+    fx.conn("Lake", ConnectorKind::Duckdb, Some(fx.dir.join("lake.duckdb").to_string_lossy().into()), open(), EnvTag::Dev);
+    let rules = run(JOIN.replace("@CRM select id, name from customers", "@Lake select 1 as id, 'x' as name"), None).await;
+    assert_eq!(rules.last(), Some(&refused("c", CombinedWhy::DuckdbPart)), "{rules:?}");
+    let pg = |name: &str, policy: AiPolicy| {
+        let mut config = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::None);
+        config.host = Some("db.invalid".into());
+        fx.ws.save_connection(ConnectionProfile { name: name.into(), config, ai_policy: policy, ..blank() }).unwrap()
+    };
+    let only_user = pg("Pg", open());
+    let unknown = JOIN.replace("@CRM select id, name from customers", "@Pg select id, mystery(name) as name from customers");
+    let rules = run(unknown.clone(), None).await;
+    let mystery = Rule::UnknownFunctions { names: vec!["mystery".into()] };
+    let part = |id: &str, rule| Rule::Part { name: "c".into(), connection_id: id.into(), rule: Box::new(rule) };
+    assert_eq!(rules[rules.len() - 2..], [part(&only_user.id, mystery.clone()), refused("c", CombinedWhy::NeedsUser)], "{rules:?}");
+    let writable = pg("Pg writable", AiPolicy { allow_write: true, ..open() });
+    let rules = run(unknown.replace("@Pg", "@\"Pg writable\""), None).await;
+    assert_eq!(rules[rules.len() - 2..], [part(&writable.id, mystery), refused("c", CombinedWhy::MustRead)], "{rules:?}");
+    let local = fx.crm("Local only", AiPolicy { allowed_providers: vec!["local".into()], ..open() });
+    let rules = run(JOIN.replace("@CRM", "@\"Local only\""), Some("cloud")).await;
+    assert_eq!(rules.last(), Some(&part(&local.id, Rule::ProviderNotAllowed { connection_id: local.id.clone() })), "{rules:?}");
+    assert_eq!(rules.iter().filter(|r| matches!(r, Rule::ProviderNotAllowed { .. })).count(), 0, "only inside the part: {rules:?}");
+    // A plain query edited in the card into one with parts.
+    let mut asks = fx.ws.get_connection(&fx.shop.id).unwrap();
+    asks.ai_policy.run_query = RunQueryPolicy::Ask;
+    let o = ToolContext { profile: asks, ..fx.ctx(Host::editing(JOIN), None) }.call("run_query", &json!({"sql": "select 1"})).await;
+    assert!(o.content.contains("edited SQL reads other connections"), "{}", o.content);
+    assert_eq!(o.record.rules.last(), Some(&Rule::CombinedRefused { part: None, why: CombinedWhy::EditedParts }));
+    assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
+}

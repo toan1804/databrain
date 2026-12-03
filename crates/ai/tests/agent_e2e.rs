@@ -787,8 +787,12 @@ async fn ai_tools_use_output_handles_with_source_policies() {
     // Outputs from a connection with AI disabled are invisible and blocked.
     let o = ctx.call("list_outputs", &json!({})).await;
     assert!(o.content.contains("results.by_country") && !o.content.contains("secret"), "{}", o.content);
+    // Hiding an output is no refusal: the call records no rule.
+    assert!(o.record.rules.is_empty(), "{:?}", o.record.rules);
     let o = ctx.call("query_result", &json!({"result_id": "secret", "sql": "select * from result"})).await;
     assert!(o.content.contains("AI is disabled"), "{}", o.content);
+    let output = |handle: &str, rule| databrain_ai::policy::Rule::Output { handle: handle.into(), rule: Box::new(rule) };
+    assert_eq!(o.record.rules, [output("r2", databrain_ai::policy::Rule::AiOff)]);
     let o = ctx.call("query_outputs", &json!({"sql": "select * from results.by_country a join results.secret b using (country)"})).await;
     assert!(o.content.contains("AI is disabled"), "{}", o.content);
     // DuckDB over outputs (a self-join stands in for two sources).
@@ -800,8 +804,9 @@ async fn ai_tools_use_output_handles_with_source_policies() {
     let audit = f.ws.list_audit(20).unwrap();
     let ran = audit.iter().find(|a| a.tool == "query_outputs" && a.decision == "executed").expect("audited");
     assert_eq!(ran.connection_id.as_deref(), Some(engine.results_connection().unwrap().id.as_str()));
-    let o = ctx.call("query_outputs", &json!({"sql": "create table x as select 1"})).await;
-    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    let o = ctx.call("query_outputs", &json!({"sql": "create table x as select 1 from results.by_country"})).await;
+    assert!(o.content.contains("only runs read-only SQL"), "{}", o.content);
+    assert_eq!(o.record.rules, [databrain_ai::policy::Rule::ReadsOnly]);
     // run_query on the current (SQLite) connection with results.<name> runs on Results (DuckDB) instead.
     let o = ctx.call("run_query", &json!({"sql": "select country, total from results.by_country order by total desc"})).await;
     assert!(o.content.contains("Vietnam\t300"), "{}", o.content);
@@ -832,6 +837,7 @@ async fn ai_tools_use_output_handles_with_source_policies() {
     engine.outputs().remove(&part.handle).unwrap();
     let o = ctx.call("query_result", &json!({"result_id": open_join.handle, "sql": "select * from result"})).await;
     assert!(o.content.contains("no longer kept"), "{}", o.content);
+    assert_eq!(o.record.rules, [databrain_ai::policy::Rule::SourceGone]);
 
     // MCP: an MCP-enabled connection cannot read outputs of a connection
     // that is not shared with MCP.
@@ -843,6 +849,7 @@ async fn ai_tools_use_output_handles_with_source_policies() {
     let mcp = databrain_ai::ToolContext { caller: databrain_ai::Caller::Mcp, profile: shared, ..ctx };
     let o = mcp.call("query_outputs", &json!({"sql": "select * from results.by_country"})).await;
     assert!(o.content.contains("not shared with MCP"), "{}", o.content);
+    assert_eq!(o.record.rules, [output("r1", databrain_ai::policy::Rule::McpNotShared { connection_id: open.id.clone() })]);
 
     // A result larger than memory (on disk): the local aggregate and the
     // statistics say why they don't run (a long read from disk) and point
@@ -3631,17 +3638,17 @@ async fn tool_calls_record_their_rules() {
         .unwrap();
     let o = app.call("run_query", &json!({"sql": "select 1", "connection": "Other"})).await;
     assert!(o.content.starts_with("ERROR") && o.content.contains("allowed providers"), "{}", o.content);
-    assert_eq!(o.record.rules, [Rule::OtherConnection { id: other.id.clone() }, Rule::ProviderNotAllowed { connection_id: other.id.clone() }]);
+    assert_eq!(o.record.rules, [Rule::OtherConnection { connection_id: other.id.clone() }, Rule::ProviderNotAllowed { connection_id: other.id.clone() }]);
     let mcp = databrain_ai::ToolContext { provider_id: None, ..ctx(databrain_ai::Caller::Mcp, yes()) };
     let o = mcp.call("run_query", &json!({"sql": "select 1", "connection": "Other"})).await;
     assert!(o.content.contains("not shared with MCP"), "{}", o.content);
-    assert_eq!(o.record.rules, [Rule::OtherConnection { id: other.id.clone() }, Rule::McpNotShared { connection_id: other.id.clone() }]);
+    assert_eq!(o.record.rules, [Rule::OtherConnection { connection_id: other.id.clone() }, Rule::McpNotShared { connection_id: other.id.clone() }]);
     // With the provider it allows: that connection's review (it reads without asking).
     let o = databrain_ai::ToolContext { provider_id: Some("p2".into()), ..ctx(databrain_ai::Caller::Agent, yes()) }
         .call("run_query", &json!({"sql": "select 1", "connection": "Other"}))
         .await;
     assert!(o.content.contains("returned 1 row"), "{}", o.content);
-    assert_eq!(o.record.rules, [Rule::OtherConnection { id: other.id.clone() }, Rule::AutoRead]);
+    assert_eq!(o.record.rules, [Rule::OtherConnection { connection_id: other.id.clone() }, Rule::AutoRead]);
 
     // Around the call: app-only and editor tools over MCP, cut-off arguments.
     assert_eq!(mcp.call("run_job", &json!({"job": "x"})).await.record.rules, [Rule::AppOnlyTool]);
@@ -3649,6 +3656,11 @@ async fn tool_calls_record_their_rules() {
     let o = app.call("run_query", &json!({"_raw": "{\"sql\": \"sel"})).await;
     assert!(o.content.contains("not a complete JSON object"), "{}", o.content);
     assert_eq!(o.record.rules, [Rule::Malformed]);
+    // Running queries write their audit rows through their own scope: recorded too.
+    let o = app.call("stop_query", &json!({"id": "no-such-run"})).await;
+    assert!(o.content.contains("No query with id"), "{}", o.content);
+    let row = f.ws.list_audit(1).unwrap().remove(0);
+    assert_eq!((o.record.audit_ids.as_slice(), row.tool.as_str()), ([row.id].as_slice(), "stop_query"));
     // A tool with no rule records none, and still its audit row.
     let o = app.call("list_connections", &json!({})).await;
     assert!(o.record.rules.is_empty() && o.record.audit_ids.len() == 1, "{:?}", o.record);

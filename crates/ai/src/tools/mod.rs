@@ -164,7 +164,19 @@ pub(crate) fn note_rule(rule: Rule) {
     let _ = RECORD.try_with(|r| r.borrow_mut().rules.push(rule));
 }
 
-fn note_audit(id: i64) {
+/// Run `f` without recording into the current call: a check used only to
+/// filter what is shown, or repeated for the audit.
+pub(crate) fn unrecorded<T>(f: impl FnOnce() -> T) -> T {
+    RECORD.sync_scope(Default::default(), f)
+}
+
+/// A table access refusal as the call's error, its rule recorded.
+pub(crate) fn refused(r: crate::access::Refusal) -> AiError {
+    note_rule(r.rule);
+    AiError::Policy(r.reason)
+}
+
+pub(crate) fn note_audit(id: i64) {
     let _ = RECORD.try_with(|r| r.borrow_mut().audit_ids.push(id));
 }
 
@@ -198,7 +210,7 @@ impl ToolContext {
             "query_outputs" => results(),
             "search_schema" | "describe_table" | "find_join_path" | "index_tables" | "list_tables" | "run_query" => {
                 // Resolved again for the audit only: its rules are already in the record.
-                let Ok(target) = RECORD.sync_scope(Default::default(), || self.schema_target(args)) else { return self.profile.id.clone() };
+                let Ok(target) = unrecorded(|| self.schema_target(args)) else { return self.profile.id.clone() };
                 // SQL naming outputs on a connection other than DuckDB runs on Results (`run_query`).
                 let sql = args.get("sql").and_then(Value::as_str).unwrap_or("");
                 if name == "run_query"
@@ -342,7 +354,7 @@ impl ToolContext {
         let refs = self.conn_refs()?;
         let c = crate::jobs::resolve_conn(&refs, want)?;
         let p = self.engine.workspace().get_connection(&c.id)?;
-        note_rule(Rule::OtherConnection { id: p.id.clone() });
+        note_rule(Rule::OtherConnection { connection_id: p.id.clone() });
         // MCP hosts only see connections shared with them.
         if self.caller == Caller::Mcp && !p.ai_policy.mcp_enabled && !c.results {
             note_rule(Rule::McpNotShared { connection_id: p.id.clone() });

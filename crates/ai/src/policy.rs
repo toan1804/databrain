@@ -54,7 +54,7 @@ pub enum Rule {
     ProviderNotAllowed { connection_id: String },
     /// The tool's `connection` argument named another connection, whose
     /// policy applied (the rules after it are that connection's).
-    OtherConnection { id: String },
+    OtherConnection { connection_id: String },
     /// Over MCP: the connection isn't shared with MCP.
     McpNotShared { connection_id: String },
     /// Over MCP: a tool only DataBrain's assistant has (jobs).
@@ -67,6 +67,33 @@ pub enum Rule {
     Part { name: String, connection_id: String, rule: Box<Rule> },
     /// A combined query always takes one approval for all its parts.
     CombinedOneApproval,
+    /// A combined query's outer query (DuckDB, on Results), by its rule.
+    Outer { rule: Box<Rule> },
+    /// A combined query refused by a rule of combined queries (`part`: the
+    /// part's name, `None` for the outer query or the whole).
+    CombinedRefused { part: Option<String>, why: CombinedWhy },
+    /// An output (a result) the call reads, refused by its source's rule.
+    Output { handle: String, rule: Box<Rule> },
+    /// The output's source connection is gone, or an input is no longer kept.
+    SourceGone,
+    /// The source connection doesn't share result rows with the assistant.
+    RowsNotShared { connection_id: String },
+    /// A tool that only reads (`query_outputs`) was given SQL that doesn't.
+    ReadsOnly,
+}
+
+/// The rules of combined queries, besides each part's own connection's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombinedWhy {
+    /// A DuckDB part could read outputs without their masks.
+    DuckdbPart,
+    /// A part only the user may approve (it may write through a function).
+    NeedsUser,
+    /// A part, or the outer query, that doesn't only read.
+    MustRead,
+    /// SQL edited in the card into one with parts: the assistant must propose it.
+    EditedParts,
 }
 
 /// The access list that refused a table: its deny list, or an allow list it isn't on.
@@ -612,6 +639,13 @@ mod tests {
         let denied = Rule::TableDenied { table: "app.hr.pay".into(), list: TableList::ReadDeny };
         assert_eq!(serde_json::to_value(&denied).unwrap(), serde_json::json!({"code": "table_denied", "table": "app.hr.pay", "list": "read_deny"}));
         assert_eq!(serde_json::to_value(Rule::WritesOff { kind: StatementKind::Dml }).unwrap(), serde_json::json!({"code": "writes_off", "kind": "dml"}));
+        let refused = Rule::CombinedRefused { part: Some("c".into()), why: CombinedWhy::MustRead };
+        assert_eq!(serde_json::to_value(&refused).unwrap(), serde_json::json!({"code": "combined_refused", "part": "c", "why": "must_read"}));
+        let output = Rule::Output { handle: "r2".into(), rule: Box::new(Rule::RowsNotShared { connection_id: "c2".into() }) };
+        assert_eq!(
+            serde_json::to_value(&output).unwrap(),
+            serde_json::json!({"code": "output", "handle": "r2", "rule": {"code": "rows_not_shared", "connection_id": "c2"}})
+        );
     }
 
     /// `SELECT dbo.write_fn()` parses as a read; where the server has no
