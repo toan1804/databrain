@@ -827,6 +827,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             notices: e.notices,
             downloading: false,
             serverMs: e.server_ms ?? statements[posOf(e.index)]?.serverMs,
+            trace: e.trace ?? undefined,
           });
           if (e.result) next.activeIndex = e.index;
           if (run.connectionId) {
@@ -849,6 +850,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             status: cancelled ? "cancelled" : "error",
             error: e.error,
             durationMs: e.duration_ms,
+            trace: e.trace ?? undefined,
           });
           const st = statements[posOf(e.index)];
           if (!cancelled && st) next.errorRange = errorRange({ ...st.plan, sql: st.written ?? st.plan.sql }, e.error.position);

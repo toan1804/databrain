@@ -64,6 +64,34 @@ describe("History panel", () => {
   });
 });
 
+describe("History traces", () => {
+  it("shows an entry's trace from its menu, or says why it has none", async () => {
+    const user = userEvent.setup();
+    const toast = vi.fn();
+    useStore.setState({ toast });
+    const asked: number[] = [];
+    let trace: unknown = { phases: [{ phase: "server", start_us: 0, us: 9000 }], session: { cached: true } };
+    vi.spyOn(api, "historyTrace").mockImplementation(async (id) => {
+      asked.push(id);
+      return trace as never;
+    });
+    render(<HistoryPanel />);
+    await user.pointer({ keys: "[MouseRight]", target: await screen.findByText(/select count/) });
+    await user.click(screen.getByRole("button", { name: "Trace" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(asked).toEqual([7]);
+    expect(dialog.textContent).toContain("On the server");
+    expect(dialog.textContent).toContain("The session was open already.");
+    await user.keyboard("{Escape}");
+    // Traces off when it ran: no dialog, a note.
+    trace = null;
+    await user.pointer({ keys: "[MouseRight]", target: screen.getByText(/select count/) });
+    await user.click(screen.getByRole("button", { name: "Trace" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining("traces off"), "info"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
 describe("History search", () => {
   it("drops an older search's answer that arrives after the newer one's", async () => {
     const user = userEvent.setup();

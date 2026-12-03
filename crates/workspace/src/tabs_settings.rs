@@ -118,6 +118,18 @@ impl Workspace {
     }
 }
 
+/// Setting: keep a trace of each statement and of the assistant's work
+/// (docs/design/ai-and-query-trace.md §4.4). On unless set to `false`.
+pub const TRACE_SETTING: &str = "trace_enabled";
+
+impl Workspace {
+    /// Whether traces are kept ([`TRACE_SETTING`]), read each time (the MCP
+    /// server and the job runner follow a change made in the app).
+    pub fn trace_enabled(&self) -> bool {
+        self.get_setting(TRACE_SETTING).ok().flatten().and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+}
+
 /// Setting: stop a query the assistant or an MCP client runs after this
 /// many seconds (0 = no limit). The app saves whole minutes, 1 to 1440.
 pub const AI_QUERY_TIME_LIMIT_SETTING: &str = "ai_query_time_limit_secs";

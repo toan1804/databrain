@@ -44,7 +44,7 @@ pub fn stop_running(state: &AppState, id: &str) -> Result<StopOutcome> {
             crate::jobs::StopAsked::NotRunning => {}
         }
     }
-    if state.engine.cancel_with(id, STOPPED_FROM_HISTORY) {
+    if state.engine.cancel_with(id, databrain_query_engine::StopBy::History, STOPPED_FROM_HISTORY) {
         return Ok(StopOutcome::Stopped);
     }
     if state.workspace.running_ask_stop(id, STOPPED_FROM_HISTORY, now_ms())? {

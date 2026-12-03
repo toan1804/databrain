@@ -32,6 +32,13 @@ pub fn list_history(state: &AppState, query: HistoryQuery) -> Result<Vec<History
     Ok(state.workspace.list_history(&query)?)
 }
 
+/// History entry `id`'s trace, when it has one (traces on when it ran).
+pub fn history_trace(state: &AppState, id: i64) -> Result<Option<databrain_query_engine::QueryTrace>> {
+    // A trace a later version wrote with fields this one doesn't know still
+    // reads (unknown fields are ignored); one that doesn't parse is none.
+    Ok(state.workspace.history_trace(id)?.and_then(|t| serde_json::from_str(&t).ok()))
+}
+
 /// Every entry of these combined statements' groups (the join and its parts).
 pub fn history_groups(state: &AppState, group_ids: Vec<String>) -> Result<Vec<HistoryEntry>> {
     Ok(state.workspace.history_groups(&group_ids)?)

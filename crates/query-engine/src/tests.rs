@@ -646,7 +646,9 @@ async fn unfinished_statement_results_are_removed_from_the_store() {
             }
         });
         let (engine, r, stmt) = (f.engine.clone(), r.clone(), stmt.clone());
-        async move { engine.collect_stream(job, &r, &stmt, None, CancellationToken::new(), stream, Instant::now(), None, None).await }
+        async move {
+            engine.collect_stream(job, &r, &stmt, None, CancellationToken::new(), stream, &mut crate::trace::Clock::off(), Instant::now(), None, None).await
+        }
     };
 
     let ok = run("done", Some(Ok(StreamEvent::Done(ExecSummary::default())))).await.unwrap();
@@ -665,8 +667,9 @@ async fn unfinished_statement_results_are_removed_from_the_store() {
     tx.send(StreamEvent::Schema(schema.clone())).await;
     let engine = f.engine.clone();
     let (r2, s2) = (r.clone(), stmt.clone());
-    let reading =
-        tokio::spawn(async move { engine.collect_stream("dropped", &r2, &s2, None, CancellationToken::new(), stream, Instant::now(), None, None).await });
+    let reading = tokio::spawn(async move {
+        engine.collect_stream("dropped", &r2, &s2, None, CancellationToken::new(), stream, &mut crate::trace::Clock::off(), Instant::now(), None, None).await
+    });
     for _ in 0..100 {
         if f.engine.results().contains("dropped:0") {
             break;
@@ -709,7 +712,7 @@ async fn outputs_of_a_run_whose_tab_closed_are_freed() {
             assert!(j.tab_closed && j.cancel.is_cancelled());
         }
         // The statement runs as if the cancel came too late.
-        f.engine.clone().run_job(job, r, plan, CancellationToken::new(), None)
+        f.engine.clone().run_job(job, r, plan, CancellationToken::new(), None, Default::default())
     };
 
     run("open", false).await;
@@ -2128,8 +2131,8 @@ async fn a_run_is_listed_and_stopped_for_a_reason() {
     assert_eq!(f.engine.running().len(), 1, "the edit's claim isn't a running query");
     f.engine.jobs.lock().remove("claim");
 
-    assert!(f.engine.cancel_with(&job, "Stopped by the user in DataBrain (History)"));
-    assert!(f.engine.cancel_with(&job, "a second reason") || !f.engine.is_running(&job));
+    assert!(f.engine.cancel_with(&job, crate::StopBy::History, "Stopped by the user in DataBrain (History)"));
+    assert!(f.engine.cancel_with(&job, crate::StopBy::History, "a second reason") || !f.engine.is_running(&job));
     let evs = wait_job(&f, &job).await;
     let failed = evs.iter().find_map(|e| match e {
         JobEvent::StatementFailed { error, .. } => Some(error.clone()),
@@ -2177,7 +2180,7 @@ async fn a_waiter_sees_the_reason_on_statements_not_run() {
         tokio::spawn(async move {
             for _ in 0..500 {
                 if let Some(run) = engine.running().into_iter().next() {
-                    return engine.cancel_with(&run.id, "Stopped by the assistant");
+                    return engine.cancel_with(&run.id, crate::StopBy::Assistant, "Stopped by the assistant");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2376,4 +2379,182 @@ async fn an_ending_process_unpublishes_for_good() {
     assert!(f.engine.is_running(&job) && other(&f.ws).is_empty());
     f.engine.cancel(&job);
     wait_job(&f, &job).await;
+}
+
+// ------------------------------------------------------------------ traces
+
+/// The traces of a run's statements, from history, in run order.
+fn traces(f: &Fixture) -> Vec<Option<crate::QueryTrace>> {
+    let mut h = f.ws.list_history(&Default::default()).unwrap();
+    h.reverse();
+    h.iter().map(|e| f.ws.history_trace(e.id).unwrap().map(|t| serde_json::from_str(&t).expect("a trace"))).collect()
+}
+
+/// Each statement keeps its trace with its history row and sends it with
+/// its event: the first one opens the session and carries the run's plan
+/// time, the next ones find it open; a read says how many rows it fetched.
+#[tokio::test]
+async fn each_statement_keeps_its_trace() {
+    use crate::trace::Phase;
+    let f = fixture(EnvTag::None);
+    let job = started(f.engine.run(req(&f, "create table t(a int); insert into t values (1), (2), (3); select a from t")).unwrap());
+    let evs = wait_job(&f, &job).await;
+    let t: Vec<crate::QueryTrace> = traces(&f).into_iter().map(|t| t.expect("traced by default")).collect();
+    assert_eq!(t.len(), 3);
+    assert!(t[0].plan_us.is_some() && t[1].plan_us.is_none(), "the plan time is the first statement's");
+    assert_eq!(t[0].session.as_ref().map(|s| s.cached), Some(false), "{:?}", t[0]);
+    assert!(t[0].session.as_ref().unwrap().connect_us.is_some());
+    assert_eq!(t[2].session.as_ref().map(|s| s.cached), Some(true));
+    for p in [Phase::Session, Phase::Submit, Phase::Server] {
+        assert!(t[2].phase(p).is_some(), "{p:?}: {:?}", t[2].phases);
+    }
+    assert_eq!(t[2].fetch.as_ref().map(|x| x.rows), Some(3));
+    // Phases begin in order, and inside the statement's time.
+    let starts: Vec<u64> = t[2].phases.iter().map(|p| p.start_us).collect();
+    assert!(starts.windows(2).all(|w| w[0] <= w[1]), "{:?}", t[2].phases);
+    // The event carries the same trace.
+    let sent: Vec<_> = evs.iter().filter_map(|e| if let JobEvent::StatementFinished { trace, .. } = e { trace.clone() } else { None }).collect();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(*sent[2], t[2]);
+    assert!(!t[0].confirmed, "nothing to confirm");
+}
+
+/// With traces off nothing is kept or sent; History is as before.
+#[tokio::test]
+async fn traces_off_keep_nothing() {
+    let f = fixture(EnvTag::None);
+    f.ws.set_setting(databrain_workspace::TRACE_SETTING, &serde_json::json!(false)).unwrap();
+    let job = started(f.engine.run(req(&f, "select 1; select nope")).unwrap());
+    let evs = wait_job(&f, &job).await;
+    assert_eq!(traces(&f), [None, None]);
+    assert!(evs.iter().all(|e| !matches!(e, JobEvent::StatementFinished { trace: Some(_), .. } | JobEvent::StatementFailed { trace: Some(_), .. })));
+    let h = f.ws.list_history(&Default::default()).unwrap();
+    assert_eq!(h.len(), 2);
+    assert!(h[0].error.as_deref().is_some_and(|e| e.contains("nope")), "History keeps the error as before");
+    // On again: kept again, once the setting is read again (at most a second later).
+    f.ws.set_setting(databrain_workspace::TRACE_SETTING, &serde_json::json!(true)).unwrap();
+    let job = started(f.engine.run(req(&f, "select 1")).unwrap());
+    wait_job(&f, &job).await;
+    assert!(traces(&f).last().unwrap().is_none(), "read at most once a second");
+    *f.engine.trace_read.lock() = None;
+    let job = started(f.engine.run(req(&f, "select 1")).unwrap());
+    wait_job(&f, &job).await;
+    assert!(traces(&f).last().unwrap().is_some());
+}
+
+/// Waiting for the session (here the credential store, as a keychain
+/// prompt would) is the session's time, never the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_for_the_session_is_not_server_time() {
+    use crate::trace::Phase;
+    struct Slow;
+    impl SecretStore for Slow {
+        fn get(&self, _: &databrain_auth::SecretRef) -> std::result::Result<Option<SecretString>, databrain_auth::AuthError> {
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(None)
+        }
+        fn set(&self, _: &databrain_auth::SecretRef, _: &SecretString) -> std::result::Result<(), databrain_auth::AuthError> {
+            Ok(())
+        }
+        fn delete(&self, _: &databrain_auth::SecretRef) -> std::result::Result<(), databrain_auth::AuthError> {
+            Ok(())
+        }
+    }
+    let f = fixture_with_store(EnvTag::None, Arc::new(Slow));
+    let mut p = f.ws.get_connection(&f.conn_id).unwrap();
+    p.config.auth = AuthMethod::Password { user: "u".into() };
+    f.ws.save_connection(p).unwrap();
+    let job = started(f.engine.run(req(&f, "select 1")).unwrap());
+    wait_job(&f, &job).await;
+    let t = traces(&f).pop().flatten().unwrap();
+    let session = t.phase(Phase::Session).unwrap().us;
+    let server = t.phase(Phase::Server).unwrap().us;
+    assert!(session >= 500_000, "{t:?}");
+    assert!(t.session.as_ref().unwrap().credentials_us.unwrap() >= 500_000, "{t:?}");
+    assert!(server < 300_000, "the wait isn't the server's: {t:?}");
+}
+
+/// A stopped statement says who stopped it and how long it took to end:
+/// from History, the time limit, a plain Stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_statement_says_who_stopped_it() {
+    use crate::trace::{Phase, StopBy};
+    let f = fixture(EnvTag::None);
+    let stop_of = |f: &Fixture| traces(f).pop().flatten().unwrap().stop.expect("stopped");
+    // From History.
+    let mut r = req(&f, SLOW);
+    r.row_limit = None;
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    assert!(f.engine.cancel_with(&job, StopBy::History, "Stopped by the user in DataBrain (History)"));
+    wait_job(&f, &job).await;
+    let s = stop_of(&f);
+    assert_eq!(s.by, StopBy::History);
+    assert!(s.stop_us.is_some());
+    assert!(traces(&f).pop().flatten().unwrap().phase(Phase::Stop).is_some());
+    // A plain Stop.
+    let mut r = req(&f, SLOW);
+    (r.row_limit, r.tab_id) = (None, "tab2".into());
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    assert!(f.engine.cancel(&job));
+    wait_job(&f, &job).await;
+    assert_eq!(stop_of(&f).by, StopBy::Stop);
+    // The time limit.
+    let hub = EventHub::new(Arc::new(CollectingSink::default()));
+    let limit = TimeLimit { after: Duration::from_millis(200), reason: "Stopped after 200 ms (the limit)".into() };
+    let mut r = req(&f, SLOW);
+    (r.row_limit, r.confirmed, r.tab_id, r.origin) = (None, true, "ai:chat".into(), Origin::Ai);
+    f.engine.run_and_wait_within(&hub, r, None, Some(&limit)).await.unwrap();
+    assert_eq!(stop_of(&f).by, StopBy::TimeLimit);
+    // Its tab closed.
+    let mut r = req(&f, SLOW);
+    (r.row_limit, r.tab_id) = (None, "tab3".into());
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    f.engine.close_tab("tab3");
+    wait_job(&f, &job).await;
+    assert_eq!(stop_of(&f).by, StopBy::TabClosed);
+    // A statement that ended on its own wasn't stopped.
+    let job = started(f.engine.run(req(&f, "select 1")).unwrap());
+    wait_job(&f, &job).await;
+    assert!(traces(&f).pop().flatten().unwrap().stop.is_none());
+}
+
+/// The trace holds numbers and DataBrain's codes, never the SQL, a secret
+/// in it, or the error's text; History keeps its redacted error as before.
+#[tokio::test]
+async fn a_trace_holds_no_sql_or_error_text() {
+    let f = fixture(EnvTag::None);
+    let job = started(f.engine.run(req(&f, "CREATE USER u IDENTIFIED BY 'pw-secret-1'")).unwrap());
+    wait_job(&f, &job).await;
+    let h = f.ws.list_history(&Default::default()).unwrap();
+    let raw = f.ws.history_trace(h[0].id).unwrap().expect("a failed statement is traced too");
+    for leak in ["pw-secret-1", "CREATE", "USER", "syntax", "near"] {
+        assert!(!raw.to_lowercase().contains(&leak.to_lowercase()), "{leak} in {raw}");
+    }
+    assert!(raw.contains("\"phases\"") && raw.contains("\"session\""), "{raw}");
+    let error = h[0].error.as_deref().unwrap();
+    assert!(!error.contains("pw-secret-1") && !h[0].sql.contains("pw-secret-1"), "History redacts as before: {error} / {}", h[0].sql);
+}
+
+/// A run that was confirmed says so on its first statement.
+#[tokio::test]
+async fn a_confirmed_run_says_so() {
+    let f = fixture(EnvTag::Prod);
+    let job = started(f.engine.run(req(&f, "select 1")).unwrap());
+    wait_job(&f, &job).await;
+    assert!(!traces(&f).pop().flatten().unwrap().confirmed, "a read on production isn't asked");
+    let mut r = req(&f, "create table t(a int)");
+    assert!(matches!(f.engine.run(r.clone()).unwrap(), RunResponse::NeedsConfirmation { .. }));
+    r.confirmed = true;
+    let job = started(f.engine.run(r).unwrap());
+    wait_job(&f, &job).await;
+    assert!(traces(&f).pop().flatten().unwrap().confirmed);
+    // Confirmed where nothing asked (a caller that always confirms): not said.
+    let mut r = req(&f, "select 2");
+    r.confirmed = true;
+    let job = started(f.engine.run(r).unwrap());
+    wait_job(&f, &job).await;
+    assert!(!traces(&f).pop().flatten().unwrap().confirmed);
 }

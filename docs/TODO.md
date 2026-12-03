@@ -25,6 +25,9 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 
 ## Traces (docs/design/ai-and-query-trace.md)
 
+- A combined query's join trace has its parts and the join, not yet the pushdown describes or each part's load into DuckDB (§4.1).
+- A write in manual-commit mode opens its session while sending `BEGIN`: its trace shows that as `begin`, and the session as open already.
+
 - Over MCP, `list_running_queries` and `stop_query` run through `RunningScope` outside `ToolContext::call` (`mcp.rs`), so they have no `CallRecord`: the MCP trace (PR 4) must give them one.
 - A table the access rules deny reads as missing in `describe_table`, `get_sample_rows` and notes (the catalog hides it before the check), so those calls record no rule: the trace says "not available", as the model is told.
 

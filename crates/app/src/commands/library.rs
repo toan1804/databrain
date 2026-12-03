@@ -58,6 +58,11 @@ pub(crate) async fn list_history(state: State<'_, AppState>, query: HistoryQuery
 }
 
 #[tauri::command]
+pub(crate) async fn history_trace(state: State<'_, AppState>, id: i64) -> R<Option<databrain_query_engine::QueryTrace>> {
+    api::history_trace(&state, id)
+}
+
+#[tauri::command]
 pub(crate) async fn history_groups(state: State<'_, AppState>, group_ids: Vec<String>) -> R<Vec<HistoryEntry>> {
     api::history_groups(&state, group_ids)
 }

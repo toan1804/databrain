@@ -362,8 +362,8 @@ fn schema_version_guard_and_backup() {
     {
         let c = Connection::open(&path).unwrap();
         c.pragma_update(None, "user_version", 19i64).unwrap();
-        // Undo v30, v29, v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
-        c.execute_batch("DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
+        // Undo v31, v30, v29, v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
+        c.execute_batch("DROP TABLE ai_trace_steps; DROP TABLE ai_traces; ALTER TABLE query_history DROP COLUMN run_id; ALTER TABLE query_history DROP COLUMN stmt_index; ALTER TABLE query_history DROP COLUMN trace_json; ALTER TABLE query_history DROP COLUMN ai_step; DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
         // Undo v20, as an older version left it: schema `s`
         // indexed in full (index scope `*`), `hr.teams` indexed on its own,
         // and `hr.salaries` only seen in the explorer.
@@ -425,6 +425,7 @@ fn history_search_words_and_filters() {
             result_id: None,
             group_id: None,
             group_join: false,
+            ..Default::default()
         })
         .unwrap();
     };
@@ -466,6 +467,7 @@ fn history_tabs_settings() {
             result_id: (i == 0).then(|| "job:0".to_string()),
             group_id: None,
             group_join: false,
+            ..Default::default()
         })
         .unwrap();
     }
@@ -773,7 +775,7 @@ fn an_earlier_draft_of_v22_is_repaired() {
         // At v22, which then held v23's tables too: v23 runs over them.
         // Later migrations are taken back too, so they can run again.
         c.pragma_update(None, "user_version", 22i64).unwrap();
-        c.execute_batch("DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
+        c.execute_batch("DROP TABLE ai_trace_steps; DROP TABLE ai_traces; ALTER TABLE query_history DROP COLUMN run_id; ALTER TABLE query_history DROP COLUMN stmt_index; ALTER TABLE query_history DROP COLUMN trace_json; ALTER TABLE query_history DROP COLUMN ai_step; DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
         c.execute_batch(
             "DROP TABLE job_after_pending; \
              CREATE TABLE job_after_pending (job_id TEXT PRIMARY KEY, after TEXT NOT NULL, added_at INTEGER NOT NULL); \
@@ -892,4 +894,29 @@ fn history_groups_and_the_connection_filter() {
     // Deleting a group: its entries only.
     assert!(ws.delete_history_group("j1:0").unwrap().is_empty());
     assert_eq!(ids(HistoryQuery::default()), vec![odd, j2, only_a, solo]);
+}
+
+/// A statement's trace is kept with its history row and read on its own;
+/// traces are on unless turned off.
+#[test]
+fn a_history_row_keeps_its_trace() {
+    let ws = Workspace::open_in_memory().unwrap();
+    assert!(ws.trace_enabled(), "on by default");
+    let traced = ws
+        .add_history(NewHistory {
+            sql: "select 1".into(),
+            trace_json: Some(r#"{"phases":[]}"#.into()),
+            run_id: Some("job".into()),
+            stmt_index: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    let plain = ws.add_history(NewHistory { sql: "select 2".into(), ..Default::default() }).unwrap();
+    assert_eq!(ws.history_trace(traced).unwrap().as_deref(), Some(r#"{"phases":[]}"#));
+    assert_eq!(ws.history_trace(plain).unwrap(), None);
+    assert_eq!(ws.history_trace(999).unwrap(), None, "no such row");
+    ws.set_setting(crate::TRACE_SETTING, &serde_json::json!(false)).unwrap();
+    assert!(!ws.trace_enabled());
+    ws.set_setting(crate::TRACE_SETTING, &serde_json::json!("nonsense")).unwrap();
+    assert!(ws.trace_enabled(), "unreadable: the default");
 }

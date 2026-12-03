@@ -25,6 +25,19 @@ impl QueryEngine {
 
     /// The session of `tab_id` for SQL from `origin` (see [`Self::sandboxed`]).
     pub(crate) async fn session_for(&self, connection_id: &str, tab_id: &str, origin: Origin) -> Result<Arc<dyn Session>> {
+        self.session_traced(connection_id, tab_id, origin, &mut crate::trace::SessionTrace::default()).await
+    }
+
+    /// [`Self::session_for`], saying in `trace` how the session was got
+    /// (cached, or opened and what that took).
+    pub(crate) async fn session_traced(
+        &self,
+        connection_id: &str,
+        tab_id: &str,
+        origin: Origin,
+        trace: &mut crate::trace::SessionTrace,
+    ) -> Result<Arc<dyn Session>> {
+        let us = |from: Instant| Some(from.elapsed().as_micros() as u64);
         let sandbox = self.sandboxed(connection_id, origin)?;
         let key = (connection_id.to_string(), tab_id.to_string());
         {
@@ -36,14 +49,19 @@ impl QueryEngine {
                 }
                 Some(s) => {
                     *s.last_used.lock() = Instant::now();
+                    trace.cached = true;
                     return Ok(s.session.clone());
                 }
                 None => {}
             }
         }
         let gate = ConnectGate::enter(&self.connecting, &key);
+        let waited = Instant::now();
         let _g = gate.gate.lock().await;
+        trace.wait_us = us(waited).filter(|w| *w >= 1000);
+        // Another caller opened it meanwhile.
         if let Some(s) = self.sessions.lock().get(&key).filter(|s| s.sandboxed || !sandbox) {
+            trace.cached = true;
             return Ok(s.session.clone());
         }
         let mut profile = self.workspace.get_connection(connection_id)?;
@@ -64,17 +82,28 @@ impl QueryEngine {
         }
         let connector = self.registry.get(profile.config.kind)?;
         let creds = self.credentials(&profile)?;
+        let prepared = Instant::now();
         connector.prepare(&profile.config).await?;
         self.preflight(&profile.config).await?;
+        trace.prepare_us = us(prepared);
         let kind = profile.config.kind;
         // Reaching and signing in to the server is bounded like "Test
         // connection": a server that accepts the socket and never finishes
         // the handshake fails with a message instead of a spinner. Not for
         // browser sign-in (the user may take a while) or local files.
         let limit = (!profile.config.auth.is_interactive() && !kind.traits().local).then(|| self.connect_timeout_for(&profile.config));
+        // What each step took, set as it ends (the step that timed out has none).
+        let steps = parking_lot::Mutex::new(crate::trace::SessionTrace::default());
         let reach = async {
+            let t = Instant::now();
             let (cfg, tunnel) = self.tunnel(&profile.config, Some(&profile.id), None).await?;
+            if profile.config.ssh.is_some() {
+                steps.lock().tunnel_us = us(t);
+            }
+            let t = Instant::now();
             self.read_stored_secret(&profile, creds.as_ref()).await?;
+            steps.lock().credentials_us = us(t);
+            let t = Instant::now();
             let connected = match connector.connect(&cfg, creds.clone()).await {
                 Err(e) if e.kind == ErrorKind::Auth => {
                     // Expired/revoked token: refresh once and retry.
@@ -84,26 +113,28 @@ impl QueryEngine {
                 }
                 r => r,
             };
+            steps.lock().connect_us = us(t);
             Ok::<_, EngineError>((connected, tunnel))
         };
         let started = Instant::now();
-        let (connected, tunnel) = match limit {
-            None => reach.await?,
-            Some(d) => match tokio::time::timeout(d, reach).await {
-                Ok(r) => r?,
-                Err(_) => {
-                    tracing::warn!(connection = connection_id, ?kind, tab = tab_id, secs = d.as_secs(), "connect timed out");
-                    return Err(EngineError::new(
-                        "connection",
-                        format!(
-                            "No connection to \"{}\" after {} s: the server did not finish the handshake/sign-in (check host, port, SSL and firewall; Settings → Queries → Connecting sets the limit)",
-                            profile.name,
-                            d.as_secs()
-                        ),
-                    ));
-                }
-            },
+        let reached = match limit {
+            None => Some(reach.await),
+            Some(d) => tokio::time::timeout(d, reach).await.ok(),
         };
+        let t = steps.into_inner();
+        (trace.tunnel_us, trace.credentials_us, trace.connect_us) = (t.tunnel_us, t.credentials_us, t.connect_us);
+        let Some(reached) = reached else {
+            let secs = limit.unwrap_or_default().as_secs();
+            tracing::warn!(connection = connection_id, ?kind, tab = tab_id, secs, "connect timed out");
+            return Err(EngineError::new(
+                "connection",
+                format!(
+                    "No connection to \"{}\" after {secs} s: the server did not finish the handshake/sign-in (check host, port, SSL and firewall; Settings → Queries → Connecting sets the limit)",
+                    profile.name
+                ),
+            ));
+        };
+        let (connected, tunnel) = reached?;
         let session: Arc<dyn Session> = match connected {
             Ok(s) => {
                 tracing::info!(connection = connection_id, ?kind, tab = tab_id, sandbox, ms = started.elapsed().as_millis() as u64, "connected");
@@ -239,7 +270,8 @@ impl QueryEngine {
     /// would otherwise reconnect and run outside the transaction it began.
     pub fn disconnect(&self, connection_id: &str) {
         self.forget_descriptions(connection_id);
-        for j in self.jobs.lock().values().filter(|j| j.connection_id == connection_id) {
+        for j in self.jobs.lock().values_mut().filter(|j| j.connection_id == connection_id) {
+            j.asked_to_stop(crate::trace::StopBy::Disconnected);
             j.cancel.cancel();
         }
         self.drop_sessions(|(c, _), _| c == connection_id);
@@ -301,6 +333,7 @@ impl QueryEngine {
         {
             let mut jobs = self.jobs.lock();
             for j in jobs.values_mut().filter(|j| j.tab_id == tab_id || j.session_key == tab_id) {
+                j.asked_to_stop(crate::trace::StopBy::TabClosed);
                 j.cancel.cancel();
                 // Its own tab: what it still outputs is freed when it ends.
                 j.tab_closed |= j.tab_id == tab_id;
@@ -415,13 +448,15 @@ impl QueryEngine {
     }
 
     /// Manual commit: open a transaction before a write when none is open.
+    /// True when it got the session (manual commit, a write): the time it
+    /// took is the trace's `begin` phase.
     pub(crate) async fn begin_if_manual(
         &self,
         req: &RunRequest,
         kind: databrain_connector_core::ConnectorKind,
         stmt: &PlannedStatement,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use databrain_connector_core::sql::StatementKind as K;
         let write = match stmt.classification().kind {
             K::Dml => true,
@@ -430,9 +465,9 @@ impl QueryEngine {
             _ => false,
         };
         if !write || !self.is_manual_commit(req.session_key()) {
-            return Ok(());
+            return Ok(false);
         }
-        let Some((begin, _, _)) = edit::apply_style(kind) else { return Ok(()) };
+        let Some((begin, _, _)) = edit::apply_style(kind) else { return Ok(false) };
         // Stop is honored while connecting or signing in.
         let session = tokio::select! {
             s = self.session_for(&req.connection_id, req.session_key(), req.origin) => s?,
@@ -440,16 +475,16 @@ impl QueryEngine {
         };
         let state = session.transaction_state();
         if state == TxState::Open {
-            return Ok(());
+            return Ok(true);
         }
         // `Unknown` comes from a heuristic over statement text: before
         // skipping BEGIN, the server confirms writes open a transaction by
         // themselves (else this write would commit at once).
         if !needs_begin(kind, state) && implicit_transactions_on(kind, session.as_ref()).await {
-            return Ok(());
+            return Ok(true);
         }
         session.execute(Statement::internal(begin), ExecOptions::default()).await?.collect().await?;
-        Ok(())
+        Ok(true)
     }
 
     // -------------------------------------------------------------- metadata

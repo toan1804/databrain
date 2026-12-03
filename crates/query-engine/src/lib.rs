@@ -30,6 +30,7 @@ mod running;
 pub mod schema_diff;
 mod sessions;
 pub mod testdata;
+pub mod trace;
 
 pub use combined::{OUTER_FAILED, PART_ROWS_DEFAULT, PART_ROWS_SETTING, PART_TOO_LARGE, PUSHDOWN_SETTING};
 pub use error::*;
@@ -40,6 +41,7 @@ pub use metadata::DefaultNamespace;
 pub use outputs::{NewOutput, OutputInfo, OutputRegistry, OutputState, OutputTables};
 pub use run::{RowTap, TappedBatch, TimeLimit, may_change_data};
 pub use running::{PUBLISH_EVERY, STOPPED};
+pub use trace::{QueryTrace, StopBy};
 
 use databrain_auth::{
     AuthStatus, CredentialSource, ExposeSecret, InlineCredentialSource, Interaction, NonInteractive, SecretRef, SecretStore, credential_source,
@@ -287,6 +289,10 @@ pub struct QueryEngine {
     /// Serializes connection attempts per key so parallel calls share one session.
     connecting: Mutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<()>>>>,
     jobs: Mutex<HashMap<String, JobHandle>>,
+    /// Traces are kept (see [`QueryEngine::traced`]; a combined query's parts follow it).
+    trace_on: std::sync::atomic::AtomicBool,
+    /// When `trace_on` was last read from the workspace.
+    trace_read: Mutex<Option<Instant>>,
     /// Running connection tests (Test button), cancellable by id.
     tests: Mutex<HashMap<String, CancellationToken>>,
     /// Running full exports (query re-run straight to a file), by id.
@@ -330,6 +336,8 @@ impl QueryEngine {
             sessions: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
+            trace_on: std::sync::atomic::AtomicBool::new(true),
+            trace_read: Mutex::new(None),
             tests: Mutex::new(HashMap::new()),
             exports: Mutex::new(HashMap::new()),
             taps: Mutex::new(HashMap::new()),

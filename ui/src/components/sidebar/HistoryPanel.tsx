@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertCircle, Ban, CheckCircle2, ChevronDown, ChevronRight, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
+import { Activity, AlertCircle, Ban, CheckCircle2, ChevronDown, ChevronRight, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
 import { api, toError } from "../../lib/api";
 import type { HistoryClear, HistoryEntry, Origin, RunningQuery, RunStatus } from "../../lib/types";
 import { useJobs } from "../../jobsStore";
@@ -10,6 +10,8 @@ import { openOutput } from "../../outputs";
 import { useStore } from "../../store";
 import { MenuItem, MenuSeparator, Modal, Popover } from "../ui";
 import { PanelHeader, SearchBox } from "./primitives";
+import { TraceView } from "../results/TraceView";
+import type { QueryTrace } from "../../lib/bindings/QueryTrace";
 
 // ------------------------------------------------------------------ history
 
@@ -198,6 +200,16 @@ export function HistoryPanel() {
   // Every entry of the combined statements on the page (their join and parts), by group.
   const [members, setMembers] = useState<Record<string, HistoryEntry[]>>({});
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  const [traced, setTraced] = useState<{ entry: HistoryEntry; trace: QueryTrace } | null>(null);
+  const showTrace = (entry: HistoryEntry) =>
+    void api
+      .historyTrace(entry.id)
+      .then((trace) =>
+        trace
+          ? setTraced({ entry, trace })
+          : toast("No trace for this run: it ran with traces off (Settings → Queries) or before DataBrain kept them", "info"),
+      )
+      .catch((e) => toast(toError(e).message, "error"));
   const [loading, setLoading] = useState(false);
   // AI queries (assistant, MCP) are hidden unless asked for; remembered.
   const [showAi, setShowAi] = useState(() => localStorage.getItem("db.history.showAi") === "1");
@@ -359,6 +371,14 @@ export function HistoryPanel() {
               runAgain(menu.entry.sql, menu.runOn);
             }}
           />
+          <MenuItem
+            icon={<Activity size={13} />}
+            label="Trace"
+            onClick={() => {
+              setMenu(null);
+              showTrace(menu.entry);
+            }}
+          />
           <MenuSeparator />
           <div className="px-2 pb-0.5 pt-1 text-[11px] text-muted">Run on another connection</div>
           {connections
@@ -375,6 +395,12 @@ export function HistoryPanel() {
               />
             ))}
         </Popover>
+      )}
+      {traced && (
+        <Modal title="Trace" onClose={() => setTraced(null)} width={560}>
+          <div className="mb-2 truncate font-mono text-[11.5px] text-muted">{sqlPreview(traced.entry.sql, 160)}</div>
+          <TraceView trace={traced.trace} durationMs={traced.entry.duration_ms} />
+        </Modal>
       )}
       {clearing && (
         <ClearHistoryDialog
