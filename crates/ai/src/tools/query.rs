@@ -137,9 +137,10 @@ impl ToolContext {
         let tab =
             databrain_workspace::SessionRole::Ai { chat: self.session_id.clone().unwrap_or_else(|| "mcp".into()), part: databrain_workspace::AiPart::Query }
                 .key();
+        let limit = self.time_limit();
         let outcomes = self
             .engine
-            .run_and_wait(
+            .run_and_wait_within(
                 &self.hub,
                 RunRequest {
                     connection_id: target.id.clone(),
@@ -161,13 +162,19 @@ impl ToolContext {
                     ai_parts: None,
                 },
                 Some(self.cancel.clone()),
+                limit.as_ref(),
             )
             .await
             .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Query))?;
+        let over = super::running::over_limit(limit.as_ref(), &outcomes);
         let mut text = String::new();
         let mut display = Vec::new();
         for o in &outcomes {
             if let Some(e) = &o.error {
+                // Said once, as the tool's error (below).
+                if over.is_some_and(|l| super::running::is_limit_stop(e, l)) {
+                    continue;
+                }
                 text.push_str(&format!("Statement {} failed: {}{}\n", o.index + 1, e.message, super::running::stopped_note(e)));
                 display.push(json!({"index": o.index, "error": e.message}));
                 continue;
@@ -195,6 +202,9 @@ impl ToolContext {
                     display.push(json!({"index": o.index, "rows_affected": o.rows_affected}));
                 }
             }
+        }
+        if let Some(l) = over {
+            return Err(super::running::limit_error(l, &text));
         }
         self.audit_on(&target.id, "run_query", &json!({"sql": sql, "connection": target.name}), "executed", Some(text.lines().next().unwrap_or("")));
         Ok(out(
@@ -657,9 +667,10 @@ impl ToolContext {
         if !policy::review_sql(&results_conn, &sql).kind.is_read() {
             return Err(AiError::Policy("query_outputs only runs read-only SQL".into()));
         }
+        let limit = self.time_limit();
         let outcomes = self
             .engine
-            .run_and_wait(
+            .run_and_wait_within(
                 &self.hub,
                 RunRequest {
                     connection_id: results_conn.id.clone(),
@@ -684,13 +695,18 @@ impl ToolContext {
                     ai_parts: None,
                 },
                 Some(self.cancel.clone()),
+                limit.as_ref(),
             )
             .await
             .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Outputs))?;
+        let over = super::running::over_limit(limit.as_ref(), &outcomes);
         let mut text = String::new();
         let mut display = Vec::new();
         for o in &outcomes {
             if let Some(e) = &o.error {
+                if over.is_some_and(|l| super::running::is_limit_stop(e, l)) {
+                    continue;
+                }
                 text.push_str(&format!("ERROR: {}{}\n", e.message, super::running::stopped_note(e)));
                 continue;
             }
@@ -725,6 +741,9 @@ impl ToolContext {
                 display.push(json!({"index": o.index, "result": r, "duration_ms": o.duration_ms}));
             }
         }
+        if let Some(l) = over {
+            return Err(super::running::limit_error(l, &text));
+        }
         // On Results, where it ran (its rows' own connections are the outputs').
         self.audit_on(&results_conn.id, "query_outputs", &json!({"sql": sql}), "executed", Some(&format!("{} outputs", refs.len())));
         Ok(out(text, json!({"sql": sql, "statements": display})))
@@ -744,9 +763,10 @@ impl ToolContext {
         crate::access::check_read_table(&self.profile, &full).map_err(AiError::Policy)?;
         let sql = databrain_connector_core::traits::preview_query(kind, &o.schema, &o.name, n);
         // Sampling is a read the user enabled via policy; no approval prompt.
+        let limit = self.time_limit();
         let outcomes = self
             .engine
-            .run_and_wait(
+            .run_and_wait_within(
                 &self.hub,
                 RunRequest {
                     connection_id: self.profile.id.clone(),
@@ -772,11 +792,15 @@ impl ToolContext {
                     ai_parts: None,
                 },
                 Some(self.cancel.clone()),
+                limit.as_ref(),
             )
             .await
             .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Sample))?;
         let o = outcomes.into_iter().next().ok_or_else(|| AiError::Internal("no result".into()))?;
         if let Some(e) = o.error {
+            if let Some(l) = limit.as_ref().filter(|l| super::running::is_limit_stop(&e, l)) {
+                return Err(super::running::limit_error(l, ""));
+            }
             return Err(AiError::Policy(format!("{}{}", e.message, super::running::stopped_note(&e))));
         }
         let r = o.result.ok_or_else(|| AiError::Internal("no rows".into()))?;

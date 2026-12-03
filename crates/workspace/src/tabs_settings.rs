@@ -117,3 +117,25 @@ impl Workspace {
         Ok(())
     }
 }
+
+/// Setting: stop a query the assistant or an MCP client runs after this
+/// many seconds (0 = no limit). The app saves whole minutes, 1 to 1440.
+pub const AI_QUERY_TIME_LIMIT_SETTING: &str = "ai_query_time_limit_secs";
+/// Default for [`AI_QUERY_TIME_LIMIT_SETTING`]: 10 minutes.
+pub const AI_QUERY_TIME_LIMIT_DEFAULT_SECS: u64 = 600;
+
+impl Workspace {
+    /// How long a query the assistant or an MCP client runs may take
+    /// ([`AI_QUERY_TIME_LIMIT_SETTING`]), read each time (the MCP server
+    /// follows a change made in the app). `None`: no limit (0 or less).
+    /// Unset or unreadable: the default, never no limit. Fractions of a
+    /// second are kept (tests use 0.2).
+    pub fn ai_query_time_limit(&self) -> Option<std::time::Duration> {
+        let saved = self.get_setting(AI_QUERY_TIME_LIMIT_SETTING).ok().flatten().and_then(|v| v.as_f64()).filter(|s| s.is_finite());
+        match saved {
+            Some(s) if s <= 0.0 => None,
+            Some(s) => Some(std::time::Duration::try_from_secs_f64(s).unwrap_or(std::time::Duration::from_secs(AI_QUERY_TIME_LIMIT_DEFAULT_SECS))),
+            None => Some(std::time::Duration::from_secs(AI_QUERY_TIME_LIMIT_DEFAULT_SECS)),
+        }
+    }
+}

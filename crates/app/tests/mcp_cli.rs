@@ -98,3 +98,59 @@ async fn the_mcp_server_leaves_nothing_behind() {
     assert!(!spill.exists(), "the spill folder is deleted");
     assert!(st.engine.results().spill_root().is_none());
 }
+
+/// The MCP server, its own process on the app's workspace file, stops its
+/// client's query at the time limit the app saved (read for each query, so
+/// a change made in the app while it runs applies to the next one): the
+/// client gets a tool error saying what to do, the query leaves Running now,
+/// and its one running query is free for the next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mcp_server_stops_a_query_at_the_time_limit_saved_by_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let app_ws = Arc::new(Workspace::open(&path).unwrap());
+    let app = AppState::new(app_ws.clone(), Arc::new(MemoryStore::default()), Arc::new(Quiet), Arc::new(NoUi));
+    let db = dir.path().join("shop.db");
+    let mut cfg = ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None);
+    cfg.file_path = Some(db.to_string_lossy().into_owned());
+    let profile = ConnectionProfile {
+        id: String::new(),
+        name: "Shop".into(),
+        config: cfg,
+        color: None,
+        env: EnvTag::Dev,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() },
+        created_at: 0,
+        updated_at: 0,
+    };
+    api::save_connection(&app, SaveConnectionArgs { profile, secret: None, clear_secret: false, extra_secrets: Default::default() }).unwrap();
+    // Saved in the app's Settings, as its UI saves it.
+    api::set_setting(&app, databrain_workspace::AI_QUERY_TIME_LIMIT_SETTING, json!(0.2)).unwrap();
+
+    // The MCP server's own engine on the same file, as `databrain mcp` opens it.
+    let mcp_ws = Arc::new(Workspace::open(&path).unwrap());
+    let (engine, hub) = databrain_app::cli::mcp::engine(&path, mcp_ws);
+    let server = McpServer { engine: engine.clone(), hub };
+    let call = |id: u64, sql: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "Shop", "sql": sql}}});
+    let text = |r: &Value| r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+    let r = server.handle(&call(1, SLOW)).await.unwrap();
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    assert!(text(&r).starts_with("ERROR: Stopped after 200 ms (the query time limit"), "{r}");
+    assert!(engine.running().is_empty(), "{:?}", engine.running());
+    let h = app_ws.list_history(&Default::default()).unwrap();
+    assert!(h[0].origin == Origin::Mcp && h[0].error.as_deref().is_some_and(|e| e.starts_with("Stopped after 200 ms")), "{:?}", h[0]);
+
+    // Free for the next query.
+    let r = server.handle(&call(2, "select 1 as x")).await.unwrap();
+    assert_eq!(r["result"]["isError"], json!(false), "{r}");
+    assert!(text(&r).contains("returned 1 rows"), "{r}");
+
+    // Changed in the app meanwhile: the next query follows it.
+    api::set_setting(&app, databrain_workspace::AI_QUERY_TIME_LIMIT_SETTING, json!(0.4)).unwrap();
+    let r = server.handle(&call(3, SLOW)).await.unwrap();
+    assert!(text(&r).starts_with("ERROR: Stopped after 400 ms"), "{r}");
+    assert!(engine.running().is_empty());
+}

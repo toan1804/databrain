@@ -199,9 +199,11 @@ impl ToolContext {
         let tab =
             databrain_workspace::SessionRole::Ai { chat: self.session_id.clone().unwrap_or_else(|| "mcp".into()), part: databrain_workspace::AiPart::Query }
                 .key();
+        // The whole statement, its parts and the query around them, within one limit.
+        let limit = self.time_limit();
         let outcomes = self
             .engine
-            .run_and_wait(
+            .run_and_wait_within(
                 &self.hub,
                 RunRequest {
                     // None of its text runs on the chat's connection: the outer query is DuckDB's.
@@ -224,9 +226,13 @@ impl ToolContext {
                     ai_parts: Some(Arc::new(AiParts { scope, masks: Box::new(masks) })),
                 },
                 Some(self.cancel.clone()),
+                limit.as_ref(),
             )
             .await
             .map_err(|e| self.run_error(e, databrain_workspace::AiPart::Query))?;
+        if let Some(l) = super::running::over_limit(limit.as_ref(), &outcomes) {
+            return Err(super::running::limit_error(l, ""));
+        }
         let mut text = String::new();
         let mut display = Vec::new();
         // A part whose rows aren't shared: the outer query's failure isn't
