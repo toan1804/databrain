@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Column-type tips for slow Oracle queries:** when a statement runs past the slow-query threshold, columns of types slow to fetch (XMLTYPE, CLOB/NCLOB/BLOB, SDO_GEOMETRY, JSON; LONG, BFILE, ANYDATA and object types explained) get a tip with the conversion (`XMLSERIALIZE(CONTENT col AS CLOB)`, `DBMS_LOB.SUBSTR(col, 1000, 1)`…), and "Rewrite" puts it in the statement (`*` expanded). Filters that convert a text column on every row (`recid = 123`; Oracle, MySQL, SQL Server) get `recid = '123'`, Oracle dates compared with text a DATE literal, and plans show these conversions as warnings.
+
 ### Changed
 
 - **"Delete rows, then insert" and Replace table with no rows are refused:** they emptied an existing table without a word (Sync already refused this, as an empty upstream is almost always a mistake). Existing scheduled jobs whose Delete rows then insert or Replace step sometimes gets no rows will now fail on those runs, keeping the table as it was. To keep the old behaviour for such a step, turn on its new setting "No rows empties the table" (also in "Load into…", and for Sync); with it a run with no rows empties the table. A missing table is still created empty, and Insert, Update and Merge with no rows still succeed.
