@@ -196,8 +196,13 @@ type Toolbar = {
   label: [string, string];
   /** The label never needs to drop. */
   keepsLabels?: boolean;
-  /** Widths (AI panel open) where even the narrowest toolbar can't fit: only reachable by scrolling it. */
-  scrollsWithAi?: number[];
+  /**
+   * The toolbar's last fit stage (`data-…` on the row; see `useLabelsFit`). With
+   * the AI panel open the row may scroll, but only once this stage is set (all
+   * it can drop is dropped); how narrow that is depends on the fonts (CI's
+   * Linux fonts are wider). None: it never needs to scroll.
+   */
+  lastStage?: "compact" | "tight" | "overflow";
 };
 
 const TOOLBARS: Record<string, Toolbar> = {
@@ -218,8 +223,8 @@ const TOOLBARS: Record<string, Toolbar> = {
       return rowOf(page.getByRole("combobox", { name: "Connection", exact: true }));
     },
     label: ["Lineage", "Lineage"],
+    lastStage: "overflow",
     // The picker (64 px at least), the PROD badge, Run, Run all, Limit, Manual, Commit and Rollback need about 590 px with the rest in More.
-    scrollsWithAi: [1100, 1200],
   },
   "DDL tab": {
     async open(page) {
@@ -232,6 +237,7 @@ const TOOLBARS: Record<string, Toolbar> = {
       return rowOf(page.getByRole("button", { name: "Reload" }));
     },
     label: ["Open in editor", "Open in editor"],
+    lastStage: "tight",
   },
   "ER tab": {
     async open(page) {
@@ -258,6 +264,7 @@ const TOOLBARS: Record<string, Toolbar> = {
       return rowOf(page.getByRole("button", { name: "Fit" }));
     },
     label: ["Export", "Export"],
+    lastStage: "tight",
   },
   "lineage tab": {
     async open(page) {
@@ -286,6 +293,7 @@ const TOOLBARS: Record<string, Toolbar> = {
       return rowOf(page.getByRole("button", { name: "Fit" }));
     },
     label: ["Refresh", "Refresh"],
+    lastStage: "tight",
   },
   notebook: {
     async open(page) {
@@ -301,8 +309,8 @@ const TOOLBARS: Record<string, Toolbar> = {
       return rowOf(page.getByRole("button", { name: "Create job" }));
     },
     label: ["Create job", "Create job"],
+    lastStage: "tight",
     // Its name, connection, badge and five buttons need about 580 px even without labels.
-    scrollsWithAi: [1100, 1200],
   },
   "job tab (long name, runs after another job)": {
     async open(page) {
@@ -341,12 +349,16 @@ test.describe("every toolbar fits with its widest content", () => {
       const bar = await t.open(page);
       await openAiPanel(page);
       for (const width of [1300, 1200, 1100]) {
-        if (!t.scrollsWithAi?.includes(width)) {
+        await page.setViewportSize({ width, height: 800 });
+        // The row scrolls only with its last stage set (everything it can drop dropped).
+        const state = (last?: string) =>
+          bar.evaluate((el, last) => (el.scrollWidth <= el.clientWidth ? "fits" : last && last in el.dataset ? "scrolls" : "cut off"), last);
+        await expect.poll(() => state(t.lastStage), { message: `${name} at ${width} px` }).not.toBe("cut off");
+        if ((await state(t.lastStage)) === "fits") {
           await fitsAt(page, bar, width);
           continue;
         }
         // Too narrow for even the icons: the row scrolls, and each control can be brought into view whole.
-        await page.setViewportSize({ width, height: 800 });
         for (const control of await bar.locator("button:visible, select:visible").all()) {
           // Scrolled as a trackpad would: the row only (scrollIntoView would scroll the panes around it too).
           await control.evaluate((c) => {
