@@ -112,6 +112,7 @@ A review of the fixes found fourteen bugs; they are fixed, with the refused case
 
 - **Query tips** don't see a column more than about 500 characters into a call as wrapped by it (`coalesce(` with thousands of arguments): the price of keeping long predicates fast.
 - **SQL text with no known dialect** (a query tip without a connection) is read as DuckDB reads it: `$$` opens a string.
+- **Column-type tips** (`sql/type_hints.rs`): slow column types are Oracle's only. Elsewhere: SQL Server `xml` / `varchar(max)` and MySQL `LONGTEXT` / `JSON` fetch inline and weren't measured slow; Postgres refuses `text = int` itself; SQLite, DuckDB, ClickHouse, Snowflake, Databricks and BigQuery compare without an index penalty worth a tip (or have no indexes). Not seen: a parameter bound as a number by a driver (not as written), MySQL / SQL Server tables not in the explorer cache (only Oracle describes them live), select lists of UNION branches (filters are checked), subqueries in FROM (their columns are unknown), and MySQL plans (they don't show the conversion).
 
 ## Work kept on tab switches, saves and quitting (2026-12-02)
 

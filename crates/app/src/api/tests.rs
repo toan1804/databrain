@@ -3177,3 +3177,47 @@ async fn ui_questions_are_declined_unless_clearly_approved() {
     }
     assert!(st.ai.pending.lock().is_empty());
 }
+
+/// Type hints for a slow statement read column types from the explorer
+/// cache (no server is asked for a cached table), and only for the
+/// engines they are about.
+#[tokio::test]
+async fn type_hints_read_cached_columns() {
+    use databrain_connector_core::sql::{TypeHintKind, TypedColumn};
+    let (st, _sink, _dir) = state();
+    let mut cfg = ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "app".into() });
+    cfg.host = Some("ora.invalid".into());
+    let ora = save_profile(&st, "Ora", cfg, None);
+    let ws = st.engine.workspace();
+    let obj = |name: &str| databrain_connector_core::DbObject {
+        schema: "APP".into(),
+        name: name.into(),
+        kind: databrain_connector_core::ObjectKind::Table,
+        comment: None,
+        row_estimate: None,
+    };
+    ws.meta_put_schema(&ora.id, "APP", &[obj("DOCS")]).unwrap();
+    let col = |n: &str, t: &str| databrain_connector_core::ColumnInfo {
+        name: n.into(),
+        data_type: t.into(),
+        nullable: true,
+        is_primary_key: false,
+        default: None,
+        comment: None,
+    };
+    ws.meta_put_columns(&ora.id, "APP", "DOCS", &[col("RECID", "VARCHAR2(20)"), col("DOC", "XMLTYPE")]).unwrap();
+    let t = std::time::Instant::now();
+    let h = crate::ai_api::type_hints(&st, &ora.id, "select * from app.docs where recid = 7", None, vec![]).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "asked the server: {:?}", t.elapsed());
+    let kinds: Vec<TypeHintKind> = h.hints.iter().map(|x| x.kind).collect();
+    assert_eq!(kinds, [TypeHintKind::SlowType, TypeHintKind::Conversion], "{h:?}");
+    assert_eq!(h.rewrite.as_deref(), Some("select RECID, XMLSERIALIZE(CONTENT DOC AS CLOB) AS DOC from app.docs where recid = '7'"));
+    // The result's columns count when the table isn't cached (MySQL and
+    // SQL Server aren't asked live either).
+    let result = vec![TypedColumn { name: "X".into(), data_type: "CLOB".into() }];
+    let h = crate::ai_api::type_hints(&st, &ora.id, "select x from app.docs", None, result).await.unwrap();
+    assert_eq!(h.rewrite.as_deref(), Some("select DBMS_LOB.SUBSTR(x, 1000, 1) AS x from app.docs"));
+    // Other engines: nothing (Postgres refuses `text = int` itself).
+    let pg = save_profile(&st, "Pg", ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "u".into() }), None);
+    assert!(crate::ai_api::type_hints(&st, &pg.id, "select * from docs where recid = 7", None, vec![]).await.unwrap().hints.is_empty());
+}

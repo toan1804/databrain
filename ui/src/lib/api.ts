@@ -144,6 +144,8 @@ import type { ExportProgressEvent } from "./bindings/ExportProgressEvent";
 import type { LoadProgressEvent } from "./bindings/LoadProgressEvent";
 import type { OracleAgentEvent } from "./bindings/OracleAgentEvent";
 import type { UpdateProgress } from "./bindings/UpdateProgress";
+import type { TypeHints } from "./bindings/TypeHints";
+import type { TypedColumn } from "./bindings/TypedColumn";
 export type { ExportPhase, ExportProgressEvent, LoadProgressEvent, OracleAgentEvent, UpdateProgress };
 
 export const isTauri = (): boolean =>
@@ -574,6 +576,9 @@ export const api = {
   knForgetLearned: (connectionId: string) => call<void>("kn_forget_learned", { connectionId }),
   hintLayouts: (connectionId: string, tables: string[]) =>
     call<{ written: string; schema?: string | null; name?: string | null; layout?: TableLayout | null; error?: string | null }[]>("hint_layouts", { connectionId, tables }),
+  /** Column-type hints for a slow statement: slow types it selects (Oracle), filters that convert the column (Oracle, MySQL, SQL Server). `written` as in the editor, `bound` as run. */
+  typeHints: (connectionId: string, written: string, bound: string | null, result: TypedColumn[]) =>
+    call<TypeHints>("type_hints", { connectionId, written, bound, result }),
   knCheckTarget: (connectionId: string, target: string) =>
     call<{ ok: boolean; target?: string | null; error?: string | null }>("kn_check_target", { connectionId, target }),
   knExportNotes: (connectionId: string, path: string) => call<number>("kn_export_notes", { connectionId, path }),

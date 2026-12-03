@@ -4,9 +4,16 @@
 // it cheaper. Computed while it is still running, on the connection's
 // metadata session (not the busy one), and refreshed when the run ends.
 // Shown above the result and as underlines on the statement.
+//
+// Column types add more (backend `type_hints`): on Oracle, columns of types
+// slow to fetch (XMLTYPE, LOBs, objects…) with a rewrite that selects them
+// as text; on Oracle, MySQL and SQL Server, filters that convert the column
+// (`recid = 123` on a text column) with the literal quoted.
 import { api } from "./lib/api";
+import type { TypeHints } from "./lib/bindings/TypeHints";
+import type { TypedColumn } from "./lib/bindings/TypedColumn";
 import { analyzeStatement, refsWithPos, type HintLevel, type LayoutRef } from "./lib/queryHints";
-import type { ConnectorKind, PlannedStatement, TableLayout } from "./lib/types";
+import type { ColumnMeta, ConnectorKind, PlannedStatement, TableLayout } from "./lib/types";
 
 export interface RunTip {
   statementIndex: number;
@@ -32,7 +39,21 @@ export interface RunTips {
   statements: { index: number; start: number; sql: string }[];
   /** Tables whose layout could not be read. */
   unavailable: { table: string; error: string }[];
+  /** Statements the type hints can rewrite ("Rewrite"): `sql` as it was written, at `start`. */
+  rewrites?: RunRewrite[];
 }
+
+export interface RunRewrite {
+  statementIndex: number;
+  start: number;
+  sql: string;
+  rewrite: string;
+}
+
+type TypeHintFetch = (connId: string, written: string, bound: string | null, result: TypedColumn[]) => Promise<TypeHints>;
+
+/** Engines with column-type hints (the backend's `type_hints_supported`). */
+export const TYPE_HINT_KINDS: ReadonlySet<string> = new Set(["oracle", "mysql", "mssql"]);
 
 type Fetch = (connId: string, tables: string[]) => Promise<{ written: string; layout?: TableLayout | null; error?: string | null }[]>;
 
@@ -100,8 +121,9 @@ export function slowStatements<T extends { status: string; durationMs?: number; 
 export async function computeRunTips(
   connId: string,
   kind: ConnectorKind | undefined,
-  statements: { plan: PlannedStatement; status: string; written?: string }[],
+  statements: { plan: PlannedStatement; status: string; written?: string; result?: { columns: ColumnMeta[] } }[],
   fetch: Fetch = (c, t) => api.hintLayouts(c, t),
+  fetchTypes: TypeHintFetch = (c, w, b, r) => api.typeHints(c, w, b, r),
 ): Promise<RunTips> {
   const out: RunTips = { tips: [], tables: [], statements: [], unavailable: [] };
   const todo = statements.filter(analysable).slice(0, 20);
@@ -109,8 +131,20 @@ export async function computeRunTips(
     refsWithPos(s.written ?? s.plan.sql, kind).filter((r) => !(kind === "duckdb" && r.parts[0]?.toLowerCase() === "results")),
   );
   const written = refs.flat().map((r) => r.parts.join("."));
-  if (!written.length) return out;
-  const layouts = await layoutsFor(connId, written, fetch);
+  const typed = kind && TYPE_HINT_KINDS.has(kind);
+  if (!written.length && !typed) return out;
+  // Layouts and type hints are asked together; either may fail alone.
+  const [layouts, types] = await Promise.all([
+    written.length ? layoutsFor(connId, written, fetch).catch(() => new Map<string, { layout: TableLayout | null; error?: string }>()) : new Map<string, { layout: TableLayout | null; error?: string }>(),
+    Promise.all(
+      todo.map((s) => {
+        if (!typed) return null;
+        const text = s.written ?? s.plan.sql;
+        const result = (s.result?.columns ?? []).filter((c) => c.db_type).map((c) => ({ name: c.name, data_type: c.db_type! }));
+        return fetchTypes(connId, text, s.plan.sql === text ? null : s.plan.sql, result).catch(() => null);
+      }),
+    ),
+  ]);
   const reported = new Set<string>();
   todo.forEach((s, i) => {
     const known: LayoutRef[] = [];
@@ -131,6 +165,14 @@ export async function computeRunTips(
     for (const h of analyzeStatement(text, known, kind)) {
       out.tips.push({ statementIndex: s.plan.index, from: s.plan.start + h.from, to: s.plan.start + h.to, level: h.level, message: h.message });
     }
+    const t = types[i];
+    if (!t) return;
+    for (const h of t.hints) {
+      // Not placed (parameters the parser couldn't read): the whole statement.
+      const [from, to] = h.to > h.from ? [h.from, h.to] : [0, text.length];
+      out.tips.push({ statementIndex: s.plan.index, from: s.plan.start + from, to: s.plan.start + to, level: h.kind === "date_text" ? "info" : "warn", message: h.message });
+    }
+    if (t.rewrite && t.rewrite !== text) (out.rewrites ??= []).push({ statementIndex: s.plan.index, start: s.plan.start, sql: text, rewrite: t.rewrite });
   });
   return out;
 }

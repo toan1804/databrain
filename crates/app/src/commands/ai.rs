@@ -217,6 +217,17 @@ pub(crate) async fn hint_layouts(state: State<'_, AppState>, connection_id: Stri
 }
 
 #[tauri::command]
+pub(crate) async fn type_hints(
+    state: State<'_, AppState>,
+    connection_id: String,
+    written: String,
+    bound: Option<String>,
+    result: Vec<databrain_connector_core::sql::TypedColumn>,
+) -> R<databrain_connector_core::sql::TypeHints> {
+    ai_api::type_hints(&state, &connection_id, &written, bound.as_deref(), result).await
+}
+
+#[tauri::command]
 pub(crate) async fn kn_check_target(state: State<'_, AppState>, connection_id: String, target: String) -> R<ai_api::TargetCheck> {
     Ok(ai_api::check_target(&state, &connection_id, &target).await)
 }

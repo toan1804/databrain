@@ -488,6 +488,7 @@ pub fn run() {
             commands::ai::kn_export_notes,
             commands::ai::kn_check_target,
             commands::ai::hint_layouts,
+            commands::ai::type_hints,
             commands::ai::kn_read_notes_file,
             commands::ai::kn_import_notes,
         ])

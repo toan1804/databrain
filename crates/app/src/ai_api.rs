@@ -794,6 +794,66 @@ pub async fn hint_layouts(state: &AppState, connection_id: &str, tables: Vec<Str
     Ok(out)
 }
 
+/// How long a live lookup for [`type_hints`] (an Oracle table not in the
+/// explorer cache) may take: the hints are best effort.
+const TYPE_HINT_LOOKUP: Duration = Duration::from_secs(10);
+
+/// Column-type hints for a statement that ran past the slow-query
+/// threshold (`databrain_connector_core::sql::type_hints`): slow types in
+/// its select list (Oracle) and filters that convert the column (Oracle,
+/// MySQL, SQL Server). `written` is the statement as in the editor, `bound`
+/// as it ran; `result` the result's columns when its first rows arrived.
+/// Column types come from the explorer cache; an Oracle table that isn't
+/// cached is described on the metadata session (not the busy one), which
+/// also caches it.
+pub async fn type_hints(
+    state: &AppState,
+    connection_id: &str,
+    written: &str,
+    bound: Option<&str>,
+    result: Vec<databrain_connector_core::sql::TypedColumn>,
+) -> Result<databrain_connector_core::sql::TypeHints> {
+    use databrain_connector_core::sql::{TypedColumn, table_key, tables_read, type_hints_supported};
+    let kind = state.workspace.get_connection(connection_id)?.config.kind;
+    if !type_hints_supported(kind) {
+        return Ok(Default::default());
+    }
+    let mut refs = tables_read(written, kind);
+    if let Some(b) = bound {
+        for t in tables_read(b, kind) {
+            if !refs.iter().any(|r| table_key(r) == table_key(&t)) {
+                refs.push(t);
+            }
+        }
+    }
+    let ws = state.engine.workspace();
+    let mut tables: HashMap<String, Vec<TypedColumn>> = HashMap::new();
+    for parts in refs.into_iter().take(20) {
+        let written_name = parts.join(".");
+        let cached = ws
+            .meta_find_named(connection_id, &written_name)
+            .ok()
+            .and_then(|hits| hits.into_iter().find_map(|(s, n)| ws.meta_columns(connection_id, &s, &n).ok().flatten()))
+            .map(|c| c.columns)
+            .filter(|c| !c.is_empty());
+        let columns = match cached {
+            Some(c) => Some(c),
+            None if kind == databrain_connector_core::ConnectorKind::Oracle => {
+                let live = async {
+                    let (schema, name) = databrain_ai::knowledge::resolve_table(&state.engine, connection_id, &written_name).await.ok().flatten()?;
+                    crate::api::describe(state, connection_id, &schema, &name).await.ok().map(|d| d.columns)
+                };
+                tokio::time::timeout(TYPE_HINT_LOOKUP, live).await.ok().flatten()
+            }
+            None => None,
+        };
+        if let Some(c) = columns {
+            tables.insert(table_key(&parts), c.into_iter().map(|c| TypedColumn { name: c.name, data_type: c.data_type }).collect());
+        }
+    }
+    Ok(databrain_connector_core::sql::type_hints(written, bound, kind, &tables, &result))
+}
+
 #[derive(Debug, Serialize)]
 pub struct TargetCheck {
     pub ok: bool,
