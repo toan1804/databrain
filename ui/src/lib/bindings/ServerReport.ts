@@ -18,7 +18,7 @@ query_id?: string,
  */
 elapsed_ms?: number, bytes_scanned?: number, 
 /**
- * Rows the server read (ClickHouse's `read_rows`).
+ * Rows the server read, in total.
  */
 rows_read?: number, 
 /**

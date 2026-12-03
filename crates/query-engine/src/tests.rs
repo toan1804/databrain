@@ -2634,6 +2634,22 @@ async fn a_sessions_server_id_is_read_only_when_asked() {
     assert_eq!(reads(&f), 2);
 }
 
+/// Server details' read never runs beside a statement in the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_server_id_waits_for_its_statement() {
+    let f = fixture(EnvTag::None);
+    let mut r = req(&f, SLOW);
+    r.row_limit = None;
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    let e = f.engine.session_server_id(&f.conn_id, "tab1").await.unwrap_err();
+    assert!(e.message.contains("A query is running"), "{e:?}");
+    assert_eq!(f.engine.session_id_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+    f.engine.cancel(&job);
+    wait_job(&f, &job).await;
+    assert_eq!(f.engine.session_server_id(&f.conn_id, "tab1").await.unwrap().as_deref(), Some("4242"), "once it ended");
+}
+
 /// Running now says where a running statement is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_now_says_where_the_statement_is() {

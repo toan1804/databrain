@@ -57,8 +57,8 @@ export function TraceSettings() {
       </label>
       <p className="text-[11.5px] text-muted">
         Reads each session's id on the server when it opens, so the server's own statistics for a run can be found after its session closed.
-        Costs one small query per new session on PostgreSQL, Redshift, MySQL, MariaDB, SQL Server and Oracle. Off: the id is read only when you
-        ask for a run's server details, while its session is still open.
+        Costs one small query per new session on PostgreSQL, Redshift, MySQL, MariaDB, SQL Server and Oracle. Off: no id is read when a session
+        opens.
       </p>
     </div>
   );

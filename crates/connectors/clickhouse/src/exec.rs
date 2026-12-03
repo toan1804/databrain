@@ -61,13 +61,16 @@ impl Inner {
         // A cancelled query can hold the session for a moment after KILL.
         let mut tries = 0;
         let started = std::time::Instant::now();
+        // Until the last refused try and its wait: the query's own time isn't a retry's.
+        let mut waited = Duration::ZERO;
         loop {
             match self.send_once(sql, query_id, in_session).await {
                 Err(e) if in_session && tries < 40 && e.code.as_deref().is_some_and(|c| c.starts_with("373 ")) => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    waited = started.elapsed();
                 }
-                r => return r.map(|resp| (resp, (tries > 0).then(|| (tries, started.elapsed().as_millis() as u64)))),
+                r => return r.map(|resp| (resp, (tries > 0).then(|| (tries, waited.as_millis() as u64)))),
             }
         }
     }
@@ -150,16 +153,11 @@ impl Inner {
         let summary = resp.headers().get("X-ClickHouse-Summary").and_then(|v| v.to_str().ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
         let num = |k: &str| summary.as_ref().and_then(|v| v[k].as_str()).and_then(|n| n.parse::<u64>().ok());
         let written = num("written_rows").filter(|n| *n > 0);
-        // For the trace: its id (system.query_log finds it), what the server
-        // had read when it began answering, and waits for the session.
+        // For the trace: its id (system.query_log finds it) and waits for the
+        // session. Not the summary's rows and bytes read: they are what the
+        // server had read when it began answering, not the total.
         let retries = retried.map(|(n, ms)| vec![databrain_connector_core::ServerRetry { what: format!("session_busy x{n}"), ms }]).unwrap_or_default();
-        let report = databrain_connector_core::ServerReport {
-            query_id: Some(query_id.clone()),
-            rows_read: num("read_rows"),
-            bytes_scanned: num("read_bytes"),
-            retries,
-            ..Default::default()
-        };
+        let report = databrain_connector_core::ServerReport { query_id: Some(query_id.clone()), retries, ..Default::default() };
         tx.send(StreamEvent::Server(report)).await;
 
         let mut buf: Vec<u8> = Vec::new();

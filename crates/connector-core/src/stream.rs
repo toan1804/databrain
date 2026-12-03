@@ -75,7 +75,7 @@ pub struct ServerReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(as = "Option<f64>", optional)]
     pub bytes_scanned: Option<u64>,
-    /// Rows the server read (ClickHouse's `read_rows`).
+    /// Rows the server read, in total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(as = "Option<f64>", optional)]
     pub rows_read: Option<u64>,

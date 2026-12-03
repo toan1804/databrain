@@ -174,7 +174,8 @@ impl QueryEngine {
 
     /// The id on the server of the session `session_key` of `connection_id`
     /// uses, read now if it wasn't (Server details' first click). `None`:
-    /// no such session open, or the database has no such id.
+    /// no such session open, or the database has no such id. Refused while
+    /// a statement runs in that session (the read never runs beside one).
     pub async fn session_server_id(&self, connection_id: &str, session_key: &str) -> Result<Option<String>> {
         let key = (connection_id.to_string(), session_key.to_string());
         let Some(session) = self.sessions.lock().get(&key).map(|l| l.session.clone()) else { return Ok(None) };
@@ -182,8 +183,13 @@ impl QueryEngine {
             return Ok(Some(id));
         }
         let kind = self.workspace.get_connection(connection_id)?.config.kind;
+        if session_id_sql(kind).is_none() {
+            return Ok(None);
+        }
+        let _held = self.claim(connection_id, session_key, CancellationToken::new(), "A query is running in this session: try again when it ends")?;
         let id = self.read_server_id(kind, session.as_ref()).await;
-        if let Some(l) = self.sessions.lock().get(&key) {
+        // Kept on that session only (the tab may have opened another meanwhile).
+        if let Some(l) = self.sessions.lock().get(&key).filter(|l| Arc::ptr_eq(&l.session, &session)) {
             *l.server_id.lock() = id.clone();
         }
         Ok(id)
