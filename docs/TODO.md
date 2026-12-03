@@ -26,6 +26,7 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 ## Traces (docs/design/ai-and-query-trace.md)
 
 - A combined query's join trace has its parts and the join, not yet the pushdown describes or each part's load into DuckDB (§4.1).
+- Databricks' renewed result links and the Oracle thin helper's own exec and fetch times aren't in the trace's server report yet (§4.2): the download code has no way to the stream.
 - A write in manual-commit mode opens its session while sending `BEGIN`: its trace shows that as `begin`, and the session as open already.
 
 - Over MCP, `list_running_queries` and `stop_query` run through `RunningScope` outside `ToolContext::call` (`mcp.rs`), so they have no `CallRecord`: the MCP trace (PR 4) must give them one.

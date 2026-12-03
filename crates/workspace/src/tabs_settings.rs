@@ -130,6 +130,18 @@ impl Workspace {
     }
 }
 
+/// Setting: read each session's id on the server when it opens ("Find runs
+/// again on the server"), so Server details finds a run after its session
+/// closed. Off unless set to `true`.
+pub const TRACE_SESSION_IDS_SETTING: &str = "trace_session_ids";
+
+impl Workspace {
+    /// Whether [`TRACE_SESSION_IDS_SETTING`] is on.
+    pub fn trace_session_ids(&self) -> bool {
+        self.get_setting(TRACE_SESSION_IDS_SETTING).ok().flatten().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+}
+
 /// Setting: stop a query the assistant or an MCP client runs after this
 /// many seconds (0 = no limit). The app saves whole minutes, 1 to 1440.
 pub const AI_QUERY_TIME_LIMIT_SETTING: &str = "ai_query_time_limit_secs";

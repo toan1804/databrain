@@ -611,6 +611,9 @@ impl Inner {
     async fn stream(&self, sql: &str, opts: &ExecOptions, tx: &StreamSender) -> Result<()> {
         let rid = uuid::Uuid::new_v4().to_string();
         let data = self.query(sql, &rid, &opts.cancel, Some(tx)).await?;
+        if let Some(id) = data["queryId"].as_str() {
+            tx.send(StreamEvent::Server(databrain_connector_core::ServerReport::id(id))).await;
+        }
         tx.send(StreamEvent::Downloading(chunks_notice(&data))).await;
         let rowtype = data["rowtype"].as_array().cloned().unwrap_or_default();
         let stmt_type = data["statementTypeId"].as_i64().unwrap_or(0);
@@ -1388,6 +1391,29 @@ mod literal_tests {
             .filter(|(m, p, _)| m == "POST" && p.starts_with("/queries/v1/query-request?"))
             .filter_map(|(_, _, b)| serde_json::from_str::<serde_json::Value>(b).ok()?["sqlText"].as_str().map(str::to_string))
             .collect()
+    }
+
+    /// A query's id comes with its result, for its trace.
+    #[tokio::test]
+    async fn a_query_reports_its_id() {
+        use databrain_connector_core::Session;
+        let (origin, _log) = crate::mock_http::serve(move |m, p, _| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                (
+                    200,
+                    json!({"success": true, "code": null, "data": {"queryId": "01b2-q", "rowtype": [{"name": "A", "type": "fixed"}], "rowset": [["1"]]}})
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let s = SfSession(Arc::new(inner(&origin)));
+        let (out, report) =
+            s.execute(databrain_connector_core::Statement::internal("select 1 as a"), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap();
+        assert_eq!(out.batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(report.query_id.as_deref(), Some("01b2-q"));
     }
 
     /// Describing a table asks for it by name (not the schema's tables,

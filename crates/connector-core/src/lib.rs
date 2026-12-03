@@ -34,7 +34,7 @@ pub use error::{ConnectorError, ErrorKind, REFUSED_FOR_AI, Result, SESSION_ENDED
 pub use quote::*;
 pub use sql::{Checked, Statement};
 pub use sqlparser;
-pub use stream::{Collected, ExecOptions, ExecSummary, QueryStream, StreamEvent, StreamSender, memory_size};
+pub use stream::{Collected, ExecOptions, ExecSummary, QueryStream, ServerReport, ServerRetry, StreamEvent, StreamSender, memory_size};
 pub use tokio_util::sync::CancellationToken;
 pub use traits::{QueryLanguage, SourceTraits};
 pub use types::*;

@@ -3079,6 +3079,7 @@ async fn running_queries_are_listed_and_stopped_from_history() {
         sql_cut: false,
         started_at: databrain_workspace::now_ms(),
         stopping: false,
+        phase: None,
     };
     st.workspace.running_publish("mcp:1:abcd", std::slice::from_ref(&other), databrain_workspace::now_ms()).unwrap();
     assert!(list_running(&st).iter().any(|r| r.id == "elsewhere"));

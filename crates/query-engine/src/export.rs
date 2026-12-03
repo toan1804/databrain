@@ -135,7 +135,7 @@ impl QueryEngine {
                     phase = ExportPhase::Downloading;
                     report(phase, rows, writer.as_ref());
                 }
-                Some(Ok(StreamEvent::Notice(_))) => {}
+                Some(Ok(StreamEvent::Notice(_) | StreamEvent::Server(_))) => {}
                 Some(Ok(StreamEvent::Done(_))) => {
                     return match writer {
                         Some(w) => {

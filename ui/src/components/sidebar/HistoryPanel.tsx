@@ -81,6 +81,14 @@ export function runPlaceLabel(r: RunningQuery): string {
   }
 }
 
+/** Where a running statement is (`RunningQuery.phase`). */
+export const RUN_PHASE: Record<string, string> = {
+  connecting: "connecting",
+  on_server: "on the server",
+  downloading: "downloading",
+  fetching: "fetching rows",
+};
+
 /** History → Running now: every query running in DataBrain (this app, the MCP server, dbr, the job runner), with Stop. */
 function RunningNow() {
   const list = useRunning((s) => s.list);
@@ -129,6 +137,7 @@ function RunningNow() {
                 {conn}
               </span>
               <span className="shrink-0 tabular-nums">{formatDuration(Math.max(0, now - r.started_at))}</span>
+              {r.phase && !busy && <span className="shrink-0">{RUN_PHASE[r.phase] ?? r.phase}</span>}
               {r.statements > 1 && (
                 <span className="shrink-0">
                   statement {r.statement} of {r.statements}

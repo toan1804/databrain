@@ -269,6 +269,8 @@ struct Live {
     sandboxed: bool,
     /// Last time a statement or catalog call used it.
     last_used: parking_lot::Mutex<Instant>,
+    /// The session's id on the server, once read ([`QueryEngine::server_session_id`]).
+    server_id: parking_lot::Mutex<Option<String>>,
 }
 
 /// Setting: close sessions unused for this many minutes (0 = never).
@@ -293,6 +295,9 @@ pub struct QueryEngine {
     trace_on: std::sync::atomic::AtomicBool,
     /// When `trace_on` was last read from the workspace.
     trace_read: Mutex<Option<Instant>>,
+    /// Sessions' server ids read (tests count them).
+    #[cfg(test)]
+    session_id_reads: std::sync::atomic::AtomicUsize,
     /// Running connection tests (Test button), cancellable by id.
     tests: Mutex<HashMap<String, CancellationToken>>,
     /// Running full exports (query re-run straight to a file), by id.
@@ -338,6 +343,8 @@ impl QueryEngine {
             jobs: Mutex::new(HashMap::new()),
             trace_on: std::sync::atomic::AtomicBool::new(true),
             trace_read: Mutex::new(None),
+            #[cfg(test)]
+            session_id_reads: Default::default(),
             tests: Mutex::new(HashMap::new()),
             exports: Mutex::new(HashMap::new()),
             taps: Mutex::new(HashMap::new()),

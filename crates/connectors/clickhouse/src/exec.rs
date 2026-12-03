@@ -52,15 +52,25 @@ impl Inner {
     }
 
     pub(crate) async fn send(&self, sql: &str, query_id: &str, in_session: bool) -> Result<reqwest::Response> {
+        self.send_counted(sql, query_id, in_session).await.map(|(r, _)| r)
+    }
+
+    /// [`Self::send`], with how many times it was sent again (the session
+    /// busy) and how long that took, for the trace.
+    pub(crate) async fn send_counted(&self, sql: &str, query_id: &str, in_session: bool) -> Result<(reqwest::Response, Option<(u32, u64)>)> {
         // A cancelled query can hold the session for a moment after KILL.
         let mut tries = 0;
+        let started = std::time::Instant::now();
+        // Until the last refused try and its wait: the query's own time isn't a retry's.
+        let mut waited = Duration::ZERO;
         loop {
             match self.send_once(sql, query_id, in_session).await {
                 Err(e) if in_session && tries < 40 && e.code.as_deref().is_some_and(|c| c.starts_with("373 ")) => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    waited = started.elapsed();
                 }
-                r => return r,
+                r => return r.map(|resp| (resp, (tries > 0).then(|| (tries, waited.as_millis() as u64)))),
             }
         }
     }
@@ -133,20 +143,22 @@ impl Inner {
     pub(crate) async fn stream(&self, sql: &str, opts: &ExecOptions, tx: &StreamSender) -> Result<()> {
         let _guard = self.lock.clone().lock_owned().await;
         let query_id = uuid::Uuid::new_v4().to_string();
-        let mut resp = tokio::select! {
-            r = self.send(sql, &query_id, true) => r?,
+        let (mut resp, retried) = tokio::select! {
+            r = self.send_counted(sql, &query_id, true) => r?,
             _ = opts.cancel.cancelled() => {
                 self.kill(&query_id).await;
                 return Err(ConnectorError::cancelled());
             }
         };
-        let written = resp
-            .headers()
-            .get("X-ClickHouse-Summary")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .and_then(|v| v["written_rows"].as_str().and_then(|n| n.parse::<u64>().ok()))
-            .filter(|n| *n > 0);
+        let summary = resp.headers().get("X-ClickHouse-Summary").and_then(|v| v.to_str().ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let num = |k: &str| summary.as_ref().and_then(|v| v[k].as_str()).and_then(|n| n.parse::<u64>().ok());
+        let written = num("written_rows").filter(|n| *n > 0);
+        // For the trace: its id (system.query_log finds it) and waits for the
+        // session. Not the summary's rows and bytes read: they are what the
+        // server had read when it began answering, not the total.
+        let retries = retried.map(|(n, ms)| vec![databrain_connector_core::ServerRetry { what: format!("session_busy x{n}"), ms }]).unwrap_or_default();
+        let report = databrain_connector_core::ServerReport { query_id: Some(query_id.clone()), retries, ..Default::default() };
+        tx.send(StreamEvent::Server(report)).await;
 
         let mut buf: Vec<u8> = Vec::new();
         let mut header: Vec<Vec<Option<String>>> = Vec::new();

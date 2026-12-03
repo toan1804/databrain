@@ -93,8 +93,27 @@ export function traceNotes(t: QueryTrace): string[] {
         ".",
     );
   }
+  const r = t.server;
+  if (r) {
+    const said = [
+      r.bytes_scanned != null && `${formatBytes(r.bytes_scanned)} scanned`,
+      r.rows_read != null && `${formatCount(r.rows_read)} rows read`,
+      r.cache_hit != null && (r.cache_hit ? "answered from its cache" : "not from its cache"),
+      r.elapsed_ms != null && `${formatDuration(r.elapsed_ms)} by its own count`,
+    ].filter(Boolean);
+    if (said.length) out.push(`The server reported ${said.join(", ")}.`);
+    for (const x of r.retries ?? []) out.push(`Sent again (${x.what}): ${formatDuration(x.ms)}.`);
+  }
   if (t.spill) out.push(`Moved to disk at ${formatUs(t.spill.at_us)} (${formatBytes(t.spill.bytes)} on disk).`);
   if (t.stop) out.push(`${STOPPED_BY[t.stop.by] ?? "Stopped"}${t.stop.stop_us != null ? `; it ended ${formatUs(t.stop.stop_us)} after the stop was asked` : ""}.`);
   if (t.dropped) out.push(`${t.dropped} more phases were left out to keep the trace small.`);
+  return out;
+}
+
+/** Ids to find the run on the server: its query id, and the session's. */
+export function traceIds(t: QueryTrace): { label: string; value: string }[] {
+  const out: { label: string; value: string }[] = [];
+  if (t.server?.query_id) out.push({ label: "Query id on the server", value: t.server.query_id });
+  if (t.session_id) out.push({ label: "Session id on the server", value: t.session_id });
   return out;
 }

@@ -402,3 +402,45 @@ async fn hostile_table_names_stay_inside_the_literal() {
         run(&st, &p.id, "drop schema dbr_names cascade").await;
     }
 }
+
+/// Each server says the id of the session a run used (its trace and
+/// Server details match runs by it): a number on every database that has one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: needs DATABRAIN_<DB>_HOST (cargo test -- --ignored)"]
+async fn servers_say_their_session_id() {
+    let st = state();
+    let mut servers = vec![
+        ("DATABRAIN_PG", ConnectorKind::Postgres, "postgres", Some("postgres")),
+        ("DATABRAIN_MYSQL", ConnectorKind::Mysql, "root", Some("mysql")),
+        ("DATABRAIN_MARIADB", ConnectorKind::Mysql, "root", Some("mysql")),
+        ("DATABRAIN_MSSQL", ConnectorKind::Mssql, "sa", None),
+    ];
+    if std::env::var("DATABRAIN_ORACLE_AGENT").is_ok() {
+        servers.push(("DATABRAIN_ORACLE", ConnectorKind::Oracle, "system", None));
+    }
+    for (env, kind, user, db) in servers {
+        let Some(p) = connect(&st, env, kind, &var(env, "USER").unwrap_or(user.into()), var(env, "PASSWORD"), db, AiPolicy::default()) else { continue };
+        let r = RunRequest {
+            connection_id: p.id.clone(),
+            tab_id: "trace-tab".into(),
+            sql: if kind == ConnectorKind::Oracle { "select 1 from dual".into() } else { "select 1".into() },
+            base_offset: 0,
+            row_limit: None,
+            confirmed: true,
+            origin: Default::default(),
+            session_key: None,
+            output_name: None,
+            params: Default::default(),
+            output_masks: None,
+            part_rows: None,
+            pushdown: None,
+            only_part: None,
+            reuse_parts: false,
+            ai_parts: None,
+        };
+        let out = st.engine.run_and_wait(&st.hub, r, None).await.unwrap();
+        assert!(out[0].error.is_none(), "{env}: {:?}", out[0].error);
+        let id = st.engine.session_server_id(&p.id, "trace-tab").await.unwrap();
+        assert!(id.as_deref().and_then(|i| i.trim().parse::<u64>().ok()).is_some_and(|n| n > 0), "{env}: {id:?}");
+    }
+}

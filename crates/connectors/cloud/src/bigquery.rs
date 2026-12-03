@@ -384,6 +384,13 @@ impl Inner {
         }
         let fields = resp.pointer("/schema/fields").and_then(|f| f.as_array()).cloned().unwrap_or_default();
         let bytes = resp["totalBytesProcessed"].as_str().and_then(|b| b.parse::<u64>().ok());
+        tx.send(StreamEvent::Server(databrain_connector_core::ServerReport {
+            query_id: Some(job.id.clone()).filter(|id| !id.is_empty()),
+            bytes_scanned: bytes,
+            cache_hit: resp["cacheHit"].as_bool(),
+            ..Default::default()
+        }))
+        .await;
         if fields.is_empty() {
             let n = resp["numDmlAffectedRows"].as_str().and_then(|n| n.parse().ok());
             if let Some(b) = bytes {
@@ -1378,5 +1385,18 @@ mod tests {
         let err = i.wait_job(&job, json!({"jobComplete": false}), 100, &databrain_connector_core::CancellationToken::new(), Some(&tx)).await.unwrap_err();
         assert_eq!(err.kind, databrain_connector_core::ErrorKind::Cancelled);
         assert_eq!(cancels(&log).len(), 1);
+    }
+
+    /// A job's id, bytes processed and cache hit come with its result, for its trace.
+    #[tokio::test]
+    async fn a_query_reports_its_job() {
+        let done: &'static str = r#"{"jobComplete": true, "jobReference": {"jobId": "j1"}, "totalBytesProcessed": "2048", "cacheHit": true, "rows": [{"f": [{"v": "1"}]}], "schema": {"fields": [{"name": "a", "type": "INTEGER"}]}}"#;
+        let (i, _log) = running_job((200, done)).await;
+        let (tx, stream) = databrain_connector_core::QueryStream::channel(8);
+        let run = tokio::spawn(async move { i.stream("select 1 as a", &ExecOptions::default(), &tx).await });
+        let (out, report) = stream.collect_reported().await.unwrap();
+        run.await.unwrap().unwrap();
+        assert_eq!(out.batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!((report.query_id.as_deref(), report.bytes_scanned, report.cache_hit), (Some("j1"), Some(2048), Some(true)));
     }
 }

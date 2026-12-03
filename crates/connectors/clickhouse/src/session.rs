@@ -402,6 +402,55 @@ mod tests {
         ClickhouseConnector.connect(&cfg, creds).await.unwrap()
     }
 
+    /// A session busy at first (373: a stopped query still holds it): sent
+    /// again, and the trace says so, with the wait only (not the query's time).
+    #[tokio::test]
+    async fn a_busy_session_is_reported_as_a_retry() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    let Ok(n) = c.read(&mut b) else { break };
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).to_lowercase();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                    if n == 0 || req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let (status, extra, body) = if req.contains("currentDatabase()") {
+                    ("200 OK", "", "currentDatabase()\nString\ndefault\n".to_string())
+                } else if !refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        "500 Internal Server Error",
+                        "X-ClickHouse-Exception-Code: 373\r\n",
+                        "Code: 373. DB::Exception: Session is locked by a concurrent client. (SESSION_IS_LOCKED) (version 24.8.1.1)".to_string(),
+                    )
+                } else {
+                    // Slow to answer: its time is the query's, not the retry's.
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    ("200 OK", "", "n\nUInt64\n1\n".to_string())
+                };
+                let _ = write!(c, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let s = fake_session(port).await;
+        let (r, report) =
+            s.execute(databrain_connector_core::Statement::internal("SELECT 1"), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap();
+        assert_eq!(r.num_rows(), 1);
+        assert_eq!(report.retries.len(), 1, "{report:?}");
+        assert_eq!(report.retries[0].what, "session_busy x1");
+        assert!((200..550).contains(&report.retries[0].ms), "the 250 ms wait, not the 600 ms query: {report:?}");
+        assert!(report.rows_read.is_none() && report.bytes_scanned.is_none(), "no partial totals: {report:?}");
+    }
+
     /// The query id a request was sent with.
     fn query_id(req: &str) -> Option<String> {
         let q = req.split_once("query_id=")?.1;
@@ -427,9 +476,13 @@ mod tests {
         // Ended at the limit: nothing to stop.
         let (port, seen) = recording_server(2, false);
         let s = fake_session(port).await;
-        let r = s.execute(databrain_connector_core::Statement::internal("SELECT number FROM numbers(2)"), opts()).await.unwrap().collect().await.unwrap();
+        let (r, report) =
+            s.execute(databrain_connector_core::Statement::internal("SELECT number FROM numbers(2)"), opts()).await.unwrap().collect_reported().await.unwrap();
         assert_eq!(r.num_rows(), 2);
         assert!(!seen.lock().unwrap().iter().any(|r| r.contains("KILL QUERY")));
+        // Its query id, as sent, for its trace (system.query_log finds it).
+        let sent = seen.lock().unwrap().iter().find(|r| r.contains("numbers(2)")).and_then(|r| query_id(r));
+        assert_eq!(report.query_id, sent);
     }
 
     /// Live test: set DATABRAIN_CLICKHOUSE_HOST (+ _PORT, _USER, _PASSWORD).

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { QueryTrace } from "./bindings/QueryTrace";
-import { formatUs, slowestPhase, traceNotes, waterfall } from "./trace";
+import { formatUs, slowestPhase, traceIds, traceNotes, waterfall } from "./trace";
 
 const trace = (t: Partial<QueryTrace>): QueryTrace => ({ phases: [], ...t }) as QueryTrace;
 
@@ -59,5 +59,15 @@ describe("query traces", () => {
 
   it("writes microseconds under a millisecond and durations above", () => {
     expect([formatUs(12), formatUs(1500), formatUs(25_000), formatUs(2_500_000)]).toEqual(["12 µs", "1.5 ms", "25 ms", "2.50 s"]);
+  });
+
+  it("says what the server reported, and the ids to find the run there", () => {
+    const t = trace({ server: { query_id: "01b2-q", bytes_scanned: 3 * 1024 * 1024, cache_hit: true, retries: [{ what: "session_busy x2", ms: 500 }] }, session_id: "4242" });
+    expect(traceNotes(t)).toEqual(["The server reported 3.0 MB scanned, answered from its cache.", "Sent again (session_busy x2): 500 ms."]);
+    expect(traceIds(t)).toEqual([
+      { label: "Query id on the server", value: "01b2-q" },
+      { label: "Session id on the server", value: "4242" },
+    ]);
+    expect(traceIds(trace({}))).toEqual([]);
   });
 });
