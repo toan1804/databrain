@@ -1,7 +1,7 @@
 # Design: traces of the assistant's work and of each query
 
-Status: second draft for review (2026-12-03), with the decisions from the
-first review (§0). Nothing built.
+Status: third draft for review (2026-12-03), with the decisions from the
+first two reviews (§0). Nothing built.
 
 A trace answers two questions after the fact. What did the assistant (or an
 MCP client) do in this conversation, and why was each step allowed? And
@@ -30,6 +30,15 @@ away, or not measured at all.
 5. **Every AI provider, not only Kiro.** The model side of a trace is the
    same for every provider; each adapter reports what its API gives
    (§3.5), and a provider added later must do the same.
+6. **The session's server id is read only when the user asks for it.** By
+   default it is read on the first Server details click for a run. A
+   setting, "Find runs again on the server" (off by default), reads it when
+   each session opens instead, so Server details also works after that
+   session has closed (§4.2, §4.4).
+7. **The button always shows.** When the login lacks a privilege, a click
+   says which one and gives the statement a DBA can run to grant it
+   (§4.3). DataBrain never hides the button after a check: the user would
+   never learn why it was missing.
 
 ## 1. Goals, users, non-goals
 
@@ -277,11 +286,11 @@ session's server id, `elapsed_ms`, `bytes_scanned`, `rows_produced`,
 consumers (`collect_stream`, `export.rs`, `load.rs`, `outputs.rs`,
 `QueryStream::collect`) ignore it except the first.
 
-Only what comes free with the result, or once per session, is captured
-with every run. It is also what the Server details button needs to find
-the run again (§4.3).
+Only what comes free with the result is captured with every run. The
+session's server id, which some databases need for Server details to find
+the run again (§4.3), is read only when the user asks (§4.4's setting).
 
-| Connector | With every run | Once per session (when it opens) |
+| Connector | With every run (free) | The session's server id (only on request) |
 |---|---|---|
 | Snowflake | `queryId`; server time (to `Downloading`) | |
 | Databricks | `statement_id`; server time; link refreshes as retries (`download.rs`) | |
@@ -295,11 +304,29 @@ the run again (§4.3).
 | DuckDB, SQLite | local: `server` = execution | |
 | Neo4j | | |
 
-The per-session id is read with the session's setup statements where the
-connector has some (time zone, `SET` options), else as one small query
-when the session opens: never per statement. DataBrain never adds a
-comment to the SQL to find a run again: on Oracle and SQL Server a
-different text is a new cursor and a new plan.
+When the session's server id is read:
+
+- **Default (setting off):** on the first Server details click for a
+  run, on the session that ran it, if that session is still open. If it
+  is running another statement, the button waits for it to end (with
+  Cancel) rather than run beside it. If the session has closed (idle
+  timeout, the tab closed, a reconnect), the button says so: "The session
+  that ran this has closed, so the server can't match it to this run. Turn
+  on 'Find runs again on the server' in Settings → Queries to keep this
+  for later runs." What can still be matched without it is shown (below).
+- **Setting on:** when each session opens, with the session's setup
+  statements where the connector has some (time zone, `SET` options),
+  else as one small query. Never per statement.
+
+Without the session id, the button still matches by the statement's text
+where the server keeps statistics by text: PostgreSQL
+(`pg_stat_statements`), SQL Server (`sys.dm_exec_query_stats`), Oracle
+(`V$SQL` by `SQL_FULLTEXT`) and Redshift (`SYS_QUERY_HISTORY` by text and
+start time). Those are totals for that text, said so. MySQL and MariaDB
+keep recent statements per session only, so they need it.
+
+DataBrain never adds a comment to the SQL to find a run again: on Oracle
+and SQL Server a different text is a new cursor and a new plan.
 
 The Oracle thin helper's own exec and per-page fetch times would come in
 its exec reply in the next helper release after 0.1.11 (downloaded, not
@@ -331,6 +358,29 @@ method on every connector, returning the details or `Unsupported(reason)`.
 | DuckDB, SQLite | nothing | "the time shown is DuckDB's (SQLite's) own: there is no server" | |
 | Neo4j | nothing | "Neo4j keeps no record of past queries to read; PROFILE runs the query again" | |
 
+**When a privilege is missing**, the button stays and a click explains:
+which privilege, why the server needs it, and a statement for a DBA, with
+a Copy button:
+
+| Database | Message | Statement for a DBA |
+|---|---|---|
+| SQL Server | "Your login can't read query statistics: it needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later)." | `GRANT VIEW SERVER STATE TO [login];` (2022+: `GRANT VIEW SERVER PERFORMANCE STATE TO [login];`) |
+| Oracle | "Your user can't read V$SESSION and V$SQL, where Oracle keeps statement statistics." | `GRANT SELECT ON V_$SESSION TO user; GRANT SELECT ON V_$SQL TO user;` (or `SELECT_CATALOG_ROLE`) |
+| PostgreSQL | "pg_stat_statements isn't installed" / "your user can't see other users' statements in it" | `CREATE EXTENSION pg_stat_statements;` (and `shared_preload_libraries`); `GRANT pg_read_all_stats TO user;` |
+| MySQL | "Your user can't read performance_schema." | `GRANT SELECT ON performance_schema.* TO 'user'@'%';` |
+| MariaDB | "performance_schema is off on this server." | `performance_schema=ON` in the server's config, then a restart |
+| Redshift | "Your user sees only its own queries in SYS_QUERY_HISTORY." (still shown for its own) | `GRANT ROLE sys:monitor TO user;` for others' |
+| Snowflake | "Reading query history needs the warehouse, which is suspended." (asks before resuming) | |
+| Databricks | "Your token can't read this statement in query history." (its own statements need no extra permission) | a warehouse permission that shows other users' queries (CAN MANAGE, or CAN MONITOR where the workspace has it) |
+| BigQuery | "Your account can't read this job's details." (the job's creator usually can) | a role with `bigquery.jobs.get`, e.g. BigQuery Resource Viewer |
+| ClickHouse | "Your user can't read system.query_log." | `GRANT SELECT ON system.query_log TO user;` |
+| MongoDB | "The profiler is off for this database." / "your user can't read system.profile" | `db.setProfilingLevel(1)`; the `dbAdmin` role on the database |
+
+The message comes from the server's own error (permission denied, unknown
+table, the extension missing), mapped per connector, never guessed
+beforehand; an error the map doesn't know is shown as the server wrote
+it. A test per connector covers the allowed case and each refusal.
+
 The button's SQL per database is fixed text with the ids bound as
 parameters (never built from the user's SQL), tested per connector with
 its mock (`mock_http.rs` for the HTTP ones, the offline test patterns
@@ -339,15 +389,20 @@ MariaDB, SQL Server, Oracle, ClickHouse and MongoDB.
 
 ### 4.4 On or off
 
-- **On (default):** §4.1's phases, §4.2's captures, §3's steps.
-- **Off:** nothing new is stored or sent. The audit, history and
-  transcript stay as today (the audit is a safety record, not a trace).
-  The per-session id isn't read either. Server details still works where
-  it needs no captured id (it says so where it does).
+Two settings in Settings → Queries, read per run as
+`ai_query_time_limit` is, so the MCP server and the job runner follow
+them without a restart:
 
-The setting `trace_enabled` (Settings → Queries, default on) is read per
-run as `ai_query_time_limit` is, so the MCP server and the job runner
-follow it without a restart.
+- **Trace queries and assistant work** (`trace_enabled`, default on):
+  §4.1's phases, §4.2's free captures, §3's steps. Off: nothing new is
+  stored or sent; the audit, history and transcript stay as today (the
+  audit is a safety record, not a trace).
+- **Find runs again on the server** (`trace_session_ids`, default off):
+  reads the session's server id when each session opens (§4.2), so Server
+  details works after the session has closed. Off: the id is read on the
+  first click, while the session is still open. Its help text says what
+  it costs: one small query per new session on MySQL/MariaDB,
+  PostgreSQL/Redshift, SQL Server and Oracle.
 
 ## 5. Storage
 
@@ -519,9 +574,10 @@ Budget:
   serialized (1 to 2 µs), and its bytes in the INSERT `add_history` already
   makes. No extra statement, no extra lock.
 - Per row: nothing. Per batch: one `Instant::now` (about 25 ns).
-- Per session open: the server id read with the setup statements, or one
-  small query (MySQL/MariaDB, PostgreSQL/Redshift, SQL Server, Oracle);
-  nothing per statement.
+- Per session open: nothing by default. With "Find runs again on the
+  server" on, the server id read with the setup statements, or one small
+  query (MySQL/MariaDB, PostgreSQL/Redshift, SQL Server, Oracle). Nothing
+  per statement either way.
 - Per token stream: four stamps per model request (sent, headers, first
   event, done), the response headers read once, and one counter;
   nothing per `TextDelta`.
@@ -608,9 +664,12 @@ counted in `ai_usage`; they get no trace (v1).
    and the history row keeps its redacted error as today; combined
    parts' traces dropped with a discarded attempt. Bench.
 2. **Server captures.** `StreamEvent::Server` and §4.2's captures for
-   every connector (the per-session ids, query ids, MongoDB's `comment`);
-   Running now's phase. Tests: each connector's capture with its mock or
-   offline test; tracing off reads no id. The Oracle helper's timings as
+   every connector (query ids, MongoDB's `comment`), the session id on
+   request and the `trace_session_ids` setting; Running now's phase.
+   Tests: each connector's capture with its mock or offline test; with
+   the setting off no id is read when a session opens (counted with the
+   mock), with it on exactly one read per session; tracing off reads
+   nothing. The Oracle helper's timings as
    their own PR.
 3. **App conversation trace.** `ChatEvent::Report` in the three HTTP
    adapters (an SSE fixture per provider kind of §3.5's table, both with
@@ -633,8 +692,12 @@ counted in `ai_usage`; they get no trace (v1).
    History filters, retention and the 50,000-step cap.
 6. **Server details button.** `Session::server_details` for every
    connector (§4.3's table), its UI, and the refusal for the assistant and
-   MCP (tested both ways). Live tests in CI for the servers the live job
-   runs; mocks for the cloud ones; each `Unsupported` reason tested.
+   MCP (tested both ways). The first-click id read (session open, busy
+   then idle, closed), the text match without an id, and each missing
+   privilege's message and grant statement (from the server's real error
+   in the live job, with a login lacking it). Live tests in CI for the
+   servers the live job runs; mocks for the cloud ones; each
+   `Unsupported` reason tested.
 7. **Docs.** FEATURES, ARCHITECTURE (§7, §10, §13), CHANGE_IMPACT (a
    "Traces" row: what must emit one; providers and connectors), PERFORMANCE rows, TODO for what is
    deferred (exports and loads, catalog calls, inline completion).
@@ -644,12 +707,5 @@ a code review, then merge.
 
 ## 10. Open questions
 
-1. Reading the session's server id costs one small query when a new
-   session opens on MySQL/MariaDB, PostgreSQL/Redshift, SQL Server and
-   Oracle, where the connector has no setup statement to add it to
-   (§4.2). Acceptable, or read it only on the first Server details click
-   (then the button works only while that session is still open)?
-2. Server details on Oracle and SQL Server needs privileges many users
-   don't have (`V$` views, `VIEW SERVER STATE`). Show the button anyway
-   and explain the missing privilege when clicked, or check once and
-   hide it?
+None left from the reviews so far. Questions that come up while building
+are asked in the PR that meets them.
