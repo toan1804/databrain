@@ -337,13 +337,20 @@ jobs:
       # unifies other features and builds again). Instant Client first,
       # installed as the app installs it (the install's own live test), so
       # the Oracle tests run on both drivers; they take turns themselves.
+      # Linux finds Instant Client's libraries only on the search path the
+      # process starts with: its folder (named after the version the app
+      # downloads) is made empty first and put there.
       - name: Live tests (Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server, Oracle, Neo4j)
         # Not here: Redshift (needs a cluster) and the MySQL CA file test (needs a
         # server certificate for 127.0.0.1 signed by a known CA; run it by hand).
         env:
           DATABRAIN_ORACLE_INSTALL_LIVE: ${{ runner.temp }}/oracle
         run: |
+          v=$(grep -o 'instantclient-basic-linux.x64-[0-9]*\.[0-9]*' crates/connectors/oracle/src/client.rs | head -1 | sed 's/.*x64-//; s/\./_/')
+          export DATABRAIN_ORACLE_LIB_DIR="$DATABRAIN_ORACLE_INSTALL_LIVE/instantclient_$v"
+          mkdir -p "$DATABRAIN_ORACLE_LIB_DIR"
+          export LD_LIBRARY_PATH="$DATABRAIN_ORACLE_LIB_DIR"
           pkgs="-p databrain-connector-postgres -p databrain-connector-mysql -p databrain-connector-mongodb -p databrain-connector-clickhouse -p databrain-connector-mssql -p databrain-connector-oracle -p databrain-connector-neo4j -p databrain-app"
           cargo test $pkgs -- --ignored --exact client::live_install::install_live
-          export DATABRAIN_ORACLE_LIB_DIR="$(ls -d "$DATABRAIN_ORACLE_INSTALL_LIVE"/instantclient_*)"
+          test -e "$DATABRAIN_ORACLE_LIB_DIR/libclntsh.so"
           cargo test $pkgs --no-fail-fast -- --ignored --skip live_redshift --skip live_ca_file --skip install_live
