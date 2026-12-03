@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { answer, calls, emit, openApp } from "./app";
+import { answer, backend, calls, emit, openApp } from "./app";
 
 const RUN = "run-1";
 const SESSION = "sess-1";
@@ -45,6 +45,43 @@ test.describe("AI panel", () => {
     await expect.poll(async () => (await calls(page, "ai_respond")).map((c) => c.requestId)).toContain("req-1");
     const reply = (await calls(page, "ai_respond")).find((c) => c.requestId === "req-1")!;
     expect(reply.response).toMatchObject({ approved: true });
+  });
+
+  test("part of a connection error and of the assistant's answer about it can be selected", async ({ page }) => {
+    await openApp(page, backend({ test_connection: { __error: { kind: "connection", message: "password authentication failed for user shop_app" } } }));
+    await page.getByRole("button", { name: "New connection", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.locator("#c-f-host").fill("db.example.com");
+    await dialog.getByRole("tab", { name: "Authentication" }).click();
+    await dialog.locator("#c-user").fill("shop_app");
+    await dialog.getByRole("button", { name: "Test", exact: true }).click();
+    const error = dialog.getByText("password authentication failed for user shop_app");
+    await expect(error).toBeVisible();
+
+    await answer(page, "ai_send", RUN);
+    await dialog.getByRole("button", { name: "Ask AI", exact: true }).click();
+    await expect.poll(async () => (await calls(page, "ai_send")).length).toBe(1);
+    await emit(page, "ai-event", { type: "started", session_id: SESSION, run_id: RUN });
+    const text = "Check the password saved for shop_app, then test again.";
+    await emit(page, "ai-event", { type: "text_delta", session_id: SESSION, run_id: RUN, text });
+    await emit(page, "ai-event", { type: "finished", session_id: SESSION, run_id: RUN, text });
+    const reply = dialog.getByLabel("The assistant's answer").getByText(text);
+    await expect(reply).toBeVisible();
+
+    // Drag across the middle of each: only that part is selected (the body is
+    // user-select: none, so without select-text nothing would be).
+    for (const el of [error, reply]) {
+      const box = (await el.boundingBox())!;
+      const y = box.y + Math.min(box.height / 2, 8);
+      await page.mouse.move(box.x + box.width * 0.25, y);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * 0.6, y, { steps: 5 });
+      await page.mouse.up();
+      const selected = await page.evaluate(() => window.getSelection()?.toString() ?? "");
+      expect(selected.length).toBeGreaterThan(3);
+      expect((await el.textContent())!).toContain(selected);
+      expect(selected.length).toBeLessThan((await el.textContent())!.length);
+    }
   });
 
   test("a failed turn shows the provider's error", async ({ page }) => {
