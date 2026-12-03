@@ -439,3 +439,20 @@ func TestDecodeFailuresAreRetriedAsText(t *testing.T) {
 		t.Error("an Oracle error isn't a decode failure")
 	}
 }
+
+// The converted query keeps the statement a view of its own (NO_MERGE on
+// its alias): the conversions run on the rows as they are fetched. Merged,
+// Oracle converted every value of an ORDER BY query before the sort (all
+// held at once: minutes, or ORA-04036 when the PGA ran out). A trailing
+// `--` comment of the statement doesn't hide the rest.
+func TestConvertedColumnsAreConvertedAsTheRowsAreFetched(t *testing.T) {
+	stmt := "select id, doc from t order by id -- newest last"
+	got := wrap(`q."ID" as "ID", xmlserialize(content q."DOC" as clob) as "DOC"`, stmt, " where 1 = 0")
+	want := "select /*+ no_merge(q) */ q.\"ID\" as \"ID\", xmlserialize(content q.\"DOC\" as clob) as \"DOC\" from (\n" + stmt + "\n) q where 1 = 0"
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if !strings.HasPrefix(quoted("DOC"), "q.") {
+		t.Fatalf("the columns are the view's (q), which the hint names: %s", quoted("DOC"))
+	}
+}
