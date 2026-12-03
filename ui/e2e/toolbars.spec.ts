@@ -360,13 +360,15 @@ test.describe("every toolbar fits with its widest content", () => {
         }
         // Too narrow for even the icons: the row scrolls, and each control can be brought into view whole.
         for (const control of await bar.locator("button:visible, select:visible").all()) {
-          // Scrolled as a trackpad would: the row only (scrollIntoView would scroll the panes around it too).
+          // Scrolled as a trackpad would: the row only (scrollIntoView would scroll the panes around it too),
+          // until the control is clear of the row's edges: the AI panel's resize handle reaches 4 px into the pane.
           await control.evaluate((c) => {
             const row = c.closest<HTMLElement>(".h-10")!;
             const r = c.getBoundingClientRect();
             const b = row.getBoundingClientRect();
-            if (r.right > b.right) row.scrollLeft += r.right - b.right + 4;
-            else if (r.left < b.left) row.scrollLeft -= b.left - r.left + 4;
+            const edge = 8;
+            if (r.right > b.right - edge) row.scrollLeft += r.right - (b.right - edge);
+            else if (r.left < b.left + edge) row.scrollLeft -= b.left + edge - r.left;
           });
           const n = await control.evaluate((c) => c.getAttribute("aria-label") || c.textContent?.trim() || c.tagName);
           await expect.poll(async () => (await cutOff(bar)).includes(n), { message: `${n} at ${width} px` }).toBe(false);
