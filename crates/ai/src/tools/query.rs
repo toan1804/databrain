@@ -95,6 +95,7 @@ impl ToolContext {
         // Table rules complete unqualified names with the server's current schema.
         crate::access::learn_defaults(&self.engine, &target).await;
         let mut review = policy::review_sql(&target, &sql);
+        super::note_rule(review.rule.clone());
         let on = if target.id == self.profile.id { String::new() } else { format!(" (on \"{}\")", target.name) };
         let detail = |sql: &str, kind: databrain_connector_core::sql::StatementKind| json!({"sql": sql, "purpose": purpose, "kind": kind, "connection": target.name, "connection_id": target.id});
         let mut approved = self.gate("run_query", &target.id, review.decision.clone(), &format!("{purpose}{on}"), &detail(&sql, review.kind)).await?;
@@ -115,6 +116,7 @@ impl ToolContext {
                 ));
             }
             let again = policy::review_sql(&target, &edited);
+            super::note_rule(again.rule.clone());
             if let Decision::Deny(r) = &again.decision {
                 return Err(AiError::Policy(format!("the edited SQL can't run: {r}")));
             }

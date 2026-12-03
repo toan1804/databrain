@@ -907,3 +907,39 @@ async fn without_a_limit_the_query_runs_on_and_stop_still_stops_it() {
         until_not_running(&fx).await;
     }
 }
+
+/// The call records each part's rule on its own connection, the outer
+/// query's, and the one approval; a refused part records the rule that
+/// refused it. A record only: the outcome is the one the tests above check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_combined_call_records_each_parts_rule() {
+    use databrain_ai::policy::{Rule, TableList};
+    let fx = Fx::new(open());
+    let crm = fx.crm("CRM", AiPolicy { run_query: RunQueryPolicy::Ask, ..open() });
+    let o = fx.ctx(Host::yes(), None).call("run_query", &json!({"sql": JOIN, "purpose": "Revenue by customer"})).await;
+    assert!(o.content.contains("returned 3 rows"), "{}", o.content);
+    let part = |name: &str, id: &str, rule| Rule::Part { name: name.into(), connection_id: id.into(), rule: Box::new(rule) };
+    let rules = &o.record.rules;
+    assert_eq!(rules[..2], [part("o", &fx.shop.id, Rule::AutoRead), part("c", &crm.id, Rule::AskRead)], "{rules:?}");
+    assert_eq!(rules.last(), Some(&Rule::CombinedOneApproval), "{rules:?}");
+    // Its audit rows, by id.
+    let audit = fx.ws.list_audit(20).unwrap();
+    assert!(!o.record.audit_ids.is_empty());
+    for id in &o.record.audit_ids {
+        assert!(audit.iter().any(|a| a.id == *id && a.tool == "run_query"), "audit row {id}");
+    }
+
+    // A part its connection refuses: that part's rule, and nothing asked.
+    let denied = AiPolicy { read_deny: vec!["%.customers".into()], ..open() };
+    let mut c = fx.ws.get_connection(&crm.id).unwrap();
+    c.ai_policy = denied;
+    fx.ws.save_connection(c).unwrap();
+    let host = Host::yes();
+    let o = fx.ctx(host.clone(), None).call("run_query", &json!({"sql": JOIN})).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("deny"), "{}", o.content);
+    let Some(Rule::Part { name, rule, .. }) = o.record.rules.last() else { panic!("{:?}", o.record.rules) };
+    assert_eq!(name, "c");
+    assert!(matches!(**rule, Rule::TableDenied { list: TableList::ReadDeny, .. }), "{rule:?}");
+    assert!(!o.record.rules.contains(&Rule::CombinedOneApproval));
+    assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
+}

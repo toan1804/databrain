@@ -3563,3 +3563,102 @@ async fn inline_completion_cut_off_midway_counts_an_estimate() {
     let (input, output) = f.ws.ai_token_totals(&f.provider, 0).unwrap();
     assert!(input > 0 && output > 0, "estimated: {input}, {output}");
 }
+
+/// Each tool call records the rules that decided it and its audit rows:
+/// the SQL review's, a re-review after an edit, and the rules around the
+/// call (another connection, MCP sharing, the provider, app-only and
+/// editor tools, cut-off arguments). Concurrent calls on one context (Kiro)
+/// keep their own records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_calls_record_their_rules() {
+    use databrain_ai::policy::Rule;
+    let port = mock_openai(Arc::new(Mutex::new(Vec::new()))).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let shop = f.ws.get_connection(&f.conn).unwrap();
+    let ctx = |caller, host: Arc<dyn ToolHost>| databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: shop.clone(),
+        session_id: Some("s".into()),
+        caller,
+        host,
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: Some("p1".into()),
+    };
+    let yes = || Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let app = ctx(databrain_ai::Caller::Agent, yes());
+
+    // Asked, approved: the review's rule and the audit row.
+    let o = app.call("run_query", &json!({"sql": "select country from orders"})).await;
+    assert!(o.content.contains("returned 3 rows"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::AskRead]);
+    let audit = f.ws.list_audit(10).unwrap();
+    assert!(!o.record.audit_ids.is_empty());
+    for id in &o.record.audit_ids {
+        assert!(audit.iter().any(|a| a.id == *id && a.tool == "run_query"), "audit row {id}");
+    }
+    // Refused: the rule that refused, audited as blocked.
+    let o = app.call("run_query", &json!({"sql": "delete from orders"})).await;
+    assert!(o.content.starts_with("ERROR"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::WritesOff { kind: databrain_connector_core::sql::StatementKind::Dml }]);
+    let blocked = f.ws.list_audit(1).unwrap().remove(0);
+    assert_eq!((o.record.audit_ids.as_slice(), blocked.decision.as_str()), ([blocked.id].as_slice(), "blocked"));
+
+    // Edited in the card into a write the policy refuses: both reviews.
+    struct Edits;
+    #[async_trait::async_trait]
+    impl ToolHost for Edits {
+        async fn approve(&self, _: &str, _: &str, d: &Value) -> Option<Value> {
+            let mut v = d.clone();
+            v["sql"] = json!("delete from orders");
+            Some(v)
+        }
+    }
+    let o = ctx(databrain_ai::Caller::Agent, Arc::new(Edits)).call("run_query", &json!({"sql": "select 1"})).await;
+    assert!(o.content.contains("edited SQL can't run"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::AskRead, Rule::WritesOff { kind: databrain_connector_core::sql::StatementKind::Dml }]);
+
+    // Another connection: named, then its own rules (not shared with MCP;
+    // a provider it doesn't allow).
+    let other =
+        f.ws.save_connection(ConnectionProfile {
+            id: String::new(),
+            name: "Other".into(),
+            ai_policy: AiPolicy { run_query: RunQueryPolicy::AutoRead, allowed_providers: vec!["p2".into()], ..Default::default() },
+            ..shop.clone()
+        })
+        .unwrap();
+    let o = app.call("run_query", &json!({"sql": "select 1", "connection": "Other"})).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("allowed providers"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::OtherConnection { id: other.id.clone() }, Rule::ProviderNotAllowed { connection_id: other.id.clone() }]);
+    let mcp = databrain_ai::ToolContext { provider_id: None, ..ctx(databrain_ai::Caller::Mcp, yes()) };
+    let o = mcp.call("run_query", &json!({"sql": "select 1", "connection": "Other"})).await;
+    assert!(o.content.contains("not shared with MCP"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::OtherConnection { id: other.id.clone() }, Rule::McpNotShared { connection_id: other.id.clone() }]);
+    // With the provider it allows: that connection's review (it reads without asking).
+    let o = databrain_ai::ToolContext { provider_id: Some("p2".into()), ..ctx(databrain_ai::Caller::Agent, yes()) }
+        .call("run_query", &json!({"sql": "select 1", "connection": "Other"}))
+        .await;
+    assert!(o.content.contains("returned 1 row"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::OtherConnection { id: other.id.clone() }, Rule::AutoRead]);
+
+    // Around the call: app-only and editor tools over MCP, cut-off arguments.
+    assert_eq!(mcp.call("run_job", &json!({"job": "x"})).await.record.rules, [Rule::AppOnlyTool]);
+    assert_eq!(mcp.call("get_editor", &json!({})).await.record.rules, [Rule::EditorTool]);
+    let o = app.call("run_query", &json!({"_raw": "{\"sql\": \"sel"})).await;
+    assert!(o.content.contains("not a complete JSON object"), "{}", o.content);
+    assert_eq!(o.record.rules, [Rule::Malformed]);
+    // A tool with no rule records none, and still its audit row.
+    let o = app.call("list_connections", &json!({})).await;
+    assert!(o.record.rules.is_empty() && o.record.audit_ids.len() == 1, "{:?}", o.record);
+
+    // Two calls at once on one context: each keeps its own record.
+    let shared = Arc::new(databrain_ai::ToolContext { profile: f.ws.get_connection(&f.conn).unwrap(), ..ctx(databrain_ai::Caller::Agent, yes()) });
+    // join! polls both in one task, in turns: each call's record is swapped in for its own polls.
+    let (read, write) = (json!({"sql": "select 1"}), json!({"sql": "delete from orders"}));
+    let (a, b) = tokio::join!(shared.call("run_query", &read), shared.call("run_query", &write));
+    assert_eq!(a.record.rules, [Rule::AskRead]);
+    assert_eq!(b.record.rules, [Rule::WritesOff { kind: databrain_connector_core::sql::StatementKind::Dml }]);
+    assert!(a.record.audit_ids.iter().all(|id| !b.record.audit_ids.contains(id)));
+}

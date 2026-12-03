@@ -23,6 +23,7 @@ use databrain_query_engine::{EventHub, QueryEngine};
 use databrain_workspace::ConnectionProfile;
 use serde_json::{Value, json};
 
+use crate::policy::Rule;
 use crate::types::{AiError, Result};
 
 /// Where a tool call originated (for approvals and audit).
@@ -132,10 +133,39 @@ pub struct ToolOutput {
     pub content: String,
     /// Shown in the UI (structured).
     pub display: Value,
+    /// What the call recorded for its trace ([`ToolContext::call`] fills it).
+    pub record: CallRecord,
 }
 
 fn out(content: impl Into<String>, display: Value) -> ToolOutput {
-    ToolOutput { content: content.into(), display }
+    ToolOutput { content: content.into(), display, record: CallRecord::default() }
+}
+
+/// What one tool call recorded for its trace: the rules that decided it,
+/// in the order they applied (a re-review after an edit, each part of a
+/// combined query), and the audit rows it wrote. A record only: nothing
+/// reads it to decide.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallRecord {
+    pub rules: Vec<Rule>,
+    pub audit_ids: Vec<i64>,
+}
+
+tokio::task_local! {
+    /// The record of the tool call this task is running ([`ToolContext::call`]).
+    /// Task-local, not on the context: Kiro's calls share one context and
+    /// may run at once.
+    static RECORD: std::cell::RefCell<CallRecord>;
+}
+
+/// Record the rule that decided this step of the current tool call (no-op
+/// outside one).
+pub(crate) fn note_rule(rule: Rule) {
+    let _ = RECORD.try_with(|r| r.borrow_mut().rules.push(rule));
+}
+
+fn note_audit(id: i64) {
+    let _ = RECORD.try_with(|r| r.borrow_mut().audit_ids.push(id));
 }
 
 fn arg<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
@@ -154,7 +184,9 @@ impl ToolContext {
     /// (the model writes those).
     fn audit_on(&self, connection: &str, tool: &str, args: &Value, decision: &str, summary: Option<&str>) {
         tracing::info!(tool, decision, caller = ?self.caller, connection = %connection, "AI tool call");
-        let _ = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(connection), tool, args, decision, summary);
+        if let Ok(id) = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(connection), tool, args, decision, summary) {
+            note_audit(id);
+        }
     }
 
     /// The connection tool `name` works on with `args`, for the audit of a
@@ -165,7 +197,8 @@ impl ToolContext {
         match name {
             "query_outputs" => results(),
             "search_schema" | "describe_table" | "find_join_path" | "index_tables" | "list_tables" | "run_query" => {
-                let Ok(target) = self.schema_target(args) else { return self.profile.id.clone() };
+                // Resolved again for the audit only: its rules are already in the record.
+                let Ok(target) = RECORD.sync_scope(Default::default(), || self.schema_target(args)) else { return self.profile.id.clone() };
                 // SQL naming outputs on a connection other than DuckDB runs on Results (`run_query`).
                 let sql = args.get("sql").and_then(Value::as_str).unwrap_or("");
                 if name == "run_query"
@@ -182,16 +215,29 @@ impl ToolContext {
 
     /// Execute one tool call. Errors are returned to the model as text.
     pub async fn call(&self, name: &str, args: &Value) -> ToolOutput {
+        RECORD
+            .scope(Default::default(), async {
+                let mut o = self.call_unrecorded(name, args).await;
+                o.record = RECORD.with(|r| r.take());
+                o
+            })
+            .await
+    }
+
+    /// [`Self::call`], recording into the call's record.
+    async fn call_unrecorded(&self, name: &str, args: &Value) -> ToolOutput {
         if self.caller == Caller::AgentNoDatabase {
             return out("ERROR: tools are off for this question (it is about connection settings, not data): answer from the text you were given", Value::Null);
         }
         if self.caller == Caller::Mcp && APP_ONLY_TOOLS.contains(&name) {
             let e = format!("{name} is only available in DataBrain's assistant, not over MCP: jobs are created, changed and run there");
+            note_rule(Rule::AppOnlyTool);
             self.audit(name, args, "blocked", Some(&e));
             return out(format!("ERROR: {e}"), json!({"error": e}));
         }
         if self.caller == Caller::Mcp && EDITOR_TOOLS.contains(&name) {
             let e = format!("{name} works on the editor of DataBrain's assistant and is not available over MCP");
+            note_rule(Rule::EditorTool);
             self.audit(name, args, "blocked", Some(&e));
             return out(format!("ERROR: {e}"), json!({"error": e}));
         }
@@ -203,6 +249,7 @@ impl ToolContext {
             _ => true,
         };
         let r = if malformed {
+            note_rule(Rule::Malformed);
             let raw = args.get("_raw").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| args.to_string());
             Err(AiError::Provider(format!(
                 "the arguments of {name} are not a complete JSON object (cut off?): {}; call it again with complete arguments",
@@ -277,6 +324,7 @@ impl ToolContext {
         if crate::policy::provider_allowed(&p.ai_policy, self.provider_id.as_deref()) {
             return Ok(());
         }
+        note_rule(Rule::ProviderNotAllowed { connection_id: p.id.clone() });
         Err(AiError::Policy(format!(
             "\"{}\" doesn't allow this conversation's AI provider (Connection → AI settings → allowed providers); its tables and data can't be used here",
             p.name
@@ -294,8 +342,10 @@ impl ToolContext {
         let refs = self.conn_refs()?;
         let c = crate::jobs::resolve_conn(&refs, want)?;
         let p = self.engine.workspace().get_connection(&c.id)?;
+        note_rule(Rule::OtherConnection { id: p.id.clone() });
         // MCP hosts only see connections shared with them.
         if self.caller == Caller::Mcp && !p.ai_policy.mcp_enabled && !c.results {
+            note_rule(Rule::McpNotShared { connection_id: p.id.clone() });
             return Err(AiError::Policy(format!("\"{}\" is not shared with MCP", p.name)));
         }
         self.provider_allowed(&p)?;

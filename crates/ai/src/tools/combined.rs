@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::gate::McpApprovers;
 use super::{Caller, ToolContext, ToolOutput, out};
-use crate::policy::{self, Decision};
+use crate::policy::{self, Decision, Rule};
 use crate::types::{AiError, Result};
 
 /// Setting: the rows a part of the assistant's combined query may have
@@ -117,6 +117,7 @@ impl ToolContext {
             self.provider_allowed(&c).map_err(|e| AiError::Policy(format!("{on}: {e}")))?;
             crate::access::learn_defaults(&self.engine, &c).await;
             let review = policy::review_sql(&c, &p.sql);
+            super::note_rule(Rule::Part { name: p.name.clone(), connection_id: c.id.clone(), rule: Box::new(review.rule.clone()) });
             match &review.decision {
                 Decision::Deny(r) => return Err(AiError::Policy(format!("{on}: {r}"))),
                 // Only the user may approve it (it may write through a function): never in one card with others.
@@ -130,6 +131,7 @@ impl ToolContext {
         }
         let outer = parsed.outer_sql(text, |_| "(SELECT NULL)".into());
         let review = policy::review_sql(&results, &outer);
+        super::note_rule(review.rule.clone());
         if let Decision::Deny(r) = &review.decision {
             return Err(AiError::Policy(format!("the query around the parts (DuckDB, on \"{}\"): {r}", results.name)));
         }
@@ -167,6 +169,7 @@ impl ToolContext {
         };
         let names: Vec<String> = prep.parts.iter().map(|p| format!("\"{}\"", p.profile.name)).collect();
         let summary = format!("{purpose} (parts on {})", names.join(", "));
+        super::note_rule(Rule::CombinedOneApproval);
         let approved = if self.caller == Caller::Mcp {
             self.gate_parts_over_mcp(&prep, purpose, &detail(&prep)).await?
         } else {

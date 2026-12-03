@@ -16,6 +16,8 @@ use databrain_connector_core::sql::ParsedStatement;
 use databrain_connector_core::tables::{TableName, TableRefs, table_refs};
 use databrain_workspace::{AiPolicy, ConnectionProfile};
 
+use crate::policy::{Rule, TableList, TablesUnknownCause};
+
 /// Whether any table rule is set.
 pub fn has_rules(p: &AiPolicy) -> bool {
     [&p.read_allow, &p.read_deny, &p.write_allow, &p.write_deny].iter().any(|l| l.iter().any(|x| !clean(x).is_empty()))
@@ -196,23 +198,44 @@ fn matches_any(patterns: &[String], full: &[String], unknown: bool) -> Match {
     if undecided { Match::Unknown } else { Match::No }
 }
 
+/// A table access refusal: why (for the model) and the rule (for the trace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub rule: Rule,
+    pub reason: String,
+}
+
+impl From<Refusal> for String {
+    fn from(r: Refusal) -> String {
+        r.reason
+    }
+}
+
 /// May the AI read (or write) this table? `Err` says why not.
-fn allowed(profile: &ConnectionProfile, name: &TableName, write: bool) -> Result<(), String> {
+fn allowed(profile: &ConnectionProfile, name: &TableName, write: bool) -> Result<(), Refusal> {
     let p = &profile.ai_policy;
     let (allow, deny, what) = if write { (&p.write_allow, &p.write_deny, "write") } else { (&p.read_allow, &p.read_deny, "read") };
+    let (deny_list, allow_list) = if write { (TableList::WriteDeny, TableList::WriteAllow) } else { (TableList::ReadDeny, TableList::ReadAllow) };
     let (full, unknown) = qualify(profile, name);
     let shown = full.join(".");
     let hint = "write the table's full name (catalog.schema.table): the access rules can't tell which catalog or schema it is in";
+    let unqualified = |shown: &str| Refusal {
+        rule: Rule::TablesUnknown { cause: TablesUnknownCause::NotQualified, table: Some(shown.to_string()) },
+        reason: format!("{shown}: {hint}"),
+    };
+    let denied = |list: TableList, reason: String| Refusal { rule: Rule::TableDenied { table: shown.clone(), list }, reason };
     match matches_any(deny, &full, unknown) {
-        Match::Yes => return Err(format!("the AI may not {what} {shown} on this connection (it matches the {what} deny list)")),
-        Match::Unknown => return Err(format!("{shown}: {hint}")),
+        Match::Yes => return Err(denied(deny_list, format!("the AI may not {what} {shown} on this connection (it matches the {what} deny list)"))),
+        Match::Unknown => return Err(unqualified(&shown)),
         Match::No => {}
     }
     if has_list(allow) {
         match matches_any(allow, &full, unknown) {
             Match::Yes => {}
-            Match::Unknown => return Err(format!("{shown}: {hint}")),
-            Match::No => return Err(format!("the AI may only {what} tables matching {} on this connection; {shown} doesn't match", list(allow))),
+            Match::Unknown => return Err(unqualified(&shown)),
+            Match::No => {
+                return Err(denied(allow_list, format!("the AI may only {what} tables matching {} on this connection; {shown} doesn't match", list(allow))));
+            }
         }
     }
     Ok(())
@@ -225,20 +248,26 @@ fn list(l: &[String]) -> String {
 /// Check the tables `sql` reads and writes against the connection's rules.
 /// `Ok` when no rules are set.
 pub fn check_sql(profile: &ConnectionProfile, sql: &str) -> Result<(), String> {
+    check_sql_rule(profile, sql).map_err(String::from)
+}
+
+/// [`check_sql`], with the rule that refused.
+fn check_sql_rule(profile: &ConnectionProfile, sql: &str) -> Result<(), Refusal> {
     if !has_rules(&profile.ai_policy) {
         return Ok(());
     }
     check_refs(profile, table_refs(sql, profile.config.kind))
 }
 
-/// [`check_sql`] for a script already read ([`parse_script`](databrain_connector_core::sql::parse_script)).
-pub fn check_parsed(profile: &ConnectionProfile, sql: &str, pieces: &[ParsedStatement]) -> Result<(), String> {
+/// [`check_sql`] for a script already read ([`parse_script`](databrain_connector_core::sql::parse_script)),
+/// with the rule that refused.
+pub fn check_parsed(profile: &ConnectionProfile, sql: &str, pieces: &[ParsedStatement]) -> Result<(), Refusal> {
     if !has_rules(&profile.ai_policy) {
         return Ok(());
     }
     // Other query languages read the script whole (MongoDB `$lookup`).
     if !profile.config.kind.traits().language.is_sql() {
-        return check_sql(profile, sql);
+        return check_sql_rule(profile, sql);
     }
     let mut r = TableRefs::default();
     for p in pieces {
@@ -247,22 +276,30 @@ pub fn check_parsed(profile: &ConnectionProfile, sql: &str, pieces: &[ParsedStat
     check_refs(profile, r)
 }
 
-fn check_refs(profile: &ConnectionProfile, r: TableRefs) -> Result<(), String> {
+fn check_refs(profile: &ConnectionProfile, r: TableRefs) -> Result<(), Refusal> {
+    let unknown = |cause, reason: String| Refusal { rule: Rule::TablesUnknown { cause, table: None }, reason };
     if r.changes_default {
-        return Err(
+        return Err(unknown(
+            TablesUnknownCause::DefaultChanged,
             "changing the default database or schema (USE, SET search_path…) isn't allowed while table access rules are set; qualify the table names instead"
                 .into(),
-        );
+        ));
     }
     if r.hidden {
         let what = r.opaque.iter().filter(|k| k.ends_with("()") || matches!(k.as_str(), "IDENTIFIER" | "TABLE ONLY")).cloned().collect::<Vec<_>>().join(", ");
-        return Err(format!(
-            "table access rules are set on this connection, and the tables this query reads through {what} can't be checked (they are named in text, at run time, or in another query's results); name the tables in the query instead"
+        return Err(unknown(
+            TablesUnknownCause::Hidden,
+            format!(
+                "table access rules are set on this connection, and the tables this query reads through {what} can't be checked (they are named in text, at run time, or in another query's results); name the tables in the query instead"
+            ),
         ));
     }
     if let Some(k) = r.opaque.first() {
-        return Err(format!(
-            "table access rules are set on this connection, and the tables a {k} statement uses can't be checked; use plain SELECT/INSERT/UPDATE/DELETE statements that name their tables"
+        return Err(unknown(
+            TablesUnknownCause::Opaque,
+            format!(
+                "table access rules are set on this connection, and the tables a {k} statement uses can't be checked; use plain SELECT/INSERT/UPDATE/DELETE statements that name their tables"
+            ),
         ));
     }
     for t in &r.reads {
@@ -281,7 +318,7 @@ pub fn check_write_table(profile: &ConnectionProfile, table: &str) -> Result<(),
     }
     let name: TableName =
         table.split('.').map(|p| p.trim().trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string()).filter(|p| !p.is_empty()).collect();
-    allowed(profile, &name, true)
+    allowed(profile, &name, true).map_err(String::from)
 }
 
 /// Check one table the AI would read by name (`catalog.schema.table`).
@@ -290,7 +327,7 @@ pub fn check_read_table(profile: &ConnectionProfile, table: &str) -> Result<(), 
         return Ok(());
     }
     let name: TableName = table.split('.').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-    allowed(profile, &name, false)
+    allowed(profile, &name, false).map_err(String::from)
 }
 
 #[cfg(test)]
