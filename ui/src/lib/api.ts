@@ -15,7 +15,6 @@ import type {
   JobLogEvent,
   RunLogEntry,
   Watermark,
-  JobSummary,
   LoadDryRun,
   RunMomentPreview,
   LoadTarget,
@@ -138,6 +137,14 @@ import type { PasswordChanged } from "./bindings/PasswordChanged";
 import type { PasswordUpdate } from "./bindings/PasswordUpdate";
 import type { DbrCommand } from "./bindings/DbrCommand";
 import type { DbrOpen } from "./bindings/DbrOpen";
+import type { JobListing } from "./bindings/JobListing";
+// Event payloads (crates/app/src/events.rs).
+import type { ExportPhase } from "./bindings/ExportPhase";
+import type { ExportProgressEvent } from "./bindings/ExportProgressEvent";
+import type { LoadProgressEvent } from "./bindings/LoadProgressEvent";
+import type { OracleAgentEvent } from "./bindings/OracleAgentEvent";
+import type { UpdateProgress } from "./bindings/UpdateProgress";
+export type { ExportPhase, ExportProgressEvent, LoadProgressEvent, OracleAgentEvent, UpdateProgress };
 
 export const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -408,7 +415,7 @@ export const api = {
   moveToFolder: (kind: FolderKind, itemId: string, folderId: string | null) =>
     call<void>("move_to_folder", { kind, itemId, folderId }),
 
-  listJobs: () => call<{ jobs: JobSummary[]; running: string[]; elsewhere?: string[] }>("list_jobs"),
+  listJobs: () => call<JobListing>("list_jobs"),
   /** The table explorer's Usage of a table: learned figures, history naming it, job steps (all local). */
   tableUsage: (connectionId: string, schema: string, name: string) => call<TableUsageView>("table_usage", { connectionId, schema, name }),
   /** Job steps that use a connection: as theirs, as a load target, or through a part (`@name`). */
@@ -617,20 +624,16 @@ export function onAuthEvent(handler: (e: AuthEvent) => void): Promise<UnlistenFn
 }
 
 /** First-use download of the thin Oracle driver. */
-export type OracleAgentEvent = { type: "progress"; done: number; total: number | null } | { type: "finished"; ok: boolean };
 export function onOracleAgent(handler: (e: OracleAgentEvent) => void): Promise<UnlistenFn> {
   return listen<OracleAgentEvent>("oracle-agent", (e) => handler(e.payload));
 }
 
 /** Progress of a full export (query run again straight to a file). */
-export type ExportPhase = "connecting" | "running" | "downloading" | "writing" | "finishing";
-export type ExportProgressEvent = { export_id: string; phase: ExportPhase; rows: number; bytes: number };
 export function onExportProgress(handler: (e: ExportProgressEvent) => void): Promise<UnlistenFn> {
   return listen<ExportProgressEvent>("export-progress", (e) => handler(e.payload));
 }
 
 /** Progress of a "Load into…" from the grid. */
-export type LoadProgressEvent = { load_id: string; done: number; total: number };
 export function onLoadProgress(handler: (e: LoadProgressEvent) => void): Promise<UnlistenFn> {
   return listen<LoadProgressEvent>("load-progress", (e) => handler(e.payload));
 }
@@ -640,7 +643,6 @@ export function onOracleInstall(handler: (e: OracleInstallProgress) => void): Pr
 }
 
 /** Update install progress: bytes so far (`total` when known), then `finished`. */
-export type UpdateProgress = { downloaded?: number; total?: number | null; finished?: boolean };
 export function onUpdateEvent(handler: (e: UpdateProgress) => void): Promise<UnlistenFn> {
   return listen<UpdateProgress>("update-event", (e) => handler(e.payload));
 }

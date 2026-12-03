@@ -7,6 +7,7 @@ pub mod cli;
 mod commands;
 pub mod conn_io;
 pub mod dbr_install;
+pub mod events;
 pub mod handoff;
 pub mod jobs;
 pub mod logging;
@@ -193,14 +194,8 @@ pub fn run() {
             state.set_credential_store(store, dir.clone());
             state.move_uri_passwords();
             state.set_snapshot_dir(dir.join("outputs"));
-            api::apply_results_memory(&state);
-            api::set_duckdb_spill_dir(&dir);
-            api::set_results_spill(&state.engine, &dir);
-            api::apply_oracle_client_setting(&state);
-            api::setup_oracle_agent(&state, &dir);
-            // System-engine builds: find the DuckDB library installed on the computer.
-            #[cfg(feature = "duckdb-engine")]
-            let _ = api::load_duckdb_engine_from_settings(&state.workspace);
+            api::setup_drivers(&state.engine, &state.workspace, &dir, api::OracleClientSetting::AtStart);
+            api::setup_oracle_agent(&state);
             // DuckDB extensions are shipped in the bundle (no runtime download).
             let bundled = app.path().resource_dir().map(|d| d.join("duckdb-extensions")).unwrap_or_default();
             api::seed_duckdb_extensions(&bundled, &dir.join("duckdb_extensions"));

@@ -17,7 +17,8 @@ impl AppState {
 }
 
 /// Jobs with their next scheduled run and last run, plus which are running.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct JobListing {
     pub jobs: Vec<databrain_workspace::JobSummary>,
     pub running: Vec<String>,
