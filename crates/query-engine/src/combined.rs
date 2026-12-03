@@ -882,7 +882,8 @@ impl QueryEngine {
         });
         let (status, rows, error) = match &outcome {
             Ok(r) => (RunStatus::Success, Some(r.total_rows as i64), None),
-            Err(e) if e.kind == "cancelled" => (RunStatus::Cancelled, None, None),
+            // Stopped for a reason (History, the assistant's time limit): kept, as the join's.
+            Err(e) if e.kind == "cancelled" => (RunStatus::Cancelled, None, self.stop_reason(&run.job_id)),
             Err(e) => (RunStatus::Error, None, Some(e.message.clone())),
         };
         let history = NewHistory {

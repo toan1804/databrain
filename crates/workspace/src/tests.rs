@@ -533,6 +533,29 @@ fn history_tabs_settings() {
     assert_eq!(ws.all_settings().unwrap().len(), 1);
 }
 
+/// The assistant's and MCP clients' query time limit: 10 minutes until
+/// changed, kept as saved (in seconds, fractions too), 0 for none; what
+/// can't be read as a number of seconds is the default, never no limit.
+#[test]
+fn the_assistants_query_time_limit_round_trips() {
+    use std::time::Duration;
+    let ws = Workspace::open_in_memory().unwrap();
+    assert_eq!(ws.ai_query_time_limit(), Some(Duration::from_secs(600)), "default: 10 min");
+    ws.set_setting(AI_QUERY_TIME_LIMIT_SETTING, &serde_json::json!(1800)).unwrap();
+    assert_eq!(ws.get_setting(AI_QUERY_TIME_LIMIT_SETTING).unwrap(), Some(serde_json::json!(1800)));
+    assert_eq!(ws.ai_query_time_limit(), Some(Duration::from_secs(1800)));
+    ws.set_setting(AI_QUERY_TIME_LIMIT_SETTING, &serde_json::json!(0.2)).unwrap();
+    assert_eq!(ws.ai_query_time_limit(), Some(Duration::from_millis(200)));
+    ws.set_setting(AI_QUERY_TIME_LIMIT_SETTING, &serde_json::json!(0)).unwrap();
+    assert_eq!(ws.ai_query_time_limit(), None, "0: no limit");
+    ws.set_setting(AI_QUERY_TIME_LIMIT_SETTING, &serde_json::json!(-5)).unwrap();
+    assert_eq!(ws.ai_query_time_limit(), None);
+    for bad in [serde_json::json!("ten"), serde_json::json!(null), serde_json::json!(1e300)] {
+        ws.set_setting(AI_QUERY_TIME_LIMIT_SETTING, &bad).unwrap();
+        assert_eq!(ws.ai_query_time_limit(), Some(Duration::from_secs(AI_QUERY_TIME_LIMIT_DEFAULT_SECS)), "{bad}");
+    }
+}
+
 #[test]
 fn reopen_keeps_data() {
     let path = std::env::temp_dir().join(format!("databrain-ws-{}.db", std::process::id()));

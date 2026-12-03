@@ -843,6 +843,117 @@ mod tests {
         run(&s, "drop table db_xml purge").await;
     }
 
+    /// Live, both drivers: an XMLTYPE column of 10,000 rows (binary XML, the
+    /// default, and CLOB storage; documents of 40 B, of 4.6-17 KB, NULLs)
+    /// read through `execute` as the grid reads it, with ORDER BY. On the
+    /// thin driver the converted query made Oracle convert every value
+    /// before the sort (24 s, then ORA-04036 on Oracle Free). Now it reads
+    /// within 60 s; its values are Oracle's own serialization, as Instant
+    /// Client reads it (whitespace aside); and for the documents Instant
+    /// Client can read as the column (under 4,000 bytes: past that it gets
+    /// ORA-19011, docs/TODO.md) it takes at most 3x as long. Without
+    /// DATABRAIN_ORACLE_LIB_DIR only the thin driver's limit is checked.
+    #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_xmltype_speed() {
+        let _one = LIVE.lock().await;
+        use databrain_connector_core::arrow::array::{Array, StringArray};
+        use std::time::{Duration, Instant};
+        const ROWS: usize = 10_000;
+        let drivers = live_drivers();
+        let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
+        let tables = [("db_xml_bin", ""), ("db_xml_clob", " xmltype column doc store as clob")];
+        for (t, storage) in tables {
+            if let Ok(q) = s.execute(databrain_connector_core::Statement::internal(&format!("drop table {t} purge")), ExecOptions::default()).await {
+                let _ = q.collect().await;
+            }
+            // In USERS: SecureFiles LOBs can't be kept in SYSTEM (ORA-43853).
+            run(&s, &format!("create table {t} (id number primary key, name varchar2(40), doc xmltype) tablespace users{storage}")).await;
+            // Every 10th NULL, every other 3rd 5 to 19 items of 900 characters.
+            run(
+                &s,
+                &format!(
+                    "declare c clob; begin for i in 1 .. {ROWS} loop \
+                       if mod(i, 10) = 0 then c := null; \
+                       elsif mod(i, 3) = 0 then c := '<r id=\"' || i || '\">'; \
+                         for j in 1 .. 5 + mod(i, 15) loop c := c || '<item n=\"' || j || '\">' || rpad('v', 900, 'abcdefghij') || '</item>'; end loop; \
+                         c := c || '</r>'; \
+                       else c := '<r id=\"' || i || '\"><a>' || i || '</a><b>small</b></r>'; end if; \
+                       insert into {t} values (i, 'n' || i, case when c is null then null else xmltype(c) end); \
+                     end loop; commit; end;"
+                ),
+            )
+            .await;
+        }
+        let large = |id: usize| id.is_multiple_of(3) && !id.is_multiple_of(10);
+        // The rows' third column, the time to the first batch and to the end.
+        let read = |driver: String, sql: String| async move {
+            let s = live_session(&driver, false).await.unwrap();
+            let started = Instant::now();
+            let all = async {
+                let opts = ExecOptions { batch_size: 2000, ..ExecOptions::default() };
+                let mut q = s.execute(databrain_connector_core::Statement::internal(&sql), opts).await?;
+                let mut first = None;
+                let mut docs = Vec::with_capacity(ROWS);
+                while let Some(ev) = q.next().await {
+                    if let databrain_connector_core::StreamEvent::Batch(b) = ev? {
+                        first.get_or_insert_with(|| started.elapsed());
+                        let c = b.column(2).as_any().downcast_ref::<StringArray>().expect("XML as text");
+                        docs.extend((0..c.len()).map(|i| c.is_valid(i).then(|| c.value(i).to_string())));
+                    }
+                }
+                Ok::<_, ConnectorError>((first.unwrap_or_default(), docs))
+            };
+            let (first, docs) = tokio::time::timeout(Duration::from_secs(120), all)
+                .await
+                .unwrap_or_else(|_| panic!("{driver}: {sql}: no whole result in 120 s"))
+                .unwrap_or_else(|e| panic!("{driver}: {sql}: {e}"));
+            let all = started.elapsed();
+            eprintln!("{driver}: {sql}: {} rows, first page {first:?}, all {all:?}", docs.len());
+            (first, all, docs)
+        };
+        let norm = |v: &Option<String>| v.as_deref().map(|x| x.split_whitespace().collect::<String>());
+        for (t, _) in tables {
+            let (first, all, docs) = read("thin".into(), format!("select id, name, doc from {t} order by id")).await;
+            assert!(first < Duration::from_secs(30) && all < Duration::from_secs(60), "thin {t}: first page {first:?}, all {all:?}");
+            assert_eq!(docs.len(), ROWS, "thin {t}");
+            for (i, d) in docs.iter().enumerate() {
+                let id = i + 1;
+                match d {
+                    None => assert_eq!(id % 10, 0, "thin {t}: row {id} is NULL"),
+                    Some(d) if large(id) => {
+                        let items = 5 + id % 15;
+                        assert!(d.matches("<item").count() == items && d.len() > items * 900, "thin {t} row {id}: {} bytes", d.len());
+                    }
+                    Some(d) => assert_eq!(norm(&Some(d.clone())), Some(format!("<rid=\"{id}\"><a>{id}</a><b>small</b></r>")), "thin {t} row {id}"),
+                }
+            }
+            if !drivers.iter().any(|d| d == "instant_client") {
+                continue;
+            }
+            // The whole values as Oracle serializes them, read by Instant Client.
+            let (_, _, whole) = read(
+                "instant_client".into(),
+                format!("select /*+ no_merge(q) */ q.id, q.name, xmlserialize(content q.doc as clob) doc from (select * from {t} order by id) q"),
+            )
+            .await;
+            for (i, (a, b)) in docs.iter().zip(&whole).enumerate() {
+                assert_eq!(norm(a), norm(b), "{t} row {}", i + 1);
+            }
+            // The column as Instant Client reads it, and the time each driver takes.
+            let small = format!("select id, name, doc from {t} where mod(id, 3) <> 0 or mod(id, 10) = 0 order by id");
+            let ic = read("instant_client".into(), small.clone()).await;
+            let thin = read("thin".into(), small).await;
+            assert_eq!(thin.2.iter().map(norm).collect::<Vec<_>>(), ic.2.iter().map(norm).collect::<Vec<_>>(), "{t}");
+            let slack = Duration::from_millis(500);
+            assert!(thin.0 <= ic.0 * 3 + slack, "{t}: first page thin {:?}, Instant Client {:?}", thin.0, ic.0);
+            assert!(thin.1 <= ic.1 * 3 + slack, "{t}: all rows thin {:?}, Instant Client {:?}", thin.1, ic.1);
+        }
+        for (t, _) in tables {
+            run(&s, &format!("drop table {t} purge")).await;
+        }
+    }
+
     /// Live, thin driver: the fingerprints of the listed owners only are
     /// the same as the whole database's for those owners, and nothing else.
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST and DATABRAIN_ORACLE_AGENT (cargo test -- --ignored)"]

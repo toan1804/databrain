@@ -71,9 +71,15 @@ func unreadableHint(cause error, why error) error {
 }
 
 // wrap puts the statement in an inline view; the newline ends a trailing
-// `--` comment.
+// `--` comment. NO_MERGE keeps the view whole, so the select list (the
+// conversions) runs on the rows as they are fetched. Merged, Oracle moves
+// the conversions into the statement: with an ORDER BY it converts every
+// row's value to a temporary CLOB before the sort, so nothing is fetched
+// until all are converted, and they are all held at once (10,000 rows of
+// up to 18 KB: 24 s, then ORA-04036 "PGA memory ... exceeds
+// PGA_AGGREGATE_LIMIT" on Oracle Free; NO_MERGE: under a second).
 func wrap(selectList, stmt, tail string) string {
-	return "select " + selectList + " from (\n" + stmt + "\n) q" + tail
+	return "select /*+ no_merge(q) */ " + selectList + " from (\n" + stmt + "\n) q" + tail
 }
 
 func quoted(name string) string { return `q."` + name + `"` }
