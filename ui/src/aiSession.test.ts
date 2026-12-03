@@ -13,6 +13,8 @@ const left: string[] = [];
 let manual = false;
 /** What ai_respond answers: delivered (true), nothing waits (false), or a failure. */
 let respond: boolean | Error = true;
+/** When set, ai_send waits for it before returning (a run that is starting). */
+let hold: Promise<void> | null = null;
 
 /** What `combined_parts` answers, read loosely: `name as (@conn sql)` parts in `;`-separated statements. */
 function fakeParts(text: string) {
@@ -63,7 +65,8 @@ vi.mock("./lib/api", () => ({
     aiLeaveSession: async (id: string) => {
       left.push(id);
     },
-    aiSessions: async () => [],
+    // A saved conversation, for loadSession.
+    aiSessions: async () => [{ id: "s-other", title: "Other", connection_id: "c1" }],
     aiSessionMessages: async () => [],
     aiRespond: async (request_id: string, body: unknown) => {
       if (respond instanceof Error) throw respond;
@@ -75,6 +78,7 @@ vi.mock("./lib/api", () => ({
     aiSend: async (req: (typeof sent)[number]) => {
       sent.push(req);
       const run_id = `run${++n}`;
+      if (hold) await hold;
       if (manual) return run_id;
       // A fast backend: the run starts (and finishes) before ai_send returns.
       handler?.({ type: "started", session_id: "sess-1", run_id } as AgentEvent);
@@ -296,5 +300,165 @@ describe("combined statements in the assistant's context", () => {
     expect(await select("select salary from staff")).toBeNull();
     expect(await select("select id from orders")).toBe("select id from orders");
     expect(await select("select * from a, p")).toBeNull();
+  });
+});
+
+/** An editor the store can read and change (a CodeMirror state without a view). */
+async function fakeEditor(key: string, doc: string) {
+  const { EditorState } = await import("@codemirror/state");
+  const { editorBridge } = await import("./editorBridge");
+  const view = {
+    state: EditorState.create({ doc }),
+    dispatch(spec: import("@codemirror/state").TransactionSpec) {
+      view.state = view.state.update(spec).state;
+    },
+    focus() {},
+  };
+  editorBridge.register(key, view as never);
+  return {
+    text: () => view.state.doc.toString(),
+    type: (insert: string) => view.dispatch({ changes: { from: view.state.doc.length, insert } }),
+    close: () => editorBridge.unregister(key, view as never),
+  };
+}
+
+/** Show a conversation of its own, with `patch`. */
+async function shownChat(patch: Record<string, unknown>) {
+  const { useAi } = await import("./aiStore");
+  useAi.getState().newChat();
+  const s = useAi.getState();
+  useAi.setState({ chats: s.chats.map((c) => (c.id === s.activeChatId ? { ...c, ...patch } : c)), ...patch });
+  return useAi.getState().activeChatId;
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const answer = (id: string) => responses.find((r) => r.request_id === id)?.body;
+
+describe("edit proposals", () => {
+  it("Auto-approve applies an edit only onto the editor the assistant read", async () => {
+    const { useStore } = await import("./store");
+    const { useAi } = await import("./aiStore");
+    const toasts: string[] = [];
+    useStore.setState({ toast: (m: string) => void toasts.push(m) });
+    const ed = await fakeEditor("tab-e", "select 1");
+    await shownChat({ runId: "re", running: true, items: [], autoApprove: true, targetKey: "tab-e" });
+    const propose = (id: string, sql: string) =>
+      handler?.({ type: "edit_proposal", run_id: "re", request_id: id, proposal: { sql, mode: "replace_all" } } as unknown as AgentEvent);
+
+    // The assistant reads the editor, the user types, then the proposal comes: not applied.
+    handler?.({ type: "editor_request", run_id: "re", request_id: "read1" } as unknown as AgentEvent);
+    await tick();
+    expect((answer("read1") as { sql: string }).sql).toBe("select 1");
+    ed.type(" -- mine");
+    propose("p1", "select 2");
+    await tick();
+    expect(ed.text()).toBe("select 1 -- mine");
+    expect(answer("p1")).toEqual({ accepted: false });
+    expect(toasts.some((t) => t.startsWith("Not applied") && t.includes("edited since"))).toBe(true);
+    expect(useAi.getState().items.find((i) => i.kind === "edit" && i.requestId === "p1")).toMatchObject({ state: "rejected" });
+
+    // Read again, unchanged since: applied; and the next edit builds on it.
+    handler?.({ type: "editor_request", run_id: "re", request_id: "read2" } as unknown as AgentEvent);
+    await tick();
+    propose("p2", "select 2");
+    await tick();
+    expect([ed.text(), answer("p2")]).toEqual(["select 2", { accepted: true }]);
+    propose("p3", "select 3");
+    await tick();
+    expect([ed.text(), answer("p3")]).toEqual(["select 3", { accepted: true }]);
+
+    // The editor is closed: not applied, the assistant is told, and so is the user.
+    ed.close();
+    toasts.length = 0;
+    propose("p4", "select 4");
+    await tick();
+    expect(answer("p4")).toEqual({ accepted: false });
+    expect(toasts).toContain("Not applied: the target editor was closed");
+  });
+
+  it("by hand, an edit is applied onto the editor the card was shown with", async () => {
+    const { useAi } = await import("./aiStore");
+    const ed = await fakeEditor("tab-h", "select 1");
+    await shownChat({ runId: "rh", running: true, items: [], autoApprove: false, targetKey: "tab-h" });
+    handler?.({ type: "editor_request", run_id: "rh", request_id: "hr" } as unknown as AgentEvent);
+    await tick();
+    ed.type(" -- mine");
+    handler?.({ type: "edit_proposal", run_id: "rh", request_id: "hp", proposal: { sql: "select 2", mode: "replace_all" } } as unknown as AgentEvent);
+    await tick();
+    expect(answer("hp")).toBeUndefined();
+    const item = useAi.getState().items.find((i) => i.kind === "edit" && i.requestId === "hp")!;
+    await useAi.getState().respondEdit(item.id, true);
+    expect([ed.text(), answer("hp")]).toEqual(["select 2", { accepted: true }]);
+    ed.close();
+  });
+});
+
+describe("closing a conversation", () => {
+  it("declines its pending approval and edit", async () => {
+    const { useAi } = await import("./aiStore");
+    const id = await shownChat({ runId: "rc", running: true, items: [], autoApprove: false, targetKey: null });
+    handler?.({ type: "approval_request", run_id: "rc", request_id: "ca", tool: "run_query", summary: "", detail: { sql: "select 1" } } as unknown as AgentEvent);
+    handler?.({ type: "edit_proposal", run_id: "rc", request_id: "ce", proposal: { sql: "select 1", mode: "new_tab" } } as unknown as AgentEvent);
+    expect([answer("ca"), answer("ce")]).toEqual([undefined, undefined]);
+    useAi.getState().closeChat(id);
+    await tick();
+    expect([answer("ca"), answer("ce")]).toEqual([{ approved: false }, { accepted: false }]);
+    expect(cancelled).toContain("rc");
+  });
+});
+
+describe("late events", () => {
+  it("of a closed conversation's run are ignored, and its questions declined", async () => {
+    const { useAi } = await import("./aiStore");
+    const id = await shownChat({ runId: "rgone", running: true, items: [], autoApprove: true });
+    useAi.getState().closeChat(id);
+    const before = JSON.stringify(useAi.getState().chats.map((c) => c.items));
+    handler?.({ type: "text_delta", session_id: "s-gone", run_id: "rgone", text: "late words" } as AgentEvent);
+    handler?.({ type: "approval_request", run_id: "rgone", request_id: "late1", tool: "run_query", summary: "", detail: { sql: "select 1" } } as unknown as AgentEvent);
+    handler?.({ type: "edit_proposal", run_id: "rgone", request_id: "late2", proposal: { sql: "select 1", mode: "new_tab" } } as unknown as AgentEvent);
+    await tick();
+    expect(JSON.stringify(useAi.getState().chats.map((c) => c.items))).toBe(before);
+    expect([answer("late1"), answer("late2")]).toEqual([{ approved: false }, { accepted: false }]);
+  });
+
+  it("that come while another conversation starts are declined once it has started", async () => {
+    const { useAi } = await import("./aiStore");
+    const id = await shownChat({ runId: "rold", running: true, items: [] });
+    useAi.getState().closeChat(id);
+    let release = () => {};
+    hold = new Promise<void>((r) => (release = r));
+    manual = true;
+    const fresh = useAi.getState().newChat();
+    const sending = useAi.getState().send({ chatId: fresh, message: "q", connectionId: "c1", targetKey: null });
+    for (let i = 0; i < 20 && sent.length === 0; i++) await tick();
+    await tick();
+    expect(useAi.getState().chats.find((c) => c.id === fresh)).toMatchObject({ running: true, runId: null });
+    // Kept: it could be the starting run's.
+    handler?.({ type: "approval_request", run_id: "rold", request_id: "late3", tool: "run_query", summary: "", detail: {} } as unknown as AgentEvent);
+    await tick();
+    expect(answer("late3")).toBeUndefined();
+    release();
+    await sending;
+    await tick();
+    expect(answer("late3")).toEqual({ approved: false });
+    expect(useAi.getState().chats.find((c) => c.id === fresh)!.items.some((i) => i.kind === "approval")).toBe(false);
+    hold = null;
+    manual = false;
+  });
+
+  it("opening a history entry while the shown conversation runs opens it in a new tab", async () => {
+    const { useAi } = await import("./aiStore");
+    const id = await shownChat({ runId: "rrun", running: true, sessionId: "s-run", items: [{ id: "u1", kind: "user", text: "q", mode: "chat" }] });
+    const runningBefore = useAi.getState().chats.find((c) => c.id === id)!;
+    await useAi.getState().loadSession("s-other");
+    const opened = useAi.getState().chats.find((c) => c.sessionId === "s-other");
+    expect(opened && opened.id !== id).toBe(true);
+    expect(useAi.getState().activeChatId).toBe(opened!.id);
+    expect(useAi.getState().sessionId).toBe("s-other");
+    const after = useAi.getState().chats.find((c) => c.id === id)!;
+    expect([after.runId, after.running, after.sessionId, after.items]).toEqual([runningBefore.runId, true, "s-run", runningBefore.items]);
+    // Its events still reach it.
+    handler?.({ type: "text_delta", session_id: "s-run", run_id: "rrun", text: "still mine" } as AgentEvent);
+    expect(useAi.getState().chats.find((c) => c.id === id)!.items.some((i) => i.kind === "assistant" && i.text === "still mine")).toBe(true);
   });
 });

@@ -95,26 +95,63 @@ pub const ORACLE_AGENT_URL_SETTING: &str = "oracle_agent_url";
 /// UI event channel for the thin driver's first-use download.
 pub const ORACLE_AGENT_EVENT: &str = "oracle-agent";
 
-/// Thin Oracle driver: download folder (`<app data>/oracle-agent`), release
-/// location, and download progress for the UI.
-pub fn setup_oracle_agent(state: &AppState, app_dir: &Path) {
+/// How a process reads the saved Instant Client folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleClientSetting {
+    /// Once, at start ([`apply_oracle_client_setting`]): the app, `dbr` and
+    /// the background job runner.
+    AtStart,
+    /// Before each load ([`follow_oracle_client_setting`]): the MCP server,
+    /// which outlives changes made in the app.
+    Follow,
+}
+
+/// What every process that runs queries sets up from the saved settings
+/// (the app, [`crate::background::headless_state`] for `dbr` and the job
+/// runner, the MCP server): the results' memory budget and disk, DuckDB's
+/// spill folder, library and extensions folder, Instant Client and the thin
+/// Oracle driver. One place, so a new driver setting reaches each of them.
+pub fn setup_drivers(engine: &databrain_query_engine::QueryEngine, ws: &Arc<Workspace>, app_dir: &Path, oracle: OracleClientSetting) {
+    apply_results_memory_to(engine);
+    set_duckdb_spill_dir(app_dir);
+    set_results_spill(engine, app_dir);
+    match oracle {
+        #[cfg(feature = "oracle")]
+        OracleClientSetting::AtStart => read_oracle_client_setting(ws, true),
+        #[cfg(not(feature = "oracle"))]
+        OracleClientSetting::AtStart => {}
+        OracleClientSetting::Follow => follow_oracle_client_setting(ws),
+    }
+    oracle_agent_settings(ws, app_dir);
+    // System-engine builds: the DuckDB library installed on the computer.
+    #[cfg(feature = "duckdb-engine")]
+    if let Some(e) = load_duckdb_engine_from_settings(ws).error {
+        tracing::warn!("DuckDB engine not loaded ({e}); DuckDB connections and outputs won't work");
+    }
+    // Extensions the app copies there from its bundle (`seed_duckdb_extensions`).
+    #[cfg(feature = "duckdb")]
+    databrain_connector_duckdb::set_extension_dir(Some(app_dir.join("duckdb_extensions").to_string_lossy().into_owned()));
+}
+
+/// The thin Oracle driver's download progress, for the UI (its folder and
+/// release location: [`setup_drivers`]).
+pub fn setup_oracle_agent(state: &AppState) {
     #[cfg(feature = "oracle")]
     {
         use databrain_connector_oracle::agent;
-        oracle_agent_settings(&state.workspace, app_dir);
         let ui = state.ui.clone();
         agent::set_progress_hook(Some(Arc::new(move |p: agent::Download| {
             ui.emit(
                 ORACLE_AGENT_EVENT,
                 match p {
-                    agent::Download::Progress { done, total } => serde_json::json!({"type": "progress", "done": done, "total": total}),
-                    agent::Download::Finished { ok } => serde_json::json!({"type": "finished", "ok": ok}),
+                    agent::Download::Progress { done, total } => crate::events::payload(crate::events::OracleAgentEvent::Progress { done, total }),
+                    agent::Download::Finished { ok } => crate::events::payload(crate::events::OracleAgentEvent::Finished { ok }),
                 },
             )
         })));
     }
     #[cfg(not(feature = "oracle"))]
-    let _ = (state, app_dir);
+    let _ = state;
 }
 
 /// Setting with the Instant Client folder found or installed by DataBrain.

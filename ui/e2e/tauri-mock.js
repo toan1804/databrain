@@ -4,28 +4,64 @@
 // script runs; a value, or for stateful commands a built-in handler below),
 // every call is recorded in `window.__DB_MOCK__.calls`, and tests push
 // backend events with `window.__DB_MOCK__.emit(event, payload)`.
+//
+// Type-checked (`tsc -p e2e/tsconfig.json`): the built-in answers against the
+// backend's types, so a changed binding fails there.
+// @ts-check
+/** @typedef {import("../src/lib/bindings/Job").Job} Job */
+/** @typedef {{ __error: { kind: string; message: string } }} MockError */
+/**
+ * @typedef {{
+ *   get_settings: () => Record<string, unknown>;
+ *   set_setting: (a: { key: string; value: unknown }) => null;
+ *   list_jobs: () => import("../src/lib/bindings/JobListing").JobListing;
+ *   get_job: (a: { id: string }) => Job | MockError;
+ *   save_job: (a: { job: Job }) => Job | MockError;
+ *   delete_job: (a: { id: string }) => null;
+ * }} Builtins
+ */
 (() => {
-  const data = window.__DB_MOCK_DATA__ || {};
+  /** @type {any} */
+  const win = window;
+  /** @type {Record<string, any>} */
+  const data = win.__DB_MOCK_DATA__ || {};
+  /** @type {Map<number, (d: unknown) => unknown>} */
   const callbacks = new Map();
+  /** @type {Map<string, number[]>} */
   const listeners = new Map();
   let nextId = 1;
+  /** @param {unknown} v */
   const clone = (v) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
 
   const mock = {
+    /** @type {{ cmd: string; args: any }[]} */
     calls: [],
-    /** Responses by command: a value or `(args, mock) => value` (set from the page). */
+    /**
+     * Responses by command: a value or `(args, mock) => value` (set from the page).
+     * @type {Record<string, any>}
+     */
     handlers: {},
     /** In-memory tables the built-in handlers keep (jobs, settings). */
-    db: { jobs: clone(data.__jobs ?? []), settings: clone(data.get_settings ?? {}) },
+    db: {
+      /** @type {Job[]} */
+      jobs: clone(data.__jobs ?? []),
+      /** @type {Record<string, unknown>} */
+      settings: clone(data.get_settings ?? {}),
+    },
+    /** @type {Builtins | null} */
+    builtins: null,
+    /** @param {string} event @param {unknown} payload */
     emit(event, payload) {
       for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ event, id, payload });
     },
+    /** @param {string} cmd */
     callsOf(cmd) {
       return mock.calls.filter((c) => c.cmd === cmd);
     },
   };
-  window.__DB_MOCK__ = mock;
+  win.__DB_MOCK__ = mock;
 
+  /** @satisfies {Builtins} */
   const builtins = {
     get_settings: () => mock.db.settings,
     set_setting: (a) => {
@@ -66,26 +102,29 @@
   // something else happens; it can still use the built-in answers.
   mock.builtins = builtins;
 
+  /** @param {string} cmd @param {any} args */
   function answer(cmd, args) {
     if (cmd in mock.handlers) {
       const h = mock.handlers[cmd];
       return typeof h === "function" ? h(args, mock) : clone(h);
     }
     if (cmd in data && !cmd.startsWith("__")) return clone(data[cmd]);
-    if (cmd in builtins) return builtins[cmd](args);
+    if (cmd in builtins) return /** @type {Record<string, (a: any) => unknown>} */ (builtins)[cmd](args);
     // Lists are empty, everything else is "nothing".
     if (/^(list_|load_tabs$|ai_list_|ai_sessions$|ai_session_messages$|complete_tables|complete_routines|job_runs$|job_run_log$|search_)/.test(cmd)) return [];
     return null;
   }
 
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+  win.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    /** @param {string} event @param {number} id */
     unregisterListener(event, id) {
       listeners.set(event, (listeners.get(event) ?? []).filter((x) => x !== id));
     },
   };
-  window.__TAURI_INTERNALS__ = {
+  win.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { windowLabel: "main", label: "main" } },
     plugins: {},
+    /** @param {((d: unknown) => unknown) | undefined} cb */
     transformCallback(cb, once = false) {
       const id = nextId++;
       callbacks.set(id, (d) => {
@@ -94,10 +133,13 @@
       });
       return id;
     },
+    /** @param {number} id */
     unregisterCallback(id) {
       callbacks.delete(id);
     },
+    /** @param {string} p */
     convertFileSrc: (p) => p,
+    /** @param {string} cmd @param {any} args */
     async invoke(cmd, args = {}) {
       if (cmd === "plugin:event|listen") {
         listeners.set(args.event, [...(listeners.get(args.event) ?? []), args.handler]);

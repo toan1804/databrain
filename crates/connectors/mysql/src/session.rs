@@ -119,20 +119,13 @@ impl Session for MysqlSession {
     async fn change_password(&self, current: &str, new: &str) -> Result<()> {
         let mut c = self.conn.lock().await;
         let mode: Option<String> = c.query_first("select @@session.sql_mode").await.map_err(map_err)?;
-        let plain = mode.unwrap_or_default().to_ascii_uppercase().contains("NO_BACKSLASH_ESCAPES");
-        let q = |s: &str| if plain { databrain_connector_core::quote_literal(s) } else { databrain_connector_core::sql::quote_string(s, ConnectorKind::Mysql) };
-        let syntax = |e: &ConnectorError| e.code.as_deref().is_some_and(|c| c.starts_with("1064 "));
-        let hidden = |e: ConnectorError| {
-            if syntax(&e) {
-                ConnectorError::query("This server doesn't take ALTER USER … IDENTIFIED BY (MySQL 5.7.6 or MariaDB 10.2 and later do)")
-                    .with_code(e.code.unwrap_or_default())
-            } else {
-                e
-            }
-        };
+        let mode = mode.unwrap_or_default();
+        let q = |s: &str| password_literal(&mode, s);
         match c.query_drop(format!("ALTER USER CURRENT_USER() IDENTIFIED BY {} REPLACE {}", q(new), q(current))).await.map_err(map_err) {
-            Err(e) if syntax(&e) => c.query_drop(format!("ALTER USER CURRENT_USER() IDENTIFIED BY {}", q(new))).await.map_err(map_err).map_err(hidden),
-            r => r.map_err(hidden),
+            Err(e) if syntax_error(&e) => {
+                c.query_drop(format!("ALTER USER CURRENT_USER() IDENTIFIED BY {}", q(new))).await.map_err(map_err).map_err(statement_unsaid)
+            }
+            r => r.map_err(statement_unsaid),
         }
     }
 
@@ -898,5 +891,60 @@ mod tests {
             assert_eq!(l.partition_by, vec!["day"], "{l:?}");
             assert!(l.size_bytes.is_some_and(|b| b > 0), "InnoDB pages count even when empty: {l:?}");
         }
+    }
+}
+
+/// A password as a literal for a session in `sql_mode`: with
+/// NO_BACKSLASH_ESCAPES a backslash is itself, otherwise it is doubled
+/// (else the server would store another password than the one saved).
+pub(crate) fn password_literal(sql_mode: &str, s: &str) -> String {
+    if sql_mode.to_ascii_uppercase().contains("NO_BACKSLASH_ESCAPES") {
+        databrain_connector_core::quote_literal(s)
+    } else {
+        databrain_connector_core::sql::quote_string(s, ConnectorKind::Mysql)
+    }
+}
+
+/// ER_PARSE_ERROR (1064): the server doesn't know the statement's form.
+fn syntax_error(e: &ConnectorError) -> bool {
+    e.code.as_deref().is_some_and(|c| c.starts_with("1064 "))
+}
+
+/// A syntax error's message quotes the statement, so the passwords: told
+/// in words instead, with its code.
+fn statement_unsaid(e: ConnectorError) -> ConnectorError {
+    if syntax_error(&e) {
+        ConnectorError::query("This server doesn't take ALTER USER … IDENTIFIED BY (MySQL 5.7.6 or MariaDB 10.2 and later do)")
+            .with_code(e.code.unwrap_or_default())
+    } else {
+        e
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    /// The literal MySQL reads back as the password, per `sql_mode`.
+    #[test]
+    fn password_literals_follow_the_sql_mode() {
+        assert_eq!(password_literal("", r"a\b'c"), r"'a\\b''c'");
+        assert_eq!(password_literal("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES", r"a\b'c"), r"'a\b''c'");
+        assert_eq!(password_literal("ansi_quotes,no_backslash_escapes", "x"), "'x'");
+        assert_eq!(password_literal("ONLY_FULL_GROUP_BY", "ünï 😀"), "'ünï 😀'");
+    }
+
+    /// A syntax error (the old form) is told without its statement: no
+    /// password in it; other errors (a wrong current password) as they are.
+    #[test]
+    fn a_syntax_error_doesnt_quote_the_passwords() {
+        let e = ConnectorError::query("You have an error in your SQL syntax; ... near 'REPLACE 'Old-SECRET'' at line 1").with_code("1064 (42000)");
+        assert!(syntax_error(&e));
+        let shown = statement_unsaid(e);
+        assert!(!shown.message.contains("SECRET") && shown.message.contains("ALTER USER"), "{}", shown.message);
+        assert_eq!(shown.code.as_deref(), Some("1064 (42000)"));
+        let wrong = ConnectorError::query("Incorrect current password. Specify the correct password which has to be replaced.").with_code("3891 (HY000)");
+        assert!(!syntax_error(&wrong));
+        assert_eq!(statement_unsaid(wrong.clone()).message, wrong.message);
     }
 }

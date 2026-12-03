@@ -95,7 +95,7 @@ impl QueryEngine {
             self.preflight(&cfg).await?;
             let (cfg, _tunnel) = self.tunnel(&cfg, Some(connection_id), None).await?;
             let creds: Arc<dyn CredentialSource> = Arc::new(InlineCredentialSource::new(cfg.auth.clone(), Some(SecretString::from(current.to_string()))));
-            connector.connect_changing_password(&cfg, creds, new).await.map_err(EngineError::from)
+            connector.connect_changing_password(&cfg, creds, new).await.map_err(|e| EngineError::from(through_tunnel(e, _tunnel.as_deref())))
         };
         match tokio::time::timeout(limit, work).await {
             Ok(r) => r,
@@ -117,7 +117,9 @@ impl QueryEngine {
     }
 
     /// Open the SSH tunnel for a config (if configured) and return the
-    /// config rewritten to go through it.
+    /// config rewritten to go through it. A connect through it that fails
+    /// says why the SSH server couldn't reach the database
+    /// ([`through_tunnel`]).
     pub(crate) async fn tunnel(
         &self,
         cfg: &ConnectionConfig,
@@ -296,8 +298,43 @@ impl QueryEngine {
         let start = Instant::now();
         self.preflight(cfg).await?;
         let (cfg, _tunnel) = self.tunnel(cfg, connection_id, ssh_secret.as_deref()).await?;
-        let session = connector.connect(&cfg, creds).await?;
+        let session = connector.connect(&cfg, creds).await.map_err(|e| through_tunnel(e, _tunnel.as_deref()))?;
         let server_version = session.server_version().await?;
         Ok(TestResult { server_version, latency_ms: start.elapsed().as_millis() as u64 })
+    }
+}
+
+/// A driver's error on a connection through `tunnel`, with why the SSH
+/// server couldn't reach the database when it couldn't: the tunnel closes
+/// the local socket then, and the driver only saw the connection end
+/// ("server closed the connection unexpectedly").
+pub(crate) fn through_tunnel(e: databrain_connector_core::ConnectorError, tunnel: Option<&Tunnel>) -> databrain_connector_core::ConnectorError {
+    with_tunnel_reason(e, tunnel.and_then(Tunnel::forward_error))
+}
+
+fn with_tunnel_reason(mut e: databrain_connector_core::ConnectorError, why: Option<String>) -> databrain_connector_core::ConnectorError {
+    if let Some(why) = why {
+        e.message = format!("{}\n\nThrough the SSH tunnel: {why}.", e.message);
+    }
+    e
+}
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_that_couldnt_reach_the_database_says_so() {
+        let e = databrain_connector_core::ConnectorError::connection("server closed the connection unexpectedly");
+        let said = with_tunnel_reason(e.clone(), Some("the SSH server bastion:22 couldn't connect to db:5432 (Failed to open channel (ConnectFailed))".into()));
+        assert_eq!(said.kind, e.kind);
+        assert!(
+            said.message
+                .starts_with("server closed the connection unexpectedly\n\nThrough the SSH tunnel: the SSH server bastion:22 couldn't connect to db:5432"),
+            "{}",
+            said.message
+        );
+        assert_eq!(with_tunnel_reason(e.clone(), None).message, e.message);
+        assert_eq!(through_tunnel(e.clone(), None).message, e.message);
     }
 }

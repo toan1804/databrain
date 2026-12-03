@@ -383,6 +383,9 @@ async fn mcp_server_lists_and_calls_tools() {
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "shop", "sql": "select count(*) n from orders"}}}),
         json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "Shop", "sql": "drop table orders"}}}),
         json!({"jsonrpc": "2.0", "id": 6, "method": "nope"}),
+        // Tools of the app's editor, called though not listed.
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "get_editor", "arguments": {"connection": "Shop"}}}),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "write_editor", "arguments": {"connection": "Shop", "sql": "drop table orders", "mode": "replace_all"}}}),
     ]
     .iter()
     .map(|v| v.to_string())
@@ -391,7 +394,7 @@ async fn mcp_server_lists_and_calls_tools() {
     let mut out = Vec::new();
     server.serve(tokio::io::BufReader::new(input.as_bytes()), &mut out).await.unwrap();
     let mut resps: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(resps.len(), 6, "notification gets no response");
+    assert_eq!(resps.len(), 8, "notification gets no response");
     // Requests are handled concurrently: answers come as they finish, matched by id.
     resps.sort_by_key(|r| r["id"].as_i64());
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "databrain");
@@ -412,6 +415,48 @@ async fn mcp_server_lists_and_calls_tools() {
     assert!(resps[3]["result"]["content"][0]["text"].as_str().unwrap().contains("returned 1 rows"));
     assert_eq!(resps[4]["result"]["isError"], true);
     assert_eq!(resps[5]["error"]["code"], -32601);
+    for r in &resps[6..8] {
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("not available over MCP"), "{r}");
+    }
+    assert!(f.ws.list_audit(20).unwrap().iter().any(|a| a.tool == "write_editor" && a.decision == "blocked"));
+    // Each tool once.
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let listed = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), listed, "a tool listed twice: {names:?}");
+    assert!(tools.iter().find(|t| t["name"] == "list_connections").unwrap()["inputSchema"]["required"].is_null(), "list_connections takes no connection");
+
+    // Every tool the app's assistant has is handled, and over MCP each one is
+    // listed or refused.
+    let ctx = |caller: databrain_ai::Caller| databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: None,
+        caller,
+        host: Arc::new(Host { approvals: AtomicUsize::new(0), approve: false }),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+    };
+    let (app, mcp) = (ctx(databrain_ai::Caller::Agent), ctx(databrain_ai::Caller::Mcp));
+    for t in databrain_ai::tools::specs(true) {
+        let o = app.call(&t.name, &json!({})).await;
+        assert!(!o.content.contains("unknown tool"), "{}: {}", t.name, o.content);
+        if !names.contains(&t.name.as_str()) {
+            let o = mcp.call(&t.name, &json!({"sql": "select 1", "name": "x", "job": "x"})).await;
+            assert!(
+                o.content.starts_with("ERROR")
+                    && (o.content.contains("not available over MCP") || o.content.contains("only available in DataBrain's assistant")),
+                "{}: {}",
+                t.name,
+                o.content
+            );
+        }
+    }
+    assert!(app.call("no_such_tool", &json!({})).await.content.contains("unknown tool"));
 }
 
 // ------------------------------------------------------------------ MCP elicitation
@@ -478,10 +523,15 @@ async fn mcp_asks_the_user_through_elicitation() {
     client_w.shutdown().await.unwrap();
     let done: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(done["result"]["isError"], true, "{done}");
+    // Not the user's "no": nobody was left to answer.
+    let said = done["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(said.contains("closed the connection") && !said.contains("declined"), "{said}");
     tokio::time::timeout(std::time::Duration::from_secs(10), serving).await.unwrap().unwrap().unwrap();
     let audit = f.ws.list_audit(50).unwrap();
     assert_eq!(audit.iter().filter(|a| a.tool == "run_query" && a.decision == "approved").count(), 1);
     assert_eq!(audit.iter().filter(|a| a.tool == "run_query" && a.decision == "denied").count(), 3);
+    assert_eq!(audit.iter().filter(|a| a.tool == "run_query" && a.decision == "denied" && a.summary.as_deref() == Some("no answer")).count(), 1);
+    assert!(!audit.iter().any(|a| a.decision == "executed" && a.args["sql"] == "select 2"), "nothing ran");
 }
 
 // ------------------------------------------------------------------ Kiro (fake kiro-cli)
@@ -3104,4 +3154,412 @@ async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
     let o = mcp(f.ws.get_connection(&other).unwrap()).call("run_query", &json!({"sql": "delete from t"})).await;
     assert!(o.content.starts_with("ERROR"), "{}", o.content);
     assert!(on(from, &other).iter().any(|(_, d, _)| d == "blocked"));
+}
+
+/// One answer of [`Answers`].
+#[derive(Clone)]
+enum Answer {
+    /// Approved with the SQL edited to this.
+    Edit(&'static str),
+    /// Approved as shown.
+    Yes,
+    /// Declined.
+    No,
+}
+
+/// Answers each question in turn (declined once they run out), keeping
+/// what it was asked.
+struct Answers {
+    next: Mutex<Vec<Answer>>,
+    asked: Mutex<Vec<Value>>,
+}
+impl Answers {
+    fn new(a: &[Answer]) -> Arc<Self> {
+        Arc::new(Self { next: Mutex::new(a.to_vec()), asked: Mutex::new(vec![]) })
+    }
+}
+#[async_trait::async_trait]
+impl ToolHost for Answers {
+    async fn approve(&self, _tool: &str, _summary: &str, detail: &Value) -> Option<Value> {
+        self.asked.lock().push(detail.clone());
+        let a = {
+            let mut n = self.next.lock();
+            if n.is_empty() { Answer::No } else { n.remove(0) }
+        };
+        match a {
+            Answer::Edit(sql) => {
+                let mut v = detail.clone();
+                v["sql"] = json!(sql);
+                Some(v)
+            }
+            Answer::Yes => Some(detail.clone()),
+            Answer::No => None,
+        }
+    }
+}
+
+/// SQL the user edited in the approval card is checked as it is now: what
+/// the policy refuses is refused (a write on a read-only connection or where
+/// the AI may not write, a table it may not read, outputs that aren't
+/// shared, parts on other connections); an edit that needs the user's own
+/// approval where the card didn't is asked again, about the edited SQL; an
+/// edit needing no more than the card did runs (the user approved what the
+/// card showed, which was their edit).
+#[tokio::test]
+async fn edited_sql_is_checked_again_before_it_runs() {
+    use databrain_connector_core::external::ExternalTablesSlot;
+    let f = fixture(1, AiPolicy::default()).await;
+    let slot = ExternalTablesSlot::new();
+    let mut reg = ConnectorRegistry::new();
+    reg.register(Arc::new(databrain_connector_sqlite::SqliteConnector));
+    reg.register(Arc::new(databrain_connector_duckdb::DuckdbConnector::with_outputs(slot.clone())));
+    let engine = QueryEngine::new(reg, f.ws.clone(), f.secrets.clone(), Arc::new(ResultStore::new()), f.hub.clone());
+    slot.set(engine.external_tables());
+    let shop = f.ws.get_connection(&f.conn).unwrap();
+    let db = shop.config.file_path.clone().unwrap();
+    // Orders left, and whether the table is still there.
+    let orders = || rusqlite::Connection::open(&db).unwrap().query_row("select count(*) from orders", [], |r| r.get::<_, i64>(0)).ok();
+    let ctx = |profile: ConnectionProfile, host: Arc<Answers>| databrain_ai::ToolContext {
+        engine: engine.clone(),
+        hub: f.hub.clone(),
+        profile,
+        session_id: Some("s".into()),
+        caller: databrain_ai::Caller::Agent,
+        host,
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+    };
+    let last = || f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
+    let executed = |from: i64| f.ws.list_audit(100).unwrap().into_iter().any(|a| a.id > from && a.tool == "run_query" && a.decision == "executed");
+    let read = json!({"sql": "select count(*) from orders"});
+
+    // A read-only connection: edited into a DROP, refused.
+    let mut cfg = shop.config.clone();
+    cfg.read_only = true;
+    let ro = f.ws.save_connection(ConnectionProfile { id: String::new(), name: "Shop RO".into(), config: cfg, ..shop.clone() }).unwrap();
+    let from = last();
+    let host = Answers::new(&[Answer::Edit("drop table orders")]);
+    let o = ctx(ro.clone(), host.clone()).call("run_query", &read).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("edited SQL") && o.content.contains("read-only"), "{}", o.content);
+    assert_eq!(orders(), Some(3), "nothing ran");
+    assert!(!executed(from));
+    assert!(f.ws.list_audit(100).unwrap().iter().any(|a| a.id > from && a.decision == "blocked"));
+
+    // AI writes are off (the default): edited into a DELETE, refused.
+    let from = last();
+    let o = ctx(shop.clone(), Answers::new(&[Answer::Edit("delete from orders")])).call("run_query", &read).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("not allowed"), "{}", o.content);
+    assert_eq!(orders(), Some(3));
+    assert!(!executed(from));
+
+    // Edited to read a table the AI may not read: refused.
+    let mut ruled = shop.clone();
+    ruled.ai_policy.read_deny = vec!["customers".into()];
+    let from = last();
+    let o = ctx(ruled, Answers::new(&[Answer::Edit("select email from customers")])).call("run_query", &read).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("customers"), "{}", o.content);
+    assert!(!executed(from));
+
+    // Edited to add a part on another connection: refused (each part's
+    // connection is checked only in a combined query the assistant runs).
+    let from = last();
+    let o = ctx(shop.clone(), Answers::new(&[Answer::Edit("with a as (@\"Shop RO\" select 1) select * from a")])).call("run_query", &read).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("other connections"), "{}", o.content);
+    assert!(!executed(from));
+
+    // Edited to call a function that could write, where the AI may not
+    // write: only the user may approve that, so they are asked again about
+    // the edited SQL (marked theirs only), and declining runs nothing.
+    let from = last();
+    let host = Answers::new(&[Answer::Edit("select write_fn()"), Answer::No]);
+    let o = ctx(shop.clone(), host.clone()).call("run_query", &read).await;
+    assert!(o.content.contains("declined"), "{}", o.content);
+    let asked = host.asked.lock().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!((asked[0].get("only_user"), asked[1]["only_user"].clone(), asked[1]["sql"].clone()), (None, json!(true), json!("select write_fn()")));
+    assert!(!executed(from));
+    // Approved there: it runs as edited.
+    let from = last();
+    let host = Answers::new(&[Answer::Edit("select write_fn()"), Answer::Yes]);
+    let o = ctx(shop.clone(), host.clone()).call("run_query", &read).await;
+    assert_eq!(host.asked.lock().len(), 2);
+    assert!(o.content.contains("Statement 1 failed") && o.display["sql"] == "select write_fn()", "{}", o.content);
+    assert!(executed(from));
+
+    // An edit that needs no more than the card did runs, asked once.
+    let host = Answers::new(&[Answer::Edit("select count(*) from customers")]);
+    let o = ctx(shop.clone(), host.clone()).call("run_query", &read).await;
+    assert!(o.content.contains("returned 1 rows") && o.display["sql"] == "select count(*) from customers", "{}", o.content);
+    assert_eq!(host.asked.lock().len(), 1);
+
+    // On DuckDB: edited to read an output whose connection doesn't share
+    // its rows with the assistant, refused before anything runs.
+    engine
+        .run_and_wait(
+            &f.hub,
+            RunRequest {
+                connection_id: f.conn.clone(),
+                tab_id: "user".into(),
+                sql: "select id, name from customers".into(),
+                base_offset: 0,
+                row_limit: None,
+                confirmed: true,
+                origin: Origin::User,
+                session_key: None,
+                output_name: Some("people".into()),
+                params: Default::default(),
+                output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+                ai_parts: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let results = engine.results_connection().unwrap();
+    let from = last();
+    let o = ctx(results.clone(), Answers::new(&[Answer::Edit("select * from results.people")])).call("run_query", &json!({"sql": "select 1"})).await;
+    assert!(o.content.starts_with("ERROR") && o.content.contains("does not share result rows"), "{}", o.content);
+    assert!(!executed(from));
+    // The same edit is fine once the output is mentioned (allowed).
+    let rid = engine.outputs().resolve("people").unwrap().result_id;
+    let c = ctx(results, Answers::new(&[Answer::Edit("select count(*) from results.people")]));
+    c.results.lock().push(rid);
+    let o = c.call("run_query", &json!({"sql": "select 1"})).await;
+    assert!(o.content.contains("returned 1 rows"), "{}", o.content);
+}
+
+/// A host whose approval waits until the turn is stopped; `asked` fires
+/// when the question goes out.
+struct WaitsForStop(tokio::sync::Notify);
+#[async_trait::async_trait]
+impl ToolHost for WaitsForStop {
+    async fn approve(&self, _: &str, _: &str, _: &Value) -> Option<Value> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// The user stops a turn while the first of two tool calls waits for their
+/// approval: the turn ends as stopped, nothing runs, every call keeps a
+/// result (the second one "not run"), the audit says so, and the next turn
+/// reaches the provider with every call answered.
+#[tokio::test]
+async fn stopping_during_an_approval_answers_every_call() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |req| {
+        let users = req["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count();
+        if users == 1 {
+            sse(&[json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "run_query", "arguments": json!({"sql": "delete from orders"}).to_string()}},
+                {"index": 1, "id": "c2", "function": {"name": "run_query", "arguments": json!({"sql": "select 1"}).to_string()}}
+            ]}, "finish_reason": "tool_calls"}]})])
+        } else {
+            sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})])
+        }
+    })
+    .await;
+    let f = fixture(port, AiPolicy { allow_write: true, ..Default::default() }).await;
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 4 };
+    let host = Arc::new(WaitsForStop(tokio::sync::Notify::new()));
+    let events = Arc::new(Events::default());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let run = {
+        let (agent, host, events, cancel, r) = (agent, host.clone(), events.clone(), cancel.clone(), req(&f));
+        tokio::spawn(async move { (agent.run(r, "r1".into(), host, events, cancel).await, agent) })
+    };
+    host.0.notified().await;
+    cancel.cancel();
+    let (res, agent) = run.await.unwrap();
+    assert!(matches!(res, Err(databrain_ai::AiError::Cancelled)), "{res:?}");
+    let sid = f.ws.list_ai_sessions(Some(&f.conn), 1).unwrap()[0].id.clone();
+    let msgs: Vec<databrain_ai::types::Message> =
+        f.ws.list_ai_messages(&sid).unwrap().into_iter().map(|m| serde_json::from_value(m.content).unwrap()).collect();
+    let tools: Vec<(String, String)> = msgs.iter().filter_map(|m| m.tool_call_id.clone().map(|id| (id, m.text.clone()))).collect();
+    assert_eq!(tools.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["c1", "c2"], "{msgs:?}");
+    assert!(tools[0].1.contains("stopped"), "{}", tools[0].1);
+    assert_eq!(tools[1].1, databrain_ai::agent::STOPPED_RESULT);
+    let rows = rusqlite::Connection::open(f.ws.get_connection(&f.conn).unwrap().config.file_path.unwrap())
+        .unwrap()
+        .query_row("select count(*) from orders", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(rows, 3, "nothing ran");
+    let audit = f.ws.list_audit(20).unwrap();
+    assert!(audit.iter().any(|a| a.tool == "run_query" && a.decision == "denied" && a.summary.as_deref() == Some("stopped")), "{audit:?}");
+    assert!(!audit.iter().any(|a| a.decision == "executed" || a.decision == "approved"));
+    assert!(!events.0.lock().iter().any(|e| matches!(e, AgentEvent::ToolStarted { call_id, .. } if call_id == "c2")), "the second call never started");
+
+    // The next turn: every call the provider sees has its result.
+    let next = AgentRequest { session_id: Some(sid), message: "never mind".into(), ..req(&f) };
+    let text = agent.run(next, "r2".into(), host, events, Default::default()).await.unwrap();
+    assert_eq!(text, "ok");
+    let sent = requests.lock().last().unwrap()["messages"].as_array().unwrap().clone();
+    let calls: Vec<String> =
+        sent.iter().flat_map(|m| m["tool_calls"].as_array().cloned().unwrap_or_default()).map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    let answered: Vec<String> = sent.iter().filter_map(|m| m["tool_call_id"].as_str().map(str::to_string)).collect();
+    assert_eq!(calls, ["c1", "c2"]);
+    assert_eq!(answered, calls, "{sent:?}");
+}
+
+/// A model that never stops calling tools: the turn ends after the step
+/// limit with what it said, saying so, and every call it made has a result.
+#[tokio::test]
+async fn the_step_limit_ends_a_turn_with_every_call_answered() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let n = Arc::new(AtomicUsize::new(0));
+    let k = n.clone();
+    let port = mock_server(requests.clone(), move |_| {
+        let i = k.fetch_add(1, Ordering::SeqCst);
+        sse(&[
+            json!({"choices": [{"delta": {"content": format!("Looking ({i}).")}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("c{i}"), "function": {"name": "list_tables", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}),
+        ])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 3 };
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let events = Arc::new(Events::default());
+    let text = agent.run(req(&f), "r1".into(), host, events.clone(), Default::default()).await.unwrap();
+    assert_eq!(text, "Looking (2).\n\n(Stopped after 3 steps.)");
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+    assert!(matches!(events.0.lock().last(), Some(AgentEvent::Finished { text: t, .. }) if *t == text));
+    let sid = f.ws.list_ai_sessions(Some(&f.conn), 1).unwrap()[0].id.clone();
+    let msgs: Vec<databrain_ai::types::Message> =
+        f.ws.list_ai_messages(&sid).unwrap().into_iter().map(|m| serde_json::from_value(m.content).unwrap()).collect();
+    let calls: Vec<String> = msgs.iter().flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone())).collect();
+    let answered: Vec<String> = msgs.iter().filter_map(|m| m.tool_call_id.clone()).collect();
+    assert_eq!(calls, ["c0", "c1", "c2"]);
+    assert_eq!(answered, calls);
+}
+
+/// The connections chosen for a question are named in its turn, with how
+/// to use them; one with AI off, or not allowing this provider, isn't.
+#[tokio::test]
+async fn a_turn_names_the_connections_chosen_for_it() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |_| sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})])).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    other_connection(&f, "Sales", AiPolicy::default());
+    other_connection(&f, "Closed", AiPolicy { ai_enabled: false, ..Default::default() });
+    other_connection(&f, "Local only", AiPolicy { allowed_providers: vec!["local".into()], ..Default::default() });
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 2 };
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let mut r = req(&f);
+    r.context.connections = vec!["sales".into(), "Closed".into(), "Local only".into(), f.conn.clone(), "Nowhere".into()];
+    agent.run(r, "r1".into(), host.clone(), Arc::new(Events::default()), Default::default()).await.unwrap();
+    let last_user = |req: &Value| req["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
+    let turn = last_user(&requests.lock()[0]);
+    let named = format!("[Connections for this question: \"Shop\" (current) and \"Sales\" ({}).", ConnectorKind::Sqlite.dialect_name());
+    assert!(turn.contains(&named), "{turn}");
+    assert!(turn.contains("Pass `connection` to list_tables, search_schema, describe_table and run_query"), "{turn}");
+    assert!(turn.contains("write a combined query") && turn.contains("results.<handle>"), "{turn}");
+    assert!(!turn.contains("Closed") && !turn.contains("Local only") && !turn.contains("Nowhere"), "{turn}");
+    // A question without other connections has no such line.
+    let sid = f.ws.list_ai_sessions(Some(&f.conn), 1).unwrap()[0].id.clone();
+    let next = AgentRequest { session_id: Some(sid), message: "and now?".into(), ..req(&f) };
+    agent.run(next, "r2".into(), host, Arc::new(Events::default()), Default::default()).await.unwrap();
+    assert!(!last_user(&requests.lock()[1]).contains("[Connections for this question"));
+}
+
+/// Tool arguments the provider cut off (kept as `_raw`) or that aren't an
+/// object: an error to the model, recorded as one, and nothing runs.
+#[tokio::test]
+async fn malformed_tool_arguments_run_nothing() {
+    let f = fixture(1, AiPolicy { run_query: RunQueryPolicy::AutoRead, allow_write: true, ..Default::default() }).await;
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let ctx = databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: Some("s".into()),
+        caller: databrain_ai::Caller::Agent,
+        host: host.clone(),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+    };
+    for args in [json!({"_raw": "{\"sql\":\"delete from orders"}), json!("delete from orders"), json!(["delete from orders"])] {
+        let from = f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
+        let o = ctx.call("run_query", &args).await;
+        assert!(o.content.starts_with("ERROR") && o.content.contains("not a complete JSON object"), "{args}: {}", o.content);
+        let audit: Vec<_> = f.ws.list_audit(10).unwrap().into_iter().filter(|a| a.id > from).collect();
+        assert_eq!(audit.iter().map(|a| a.decision.as_str()).collect::<Vec<_>>(), ["error"], "{audit:?}");
+    }
+    assert_eq!(host.approvals.load(Ordering::SeqCst), 0, "nothing was asked");
+    let rows = rusqlite::Connection::open(f.ws.get_connection(&f.conn).unwrap().config.file_path.unwrap())
+        .unwrap()
+        .query_row("select count(*) from orders", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(rows, 3);
+    // No arguments at all is still fine for a tool that needs none.
+    assert!(!ctx.call("list_tables", &Value::Null).await.content.starts_with("ERROR"));
+}
+
+// ------------------------------------------------------------------ inline completion usage
+
+fn ghost_req(f: &Fixture) -> databrain_ai::ghost::GhostRequest {
+    databrain_ai::ghost::GhostRequest {
+        connection_id: f.conn.clone(),
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        exact_model: false,
+        prefix: "select country, sum(amount) from orders ".into(),
+        suffix: String::new(),
+    }
+}
+
+/// Inline completion counts in the provider's usage (Settings → AI usage):
+/// the tokens the provider reports.
+#[tokio::test]
+async fn inline_completion_counts_its_tokens() {
+    let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| {
+        sse(&[
+            json!({"choices": [{"delta": {"content": "group by country"}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 4}}),
+        ])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (0, 0));
+    let text = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap();
+    assert_eq!(text, "group by country");
+    assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (120, 4));
+}
+
+/// Typing on cancels the call before the provider's report comes: what was
+/// sent and received so far is estimated and counted.
+#[tokio::test]
+async fn inline_completion_cut_off_midway_counts_an_estimate() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let first = format!("data: {}\n\n", json!({"choices": [{"delta": {"content": "group by "}}]}));
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(format!("{head}{first}").as_bytes()).await;
+                let _ = s.flush().await;
+                // The rest never comes.
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+        }
+    });
+    let f = fixture(port, AiPolicy::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stop.cancel();
+    });
+    let r = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &cancel).await;
+    assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
+    let (input, output) = f.ws.ai_token_totals(&f.provider, 0).unwrap();
+    assert!(input > 0 && output > 0, "estimated: {input}, {output}");
 }

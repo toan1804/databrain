@@ -3,6 +3,7 @@ import type { AuthMethodKind } from "./AuthMethodKind";
 import type { Capabilities } from "./Capabilities";
 import type { ConnectorKind } from "./ConnectorKind";
 import type { FieldSpec } from "./FieldSpec";
+import type { SourceTraits } from "./SourceTraits";
 
 /**
  * Static description of a connector; drives the connection form in the UI.
@@ -15,7 +16,7 @@ auth_methods: Array<AuthMethodKind>, capabilities: Capabilities,
 /**
  * What the source type is like (quoting, levels, language, loads…).
  */
-traits: import("../sourceTraits").SourceTraits, 
+traits: SourceTraits, 
 /**
  * Connection form fields (beyond auth) the UI should show.
  */

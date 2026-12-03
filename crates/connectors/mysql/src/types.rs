@@ -110,6 +110,11 @@ pub(crate) fn sql_type_name(t: ColumnType, len: u32, decimals: u8, unsigned: boo
     if unsigned && int { format!("{name} unsigned") } else { name }
 }
 
+/// A value of a column of type `t`. Text-protocol values come as bytes;
+/// the binary protocol's dates and times (prepared statements) are read as
+/// the text the server would have sent for them, so both give the same
+/// value: a DATETIME is a timestamp (not quoted text), a zero date stays
+/// `0000-00-00`, a TIME (negative, or past 24 hours) its `[-]HHH:MM:SS`.
 pub(crate) fn convert(t: ColType, v: mysql_async::Value) -> Value {
     use mysql_async::Value as M;
     match v {
@@ -122,14 +127,36 @@ pub(crate) fn convert(t: ColType, v: mysql_async::Value) -> Value {
             ColType::Binary => Value::Bytes(b),
             _ => {
                 let s = String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                match t {
-                    ColType::Date => parse_date(&s).map(Value::Date).unwrap_or(Value::Text(s)),
-                    ColType::Timestamp => parse_datetime(&s).map(Value::Timestamp).unwrap_or(Value::Text(s)),
-                    _ => Value::Text(s),
-                }
+                text_value(t, s)
             }
         },
-        other => Value::Text(other.as_sql(true).trim_matches('\'').to_string()),
+        M::Date(y, mo, d, h, mi, s, us) => {
+            let mut text = format!("{y:04}-{mo:02}-{d:02}");
+            if t != ColType::Date || (h, mi, s, us) != (0, 0, 0, 0) {
+                text.push_str(&format!(" {h:02}:{mi:02}:{s:02}"));
+            }
+            if us > 0 {
+                text.push_str(&format!(".{us:06}"));
+            }
+            text_value(t, text)
+        }
+        M::Time(neg, days, h, mi, s, us) => {
+            let hours = u64::from(days) * 24 + u64::from(h);
+            let mut text = format!("{}{hours:02}:{mi:02}:{s:02}", if neg { "-" } else { "" });
+            if us > 0 {
+                text.push_str(&format!(".{us:06}"));
+            }
+            Value::Text(text)
+        }
+    }
+}
+
+/// Text a column of type `t` holds: a date or time when it reads as one.
+fn text_value(t: ColType, s: String) -> Value {
+    match t {
+        ColType::Date => parse_date(&s).map(Value::Date).unwrap_or(Value::Text(s)),
+        ColType::Timestamp => parse_datetime(&s).map(Value::Timestamp).unwrap_or(Value::Text(s)),
+        _ => Value::Text(s),
     }
 }
 
@@ -142,6 +169,64 @@ mod tests {
         assert_eq!(convert(ColType::Date, mysql_async::Value::Bytes(b"2024-01-02".to_vec())), Value::Date(parse_date("2024-01-02").unwrap()));
         assert_eq!(convert(ColType::Date, mysql_async::Value::Bytes(b"0000-00-00".to_vec())), Value::Text("0000-00-00".into()));
         assert_eq!(convert(ColType::Utf8, mysql_async::Value::Bytes(b"12.50".to_vec())), Value::Text("12.50".into()));
+    }
+
+    use mysql_async::Value as M;
+
+    /// Prepared statements' dates and times (binary protocol) give what the
+    /// same value gives as text: a DATETIME / TIMESTAMP column a timestamp
+    /// (it was quoted text), a DATE a date, zero dates their text.
+    #[test]
+    fn binary_dates_are_the_values_their_text_is() {
+        let bytes = |s: &str| M::Bytes(s.as_bytes().to_vec());
+        for (t, bin, text) in [
+            (ColType::Timestamp, M::Date(2024, 1, 2, 3, 4, 5, 0), "2024-01-02 03:04:05"),
+            (ColType::Timestamp, M::Date(2024, 1, 2, 3, 4, 5, 120), "2024-01-02 03:04:05.000120"),
+            (ColType::Timestamp, M::Date(1969, 12, 31, 23, 59, 59, 500_000), "1969-12-31 23:59:59.500000"),
+            (ColType::Timestamp, M::Date(2024, 1, 2, 0, 0, 0, 0), "2024-01-02 00:00:00"),
+            (ColType::Timestamp, M::Date(0, 0, 0, 0, 0, 0, 0), "0000-00-00 00:00:00"),
+            (ColType::Date, M::Date(2024, 2, 29, 0, 0, 0, 0), "2024-02-29"),
+            (ColType::Date, M::Date(0, 0, 0, 0, 0, 0, 0), "0000-00-00"),
+        ] {
+            assert_eq!(convert(t, bin.clone()), convert(t, bytes(text)), "{bin:?}");
+        }
+        assert_eq!(convert(ColType::Timestamp, M::Date(2024, 1, 2, 3, 4, 5, 0)), Value::Timestamp(1_704_164_645_000_000));
+        assert_eq!(convert(ColType::Timestamp, M::Date(1969, 12, 31, 23, 59, 59, 500_000)), Value::Timestamp(-500_000));
+        assert_eq!(convert(ColType::Date, M::Date(1970, 1, 2, 0, 0, 0, 0)), Value::Date(1));
+        assert_eq!(convert(ColType::Timestamp, M::Date(0, 0, 0, 0, 0, 0, 0)), Value::Text("0000-00-00 00:00:00".into()));
+        assert_eq!(convert(ColType::Date, M::Date(0, 0, 0, 0, 0, 0, 0)), Value::Text("0000-00-00".into()));
+    }
+
+    /// TIME is text (it may be negative or past 24 hours), as MySQL writes
+    /// it, from either protocol.
+    #[test]
+    fn times_keep_their_sign_and_hours() {
+        for (bin, text) in [
+            (M::Time(false, 0, 10, 20, 30, 0), "10:20:30"),
+            (M::Time(true, 34, 22, 59, 59, 0), "-838:59:59"),
+            (M::Time(false, 4, 4, 0, 0, 0), "100:00:00"),
+            (M::Time(true, 0, 0, 0, 1, 500_000), "-00:00:01.500000"),
+            (M::Time(false, 0, 0, 0, 0, 0), "00:00:00"),
+        ] {
+            assert_eq!(convert(ColType::Utf8, bin), Value::Text(text.into()));
+            assert_eq!(convert(ColType::Utf8, M::Bytes(text.as_bytes().to_vec())), Value::Text(text.into()));
+        }
+    }
+
+    /// BIT and binary strings stay bytes; text that isn't UTF-8 is kept
+    /// (replacement characters), never dropped; unsigned values past i64.
+    #[test]
+    fn bits_bytes_invalid_text_and_unsigned() {
+        assert_eq!(convert(ColType::Binary, M::Bytes(vec![0b101])), Value::Bytes(vec![5]));
+        assert_eq!(convert(ColType::Binary, M::Bytes(vec![0xff, 0x00, 0xfe])), Value::Bytes(vec![0xff, 0, 0xfe]));
+        assert_eq!(convert(ColType::Utf8, M::Bytes(b"caf\xe9 ok".to_vec())), Value::Text("caf\u{fffd} ok".into()));
+        assert_eq!(convert(ColType::Date, M::Bytes(b"20\xff4-01-02".to_vec())), Value::Text("20\u{fffd}4-01-02".into()));
+        assert_eq!(convert(ColType::Utf8, M::Bytes("ünï 😀".as_bytes().to_vec())), Value::Text("ünï 😀".into()));
+        assert_eq!(convert(ColType::UInt64, M::UInt(u64::MAX)), Value::UInt(u64::MAX));
+        assert_eq!(convert(ColType::Int64, M::Int(i64::MIN)), Value::Int(i64::MIN));
+        assert_eq!(convert(ColType::Float64, M::Float(1.5)), Value::Float(1.5));
+        assert_eq!(convert(ColType::Float64, M::Double(-0.25)), Value::Float(-0.25));
+        assert_eq!(convert(ColType::Timestamp, M::NULL), Value::Null);
     }
 }
 

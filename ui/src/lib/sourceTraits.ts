@@ -5,53 +5,17 @@
 // helpers and tests working without a backend. A Rust test keeps the copy in
 // sync (`UPDATE_SOURCE_TRAITS=1 cargo test -p databrain-connector-core traits`).
 import builtIn from "./sourceTraits.json";
+import type { SourceTraits } from "./bindings/SourceTraits";
 import type { ConnectorKind } from "./types";
 
-export type QueryLanguage = "sql" | "cypher" | "mongo_json";
-
-export interface SourceTraits {
-  name: string;
-  language: QueryLanguage;
-  dialect_name: string;
-  quote: "double" | "backtick" | "backtick_backslash" | "bracket";
-  upper_folding: boolean;
-  levels: "two" | "three" | "three_without_database";
-  /** A qualified name is quoted as one (BigQuery `` `p.d.t` ``). */
-  whole_path_quotes: boolean;
-  /** Tables keep their catalog even inside the session's (BigQuery). */
-  always_qualify_catalog: boolean;
-  catalog_noun: string;
-  /** Explorer folder names for tables and views (`Collections`, `Labels`). */
-  table_folder: string;
-  view_folder: string;
-  /** How "first rows of a table" is written. */
-  preview: "sql" | "mongo_find" | "cypher";
-  row_limit: "limit" | "top" | "fetch_first";
-  explain: string | null;
-  /** Estimates what a query scans before it runs (BigQuery, Snowflake, Databricks). */
-  cost_preview: boolean;
-  cloud: boolean;
-  local: boolean;
-  network: "host_port" | "https_host" | "unknown";
-  /** The connection form shows the SSL mode list. */
-  ssl_setting: boolean;
-  formatter: string;
-  /** How rows are written into it; null = not a load target. */
-  load: {
-    max_rows: number;
-    default_rows: number;
-    max_bytes: number;
-    default_bytes: number;
-    /** Update and Merge by key are possible (not on ClickHouse). */
-    keyed: boolean;
-  } | null;
-  /** The signed-in user can change its password from DataBrain. */
-  change_password: boolean;
-}
+// The type is generated from the Rust struct (`cargo test` writes the bindings).
+export type { SourceTraits } from "./bindings/SourceTraits";
+export type { QueryLanguage } from "./bindings/QueryLanguage";
 
 const FALLBACK: SourceTraits = {
   name: "this database",
   language: "sql",
+  parser: "generic",
   dialect_name: "SQL",
   quote: "double",
   upper_folding: false,
@@ -70,6 +34,33 @@ const FALLBACK: SourceTraits = {
   network: "unknown",
   ssl_setting: false,
   formatter: "sql",
+  // As the backend's `STANDARD_SYNTAX`.
+  syntax: {
+    backslash_escapes: false,
+    backslash_in_double_quotes: false,
+    backtick: false,
+    backslash_in_backticks: false,
+    hash_comment: false,
+    slash_comment: false,
+    brackets: false,
+    bracket_doubling: false,
+    nested_block_comments: false,
+    dash_comment_needs_space: false,
+    dollar: "none",
+    triple_quotes: false,
+    escape_strings: false,
+    raw_strings: false,
+    q_quotes: false,
+    delimiter_directive: false,
+    block_end: "none",
+    block_starts: [],
+    block_objects: [],
+    block_on_alter: false,
+    trigger_row_binds: false,
+    ampersand_vars: false,
+    colon_params: true,
+  },
+  transactions: null,
   load: null,
   change_password: false,
 };

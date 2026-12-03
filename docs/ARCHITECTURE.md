@@ -366,7 +366,7 @@ loop until no tool calls or max_steps (12, set by the app):
 - Jobs the assistant wrote are reviewed twice: when it creates, changes or runs them (`jobs::review`, with the user's approval), and by the job runner each time such a step runs (`jobs::review_step`), so a connection later tagged production, set read-only or closed to AI writes stops the step.
 
 - Modes: `Chat`, `Generate`, `Edit`, `FixError`, `Explain`, `AnalyzeResult`, `Optimize`. A question about connection settings runs without tools.
-- Approvals: the app emits an `approval_request` on `ai-event` and waits up to 10 minutes for `ai_respond`. The user can edit the SQL before approving; edited SQL is reviewed again.
+- Approvals: the app emits an `approval_request` on `ai-event` and waits up to 10 minutes (`ai_api::ANSWER_WAIT`) for `ai_respond`; only `"approved": true` approves, and a wait that ends unanswered declines. The user can edit the SQL before approving; `run_query` reviews edited SQL again (`policy::review_sql`): what the policy refuses is refused, an edit that adds `@` parts is refused (a combined query is checked part by part only when the assistant proposes it), and an edit that needs a stronger approval than the card had (`Confirm`, the user's own, where the card was an `Ask` that Auto-approve may answer) is asked again about the edited SQL. An edit needing no more than the card runs: the card showed it, so its approval was for it.
 - Each run has a `CancellationToken`. Stop cancels the model stream and any query the run started.
 - Every gated tool call is written to `ai_audit` with its decision (`allowed`, `approved`, `denied`, `blocked`, `error`, `approved by MCP client`).
 - Several conversations run at once, each with its own run, approvals and auto-approve state.
@@ -522,8 +522,8 @@ ui/src/
   - `test` on macOS, Linux and Windows: UI lint (Linux), Vitest, UI build, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the bindings check (Linux).
   - `deny`: `cargo deny check` with `deny.toml` (advisories, licenses, sources).
   - `e2e`: the Playwright smoke tests.
-  - `live`: the ignored tests of the Postgres, MySQL, MongoDB and ClickHouse connectors and the app, against GitHub Actions service containers.
-- Snowflake, Databricks, BigQuery, SQL Server, Oracle, Neo4j and Redshift have live tests that run only with credentials set; CI doesn't run them.
+  - `live`: the ignored tests of the Postgres, MySQL/MariaDB, MongoDB, ClickHouse, SQL Server, Oracle (Oracle Database Free 23ai, both drivers: the thin helper built from the tree and Instant Client installed by its own install test) and Neo4j connectors and the app, against GitHub Actions service containers.
+- Snowflake, Databricks, BigQuery and Redshift have live tests that run only with credentials set; CI doesn't run them.
 
 ---
 

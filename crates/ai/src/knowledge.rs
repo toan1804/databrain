@@ -17,7 +17,8 @@ use crate::types::{AiError, Result};
 use crate::{access, learn};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct IndexReport {
     pub schemas: usize,
     pub objects: usize,
