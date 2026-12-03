@@ -522,8 +522,8 @@ ui/src/
   - `test` on macOS, Linux and Windows: UI lint (Linux), Vitest, UI build, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the bindings check (Linux).
   - `deny`: `cargo deny check` with `deny.toml` (advisories, licenses, sources).
   - `e2e`: the Playwright smoke tests.
-  - `live`: the ignored tests of the Postgres, MySQL, MongoDB and ClickHouse connectors and the app, against GitHub Actions service containers.
-- Snowflake, Databricks, BigQuery, SQL Server, Oracle, Neo4j and Redshift have live tests that run only with credentials set; CI doesn't run them.
+  - `live`: the ignored tests of the Postgres, MySQL/MariaDB, MongoDB, ClickHouse, SQL Server, Oracle (Oracle Database Free 23ai, both drivers: the thin helper built from the tree and Instant Client installed by its own install test) and Neo4j connectors and the app, against GitHub Actions service containers.
+- Snowflake, Databricks, BigQuery and Redshift have live tests that run only with credentials set; CI doesn't run them.
 
 ---
 

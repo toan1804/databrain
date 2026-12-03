@@ -650,6 +650,57 @@ mod tests {
         assert_eq!(v.get(&r("b")).unwrap().unwrap().expose_secret(), "2");
     }
 
+    /// A vault that can't be read (vault.json damaged, vault.key missing,
+    /// damaged or another vault's) refuses every change: set and delete
+    /// fail and leave both files as they were (a write would replace every
+    /// saved secret with the one being set, under a new key), no key is
+    /// made, nothing is left behind, and the lock is let go.
+    #[test]
+    fn a_vault_that_cant_be_read_is_never_written() {
+        let names = |d: &Path| {
+            let mut n: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        type Damage = fn(&Path);
+        let damage: [(&str, Damage); 5] = [
+            ("vault.json not JSON", |d| std::fs::write(d.join("vault.json"), b"{not json").unwrap()),
+            ("vault.json cut short", |d| {
+                let t = std::fs::read(d.join("vault.json")).unwrap();
+                std::fs::write(d.join("vault.json"), &t[..t.len() / 2]).unwrap()
+            }),
+            ("vault.json empty", |d| std::fs::write(d.join("vault.json"), b"").unwrap()),
+            ("vault.key missing", |d| std::fs::remove_file(d.join("vault.key")).unwrap()),
+            ("vault.key of another vault", |d| std::fs::write(d.join("vault.key"), B64.encode([5u8; 32])).unwrap()),
+        ];
+        for (what, damage) in damage {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            VaultStore::new(d).set(&r("kept"), &SecretString::from("old secret".to_string())).unwrap();
+            damage(d);
+            let before = (std::fs::read(d.join("vault.json")).ok(), std::fs::read(d.join("vault.key")).ok(), names(d));
+            let v = VaultStore::new(d);
+            let e = v.set(&r("new"), &SecretString::from("new secret".to_string())).unwrap_err().to_string();
+            assert!(e.contains("credential vault:"), "{what}: {e}");
+            assert!(v.delete(&r("kept")).is_err(), "{what}: delete");
+            assert!(v.get(&r("kept")).is_err(), "{what}: get");
+            let after = (std::fs::read(d.join("vault.json")).ok(), std::fs::read(d.join("vault.key")).ok(), names(d));
+            assert_eq!(before, after, "{what}: the files changed");
+            assert!(!after.2.iter().any(|n| n.contains("tmp") || n == "vault.lock"), "{what}: {:?}", after.2);
+        }
+        // Once the key is back, the vault opens and takes changes again.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        VaultStore::new(d).set(&r("kept"), &SecretString::from("old secret".to_string())).unwrap();
+        let key = std::fs::read(d.join("vault.key")).unwrap();
+        std::fs::remove_file(d.join("vault.key")).unwrap();
+        let v = VaultStore::new(d);
+        assert!(v.set(&r("new"), &SecretString::from("x".to_string())).is_err());
+        std::fs::write(d.join("vault.key"), key).unwrap();
+        v.set(&r("new"), &SecretString::from("x".to_string())).unwrap();
+        assert_eq!(v.get(&r("kept")).unwrap().unwrap().expose_secret(), "old secret");
+    }
+
     /// The key file is created exclusively: an existing one is used, never
     /// replaced.
     #[test]

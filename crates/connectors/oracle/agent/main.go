@@ -41,6 +41,7 @@ import (
 	"time"
 
 	go_ora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/configurations"
 	"github.com/sijms/go-ora/v2/network"
 )
 
@@ -727,11 +728,8 @@ func changePassword(ctx context.Context, r *request) error {
 		return err
 	}
 	cfg.NewPassword = r.NewPassword
-	conn, err := go_ora.NewConnection("", cfg)
+	conn, err := signIn(ctx, cfg)
 	if err != nil {
-		return err
-	}
-	if err := conn.OpenWithContext(ctx); err != nil {
 		return err
 	}
 	// Signed in: the password has changed. A failure to sign out (the
@@ -739,6 +737,18 @@ func changePassword(ctx context.Context, r *request) error {
 	// save the new password.
 	_ = conn.Close()
 	return nil
+}
+
+// signIn opens a go-ora connection with cfg (tests give their own).
+var signIn = func(ctx context.Context, cfg *configurations.ConnectionConfig) (io.Closer, error) {
+	conn, err := go_ora.NewConnection("", cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.OpenWithContext(ctx); err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (s *session) close() {

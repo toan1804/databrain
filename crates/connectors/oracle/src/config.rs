@@ -40,7 +40,23 @@ pub(crate) fn connect_string(cfg: &ConnectionConfig) -> String {
     format!("{}:{}/{}", cfg.host_or_default(), cfg.port.unwrap_or(1521), service)
 }
 
+/// A connect string written as SQL*Plus takes it, `user/password@host…`,
+/// is refused before it is used: the drivers don't read a sign-in there
+/// (Instant Client looks for a host named `user`), and their errors quote
+/// the connect string, password and all.
+fn refuse_sign_in_in_connect_string(cfg: &ConnectionConfig) -> Result<()> {
+    let Some(cs) = cfg.opt("connect_string").map(str::trim) else { return Ok(()) };
+    let signs_in = !cs.starts_with('(') && cs.find('@').is_some_and(|at| cs[..at].contains('/'));
+    if signs_in {
+        return Err(ConnectorError::config(
+            "The connect string has a user and password in it (user/password@…): enter them in the User and Password fields, and only host:port/service (or a TNS alias or descriptor) as the connect string",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn open(cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource>) -> Result<OracleSession> {
+    refuse_sign_in_in_connect_string(cfg)?;
     {
         let (user, password) = match creds.get().await? {
             Credential::Password { user, password } => (user, password.expose_secret().to_string()),
@@ -97,6 +113,7 @@ fn thin_sign_in(cfg: &ConnectionConfig, op: &str, user: &str, password: &str) ->
 /// out: OCI's password change at logon with Instant Client; the thin
 /// helper's `change_password` (AUTH_NEWPASSWORD, helper 0.1.10).
 pub(crate) async fn change_expired_password(cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource>, new: &str) -> Result<()> {
+    refuse_sign_in_in_connect_string(cfg)?;
     let (user, password) = match creds.get().await? {
         Credential::Password { user, password } => (user, password.expose_secret().to_string()),
         _ => return Err(ConnectorError::config("Oracle requires user/password authentication")),
@@ -150,6 +167,41 @@ mod tests {
         assert_eq!(connect_string(&c), "db:1521/ORCLPDB1");
         c.options.insert("connect_string".into(), "prod_tns".into());
         assert_eq!(connect_string(&c), "prod_tns");
+    }
+
+    /// `user/password@host…` as the connect string is refused before either
+    /// driver gets it (Instant Client's ORA-12262 quotes it, password and
+    /// all), naming neither; a sign-in, a password change and other connect
+    /// strings go on.
+    #[tokio::test]
+    async fn a_password_in_the_connect_string_is_refused_unsaid() {
+        use databrain_auth::InlineCredentialSource;
+        let cfg = |cs: &str| {
+            let mut c = ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "u".into() });
+            c.options.insert("connect_string".into(), cs.into());
+            c
+        };
+        for cs in ["scott/Tiger-SECRET@db:1521/ORCL", "scott/Tiger-SECRET@//db/ORCL", " u/p@w-SECRET@prod_tns"] {
+            let e = refuse_sign_in_in_connect_string(&cfg(cs)).unwrap_err();
+            assert!(e.message.contains("user and password in it") && !e.message.contains("SECRET"), "{cs}: {}", e.message);
+            let creds = || -> Arc<dyn CredentialSource> {
+                Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "u".into() }, Some(secrecy::SecretString::from("pw".to_string()))))
+            };
+            let Err(e) = open(&cfg(cs), creds()).await else { panic!("connected") };
+            assert!(!e.message.contains("SECRET"), "{}", e.message);
+            let e = change_expired_password(&cfg(cs), creds(), "new").await.unwrap_err();
+            assert!(!e.message.contains("SECRET"), "{}", e.message);
+        }
+        for cs in [
+            "db:1521/ORCL",
+            "//db/ORCL",
+            "tcps://db:2484/svc?wallet_location=/w",
+            "prod_tns",
+            "(DESCRIPTION=(ADDRESS=(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=S)))",
+        ] {
+            assert!(refuse_sign_in_in_connect_string(&cfg(cs)).is_ok(), "{cs}");
+        }
+        assert!(refuse_sign_in_in_connect_string(&ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "u".into() })).is_ok());
     }
 
     /// Instant Client that can't be loaded stops the connect before the

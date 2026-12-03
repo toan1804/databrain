@@ -226,3 +226,79 @@ async fn saved_secrets_stay_with_their_server() {
     let after = api::save_connection(&st, args(p, Some("new-pw"))).unwrap();
     assert!(after.has_secret);
 }
+
+/// An export holds no secret: not the password, the SSH password or a key's
+/// passphrase (keychain slots), nor, in a record saved before options were
+/// cleaned on save, an option named for a secret or a password in a URL.
+#[test]
+fn an_export_holds_no_secret() {
+    use databrain_connector_core::{SshAuth, SshConfig};
+    let (a, secrets) = state();
+    let profile = |name: &str, config: ConnectionConfig| ConnectionProfile {
+        id: String::new(),
+        name: name.into(),
+        config,
+        color: None,
+        env: EnvTag::None,
+        folder_id: None,
+        has_secret: true,
+        ai_policy: Default::default(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mut pg = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "app".into() });
+    pg.host = Some("pg.internal".into());
+    pg.ssh = Some(SshConfig { host: "bastion".into(), port: 22, user: "jump".into(), auth: SshAuth::Password, host_key_fingerprint: None });
+    let pg = api::save_connection(
+        &a,
+        api::SaveConnectionArgs {
+            profile: profile("PG", pg),
+            secret: Some("hunter2".into()),
+            clear_secret: false,
+            extra_secrets: [("ssh".to_string(), "ssh-SECRET-1".to_string())].into_iter().collect(),
+        },
+    )
+    .unwrap();
+    let mut keyed = ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::Password { user: "app".into() });
+    keyed.host = Some("my.internal".into());
+    keyed.ssh = Some(SshConfig {
+        host: "bastion".into(),
+        port: 22,
+        user: "jump".into(),
+        auth: SshAuth::Key { path: "/k/id_ed25519".into() },
+        host_key_fingerprint: None,
+    });
+    let keyed = api::save_connection(
+        &a,
+        api::SaveConnectionArgs {
+            profile: profile("MySQL", keyed),
+            secret: Some("hunter2".into()),
+            clear_secret: false,
+            extra_secrets: [("ssh".to_string(), "keypass-SECRET-2".to_string())].into_iter().collect(),
+        },
+    )
+    .unwrap();
+    assert!(secrets.get(&SecretRef::slot(&pg.id, "ssh")).unwrap().is_some() && secrets.get(&SecretRef::slot(&keyed.id, "ssh")).unwrap().is_some());
+    // Records as an older version kept them (written to the workspace directly).
+    let mut mongo = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::Password { user: "ann".into() });
+    mongo.options.insert("uri".into(), "mongodb+srv://ann:uri%40SECRET-3@c0.example.net/db?retryWrites=true".into());
+    mongo.options.insert("token".into(), "tok-SECRET-4".into());
+    a.workspace.save_connection(profile("Mongo", mongo)).unwrap();
+    let mut neo = ConnectionConfig::new(ConnectorKind::Neo4j, AuthMethod::Password { user: "neo4j".into() });
+    neo.options.insert("uri".into(), "neo4j+s://neo4j:neo-SECRET-5@graph.example.net:7687".into());
+    neo.options.insert("client_secret".into(), "cs-SECRET-6".into());
+    neo.options.insert("db_password".into(), "pw-SECRET-7".into());
+    a.workspace.save_connection(profile("Neo", neo)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("all.databrain-connections.json").to_string_lossy().into_owned();
+    assert_eq!(conn_io::export_connections(&a, None, &file).unwrap(), 4);
+    let text = std::fs::read_to_string(&file).unwrap();
+    for secret in ["hunter2", "SECRET"] {
+        assert!(!text.contains(secret), "{secret} in the export: {text}");
+    }
+    // The rest of the settings are there.
+    for kept in ["pg.internal", "bastion", "/k/id_ed25519", "mongodb+srv://ann@c0.example.net/db?retryWrites=true", "neo4j+s://neo4j@graph.example.net:7687"] {
+        assert!(text.contains(kept), "{kept} missing: {text}");
+    }
+}
