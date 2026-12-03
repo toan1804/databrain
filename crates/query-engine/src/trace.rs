@@ -163,6 +163,12 @@ pub enum StopBy {
     TimeLimit,
     /// The assistant (`stop_query`).
     Assistant,
+    /// Its tab was closed.
+    TabClosed,
+    /// Its connection was closed (edited, deleted, disconnected).
+    Disconnected,
+    /// A combined query's part, stopped because another part failed.
+    PartFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -247,8 +253,10 @@ impl Clock {
         self.phase(p, from, Instant::now());
     }
 
-    /// The trace, when on.
-    pub(crate) fn finish(self) -> Option<QueryTrace> {
+    /// The trace, when on: its phases in the order they began (a phase
+    /// that holds others, the join, is recorded after them).
+    pub(crate) fn finish(mut self) -> Option<QueryTrace> {
+        self.trace.phases.sort_by_key(|p| p.start_us);
         self.on.then_some(self.trace)
     }
 }
@@ -261,24 +269,18 @@ pub(crate) struct RunStart {
 }
 
 impl Clock {
-    /// The statement was stopped: who asked (none known: Stop), and how
+    /// The statement was stopped by `by`, asked at `at` (when known): how
     /// long it took to end once asked.
-    pub(crate) fn stopped(&mut self, by: Option<(StopBy, Instant)>) {
+    pub(crate) fn stopped(&mut self, by: StopBy, at: Option<Instant>) {
         if !self.on {
             return;
         }
         let end = Instant::now();
-        if let Some((_, at)) = by {
+        if let Some(at) = at {
             self.phase(Phase::Stop, at, end);
         }
-        let stop_us = by.map(|(_, at)| end.saturating_duration_since(at).as_micros() as u64);
-        self.trace.stop = Some(StopTrace { by: by.map_or(StopBy::Stop, |(b, _)| b), stop_us });
-    }
-
-    /// Phase `p` from the statement's start to `to`.
-    pub(crate) fn since_start(&mut self, p: Phase, to: Instant) {
-        let start = self.start;
-        self.phase(p, start, to);
+        let stop_us = at.map(|at| end.saturating_duration_since(at).as_micros() as u64);
+        self.trace.stop = Some(StopTrace { by, stop_us });
     }
 }
 

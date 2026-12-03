@@ -3,4 +3,4 @@
 /**
  * Who stopped a statement.
  */
-export type StopBy = "stop" | "history" | "other_process" | "time_limit" | "assistant";
+export type StopBy = "stop" | "history" | "other_process" | "time_limit" | "assistant" | "tab_closed" | "disconnected" | "part_failed";

@@ -589,11 +589,12 @@ impl QueryEngine {
             // A run that may be done again shows its parts only once it is final.
             let hold = attempt < 2 && (cached || plan.parts.iter().any(|p| p.checked_limit.is_some()));
             clock.trace = base.clone();
+            let attempt_at = Instant::now();
             if clock.on() {
                 clock.trace.combined = Some(crate::trace::CombinedTrace { parts: plan.parts.len() as u32, reused: claimed.iter().flatten().count() as u32 });
             }
             let (parts, held) = self.run_parts(job_id, req, stmt, &plan, &claimed, cap, &cancel, waiter, text, hold).await;
-            clock.since_start(Phase::Parts, Instant::now());
+            clock.until_now(Phase::Parts, attempt_at);
             // The attempt is final: its parts' events and history rows go out.
             let emit = |held: Held| {
                 self.write_part_history(held.history);
@@ -869,7 +870,9 @@ impl QueryEngine {
         let mut clock = crate::trace::Clock::new(self.trace_on.load(std::sync::atomic::Ordering::Relaxed), t0);
         let outcome = self.run_statement(&part_job, &on, &stmt, cap, cancel, None, Some(&run), &mut clock).await;
         if matches!(&outcome, Err(e) if e.kind == "cancelled") {
-            clock.stopped(self.stop_by(&run.job_id));
+            // The run wasn't asked to stop: another part failed, and the others stop.
+            let (by, at) = self.stop_by(&run.job_id).map_or((crate::trace::StopBy::PartFailed, None), |(b, at)| (b, Some(at)));
+            clock.stopped(by, at);
         }
         let trace = clock.finish();
         let outcome = outcome.and_then(|o| self.read_whole(o, cap));

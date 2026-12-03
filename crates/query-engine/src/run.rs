@@ -398,9 +398,7 @@ impl QueryEngine {
     pub fn cancel(&self, job_id: &str) -> bool {
         match self.jobs.lock().get_mut(job_id) {
             Some(j) => {
-                if let Some(r) = &mut j.run {
-                    r.stop_by.get_or_insert_with(|| (crate::trace::StopBy::Stop, std::time::Instant::now()));
-                }
+                j.asked_to_stop(crate::trace::StopBy::Stop);
                 j.cancel.cancel();
                 true
             }
@@ -495,7 +493,9 @@ impl QueryEngine {
             // its error, where a plain Stop says only "cancelled".
             let outcome = match outcome {
                 Err(e) if e.kind == "cancelled" => {
-                    clock.stopped(self.stop_by(&job_id));
+                    // Nobody said why: a plain Stop's token, cancelled directly.
+                    let (by, at) = self.stop_by(&job_id).map_or((crate::trace::StopBy::Stop, None), |(b, at)| (b, Some(at)));
+                    clock.stopped(by, at);
                     Err(self.stop_reason(&job_id).map(|why| crate::running::stopped(&why)).unwrap_or(e))
                 }
                 o => o,

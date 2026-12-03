@@ -63,6 +63,15 @@ impl Default for Publisher {
     }
 }
 
+impl crate::JobHandle {
+    /// `by` asks this run to stop (the first who asks is kept), for its trace.
+    pub(crate) fn asked_to_stop(&mut self, by: crate::trace::StopBy) {
+        if let Some(r) = &mut self.run {
+            r.stop_by.get_or_insert_with(|| (by, std::time::Instant::now()));
+        }
+    }
+}
+
 /// A statement stopped for `reason`.
 pub(crate) fn stopped(reason: &str) -> EngineError {
     EngineError { code: Some(STOPPED.into()), ..EngineError::new("cancelled", reason) }
@@ -158,8 +167,8 @@ impl QueryEngine {
             Some(j) => {
                 if let Some(r) = &mut j.run {
                     r.stop_reason.get_or_insert_with(|| reason.to_string());
-                    r.stop_by.get_or_insert_with(|| (by, std::time::Instant::now()));
                 }
+                j.asked_to_stop(by);
                 j.cancel.cancel();
                 true
             }
@@ -168,6 +177,7 @@ impl QueryEngine {
     }
 
     /// Who asked run `job_id` to stop, and when.
+    /// (The first who asked: [`JobHandle::asked_to_stop`].)
     pub(crate) fn stop_by(&self, job_id: &str) -> Option<(crate::trace::StopBy, std::time::Instant)> {
         self.jobs.lock().get(job_id).and_then(|j| j.run.as_ref()).and_then(|r| r.stop_by)
     }

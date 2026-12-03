@@ -2507,6 +2507,14 @@ async fn a_stopped_statement_says_who_stopped_it() {
     (r.row_limit, r.confirmed, r.tab_id, r.origin) = (None, true, "ai:chat".into(), Origin::Ai);
     f.engine.run_and_wait_within(&hub, r, None, Some(&limit)).await.unwrap();
     assert_eq!(stop_of(&f).by, StopBy::TimeLimit);
+    // Its tab closed.
+    let mut r = req(&f, SLOW);
+    (r.row_limit, r.tab_id) = (None, "tab3".into());
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    f.engine.close_tab("tab3");
+    wait_job(&f, &job).await;
+    assert_eq!(stop_of(&f).by, StopBy::TabClosed);
     // A statement that ended on its own wasn't stopped.
     let job = started(f.engine.run(req(&f, "select 1")).unwrap());
     wait_job(&f, &job).await;

@@ -270,7 +270,8 @@ impl QueryEngine {
     /// would otherwise reconnect and run outside the transaction it began.
     pub fn disconnect(&self, connection_id: &str) {
         self.forget_descriptions(connection_id);
-        for j in self.jobs.lock().values().filter(|j| j.connection_id == connection_id) {
+        for j in self.jobs.lock().values_mut().filter(|j| j.connection_id == connection_id) {
+            j.asked_to_stop(crate::trace::StopBy::Disconnected);
             j.cancel.cancel();
         }
         self.drop_sessions(|(c, _), _| c == connection_id);
@@ -332,6 +333,7 @@ impl QueryEngine {
         {
             let mut jobs = self.jobs.lock();
             for j in jobs.values_mut().filter(|j| j.tab_id == tab_id || j.session_key == tab_id) {
+                j.asked_to_stop(crate::trace::StopBy::TabClosed);
                 j.cancel.cancel();
                 // Its own tab: what it still outputs is freed when it ends.
                 j.tab_closed |= j.tab_id == tab_id;

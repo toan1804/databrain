@@ -1353,11 +1353,27 @@ async fn parts_and_the_join_keep_their_traces() {
     let t = trace(join.id);
     assert_eq!(t.combined.as_ref().map(|c| (c.parts, c.reused)), Some((2, 0)), "{t:?}");
     let (parts, joined) = (t.phase(Phase::Parts).unwrap(), t.phase(Phase::Join).unwrap());
-    assert!(parts.start_us == 0 && joined.start_us >= parts.us, "{:?}", t.phases);
+    assert!(joined.start_us >= parts.start_us + parts.us, "the join after its parts: {:?}", t.phases);
     for part in hist.iter().filter(|h| h.group_id == join.group_id && !h.group_join) {
         let p = trace(part.id);
         assert_eq!(p.fetch.as_ref().map(|f| f.rows), Some(3), "{p:?}");
         assert!(p.combined.is_none());
     }
     assert_eq!(hist.iter().filter(|h| h.group_id == join.group_id).count(), 3);
+}
+
+/// A part stopped because another part failed says so in its trace (not "Stop").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_stopped_by_another_ones_failure_says_so() {
+    use databrain_query_engine::StopBy;
+    let s = setup().await;
+    let slow = "with recursive n(x) as (select 1 union all select x + 1 from n) select count(*) as c from n";
+    let sql = format!("with a as (@crm select nope from customers), b as (@\"Sales DB\" {slow}) select * from a, b");
+    let out = s.run(req(&s.sales, "t-fail", &sql)).await.unwrap();
+    assert!(out[0].error.as_ref().is_some_and(|e| e.message.contains("Part `a`")), "{:?}", out[0].error);
+    let ws = &s.st.workspace;
+    let hist = ws.list_history(&Default::default()).unwrap();
+    let b = hist.iter().find(|h| h.sql == slow).expect("the stopped part's row");
+    let t: databrain_query_engine::QueryTrace = serde_json::from_str(&ws.history_trace(b.id).unwrap().unwrap()).unwrap();
+    assert_eq!(t.stop.map(|x| x.by), Some(StopBy::PartFailed));
 }

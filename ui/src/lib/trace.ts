@@ -23,6 +23,9 @@ const STOPPED_BY: Record<StopBy, string> = {
   other_process: "Stopped from another DataBrain window or dbr",
   time_limit: "Stopped at the assistant's query time limit",
   assistant: "Stopped by the assistant",
+  tab_closed: "Stopped: its tab was closed",
+  disconnected: "Stopped: its connection was closed",
+  part_failed: "Stopped because another part failed",
 };
 
 /** Microseconds as the trace shows them: µs under a millisecond, else as durations are. */
