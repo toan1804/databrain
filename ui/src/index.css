@@ -324,6 +324,18 @@ select optgroup {
   border-bottom-color: var(--panel-2) !important;
 }
 
+/* CodeMirror's panels (the find bar, a combined query's "Parts on" row) and
+   tooltips (completion, hover cards) are z-index 300 and 500, and the editor
+   makes no stacking context of its own: they were drawn over the dialogs
+   (z-50). Above the editor's text and the app's own layers (z-10 to z-30),
+   under dialogs, menus and toasts (z-50 and up). */
+.cm-editor .cm-panels {
+  z-index: 10 !important;
+}
+.cm-editor .cm-tooltip {
+  z-index: 40 !important;
+}
+
 /* Search / replace panel (⌘F). */
 .cm-editor .cm-panels {
   background: var(--panel-2) !important;

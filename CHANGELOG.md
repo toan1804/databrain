@@ -10,6 +10,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- **The editor's "Parts on" row and find bar were drawn over dialogs:** with a combined query or ⌘F open, Settings, the command palette, the connection dialog and every other dialog showed the row through it. They now stay under dialogs, menus and toasts, as do the editor's completion list and hover cards.
 - **The assistant refused a DuckDB file just closed in a tab:** right after you closed the last tab on a DuckDB file, the assistant could be told the file "is open in DataBrain" while DataBrain was still letting go of it. It now waits up to 2 seconds for the tab's connection to close, as a read-only and a read-write connection already did, and the same the other way round.
 - **Secrets in a connection's options were saved in workspace.db:** an option named for a secret (`token`, `api_secret`, `client_secret`…) and a password in an option's URL (`http://user:pass@proxy`) were kept as typed. They are now left out when the connection is saved, as the connection export already left them out (passwords belong in the password field, which goes to the keychain).
 - **Instant Client on Linux that didn't load said only DPI-1047 "libnnz.so: cannot open shared object file":** Linux finds Instant Client's libraries only on the library search path, so a folder installed from the app or chosen in it loads only once it is on that path. The error now says so, with the `ldconfig` and `LD_LIBRARY_PATH` commands for the folder.
