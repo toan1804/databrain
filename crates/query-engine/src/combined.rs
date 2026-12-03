@@ -487,7 +487,7 @@ impl QueryEngine {
         let run = PartRun { job_id: job_id.to_string(), index, part, rows: Arc::new(AtomicUsize::new(0)), bytes: Arc::new(AtomicUsize::new(0)), job_share };
         let stmt = PlannedStatement { index: 0, start: 0, end: 0, checked, combined: false };
         let job = format!("{job_id}/{index}/{part}/types");
-        let out = self.run_statement(&job, &on, &stmt, Some(1), cancel.child_token(), None, Some(&run)).await.ok()?;
+        let out = self.run_statement(&job, &on, &stmt, Some(1), cancel.child_token(), None, Some(&run), &mut crate::trace::Clock::off()).await.ok()?;
         let r = out.result?;
         let schema = self.results.get(&r.id).ok().map(|rs| rs.lock().schema());
         self.results.remove(&r.id);
@@ -548,9 +548,13 @@ impl QueryEngine {
         limit: Option<usize>,
         cancel: CancellationToken,
         waiter: Option<&Waiter>,
+        clock: &mut crate::trace::Clock,
     ) -> Result<StatementOutcome> {
+        use crate::trace::Phase;
         let text = &req.sql[stmt.start..stmt.end];
         let results = self.results_connection()?;
+        // Each attempt's trace starts again from what the run knew.
+        let base = clock.trace.clone();
         let cap = self.part_rows(req);
         // Asked again when kept types turned out old (`fresh`), or a limit
         // pushed with filters was filled by rows DuckDB dropped.
@@ -584,7 +588,12 @@ impl QueryEngine {
             earlier_claims = claimed.iter().flatten().map(|c| c.handle.clone()).collect();
             // A run that may be done again shows its parts only once it is final.
             let hold = attempt < 2 && (cached || plan.parts.iter().any(|p| p.checked_limit.is_some()));
+            clock.trace = base.clone();
+            if clock.on() {
+                clock.trace.combined = Some(crate::trace::CombinedTrace { parts: plan.parts.len() as u32, reused: claimed.iter().flatten().count() as u32 });
+            }
             let (parts, held) = self.run_parts(job_id, req, stmt, &plan, &claimed, cap, &cancel, waiter, text, hold).await;
+            clock.since_start(Phase::Parts, Instant::now());
             // The attempt is final: its parts' events and history rows go out.
             let emit = |held: Held| {
                 self.write_part_history(held.history);
@@ -651,7 +660,10 @@ impl QueryEngine {
             }
             let ran = outer.sql().to_string();
             let outer_stmt = PlannedStatement { index: stmt.index, start: stmt.start, end: stmt.end, checked: outer, combined: false };
-            let o = match self.run_statement(job_id, &on_results, &outer_stmt, limit, cancel.clone(), waiter, None).await {
+            let joined_at = Instant::now();
+            let o = self.run_statement(job_id, &on_results, &outer_stmt, limit, cancel.clone(), waiter, None, clock).await;
+            clock.until_now(Phase::Join, joined_at);
+            let o = match o {
                 Ok(o) => o,
                 Err(e) => {
                     if e.kind == "connection" || e.code.as_deref() == Some(databrain_connector_core::SESSION_ENDED) {
@@ -854,7 +866,12 @@ impl QueryEngine {
         let write_seq = self.write_seq(&p.connection_id);
         let started_at = now_ms();
         let t0 = Instant::now();
-        let outcome = self.run_statement(&part_job, &on, &stmt, cap, cancel, None, Some(&run)).await;
+        let mut clock = crate::trace::Clock::new(self.trace_on.load(std::sync::atomic::Ordering::Relaxed), t0);
+        let outcome = self.run_statement(&part_job, &on, &stmt, cap, cancel, None, Some(&run), &mut clock).await;
+        if matches!(&outcome, Err(e) if e.kind == "cancelled") {
+            clock.stopped(self.stop_by(&run.job_id));
+        }
+        let trace = clock.finish();
         let outcome = outcome.and_then(|o| self.read_whole(o, cap));
         if matches!(&outcome, Err(e) if e.kind == "connection" || e.code.as_deref() == Some(databrain_connector_core::SESSION_ENDED)) {
             self.drop_session(&p.connection_id, &key);
@@ -899,6 +916,9 @@ impl QueryEngine {
             result_id: output.as_ref().map(|o| o.result_id.clone()),
             group_id: Some(history_group(&run.job_id, run.index)),
             group_join: false,
+            run_id: Some(run.job_id.clone()),
+            stmt_index: Some(run.index as i64),
+            trace_json: trace.as_ref().map(crate::QueryTrace::to_json),
         };
         (outcome.map(|_| output.expect("an output for a result")), history)
     }
@@ -963,6 +983,7 @@ impl QueryEngine {
         cancel: CancellationToken,
         waiter: Option<&Waiter>,
         resolved: &mut Option<(crate::PartOf, String)>,
+        clock: &mut crate::trace::Clock,
     ) -> Result<StatementOutcome> {
         let text = &req.sql[stmt.start..stmt.end];
         let plan = self
@@ -990,7 +1011,7 @@ impl QueryEngine {
         on.session_key = Some(key.clone());
         on.output_masks = None;
         let one = PlannedStatement { index: stmt.index, start: 0, end: 0, checked: p.bound.clone(), combined: false };
-        let outcome = self.run_statement(job_id, &on, &one, cap, cancel, waiter, None).await;
+        let outcome = self.run_statement(job_id, &on, &one, cap, cancel, waiter, None, clock).await;
         if matches!(&outcome, Err(e) if e.kind == "connection" || e.code.as_deref() == Some(databrain_connector_core::SESSION_ENDED)) {
             self.drop_session(&p.connection_id, &key);
         }

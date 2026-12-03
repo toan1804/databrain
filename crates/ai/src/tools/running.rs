@@ -246,7 +246,7 @@ impl RunningScope {
         if !self.stoppable(&r) {
             return refuse(Some(&p.id), "That query wasn't started by the assistant here: stop it in DataBrain (History → Running now)".into());
         }
-        if !self.engine.cancel_with(&id, STOPPED_BY_ASSISTANT) {
+        if !self.engine.cancel_with(&id, databrain_query_engine::StopBy::Assistant, STOPPED_BY_ASSISTANT) {
             return refuse(Some(&p.id), format!("Query {id} has just ended"));
         }
         let first = r.sql.lines().next().unwrap_or("").chars().take(120).collect::<String>();

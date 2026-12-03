@@ -362,6 +362,7 @@ pub fn run() {
             commands::library::delete_folder,
             commands::library::list_history,
             commands::library::history_groups,
+            commands::library::history_trace,
             commands::library::delete_history_entry,
             commands::library::delete_history_group,
             commands::library::clear_history,

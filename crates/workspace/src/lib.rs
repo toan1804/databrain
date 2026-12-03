@@ -52,7 +52,7 @@ pub use history::{
 };
 pub use learned::{DocState, Documented, JoinDoc, JoinSighting, JoinStatus, LearnState, LearnedJoin, TableUsage};
 pub use library::{Folder, FolderKind, Origin, SavedQuery};
-pub use tabs_settings::{AI_QUERY_TIME_LIMIT_DEFAULT_SECS, AI_QUERY_TIME_LIMIT_SETTING, TabState};
+pub use tabs_settings::{AI_QUERY_TIME_LIMIT_DEFAULT_SECS, AI_QUERY_TIME_LIMIT_SETTING, TRACE_SETTING, TabState};
 
 use migrations::{MIGRATIONS, check_schema_version};
 use parking_lot::Mutex;

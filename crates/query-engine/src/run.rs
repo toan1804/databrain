@@ -156,6 +156,7 @@ impl QueryEngine {
     }
 
     fn start(self: &Arc<Self>, req: RunRequest, waiter: Option<Waiter>, replaces: Option<&str>) -> Result<RunResponse> {
+        let planning = Instant::now();
         let profile = self.workspace.get_connection(&req.connection_id)?;
         let mut plan = self.plan_from(&profile, &req.sql, req.origin, req.ai_scope());
         if plan.is_empty() {
@@ -216,6 +217,10 @@ impl QueryEngine {
             None => self.outputs.begin_run(&req.tab_id),
         }
 
+        // For the first statement's trace: the checks above, and whether
+        // they asked (the run is confirmed: it would have).
+        let asked = || Self::check_intent(&profile, &Intent::Run { plan: &plan, confirmed: false }).is_ok_and(|r| !r.is_empty());
+        let pre = crate::trace::RunStart { plan_us: planning.elapsed().as_micros() as u64, confirmed: req.confirmed && asked() };
         let engine = self.clone();
         let jid = job_id.clone();
         let statements = plan.clone();
@@ -223,7 +228,7 @@ impl QueryEngine {
             // Ends the job however the task ends: a panic in it must not
             // leave the tab "already running" for good.
             let guard = JobGuard { engine: engine.clone(), job_id: jid.clone(), tab_id: req.tab_id.clone(), waiter: waiter.clone(), done: false };
-            engine.run_job(jid, req, statements, cancel, waiter).await;
+            engine.run_job(jid, req, statements, cancel, waiter, pre).await;
             guard.finish();
         });
         Ok(RunResponse::Started { job_id, statements: plan })
@@ -333,7 +338,7 @@ impl QueryEngine {
                 _ = &mut deadline, if limit.is_some() && !forwarded => {
                     forwarded = true;
                     if let Some(l) = limit {
-                        let stopped = self.cancel_with(&job_id, &l.reason);
+                        let stopped = self.cancel_with(&job_id, crate::trace::StopBy::TimeLimit, &l.reason);
                         tracing::info!(job = %job_id, stopped, ms = l.after.as_millis() as u64, "query time limit reached");
                     }
                     continue;
@@ -377,9 +382,25 @@ impl QueryEngine {
         }
     }
 
+    /// Whether traces are kept: the setting, read again at most once a
+    /// second (a change in the app reaches the MCP server and the job
+    /// runner within a second, without a read per run).
+    pub(crate) fn traced(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut read = self.trace_read.lock();
+        if read.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            self.trace_on.store(crate::blocking(|| self.workspace.trace_enabled()), Relaxed);
+            *read = Some(Instant::now());
+        }
+        self.trace_on.load(Relaxed)
+    }
+
     pub fn cancel(&self, job_id: &str) -> bool {
-        match self.jobs.lock().get(job_id) {
+        match self.jobs.lock().get_mut(job_id) {
             Some(j) => {
+                if let Some(r) = &mut j.run {
+                    r.stop_by.get_or_insert_with(|| (crate::trace::StopBy::Stop, std::time::Instant::now()));
+                }
                 j.cancel.cancel();
                 true
             }
@@ -398,7 +419,10 @@ impl QueryEngine {
         plan: Vec<PlannedStatement>,
         cancel: CancellationToken,
         waiter: Option<Waiter>,
+        pre: crate::trace::RunStart,
     ) {
+        use crate::trace::{Clock, Phase};
+        let traced = self.traced();
         // Outcome events go to the waiter too (see `start_run`).
         let emit = |ev: JobEvent| {
             if let Some(w) = &waiter {
@@ -439,26 +463,44 @@ impl QueryEngine {
             }
             let started_at = now_ms();
             let t0 = Instant::now();
+            let mut clock = Clock::new(traced, t0);
+            if pos == 0 {
+                clock.trace.plan_us = Some(pre.plan_us);
+                clock.trace.confirmed = pre.confirmed;
+            }
             // The part a "Run this part" ran (or failed) on, and what it sent.
             let mut one_part: Option<(crate::PartOf, String)> = None;
             let outcome = if stmt.combined {
                 match req.only_part.as_deref() {
-                    Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref(), &mut one_part).await,
-                    None => self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref()).await,
+                    Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref(), &mut one_part, &mut clock).await,
+                    None => self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), &mut clock).await,
                 }
             } else {
+                let b = Instant::now();
                 match self.begin_if_manual(&req, conn_kind, stmt, &cancel).await {
-                    Ok(()) => self.run_statement(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), None).await,
-                    Err(e) => Err(e),
+                    Ok(began) => {
+                        if began {
+                            clock.until_now(Phase::Begin, b);
+                        }
+                        self.run_statement(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), None, &mut clock).await
+                    }
+                    Err(e) => {
+                        clock.until_now(Phase::Begin, b);
+                        Err(e)
+                    }
                 }
             };
             let duration_ms = t0.elapsed().as_millis() as u64;
             // Stopped for a reason (from History, by the assistant): that is
             // its error, where a plain Stop says only "cancelled".
             let outcome = match outcome {
-                Err(e) if e.kind == "cancelled" => Err(self.stop_reason(&job_id).map(|why| crate::running::stopped(&why)).unwrap_or(e)),
+                Err(e) if e.kind == "cancelled" => {
+                    clock.stopped(self.stop_by(&job_id));
+                    Err(self.stop_reason(&job_id).map(|why| crate::running::stopped(&why)).unwrap_or(e))
+                }
                 o => o,
             };
+            let trace = clock.finish();
             // What may have changed a table (DDL; a call or block we can't
             // tell; a COMMIT of DDL run in a transaction): its kept
             // descriptions go, even after an error (part of a script may
@@ -522,6 +564,9 @@ impl QueryEngine {
                     // A combined statement's join, with its parts (not a part run alone).
                     group_id: (stmt.combined && req.only_part.is_none()).then(|| crate::combined::history_group(&job_id, stmt.index)),
                     group_join: stmt.combined && req.only_part.is_none(),
+                    run_id: Some(job_id.clone()),
+                    stmt_index: Some(stmt.index as i64),
+                    trace_json: trace.as_ref().map(crate::QueryTrace::to_json),
                 })
             });
 
@@ -537,6 +582,7 @@ impl QueryEngine {
                         duration_ms,
                         notices: o.notices,
                         server_ms: o.server_ms,
+                        trace: trace.map(Box::new),
                     });
                 }
                 Err(e) => {
@@ -557,6 +603,7 @@ impl QueryEngine {
                         error: e,
                         duration_ms,
                         statement_start: req.base_offset + stmt.start,
+                        trace: trace.map(Box::new),
                     });
                     break;
                 }
@@ -640,13 +687,22 @@ impl QueryEngine {
         cancel: CancellationToken,
         waiter: Option<&Waiter>,
         part: Option<&crate::combined::PartRun>,
+        clock: &mut crate::trace::Clock,
     ) -> Result<StatementOutcome> {
-        let started = Instant::now();
+        use crate::trace::Phase;
+        let got = Instant::now();
+        let mut how = crate::trace::SessionTrace::default();
         let session = tokio::select! {
-            s = self.session_for(&req.connection_id, req.session_key(), req.origin) => s?,
-            _ = cancel.cancelled() => return Err(ConnectorError::cancelled().into()),
+            s = self.session_traced(&req.connection_id, req.session_key(), req.origin, &mut how) => s,
+            _ = cancel.cancelled() => Err(ConnectorError::cancelled().into()),
         };
+        clock.until_now(Phase::Session, got);
+        if clock.on() {
+            clock.trace.session = Some(how);
+        }
+        let session = session?;
         let batch_size = limit.map(|l| l.clamp(1, 2000)).unwrap_or(2000);
+        let submitted = Instant::now();
         let stream = session
             .execute(
                 stmt.checked.statement(),
@@ -658,8 +714,9 @@ impl QueryEngine {
                     output_masks: req.output_masks.clone(),
                 },
             )
-            .await?;
-        self.collect_stream(job_id, req, stmt, limit, cancel, stream, started, waiter, part).await
+            .await;
+        clock.until_now(Phase::Submit, submitted);
+        self.collect_stream(job_id, req, stmt, limit, cancel, stream?, clock, submitted, waiter, part).await
     }
 
     /// Reads a statement's result stream into the result store. Every way
@@ -675,7 +732,9 @@ impl QueryEngine {
         limit: Option<usize>,
         cancel: CancellationToken,
         mut stream: databrain_connector_core::QueryStream,
-        started: Instant,
+        // The statement's trace, and when it was sent (the server's time counts from then).
+        clock: &mut crate::trace::Clock,
+        submitted: Instant,
         // Gets the progress too (a job step waiting on the run).
         waiter: Option<&Waiter>,
         // A combined query's part: where it reports.
@@ -732,16 +791,23 @@ impl QueryEngine {
         let mut at_id_cap = false;
         let t0 = Instant::now();
         let mut last_progress = Instant::now();
+        let mut stamps = crate::trace::Stamps::new(t0);
 
         loop {
             let Some(ev) = stream.next().await else {
+                stamps.write(clock, Instant::now(), rows as u64, bytes as u64, None);
                 return Err(EngineError::new("internal", "result stream ended unexpectedly"));
             };
+            let now = Instant::now();
+            if !matches!(ev, Ok(StreamEvent::Downloading(_))) {
+                stamps.event(now);
+            }
             match ev {
                 Ok(StreamEvent::Schema(schema)) => {
                     result = Some(self.results.create(result_id.clone(), schema));
                 }
                 Ok(StreamEvent::Batch(mut batch)) => {
+                    stamps.batch(now);
                     let Some(rs) = &result else { continue };
                     if let Some(l) = limit {
                         let room = l.saturating_sub(rows);
@@ -798,6 +864,7 @@ impl QueryEngine {
                         }
                         if moved {
                             on_disk = true;
+                            stamps.spilled(now);
                             // Its rows left memory: the other parts may keep more.
                             if let Some(p) = part {
                                 p.bytes.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -874,7 +941,9 @@ impl QueryEngine {
                 }
                 Ok(StreamEvent::Notice(n)) => notices.push(n),
                 Ok(StreamEvent::Downloading(notice)) => {
-                    let ms = started.elapsed().as_millis() as u64;
+                    // From when it was sent: waiting for the session isn't the server's time.
+                    let ms = submitted.elapsed().as_millis() as u64;
+                    stamps.downloading(now);
                     server_ms = Some(ms); // last one: a fallback re-runs the statement
                     if let Some(n) = &notice {
                         notices.push(n.clone());
@@ -892,6 +961,7 @@ impl QueryEngine {
                     });
                 }
                 Ok(StreamEvent::Done(summary)) => {
+                    stamps.done(now);
                     let (info, failed) = result.as_ref().map_or((None, None), |rs| {
                         blocking_io(|| {
                             // The last file, outside the lock.
@@ -914,13 +984,18 @@ impl QueryEngine {
                         notices.push(format!("Showing the first {} rows: writing the last of the result to disk failed ({e}).", i.total_rows));
                     }
                     unfinished.armed = false;
+                    stamps.write(clock, Instant::now(), rows as u64, bytes as u64, info.as_ref().map(|i| i.disk_bytes));
                     return Ok(StatementOutcome { result: info, rows_affected: summary.rows_affected, notices, server_ms, ran_sql: None, part_of: None });
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    stamps.write(clock, now, rows as u64, bytes as u64, None);
+                    return Err(e.into());
+                }
             }
         }
 
         // Only reached when stopped at the row cap.
+        stamps.done(Instant::now());
         let info = result.as_ref().map(|rs| {
             blocking_io(|| {
                 let last = rs.lock().flush_deferred();
@@ -931,6 +1006,7 @@ impl QueryEngine {
             })
         });
         unfinished.armed = false;
+        stamps.write(clock, Instant::now(), rows as u64, bytes as u64, info.as_ref().map(|i| i.disk_bytes));
         if let Some(i) = info.as_ref().filter(|i| i.on_disk) {
             notices.push(on_disk_notice(i.disk_bytes));
         }

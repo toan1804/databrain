@@ -146,6 +146,7 @@ import type { OracleAgentEvent } from "./bindings/OracleAgentEvent";
 import type { UpdateProgress } from "./bindings/UpdateProgress";
 import type { TypeHints } from "./bindings/TypeHints";
 import type { TypedColumn } from "./bindings/TypedColumn";
+import type { QueryTrace } from "./bindings/QueryTrace";
 export type { ExportPhase, ExportProgressEvent, LoadProgressEvent, OracleAgentEvent, UpdateProgress };
 
 export const isTauri = (): boolean =>
@@ -587,6 +588,7 @@ export const api = {
 
   listHistory: (query: HistoryQuery) => call<HistoryEntry[]>("list_history", { query }),
   historyGroups: (groupIds: string[]) => call<HistoryEntry[]>("history_groups", { groupIds }),
+  historyTrace: (id: number) => call<QueryTrace | null>("history_trace", { id }),
   /** Deletes the entries and the results they produced (not pinned or on-screen ones). Returns how many went. */
   deleteHistoryEntry: (id: number) => call<void>("delete_history_entry", { id }),
   deleteHistoryGroup: (groupId: string) => call<void>("delete_history_group", { groupId }),

@@ -471,6 +471,7 @@ fn workspace(s: &mut Suite) {
         // Some are a combined statement's join and parts (on c2).
         group_id: (i % 10 < 3).then(|| format!("job{}:0", i / 10)),
         group_join: i % 10 == 2,
+        ..Default::default()
     };
     for i in 0..20_000 {
         ws.add_history(entry(i)).expect("history");
@@ -480,6 +481,15 @@ fn workspace(s: &mut Suite) {
         move || {
             i += 1;
             ws.add_history(entry(i)).expect("history")
+        }
+    });
+    // A typical trace (600 bytes): every statement saves one with its row.
+    let trace = r#"{"phases":[{"phase":"session","start_us":12,"us":154000},{"phase":"submit","start_us":154012,"us":2100},{"phase":"server","start_us":156112,"us":903211},{"phase":"first_row","start_us":1059323,"us":1200},{"phase":"fetch","start_us":1060523,"us":412000},{"phase":"finish","start_us":1472523,"us":310}],"plan_us":240,"session":{"cached":false,"credentials_us":1800,"connect_us":151000},"fetch":{"rows":12000,"batches":6,"bytes":1843200,"longest_gap_us":91000}}"#;
+    s.add("history_add_traced", "a statement that ran is saved to history with its trace", 2, None, {
+        let (ws, mut i) = (ws.clone(), 1_000_000usize);
+        move || {
+            i += 1;
+            ws.add_history(NewHistory { trace_json: Some(trace.to_string()), run_id: Some("job".into()), stmt_index: Some(0), ..entry(i) }).expect("history")
         }
     });
     s.add("history_recent", "the history panel opens", 5, None, {

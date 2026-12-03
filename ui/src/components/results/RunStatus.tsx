@@ -5,6 +5,7 @@ import { editorBridge } from "../../editorBridge";
 import { formatCount, formatDuration, sqlPreview } from "../../lib/util";
 import { useStore, type StatementRun, type TabRun } from "../../store";
 import { kbd } from "../../lib/platform";
+import { TraceView } from "./TraceView";
 
 export function StatusIcon({ s }: { s: StatementRun }) {
   if (s.status === "running" || s.status === "pending") return <Loader2 size={12} className="animate-spin text-accent" />;
@@ -130,6 +131,7 @@ export function DoneView({ stmt }: { stmt: StatementRun }) {
 }
 
 export function Messages({ run }: { run: TabRun }) {
+  const slowMs = useStore((s) => s.slowQuerySeconds) * 1000;
   return (
     <div className="h-full overflow-auto p-3 font-mono text-[12px] select-text">
       {run.statements.map((s) => (
@@ -156,6 +158,15 @@ export function Messages({ run }: { run: TabRun }) {
               {n}
             </div>
           ))}
+          {s.trace && (
+            // Open on its own for a slow statement.
+            <details className="mt-1 pl-6" open={slowMs > 0 && (s.durationMs ?? 0) >= slowMs}>
+              <summary className="cursor-pointer font-sans text-[11.5px] text-muted select-none">Trace</summary>
+              <div className="mt-1 max-w-xl">
+                <TraceView trace={s.trace} durationMs={s.durationMs} />
+              </div>
+            </details>
+          )}
         </div>
       ))}
     </div>

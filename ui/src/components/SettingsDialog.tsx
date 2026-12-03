@@ -9,6 +9,7 @@ import { useStore } from "../store";
 import { useAi } from "../aiStore";
 import { ComboInput, Modal } from "./ui";
 import { AiQueryLimitSettings } from "./AiQueryLimitSettings";
+import { TraceSettings } from "./TraceSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { EditorSettings } from "./EditorSettings";
 import { UsageDetails } from "./ProviderUsage";
@@ -158,6 +159,7 @@ function Queries() {
         tips off.
       </p>
       <AiQueryLimitSettings />
+      <TraceSettings />
       <ConnectTimeout />
       <IdleDisconnect />
       <ResultsMemorySettings />

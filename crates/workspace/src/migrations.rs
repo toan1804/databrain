@@ -586,6 +586,50 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE query_history ADD COLUMN group_join INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX query_history_group ON query_history (group_id) WHERE group_id IS NOT NULL;
     "#,
+    // v31: traces of each statement and of the assistant's work
+    // (docs/design/ai-and-query-trace.md §5.1).
+    r#"
+    ALTER TABLE query_history ADD COLUMN run_id TEXT;
+    ALTER TABLE query_history ADD COLUMN stmt_index INTEGER;
+    ALTER TABLE query_history ADD COLUMN trace_json TEXT;
+    ALTER TABLE query_history ADD COLUMN ai_step INTEGER;
+    ALTER TABLE running_queries ADD COLUMN phase TEXT;
+    ALTER TABLE running_queries ADD COLUMN ai_step INTEGER;
+    CREATE TABLE ai_traces (
+        id            TEXT PRIMARY KEY,
+        session_id    TEXT REFERENCES ai_sessions(id) ON DELETE CASCADE,
+        caller        TEXT NOT NULL,
+        owner         TEXT NOT NULL,
+        client        TEXT,
+        provider_id   TEXT,
+        provider_kind TEXT,
+        model         TEXT,
+        connection_id TEXT,
+        started_at    INTEGER NOT NULL,
+        ended_at      INTEGER,
+        status        TEXT,
+        end_reason    TEXT
+    );
+    CREATE INDEX ai_traces_session ON ai_traces (session_id, started_at);
+    CREATE INDEX ai_traces_started ON ai_traces (started_at);
+    CREATE TABLE ai_trace_steps (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id      TEXT NOT NULL REFERENCES ai_traces(id) ON DELETE CASCADE,
+        seq           INTEGER NOT NULL,
+        kind          TEXT NOT NULL,
+        started_at    INTEGER NOT NULL,
+        duration_ms   INTEGER,
+        tool          TEXT,
+        connection_id TEXT,
+        decision      TEXT,
+        rule          TEXT,
+        audit_id      INTEGER,
+        message_id    INTEGER,
+        group_id      TEXT,
+        data_json     TEXT NOT NULL
+    );
+    CREATE INDEX ai_trace_steps_trace ON ai_trace_steps (trace_id, seq);
+    "#,
 ];
 
 impl Workspace {

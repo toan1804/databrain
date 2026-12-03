@@ -1337,3 +1337,27 @@ async fn a_combined_statement_is_one_group_in_history() {
     assert_eq!(hist(&s).len(), n - 3);
     assert!(hist(&s).iter().any(|h| h.sql == "select 1 as one"));
 }
+
+/// Each part keeps its own trace with its history row; the join's says how
+/// many parts it had and where its time went (the parts, then the join).
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_and_the_join_keep_their_traces() {
+    use databrain_query_engine::trace::Phase;
+    let s = setup().await;
+    let out = s.run(req(&s.sales, "t1", JOIN)).await.unwrap();
+    assert!(out[0].error.is_none(), "{:?}", out[0].error);
+    let ws = &s.st.workspace;
+    let hist = ws.list_history(&Default::default()).unwrap();
+    let trace = |id: i64| -> databrain_query_engine::QueryTrace { serde_json::from_str(&ws.history_trace(id).unwrap().expect("traced")).unwrap() };
+    let join = hist.iter().find(|h| h.group_join).expect("the join's row");
+    let t = trace(join.id);
+    assert_eq!(t.combined.as_ref().map(|c| (c.parts, c.reused)), Some((2, 0)), "{t:?}");
+    let (parts, joined) = (t.phase(Phase::Parts).unwrap(), t.phase(Phase::Join).unwrap());
+    assert!(parts.start_us == 0 && joined.start_us >= parts.us, "{:?}", t.phases);
+    for part in hist.iter().filter(|h| h.group_id == join.group_id && !h.group_join) {
+        let p = trace(part.id);
+        assert_eq!(p.fetch.as_ref().map(|f| f.rows), Some(3), "{p:?}");
+        assert!(p.combined.is_none());
+    }
+    assert_eq!(hist.iter().filter(|h| h.group_id == join.group_id).count(), 3);
+}

@@ -41,6 +41,10 @@ pub enum JobEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<f64>", optional)]
         server_ms: Option<u64>,
+        /// Where its time went (none when traces are off).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trace: Option<Box<crate::QueryTrace>>,
     },
     /// The server finished running the statement and the result is being
     /// downloaded (`elapsed_ms` = time on the server). `notice`: shown to
@@ -63,6 +67,10 @@ pub enum JobEvent {
         /// Byte offset of the statement within the submitted text, so the
         /// editor can map `error.position` to a location.
         statement_start: usize,
+        /// Where its time went (none when traces are off).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trace: Option<Box<crate::QueryTrace>>,
     },
     JobFinished {
         job_id: String,

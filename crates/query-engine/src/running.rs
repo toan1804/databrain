@@ -33,6 +33,8 @@ pub(crate) struct RunInfo {
     /// the statement is listed, not for every statement.
     pub(crate) listed: Option<(String, bool)>,
     pub(crate) stop_reason: Option<String>,
+    /// Who asked it to stop, and when (the first ask), for its trace.
+    pub(crate) stop_by: Option<(crate::trace::StopBy, std::time::Instant)>,
 }
 
 /// This engine as a publisher of its runs.
@@ -150,17 +152,24 @@ impl QueryEngine {
     /// (code [`STOPPED`]), and so do, for a caller waiting on the run, the
     /// statements it didn't get to. The first reason stays. False when it
     /// isn't running here.
-    pub fn cancel_with(&self, job_id: &str, reason: &str) -> bool {
+    /// `by`: who asked, for the statement's trace.
+    pub fn cancel_with(&self, job_id: &str, by: crate::trace::StopBy, reason: &str) -> bool {
         match self.jobs.lock().get_mut(job_id) {
             Some(j) => {
                 if let Some(r) = &mut j.run {
                     r.stop_reason.get_or_insert_with(|| reason.to_string());
+                    r.stop_by.get_or_insert_with(|| (by, std::time::Instant::now()));
                 }
                 j.cancel.cancel();
                 true
             }
             None => false,
         }
+    }
+
+    /// Who asked run `job_id` to stop, and when.
+    pub(crate) fn stop_by(&self, job_id: &str) -> Option<(crate::trace::StopBy, std::time::Instant)> {
+        self.jobs.lock().get(job_id).and_then(|j| j.run.as_ref()).and_then(|r| r.stop_by)
     }
 
     /// Why run `job_id` was stopped, when it was stopped for a reason.
@@ -179,6 +188,7 @@ impl QueryEngine {
                 sql: first_sql.to_string(),
                 listed: None,
                 stop_reason: None,
+                stop_by: None,
             });
         }
         self.start_publisher();
@@ -251,7 +261,7 @@ impl QueryEngine {
                 // Asked until the run ends: stopped (and logged) once.
                 for (id, reason) in stops {
                     if self.is_running(&id) && self.stop_reason(&id).is_none() {
-                        let stopped = self.cancel_with(&id, &reason);
+                        let stopped = self.cancel_with(&id, crate::trace::StopBy::OtherProcess, &reason);
                         tracing::info!(job = %id, stopped, "stop asked from another process");
                     }
                 }

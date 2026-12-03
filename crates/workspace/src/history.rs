@@ -79,6 +79,12 @@ pub struct NewHistory {
     pub group_id: Option<String>,
     /// See [`HistoryEntry::group_join`].
     pub group_join: bool,
+    /// The engine's run (job) id, and the statement's index in it.
+    pub run_id: Option<String>,
+    pub stmt_index: Option<i64>,
+    /// The statement's trace (the engine's `QueryTrace` as JSON: numbers and
+    /// codes, no SQL or error text); `None` when tracing is off.
+    pub trace_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS)]
@@ -182,8 +188,8 @@ impl Workspace {
         h.error = h.error.map(|e| databrain_connector_core::sql::redact_text(&e));
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO query_history (connection_id, sql, started_at, duration_ms, rows, status, error, origin, output_handle, result_id, group_id, group_join) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO query_history (connection_id, sql, started_at, duration_ms, rows, status, error, origin, output_handle, result_id, group_id, group_join, run_id, stmt_index, trace_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 h.connection_id,
                 h.sql,
@@ -197,11 +203,22 @@ impl Workspace {
                 h.result_id,
                 h.group_id,
                 h.group_join && h.group_id.is_some(),
+                h.run_id,
+                h.stmt_index,
+                h.trace_json,
             ],
         )?;
         let id = c.last_insert_rowid();
         c.execute("DELETE FROM query_history WHERE id <= ?1 - ?2", params![id, HISTORY_LIMIT])?;
         Ok(id)
+    }
+
+    /// History entry `id`'s trace (JSON), when it has one. Never read by
+    /// [`Self::list_history`]: a list doesn't carry every entry's trace.
+    pub fn history_trace(&self, id: i64) -> Result<Option<String>> {
+        let c = self.conn.lock();
+        let t = c.query_row("SELECT trace_json FROM query_history WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0)).optional()?;
+        Ok(t.flatten())
     }
 
     pub fn list_history(&self, q: &HistoryQuery) -> Result<Vec<HistoryEntry>> {
@@ -359,6 +376,7 @@ mod mentioning_tests {
                 result_id: None,
                 group_id: None,
                 group_join: false,
+                ..Default::default()
             })
             .unwrap()
         };
