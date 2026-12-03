@@ -84,6 +84,9 @@ while True:
         st, r = mcp_post({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}})
         facts["list_tables"] = r["result"]["content"][0]["text"]
         log.write(json.dumps(facts) + "\n"); log.flush()
+        # One of Kiro's own tools (not DataBrain's): started, then done.
+        out({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "k1", "title": "Reading notes.txt", "rawInput": {"path": "notes.txt", "token": "kiro-own-secret"}}}})
+        out({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "k1", "status": "completed", "rawOutput": {"text": "row value 42, kiro-own-secret"}}}})
         for chunk in ["Tables: ", facts["list_tables"].replace("\n", ", ")]:
             out({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}})
             # Credits come as the turn goes, each update what it spent (other units aren't credits).

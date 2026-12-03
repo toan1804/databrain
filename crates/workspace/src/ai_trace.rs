@@ -178,7 +178,9 @@ impl Workspace {
     /// their ids, in order.
     pub fn ai_trace_add_steps(&self, trace_id: &str, steps: &[NewAiStep]) -> Result<Vec<i64>> {
         let mut c = self.conn.lock();
-        let tx = c.transaction()?;
+        // Immediate: the next seq is read and taken under the write lock
+        // (the MCP server or `dbr` may write this workspace too).
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM ai_trace_steps WHERE trace_id = ?1", [trace_id], |r| r.get(0))?;
         let mut ids = Vec::with_capacity(steps.len());
         {

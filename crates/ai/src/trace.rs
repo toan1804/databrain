@@ -18,6 +18,40 @@ pub struct Tracer {
     sink: Option<(Arc<dyn AgentSink>, String, String)>,
 }
 
+/// `text` without what looks like an API key or a bearer token (a
+/// provider's error may echo the key it was sent), for a trace. The
+/// workspace's redaction runs on it too when it is written.
+pub fn scrub_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        // `Bearer <token>` / `Basic <token>`: the word kept, the token not.
+        if let Some(n) = ["bearer ", "basic "].iter().find(|p| lower.starts_with(**p)).map(|p| p.len()) {
+            out.push_str(&rest[..n]);
+            let end = rest[n..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',').map_or(rest.len(), |i| n + i);
+            out.push_str("***");
+            rest = &rest[end..];
+            continue;
+        }
+        // Key shapes: `sk-…` (OpenAI, Anthropic `sk-ant-`, proxies), `AIza…` (Google), `ksk_…` (Kiro).
+        let starts = rest.starts_with("sk-") || rest.starts_with("AIza") || rest.starts_with("ksk_") || rest.starts_with("sk_");
+        let boundary = out.chars().last().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        if starts && boundary {
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
+            if end >= 16 {
+                out.push_str("***");
+                rest = &rest[end..];
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -72,6 +106,8 @@ impl Tracer {
     /// last step isn't sent to the UI: the turn's `Finished` (or `Failed`)
     /// stays its last event, and the trace's view reads it from the workspace.
     pub fn end(&self, status: &str, reason: Option<&str>) {
+        let reason = reason.map(scrub_keys);
+        let reason = reason.as_deref();
         let end = NewAiStep { kind: "end".into(), started_at: now_ms(), data: json!({"status": status}), ..Default::default() };
         if let Err(e) = self.ws.ai_trace_add_steps(&self.id, std::slice::from_ref(&end)) {
             tracing::warn!("trace step not kept: {e}");
@@ -143,7 +179,7 @@ impl ModelStep {
                 "results_dropped": self.dropped_results,
                 "stop_reason": stop_reason,
                 "outcome": outcome,
-                "error": error,
+                "error": error.map(scrub_keys),
             }),
             ..Default::default()
         }
@@ -152,7 +188,7 @@ impl ModelStep {
 
 /// The trace step of a tool call, from what the call recorded.
 pub(crate) fn tool_step(begun: i64, ms: u64, tool: &str, connection_id: &str, args: &Value, record: &crate::tools::CallRecord, content: &str) -> NewAiStep {
-    let error = content.strip_prefix("ERROR: ").map(|e| e.chars().take(600).collect::<String>());
+    let error = content.strip_prefix("ERROR: ").map(|e| scrub_keys(&e.chars().take(600).collect::<String>()));
     NewAiStep {
         kind: "tool".into(),
         started_at: begun,
@@ -180,4 +216,27 @@ pub(crate) fn tool_step(begun: i64, ms: u64, tool: &str, connection_id: &str, ar
 /// A step's data, for tests and the UI: `data[key]`.
 pub fn data<'a>(s: &'a AiTraceStep, key: &str) -> &'a Value {
     &s.data[key]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_keys;
+
+    /// Keys a provider's error may echo are taken out; other text stays.
+    #[test]
+    fn keys_in_provider_errors_are_scrubbed() {
+        for (text, want) in [
+            ("Incorrect API key provided: sk-proj-AbCdEf0123456789xyzXYZ.", "Incorrect API key provided: ***."),
+            ("invalid x-api-key sk-ant-api03-Zz9_8yy-77777777777777", "invalid x-api-key ***"),
+            ("API key not valid: AIzaSyD-abcdefghijklmnopqrstu (400)", "API key not valid: *** (400)"),
+            ("Authorization: Bearer tok123.abc failed", "Authorization: Bearer *** failed"),
+            ("bad ksk_0123456789abcdef0123", "bad ***"),
+        ] {
+            assert_eq!(scrub_keys(text), want, "{text}");
+        }
+        // Not keys: short, or inside a word.
+        for text in ["sk-short", "task-scheduler-01234567890123 ran", "the risk-free rate", "deep tissue"] {
+            assert_eq!(scrub_keys(text), text);
+        }
+    }
 }

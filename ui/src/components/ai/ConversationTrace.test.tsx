@@ -38,6 +38,13 @@ describe("the conversation trace", () => {
     await user.click(screen.getByRole("button", { name: "1 earlier steps" }));
     await waitFor(() => expect(turn).toHaveTextContent("2 tables from knowledge"));
     expect(pages).toEqual([undefined, 2]);
+    // A new step comes: the turn is read again, its earlier page kept.
+    vi.mocked(api.aiTraces).mockResolvedValue([
+      { id: "run-1", session_id: "s1", caller: "app", owner: "app:1", client: null, provider_id: "p", provider_kind: "openai", model: "gpt-5", connection_id: "c1", started_at: 1000, ended_at: 2100, status: "done", end_reason: null, steps: 4 },
+    ] as never);
+    useAi.setState({ traceTicks: { s1: 7 } });
+    await waitFor(() => expect(pages).toEqual([undefined, 2, undefined]));
+    expect(turn).toHaveTextContent("2 tables from knowledge");
     await user.click(screen.getByRole("button", { name: "Query trace" }));
     await waitFor(() => expect(traced).toHaveBeenCalledWith(42));
     expect(await screen.findByLabelText("On the server: 8.0 ms")).toBeInTheDocument();
@@ -49,8 +56,12 @@ describe("the conversation trace", () => {
     render(<ConversationTrace sessionId="s1" onClose={() => {}} />);
     expect(await screen.findByText(/traces off/)).toBeInTheDocument();
     const calls = vi.mocked(api.aiTraces).mock.calls.length;
-    useAi.setState({ traceTick: useAi.getState().traceTick + 1 });
+    useAi.setState({ traceTicks: { s1: 1 } });
     await waitFor(() => expect(vi.mocked(api.aiTraces).mock.calls.length).toBe(calls + 1));
     expect(steps).not.toHaveBeenCalled();
+    // Another conversation's step: not read again.
+    useAi.setState({ traceTicks: { s1: 1, other: 5 } });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(vi.mocked(api.aiTraces).mock.calls.length).toBe(calls + 1);
   });
 });

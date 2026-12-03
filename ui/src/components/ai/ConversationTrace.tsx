@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAi } from "../../aiStore";
 import { api, toError } from "../../lib/api";
 import type { AiTrace } from "../../lib/bindings/AiTrace";
@@ -17,16 +17,32 @@ const QUERY_TOOLS = new Set(["run_query", "query_outputs", "get_sample_rows"]);
 export function ConversationTrace({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const [turns, setTurns] = useState<AiTrace[] | null>(null);
   const [steps, setSteps] = useState<Record<string, AiTraceStep[]>>({});
-  const tick = useAi((s) => s.traceTick);
+  const tick = useAi((s) => s.traceTicks[sessionId] ?? 0);
   const connections = useStore((s) => s.connections);
   const name = (id: string) => connections.find((c) => c.id === id)?.name ?? id;
+  // What is loaded of each turn, kept across reloads (earlier pages too).
+  const known = useRef<{ turns: AiTrace[]; steps: Record<string, AiTraceStep[]> }>({ turns: [], steps: {} });
 
   const load = useCallback(async () => {
     try {
       const t = await api.aiTraces(sessionId);
-      const pages = await Promise.all(t.map((x) => api.aiTraceSteps(x.id)));
+      const before = known.current;
+      // Only a turn that is new or changed (a running one) is read again: its newest page, merged.
+      const changed = t.filter((x) => {
+        const was = before.turns.find((b) => b.id === x.id);
+        return !was || was.steps !== x.steps || was.ended_at !== x.ended_at;
+      });
+      const pages = await Promise.all(changed.map((x) => api.aiTraceSteps(x.id)));
+      const next = { ...before.steps };
+      changed.forEach((x, i) => {
+        const have = next[x.id] ?? [];
+        const fresh = pages[i];
+        const firstSeq = fresh[0]?.seq ?? Infinity;
+        next[x.id] = [...have.filter((s) => s.seq < firstSeq), ...fresh];
+      });
+      known.current = { turns: t, steps: next };
       setTurns(t);
-      setSteps(Object.fromEntries(t.map((x, i) => [x.id, pages[i]])));
+      setSteps(next);
     } catch (e) {
       useStore.getState().toast(toError(e).message, "error");
     }
@@ -39,7 +55,9 @@ export function ConversationTrace({ sessionId, onClose }: { sessionId: string; o
   const earlier = async (t: AiTrace) => {
     const have = steps[t.id] ?? [];
     const more = await api.aiTraceSteps(t.id, have[0]?.seq);
-    setSteps((s) => ({ ...s, [t.id]: [...more, ...have] }));
+    const next = { ...known.current.steps, [t.id]: [...more, ...have] };
+    known.current = { ...known.current, steps: next };
+    setSteps(next);
   };
 
   return (

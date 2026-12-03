@@ -239,8 +239,8 @@ interface AiState extends Mirrored {
   /** Send a waiting question now (after a failure or Stop, when it is not sent on its own). */
   sendQueued: (id: string) => void;
   loadSession: (id: string) => Promise<void>;
-  /** Bumped when a trace step is recorded (an open conversation trace reloads). */
-  traceTick: number;
+  /** Bumped per conversation (session id) when its trace has a new step: its open trace reloads. */
+  traceTicks: Record<string, number>;
   respondApproval: (itemId: string, approved: boolean, editedSql?: string, auto?: boolean) => Promise<void>;
   /** Keep the SQL the user typed in an approval card (kept across panel switches; sent by any approval of it). */
   setApprovalSql: (itemId: string, sql: string) => void;
@@ -525,6 +525,8 @@ export const useAi = create<AiState>((set, get) => {
     }
   };
 
+  const bumpTrace = (sessionId: string) => set({ traceTicks: { ...get().traceTicks, [sessionId]: (get().traceTicks[sessionId] ?? 0) + 1 } });
+
   const handleAgent = (e: AgentEvent) => {
     const c = byRun(e.run_id);
     if (!c) {
@@ -592,10 +594,12 @@ export const useAi = create<AiState>((set, get) => {
         update(id, (c) => ({ credits: c.credits + e.credits, contextPercent: e.context_percent ?? c.contextPercent }));
         break;
       case "trace_step":
-        set({ traceTick: get().traceTick + 1 });
+        bumpTrace(e.session_id);
         break;
       case "finished":
       case "failed": {
+        // The turn's end is written to its trace just after: read again then.
+        if (e.session_id) setTimeout(() => bumpTrace(e.session_id), 400);
         // The budget moved: refresh it if it is shown.
         if (get().providerId && get().usage[get().providerId!]) void get().loadUsage(get().providerId!, true);
         const providerId = get().providerId;
@@ -750,7 +754,7 @@ export const useAi = create<AiState>((set, get) => {
       set({ alsoConnections: uniq });
     },
     usage: {},
-    traceTick: 0,
+    traceTicks: {},
     loadUsage: async (providerId, force = false) => {
       const cur = get().usage[providerId];
       if (cur?.loading || (!force && cur?.data && Date.now() - cur.at < 60_000)) return;

@@ -305,7 +305,9 @@ impl KiroProvider {
         let foreign: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
         // Kiro's own tools as trace steps: begun when called, finished when done.
         let trace = t.ctx.trace.clone();
-        let agent_steps: Mutex<HashMap<String, (i64, i64, std::time::Instant)>> = Mutex::new(HashMap::new());
+        // By Kiro's call id: (step id, its start, when it began, its input's length).
+        type Begun = (i64, i64, std::time::Instant, Option<usize>);
+        let agent_steps: Mutex<HashMap<String, Begun>> = Mutex::new(HashMap::new());
         // Text after a tool call starts a new paragraph.
         let need_break = std::sync::atomic::AtomicBool::new(false);
         let (sid, rid, sink) = (t.session_id.clone(), t.run_id.clone(), t.sink.clone());
@@ -335,15 +337,17 @@ impl KiroProvider {
                     foreign.lock().insert(id.clone(), title.clone());
                     if let Some(tr) = &trace {
                         let at = crate::trace::now_ms();
-                        let input = u.get("rawInput").map(|v| trunc(&v.to_string(), 4000));
+                        // Lengths only: Kiro's own tools (a shell, files) can read
+                        // and print data and secrets the redaction can't tell.
+                        let input_chars = u.get("rawInput").map(|v| v.to_string().chars().count());
                         if let Some(step) = tr.add(databrain_workspace::NewAiStep {
                             kind: "agent_tool".into(),
                             started_at: at,
                             tool: Some(title.clone()),
-                            data: json!({"input": input, "by": "kiro"}),
+                            data: json!({"input_chars": input_chars, "by": "kiro"}),
                             ..Default::default()
                         }) {
-                            agent_steps.lock().insert(id.clone(), (step, at, std::time::Instant::now()));
+                            agent_steps.lock().insert(id.clone(), (step, at, std::time::Instant::now(), input_chars));
                         }
                     }
                     sink.emit(AgentEvent::ToolStarted {
@@ -368,7 +372,8 @@ impl KiroProvider {
                     let title = if done { foreign.lock().remove(id) } else { None };
                     if let Some(title) = title {
                         let content = u.get("rawOutput").map(|v| trunc(&v.to_string(), 4000)).unwrap_or_default();
-                        if let (Some(tr), Some((step, at, t0))) = (&trace, agent_steps.lock().remove(id)) {
+                        if let (Some(tr), Some((step, at, t0, input_chars))) = (&trace, agent_steps.lock().remove(id)) {
+                            let output_chars = u.get("rawOutput").map(|v| v.to_string().chars().count());
                             tr.finish(
                                 step,
                                 &databrain_workspace::NewAiStep {
@@ -376,7 +381,7 @@ impl KiroProvider {
                                     started_at: at,
                                     duration_ms: Some(t0.elapsed().as_millis() as i64),
                                     tool: Some(title.clone()),
-                                    data: json!({"output": content, "status": u.get("status"), "by": "kiro"}),
+                                    data: json!({"input_chars": input_chars, "output_chars": output_chars, "status": u.get("status"), "by": "kiro"}),
                                     ..Default::default()
                                 },
                             );

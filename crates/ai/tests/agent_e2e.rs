@@ -629,6 +629,12 @@ async fn kiro_provider_drives_databrain_tools_over_acp_and_mcp() {
     assert_eq!(model.len(), 1, "{steps:?}");
     assert_eq!(model[0].data["credits"], json!(0.25));
     assert!(steps.iter().any(|s| s.kind == "tool" && s.tool.as_deref() == Some("list_tables") && s.duration_ms.is_some()), "{steps:?}");
+    // Kiro's own tool: its step with lengths and status only, never what it read or printed.
+    let own = steps.iter().find(|s| s.kind == "agent_tool").expect("Kiro's own tool");
+    assert_eq!((own.tool.as_deref(), own.data["status"].as_str()), (Some("Reading notes.txt"), Some("completed")));
+    assert!(own.data["input_chars"].as_u64().is_some() && own.data["output_chars"].as_u64().is_some(), "{own:?}");
+    let all = serde_json::to_string(&steps).unwrap();
+    assert!(!all.contains("kiro-own-secret") && !all.contains("row value 42"), "{all}");
 
     // Models come from the ACP session.
     let (p, _, _) = databrain_ai::provider_for(&rec, f.secrets.clone()).unwrap();
@@ -3858,4 +3864,31 @@ async fn the_auto_flag_only_says_who_answered() {
     let steps = f.ws.ai_trace_steps("t-auto", None, 200).unwrap();
     assert_eq!(steps.len(), 4);
     assert!(steps.iter().all(|s| s.kind == "tool" && s.duration_ms.is_some()));
+}
+
+/// A turn that fails says so in its trace, with the provider's error minus
+/// the key it echoed; a stopped one says stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_or_stopped_turn_says_so_in_its_trace() {
+    let port =
+        mock_server(Arc::new(Mutex::new(Vec::new())), |_| sse(&[json!({"error": {"message": "Incorrect API key provided: sk-proj-AbCdEf0123456789xyzXYZ"}})]))
+            .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 4 };
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let e = agent.run(req(&f), "bad".into(), host.clone(), Arc::new(Events::default()), Default::default()).await.unwrap_err();
+    assert!(e.to_string().contains("Incorrect API key"));
+    let t = f.ws.ai_trace("bad").unwrap().unwrap();
+    assert_eq!(t.status.as_deref(), Some("failed"));
+    let steps = f.ws.ai_trace_steps("bad", None, 200).unwrap();
+    let model = steps.iter().find(|s| s.kind == "model").unwrap();
+    assert_eq!(model.data["outcome"], "error");
+    let all = format!("{} {}", serde_json::to_string(&steps).unwrap(), t.end_reason.clone().unwrap_or_default());
+    assert!(!all.contains("AbCdEf0123456789") && all.contains("Incorrect API key provided: ***"), "{all}");
+    // Stopped before the model answered.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let e = agent.run(req(&f), "stopped".into(), host, Arc::new(Events::default()), cancel).await.unwrap_err();
+    assert!(matches!(e, databrain_ai::AiError::Cancelled), "{e:?}");
+    assert_eq!(f.ws.ai_trace("stopped").unwrap().unwrap().status.as_deref(), Some("stopped"));
 }
