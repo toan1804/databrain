@@ -192,6 +192,7 @@ test("Relations and Usage: keys both ways, learned joins, job steps and queries 
         tables: [
           { table: "orders", columns: [{ name: "id", data_type: "integer", nullable: false, is_primary_key: true }], foreign_keys: [] },
           { table: "order_items", columns: [{ name: "order_id", data_type: "integer", nullable: false, is_primary_key: false }], foreign_keys: [{ columns: ["order_id"], ref_schema: "public", ref_table: "orders", ref_columns: ["id"] }] },
+          { table: "audit_log", columns: [{ name: "id", data_type: "integer", nullable: false, is_primary_key: true }], foreign_keys: [] },
         ],
       },
       kn_learned: {
@@ -227,6 +228,13 @@ test("Relations and Usage: keys both ways, learned joins, job steps and queries 
   await expect(tab.getByText("· given to the AI")).toBeVisible();
   await tab.getByRole("button", { name: /ER diagram around it/ }).click();
   await expect(page.getByRole("tab", { name: /ER · public/ })).toBeVisible();
+  // orders is traced: its link to order_items is drawn highlighted, the unrelated table dimmed.
+  const er = page.getByRole("img", { name: "ER diagram" });
+  const link = er.locator("path").filter({ has: page.locator("title", { hasText: "order_items(order_id) → orders(id)" }) });
+  await expect(link).toHaveCount(1);
+  await expect(er.locator('g[data-node="public.audit_log"]').first()).toHaveAttribute("opacity", "0.18");
+  await expect(link).not.toHaveAttribute("opacity");
+  for (const t of ["public.orders", "public.order_items"]) await expect(er.locator(`g[data-node="${t}"]`).first()).not.toHaveAttribute("opacity");
 
   await page.getByRole("tab", { name: /orders/ }).first().click();
   await tab.getByRole("tab", { name: /^Usage/ }).click();

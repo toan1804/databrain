@@ -19,18 +19,22 @@ import { AUTO_COST_KINDS, estimateCost } from "../costPreview";
 import { traitsOf } from "../lib/sourceTraits";
 import type { ConnectionView } from "../lib/types";
 import { kbd } from "../lib/platform";
+import { useLabelsFit } from "../lib/hooks";
 
 const ROW_LIMITS = [100, 500, 1000, 5000, 10000, 50000, 100000, 0];
+
+/** The query toolbar's steps when it doesn't fit: labels drop, then the right-hand buttons go into More. */
+const TOOLBAR_STAGES = ["compact", "overflow"] as const;
 
 /** Databases whose open transactions the app can tell (manual commit works there). */
 const TX_KINDS = new Set(["postgres", "mysql", "mssql", "sqlite", "duckdb", "snowflake"]);
 
 /**
  * Auto/manual commit toggle and, while the tab's session has a transaction
- * open, a badge with Commit and Rollback.
+ * open (`txOpen`, read by the toolbar so that it measures its fit again when
+ * the badge comes or goes), a badge with Commit and Rollback.
  */
-function TxControls({ tab, conn, running, compact }: { tab: Tab; conn?: ConnectionView; running: boolean; compact: boolean }) {
-  const txConn = useStore((s) => s.txOpen[tab.id]);
+function TxControls({ tab, conn, running, txOpen }: { tab: Tab; conn?: ConnectionView; running: boolean; txOpen: boolean }) {
   const endTransaction = useStore((s) => s.endTransaction);
   const setAutoCommit = useStore((s) => s.setAutoCommit);
   const manual = tab.auto_commit === false;
@@ -41,6 +45,7 @@ function TxControls({ tab, conn, running, compact }: { tab: Tab; conn?: Connecti
         <button
           className={`btn-ghost shrink-0 border py-0.5 text-[11.5px] ${manual ? "border-warning/60 text-warning" : "border-line text-muted"}`}
           aria-pressed={manual}
+          aria-label={manual ? "Manual commit" : "Auto-commit"}
           title={
             manual
               ? "Manual commit: changes stay in a transaction until you Commit or Roll back. Click for auto-commit."
@@ -48,12 +53,22 @@ function TxControls({ tab, conn, running, compact }: { tab: Tab; conn?: Connecti
           }
           onClick={() => setAutoCommit(tab.id, manual)}
         >
-          {manual ? "Manual commit" : compact ? "Auto" : "Auto-commit"}
+          {manual ? (
+            <>
+              <span className="group-data-compact:hidden">Manual commit</span>
+              <span className="hidden group-data-compact:inline">Manual</span>
+            </>
+          ) : (
+            <>
+              <span className="group-data-compact:hidden">Auto-commit</span>
+              <span className="hidden group-data-compact:inline">Auto</span>
+            </>
+          )}
         </button>
       )}
-      {txConn && (
+      {txOpen && (
         <span className="flex shrink-0 items-center gap-1 rounded-md bg-warning/15 py-0.5 pl-2 pr-0.5 text-[11.5px] text-warning" role="status">
-          {!compact && "Transaction open"}
+          <span className="group-data-compact:hidden">Transaction open</span>
           <button className="btn-ghost h-5 px-1.5 py-0 text-[11.5px] text-fg" disabled={running} title="COMMIT the open transaction" onClick={() => void endTransaction(tab.id, true)}>
             Commit
           </button>
@@ -341,6 +356,9 @@ function Toolbar() {
   const tab = useActiveTab();
   const connections = useStore((s) => s.connections);
   const run = useStore((s) => (tab ? s.runs[tab.id] : undefined));
+  // Read here, not only in TxControls: the toolbar measures its fit after
+  // its own renders, and the transaction badge changes the row's width.
+  const txOpen = useStore((s) => (tab ? !!s.txOpen[tab.id] : false));
   const rowLimit = useStore((s) => s.rowLimit);
   const setRowLimit = useStore((s) => s.setRowLimit);
   const updateTab = useStore((s) => s.updateTab);
@@ -359,18 +377,11 @@ function Toolbar() {
   const send = useAi((s) => s.send);
   const setAiOpen = useAi((s) => s.setOpen);
 
-  // Fit narrow editors (AI panel open, wide sidebar): first the right-hand
-  // buttons lose their labels, then they move into a "More" menu.
-  const bar = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(Infinity);
-  const hasTab = !!tab;
-  useEffect(() => {
-    const el = bar.current;
-    if (!el) return;
-    const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [hasTab]);
+  // Fit narrow editors (AI panel open, wide sidebar, a long connection
+  // name, manual commit): first the buttons lose their labels, then the
+  // right-hand ones move into a "More" menu, measured (a fixed width went
+  // stale as the row grew); past that the row scrolls.
+  const bar = useLabelsFit<HTMLDivElement>(TOOLBAR_STAGES);
   // BigQuery: a dry run (free) of the statement a moment after the editor stops changing.
   const autoCost = !!conn && AUTO_COST_KINDS.has(conn.config.kind) && !run?.running;
   // Asked again when the tab moves to another connection: an estimate is of
@@ -393,9 +404,6 @@ function Toolbar() {
     conn && AUTO_COST_KINDS.has(conn.config.kind)
       ? "What the statement would scan (BigQuery dry run: free, nothing runs). Also checked as you type"
       : "What the statement would scan, from EXPLAIN (nothing runs; uses the warehouse)";
-
-  const iconOnly = width < 860;
-  const overflow = width < 640;
 
   const trigger = (mode: "statement" | "all") => {
     const v = editorBridge.get(tab.id);
@@ -421,15 +429,16 @@ function Toolbar() {
   return (
     <div
       ref={bar}
-      className={`flex h-10 shrink-0 items-center gap-2 border-b px-2 ${
+      className={`group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b px-2 ${
         conn?.env === "prod" ? "border-danger/50 bg-danger/5" : "border-line"
       }`}
     >
-      <div className="flex min-w-0 shrink items-center gap-1.5 rounded-md border border-line bg-panel-2 pl-2">
+      <div className="flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-panel-2 pl-2 group-data-overflow:min-w-16 group-data-overflow:shrink">
         <ConnDot color={conn?.color} connected={conn?.connected} />
         <select
-          className={`h-7 min-w-0 bg-transparent pr-1 text-[12.5px] outline-none ${overflow ? "max-w-[140px]" : "max-w-[220px]"}`}
+          className="h-7 min-w-0 max-w-[220px] bg-transparent pr-1 text-[12.5px] outline-none group-data-overflow:max-w-[140px]"
           aria-label="Connection"
+          title={conn?.name}
           value={tab.connection_id ?? ""}
           onChange={(e) => {
             if (e.target.value === "__new__") openConnectionDialog(null);
@@ -446,7 +455,7 @@ function Toolbar() {
           <option value="__new__">+ New connection…</option>
         </select>
       </div>
-      {conn && !overflow && <EnvBadge env={conn.env} />}
+      {conn && <EnvBadge env={conn.env} />}
 
       <div className="mx-1 h-5 w-px shrink-0 bg-line" />
 
@@ -466,13 +475,13 @@ function Toolbar() {
             title={kbd("Run all statements (⇧⌘↵)")}
             aria-label="Run all"
           >
-            <PlayCircle size={14} /> {!overflow && "Run all"}
+            <PlayCircle size={14} /> <span className="group-data-overflow:hidden">Run all</span>
           </button>
         </>
       )}
 
       <label className="ml-1 flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
-        {!iconOnly && "Limit"}
+        <span className="group-data-compact:hidden">Limit</span>
         <select
           className="h-7 rounded-md border border-line bg-panel-2 px-1.5 text-[12px] text-fg outline-none"
           value={rowLimit}
@@ -488,13 +497,16 @@ function Toolbar() {
         </select>
       </label>
 
-      <TxControls tab={tab} conn={conn} running={!!run?.running} compact={iconOnly} />
+      <TxControls tab={tab} conn={conn} running={!!run?.running} txOpen={txOpen} />
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        {conn?.config.read_only && !overflow && (
-          <span className="rounded bg-panel-2 px-1.5 py-0.5 text-[11px] text-muted">{iconOnly ? "RO" : "read-only"}</span>
+        {conn?.config.read_only && (
+          <span className="rounded bg-panel-2 px-1.5 py-0.5 text-[11px] text-muted group-data-overflow:hidden">
+            <span className="group-data-compact:hidden">read-only</span>
+            <span className="hidden group-data-compact:inline">RO</span>
+          </span>
         )}
-        {overflow ? (
+        <span className="hidden group-data-overflow:contents">
           <button
             className="btn-ghost py-1"
             title="More: Lineage, Plan, Explain, AI, Save"
@@ -508,49 +520,43 @@ function Toolbar() {
           >
             <MoreHorizontal size={14} />
           </button>
-        ) : (
-          <>
-            <button
-              className="btn-ghost py-1"
-              title="Column lineage of the statement or selection, in a new tab"
-              aria-label="Lineage"
-              onClick={() => openLineage(tab.id)}
-            >
-              <Network size={13} /> {!iconOnly && "Lineage"}
+        </span>
+        <span className="contents group-data-overflow:hidden">
+          <button
+            className="btn-ghost py-1"
+            title="Column lineage of the statement or selection, in a new tab"
+            aria-label="Lineage"
+            onClick={() => openLineage(tab.id)}
+          >
+            <Network size={13} /> <span className="group-data-compact:hidden">Lineage</span>
+          </button>
+          <button
+            className="btn-ghost py-1"
+            disabled={!conn}
+            title="Query plan of the statement or selection (EXPLAIN), in a new tab"
+            aria-label="Plan"
+            onClick={() => void openPlan(tab.id)}
+          >
+            <GitFork size={13} className="rotate-90" /> <span className="group-data-compact:hidden">Plan</span>
+          </button>
+          {canCost && (
+            <button className="btn-ghost py-1" title={costTitle} aria-label="Cost" onClick={() => void estimateCost(tab.id)}>
+              <Gauge size={13} /> <span className="group-data-compact:hidden">Cost</span>
             </button>
-            <button
-              className="btn-ghost py-1"
-              disabled={!conn}
-              title="Query plan of the statement or selection (EXPLAIN), in a new tab"
-              aria-label="Plan"
-              onClick={() => void openPlan(tab.id)}
-            >
-              <GitFork size={13} className="rotate-90" /> {!iconOnly && "Plan"}
-            </button>
-            {canCost && (
-              <button className="btn-ghost py-1" title={costTitle} aria-label="Cost" onClick={() => void estimateCost(tab.id)}>
-                <Gauge size={13} /> {!iconOnly && "Cost"}
-              </button>
-            )}
-            <button className="btn-ghost py-1" disabled={!conn} title="Explain this query with AI" aria-label="Explain" onClick={explain}>
-              <Lightbulb size={13} /> {!iconOnly && "Explain"}
-            </button>
-            <button className="btn-ghost py-1" title={kbd("Edit with AI (⌘I) · open assistant (⌘L)")} aria-label="AI" onClick={editWithAi}>
-              <Sparkles size={13} /> {!iconOnly && "AI"}
-            </button>
-            <button className="btn-ghost py-1" onClick={save} title={saveTitle} aria-label={saveLabel}>
-              <Save size={13} /> {!iconOnly && saveLabel}
-            </button>
-          </>
-        )}
+          )}
+          <button className="btn-ghost py-1" disabled={!conn} title="Explain this query with AI" aria-label="Explain" onClick={explain}>
+            <Lightbulb size={13} /> <span className="group-data-compact:hidden">Explain</span>
+          </button>
+          <button className="btn-ghost py-1" title={kbd("Edit with AI (⌘I) · open assistant (⌘L)")} aria-label="AI" onClick={editWithAi}>
+            <Sparkles size={13} /> <span className="group-data-compact:hidden">AI</span>
+          </button>
+          <button className="btn-ghost py-1" onClick={save} title={saveTitle} aria-label={saveLabel}>
+            <Save size={13} /> <span className="group-data-compact:hidden">{saveLabel}</span>
+          </button>
+        </span>
       </div>
       {more && (
         <Popover x={more.x} y={more.y} onClose={() => setMore(null)} className="w-[200px]">
-          {conn?.env && conn.env !== "none" && (
-            <div className="px-2 pb-1 pt-0.5">
-              <EnvBadge env={conn.env} />
-            </div>
-          )}
           {conn?.config.read_only && <div className="px-2 pb-1 text-[11px] text-muted">Read-only connection</div>}
           <MenuItem icon={<Network size={13} />} label="Lineage" onClick={() => (setMore(null), openLineage(tab.id))} />
           <MenuItem icon={<GitFork size={13} className="rotate-90" />} label="Query plan" disabled={!conn} onClick={() => (setMore(null), void openPlan(tab.id))} />

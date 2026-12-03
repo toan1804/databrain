@@ -100,7 +100,7 @@ const PREVIEW_CHARS = 1000;
  * CLOBs, which are cut first so huge texts stay cheap to draw). The full
  * value stays in the cell's data: double-click / Enter or copy shows it.
  */
-function cellPreview(v: string): string {
+export function cellPreview(v: string): string {
   const head = v.length > PREVIEW_CHARS ? v.slice(0, PREVIEW_CHARS) + "…" : v;
   return head.replace(/\r\n|\r|\n/g, "↵");
 }
