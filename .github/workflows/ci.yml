@@ -333,13 +333,16 @@ jobs:
         run: npm ci && npm run build
 
       # Redshift needs an AWS cluster (DATABRAIN_REDSHIFT_HOST): not here.
-      # One set of packages for every cargo call (one build: another set
-      # unifies other features and builds again). Instant Client first,
-      # installed as the app installs it (the install's own live test), so
-      # the Oracle tests run on both drivers; they take turns themselves.
-      # Linux finds Instant Client's libraries only on the search path the
-      # process starts with: its folder (named after the version the app
-      # downloads) is made empty first and put there.
+      # The whole workspace's test targets, as the test job builds them, so
+      # its cache is used (a set of packages unifies other features and
+      # builds most of it again); doc tests aren't live. The ignored tests
+      # that need a cloud account, an SSH server or Kiro, and the 2 GiB one,
+      # are skipped by name. Instant Client is installed first, as the app
+      # installs it (the install's own live test), so the Oracle tests run
+      # on both drivers; they take turns themselves. Linux finds Instant
+      # Client's libraries only on the search path the process starts with:
+      # its folder (named after the version the app downloads) is made
+      # empty first and put there.
       - name: Live tests (Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server, Oracle, Neo4j)
         # Not here: Redshift (needs a cluster) and the MySQL CA file test (needs a
         # server certificate for 127.0.0.1 signed by a known CA; run it by hand).
@@ -350,7 +353,8 @@ jobs:
           export DATABRAIN_ORACLE_LIB_DIR="$DATABRAIN_ORACLE_INSTALL_LIVE/instantclient_$v"
           mkdir -p "$DATABRAIN_ORACLE_LIB_DIR"
           export LD_LIBRARY_PATH="$DATABRAIN_ORACLE_LIB_DIR"
-          pkgs="-p databrain-connector-postgres -p databrain-connector-mysql -p databrain-connector-mongodb -p databrain-connector-clickhouse -p databrain-connector-mssql -p databrain-connector-oracle -p databrain-connector-neo4j -p databrain-app"
-          cargo test $pkgs -- --ignored --exact client::live_install::install_live
+          cargo test --workspace --tests -- --ignored --exact client::live_install::install_live
           test -e "$DATABRAIN_ORACLE_LIB_DIR/libclntsh.so"
-          cargo test $pkgs --no-fail-fast -- --ignored --skip live_redshift --skip live_ca_file --skip install_live
+          cargo test --workspace --tests --no-fail-fast -- --ignored --skip install_live --skip live_redshift --skip live_ca_file \
+            --skip bigquery::tests::live_roundtrip --skip databricks::connector::tests::live_roundtrip --skip snowflake::tests::live_roundtrip \
+            --skip live_tunnel --skip kiro_live --skip over_2gib_of_text
