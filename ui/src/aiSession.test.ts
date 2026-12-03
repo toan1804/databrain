@@ -241,10 +241,14 @@ describe("approval answers", () => {
     expect([item("e2").state, item("e2").sending]).toEqual(["pending", false]);
     expect(toasts.some((t) => t.includes("not sent") && t.includes("backend gone"))).toBe(true);
 
-    // Delivered: approved.
+    // Delivered: approved. The answer says whether Auto-approve gave it (for the trace).
     respond = true;
     await useAi.getState().respondApproval(item("e2").id, true);
     expect(item("e2").state).toBe("approved");
+    expect(responses.at(-1)?.body).toMatchObject({ approved: true, auto: false });
+    ask("e3");
+    await useAi.getState().respondApproval(item("e3").id, true, undefined, true);
+    expect(responses.at(-1)?.body).toMatchObject({ approved: true, auto: true });
   });
 });
 

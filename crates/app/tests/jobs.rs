@@ -161,6 +161,7 @@ async fn rows(st: &AppState, conn: &str, sql: &str) -> Vec<Vec<String>> {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -1030,6 +1031,7 @@ async fn step_names_own_their_output_names() {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: None,
+                    ai_step: None,
                 },
                 None,
             )
@@ -1060,6 +1062,7 @@ async fn step_names_own_their_output_names() {
             only_part: None,
             reuse_parts: false,
             ai_parts: None,
+            ai_step: None,
         };
         let err = st.engine.run(run("tab2")).unwrap_err().message;
         assert!(err.contains("only that step can produce it"), "{err}");
@@ -1740,6 +1743,7 @@ async fn step_still_held_by_a_try_left_behind_fails_clearly() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             let _ = engine.run_and_wait(&hub, req, Some(stop)).await;
         });
@@ -2981,6 +2985,7 @@ async fn live_postgres_copy_columns_dry_run_and_stop() {
                             only_part: None,
                             reuse_parts: false,
                             ai_parts: None,
+                            ai_step: None,
                         },
                         None,
                     )
@@ -3079,6 +3084,7 @@ async fn job_outputs_have_their_own_memory() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             let out = st.engine.run_and_wait(&st.hub, req, None).await.unwrap();
             assert!(out.iter().all(|o| o.error.is_none()));

@@ -210,6 +210,7 @@ async fn end_to_end_sqlite() {
             only_part: None,
             reuse_parts: false,
             ai_parts: None,
+            ai_step: None,
         },
     )
     .unwrap();
@@ -289,6 +290,7 @@ async fn end_to_end_sqlite() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let RunResponse::Started { job_id, .. } = run_query(&st, again("select count(*) from people")).unwrap() else { panic!() };
     let latest = finished_results(&sink, &job_id).await[0].id.clone();
@@ -959,6 +961,7 @@ async fn table_tab_opens_from_the_cached_description() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     describe_with(&st, &twin.id, &main, "t", false).await.unwrap();
     flush_explorer_cache(&st).await;
@@ -2349,6 +2352,7 @@ async fn run_query_on_duckdb_checks_output_sources() {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: None,
+                    ai_step: None,
                 },
                 None,
             )
@@ -2368,6 +2372,7 @@ async fn run_query_on_duckdb_checks_output_sources() {
         cancel: Default::default(),
         results: parking_lot::Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let o = ctx.call("run_query", &serde_json::json!({"sql": "select * from results.salaries"})).await;
     assert!(o.content.starts_with("ERROR") && o.content.contains("AI is disabled"), "{}", o.content);
@@ -2417,6 +2422,7 @@ async fn stop_ends_the_approval_wait() {
         cancel: cancel.clone(),
         results: parking_lot::Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let stop = cancel.clone();
     tokio::spawn(async move {
@@ -2683,6 +2689,7 @@ async fn a_conversation_left_during_a_turn_lets_late_outputs_go() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let active = || st.engine.outputs().list().into_iter().filter(|o| o.tab_id == key && o.active).count();
     st.engine.run_and_wait(&st.hub, run("select 1"), None).await.unwrap();
@@ -2934,6 +2941,7 @@ async fn live_password_change_updates_the_other_connections() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let _ = st.engine.run_and_wait(&st.hub, run("drop role if exists kb_pw2"), None).await;
     let out = st.engine.run_and_wait(&st.hub, run("create role kb_pw2 login password 'Old_pw_1'"), None).await.unwrap();
@@ -3035,6 +3043,7 @@ async fn running_queries_are_listed_and_stopped_from_history() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             })
             .unwrap();
         let RunResponse::Started { job_id, .. } = r else { panic!("{r:?}") };

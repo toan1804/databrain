@@ -414,8 +414,7 @@ mod tests {
             for mut c in l.incoming().flatten() {
                 let mut req = Vec::new();
                 let mut b = [0u8; 4096];
-                loop {
-                    let Ok(n) = c.read(&mut b) else { break };
+                while let Ok(n) = c.read(&mut b) {
                     req.extend_from_slice(&b[..n]);
                     let text = String::from_utf8_lossy(&req).to_lowercase();
                     let Some(end) = text.find("\r\n\r\n") else { continue };

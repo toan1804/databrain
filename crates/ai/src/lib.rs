@@ -19,6 +19,7 @@ pub mod resultsql;
 pub mod sse;
 pub mod testdata;
 pub mod tools;
+pub mod trace;
 pub mod types;
 
 pub use agent::{Agent, AgentEvent, AgentRequest, AgentSink, Mode, UiContext, provider_for};

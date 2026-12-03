@@ -1,0 +1,183 @@
+//! The assistant's trace (docs/design/ai-and-query-trace.md §3): one per
+//! app turn, its steps written as they happen and sent to the UI. A record
+//! only: nothing reads it to decide.
+
+use std::sync::Arc;
+
+use databrain_workspace::{AiTraceStep, NewAiStep, NewAiTrace, Workspace};
+use serde_json::{Value, json};
+
+use crate::agent::{AgentEvent, AgentSink};
+use crate::types::ModelReport;
+
+/// Where a trace's steps go: the workspace, and the UI as they come.
+pub struct Tracer {
+    ws: Arc<Workspace>,
+    id: String,
+    /// Steps go to the UI as `AgentEvent::TraceStep` (none over MCP).
+    sink: Option<(Arc<dyn AgentSink>, String, String)>,
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+impl Tracer {
+    /// Open trace `t` (traces on: the caller checked). `sink`: the UI's,
+    /// with the conversation's session and run ids.
+    pub fn open(ws: Arc<Workspace>, t: NewAiTrace, sink: Option<(Arc<dyn AgentSink>, String, String)>) -> Option<Arc<Self>> {
+        if let Err(e) = ws.ai_trace_open(&t) {
+            tracing::warn!("trace not kept: {e}");
+            return None;
+        }
+        Some(Arc::new(Self { ws, id: t.id, sink }))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn sent(&self, id: i64) {
+        if let Some((sink, session_id, run_id)) = &self.sink
+            && let Ok(Some(step)) = self.ws.ai_trace_step(id)
+        {
+            sink.emit(AgentEvent::TraceStep { session_id: session_id.clone(), run_id: run_id.clone(), step: Box::new(step) });
+        }
+    }
+
+    /// Record a step; its id. A failed write loses the step, never the turn.
+    pub fn add(&self, step: NewAiStep) -> Option<i64> {
+        match self.ws.ai_trace_add_steps(&self.id, std::slice::from_ref(&step)) {
+            Ok(ids) => {
+                let id = ids.first().copied()?;
+                self.sent(id);
+                Some(id)
+            }
+            Err(e) => {
+                tracing::warn!("trace step not kept: {e}");
+                None
+            }
+        }
+    }
+
+    /// Fill in step `id` (begun with [`Self::add`]).
+    pub fn finish(&self, id: i64, step: &NewAiStep) {
+        match self.ws.ai_trace_finish_step(id, step) {
+            Ok(()) => self.sent(id),
+            Err(e) => tracing::warn!("trace step not kept: {e}"),
+        }
+    }
+
+    /// End the trace: `done`, `failed`, `stopped` or `steps_limit`. Its
+    /// last step isn't sent to the UI: the turn's `Finished` (or `Failed`)
+    /// stays its last event, and the trace's view reads it from the workspace.
+    pub fn end(&self, status: &str, reason: Option<&str>) {
+        let end = NewAiStep { kind: "end".into(), started_at: now_ms(), data: json!({"status": status}), ..Default::default() };
+        if let Err(e) = self.ws.ai_trace_add_steps(&self.id, std::slice::from_ref(&end)) {
+            tracing::warn!("trace step not kept: {e}");
+        }
+        if let Err(e) = self.ws.ai_trace_end(&self.id, status, reason) {
+            tracing::warn!("trace not ended: {e}");
+        }
+    }
+}
+
+/// One model request, as it went (`sent` → response → first event → done).
+pub(crate) struct ModelStep {
+    pub started_at: i64,
+    sent: std::time::Instant,
+    pub headers_ms: Option<u64>,
+    pub first_ms: Option<u64>,
+    pub report: ModelReport,
+    pub chars_sent: usize,
+    pub chars_received: usize,
+    pub tool_calls: usize,
+    pub dropped_results: usize,
+}
+
+impl ModelStep {
+    pub fn start(chars_sent: usize, dropped_results: usize) -> Self {
+        Self {
+            started_at: now_ms(),
+            sent: std::time::Instant::now(),
+            headers_ms: None,
+            first_ms: None,
+            report: ModelReport::default(),
+            chars_sent,
+            chars_received: 0,
+            tool_calls: 0,
+            dropped_results,
+        }
+    }
+
+    pub fn ms(&self) -> u64 {
+        self.sent.elapsed().as_millis() as u64
+    }
+
+    /// The response arrived (the provider's status line).
+    pub fn headers(&mut self) {
+        self.headers_ms = Some(self.ms());
+    }
+
+    /// The first text or tool call.
+    pub fn first(&mut self) {
+        self.first_ms.get_or_insert_with(|| self.sent.elapsed().as_millis() as u64);
+    }
+
+    /// The step, with how it ended: `ok`, `empty`, `cut_off`, `error` (its
+    /// text redacted when written), `cancelled`.
+    pub fn step(&self, outcome: &str, stop_reason: Option<&str>, error: Option<&str>, provider_kind: &str, message_id: Option<i64>) -> NewAiStep {
+        NewAiStep {
+            kind: "model".into(),
+            started_at: self.started_at,
+            duration_ms: Some(self.ms() as i64),
+            message_id,
+            data: json!({
+                "provider_kind": provider_kind,
+                "report": self.report,
+                "headers_ms": self.headers_ms,
+                "first_ms": self.first_ms,
+                "chars_sent": self.chars_sent,
+                "chars_received": self.chars_received,
+                "tool_calls": self.tool_calls,
+                "results_dropped": self.dropped_results,
+                "stop_reason": stop_reason,
+                "outcome": outcome,
+                "error": error,
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+/// The trace step of a tool call, from what the call recorded.
+pub(crate) fn tool_step(begun: i64, ms: u64, tool: &str, connection_id: &str, args: &Value, record: &crate::tools::CallRecord, content: &str) -> NewAiStep {
+    let error = content.strip_prefix("ERROR: ").map(|e| e.chars().take(600).collect::<String>());
+    NewAiStep {
+        kind: "tool".into(),
+        started_at: begun,
+        duration_ms: Some(ms as i64),
+        tool: Some(tool.into()),
+        connection_id: Some(connection_id.into()),
+        decision: record.decisions.last().cloned(),
+        rule: (!record.rules.is_empty()).then(|| serde_json::to_value(&record.rules).unwrap_or(Value::Null)),
+        audit_id: record.audit_ids.first().copied(),
+        data: json!({
+            "args": args,
+            "decisions": record.decisions,
+            "audit_ids": record.audit_ids,
+            "approval": record.approval,
+            "results": record.results,
+            "time_limit_secs": record.time_limit_secs,
+            "chars": content.chars().count(),
+            "cut": content.chars().count() > crate::agent::TOOL_RESULT_CHARS,
+            "error": error,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A step's data, for tests and the UI: `data[key]`.
+pub fn data<'a>(s: &'a AiTraceStep, key: &str) -> &'a Value {
+    &s.data[key]
+}

@@ -161,6 +161,7 @@ impl Workspace {
     pub fn delete_ai_session(&self, id: &str) -> Result<()> {
         let c = self.conn.lock();
         c.execute("DELETE FROM ai_sessions WHERE id = ?1", [id])?;
+        Workspace::delete_ai_traces_of(&c, id)?;
         // Kiro's own session id for it.
         c.execute("DELETE FROM settings WHERE key = ?1", [format!("kiro_session:{id}")])?;
         Ok(())

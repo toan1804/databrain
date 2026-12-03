@@ -126,6 +126,8 @@ pub struct ToolContext {
     /// some providers (`allowed_providers`) is closed to the others, also
     /// when it is reached from another connection's conversation.
     pub provider_id: Option<String>,
+    /// The trace its calls are steps of (traces on).
+    pub trace: Option<Arc<crate::trace::Tracer>>,
 }
 
 pub struct ToolOutput {
@@ -149,6 +151,18 @@ fn out(content: impl Into<String>, display: Value) -> ToolOutput {
 pub struct CallRecord {
     pub rules: Vec<Rule>,
     pub audit_ids: Vec<i64>,
+    /// The audit's decision words, in order (`allowed`, `approved`…).
+    pub decisions: Vec<String>,
+    /// How it was approved (gate): the card's kind and question, when it
+    /// was asked and answered, by whom, and the SQL if edited.
+    pub approval: Option<Value>,
+    /// What went back to the model of each result (rows, rows sent,
+    /// masked column names): never a value.
+    pub results: Vec<Value>,
+    /// The query time limit it ran under.
+    pub time_limit_secs: Option<u64>,
+    /// Its trace step (begun before it ran), for the queries it runs.
+    pub step: Option<i64>,
 }
 
 tokio::task_local! {
@@ -180,6 +194,17 @@ pub(crate) fn note_audit(id: i64) {
     let _ = RECORD.try_with(|r| r.borrow_mut().audit_ids.push(id));
 }
 
+/// Change the current tool call's record (no-op outside one).
+pub(crate) fn note(f: impl FnOnce(&mut CallRecord)) {
+    let _ = RECORD.try_with(|r| f(&mut r.borrow_mut()));
+}
+
+/// The current tool call's trace step, for the queries it runs (their
+/// history rows name it).
+pub(crate) fn current_step() -> Option<i64> {
+    RECORD.try_with(|r| r.borrow().step).ok().flatten()
+}
+
 fn arg<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     args.get(k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| AiError::Policy(format!("missing argument `{k}`")))
 }
@@ -199,6 +224,7 @@ impl ToolContext {
         if let Ok(id) = self.engine.workspace().add_audit(self.session_id.as_deref(), Some(connection), tool, args, decision, summary) {
             note_audit(id);
         }
+        note(|r| r.decisions.push(decision.to_string()));
     }
 
     /// The connection tool `name` works on with `args`, for the audit of a
@@ -227,13 +253,30 @@ impl ToolContext {
 
     /// Execute one tool call. Errors are returned to the model as text.
     pub async fn call(&self, name: &str, args: &Value) -> ToolOutput {
-        RECORD
-            .scope(Default::default(), async {
+        // Its step is begun before it runs: the queries it runs name it.
+        let begun = crate::trace::now_ms();
+        let t0 = std::time::Instant::now();
+        let step = self.trace.as_ref().and_then(|t| {
+            t.add(databrain_workspace::NewAiStep {
+                kind: "tool".into(),
+                started_at: begun,
+                tool: Some(name.into()),
+                data: json!({"args": args}),
+                ..Default::default()
+            })
+        });
+        let o = RECORD
+            .scope(std::cell::RefCell::new(CallRecord { step, ..Default::default() }), async {
                 let mut o = self.call_unrecorded(name, args).await;
                 o.record = RECORD.with(|r| r.take());
                 o
             })
-            .await
+            .await;
+        if let (Some(t), Some(id)) = (&self.trace, step) {
+            let on = self.connection_used(name, args);
+            t.finish(id, &crate::trace::tool_step(begun, t0.elapsed().as_millis() as u64, name, &on, args, &o.record, &o.content));
+        }
+        o
     }
 
     /// [`Self::call`], recording into the call's record.

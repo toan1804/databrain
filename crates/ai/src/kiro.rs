@@ -303,6 +303,9 @@ impl KiroProvider {
 
         let text = Arc::new(Mutex::new(String::new()));
         let foreign: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+        // Kiro's own tools as trace steps: begun when called, finished when done.
+        let trace = t.ctx.trace.clone();
+        let agent_steps: Mutex<HashMap<String, (i64, i64, std::time::Instant)>> = Mutex::new(HashMap::new());
         // Text after a tool call starts a new paragraph.
         let need_break = std::sync::atomic::AtomicBool::new(false);
         let (sid, rid, sink) = (t.session_id.clone(), t.run_id.clone(), t.sink.clone());
@@ -330,6 +333,19 @@ impl KiroProvider {
                     let id = u.get("toolCallId").and_then(|s| s.as_str()).unwrap_or_default().to_string();
                     let title = u.get("title").and_then(|s| s.as_str()).unwrap_or("Kiro tool").to_string();
                     foreign.lock().insert(id.clone(), title.clone());
+                    if let Some(tr) = &trace {
+                        let at = crate::trace::now_ms();
+                        let input = u.get("rawInput").map(|v| trunc(&v.to_string(), 4000));
+                        if let Some(step) = tr.add(databrain_workspace::NewAiStep {
+                            kind: "agent_tool".into(),
+                            started_at: at,
+                            tool: Some(title.clone()),
+                            data: json!({"input": input, "by": "kiro"}),
+                            ..Default::default()
+                        }) {
+                            agent_steps.lock().insert(id.clone(), (step, at, std::time::Instant::now()));
+                        }
+                    }
                     sink.emit(AgentEvent::ToolStarted {
                         session_id: sid.clone(),
                         run_id: rid.clone(),
@@ -352,6 +368,19 @@ impl KiroProvider {
                     let title = if done { foreign.lock().remove(id) } else { None };
                     if let Some(title) = title {
                         let content = u.get("rawOutput").map(|v| trunc(&v.to_string(), 4000)).unwrap_or_default();
+                        if let (Some(tr), Some((step, at, t0))) = (&trace, agent_steps.lock().remove(id)) {
+                            tr.finish(
+                                step,
+                                &databrain_workspace::NewAiStep {
+                                    kind: "agent_tool".into(),
+                                    started_at: at,
+                                    duration_ms: Some(t0.elapsed().as_millis() as i64),
+                                    tool: Some(title.clone()),
+                                    data: json!({"output": content, "status": u.get("status"), "by": "kiro"}),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         sink.emit(AgentEvent::ToolFinished {
                             session_id: sid.clone(),
                             run_id: rid.clone(),

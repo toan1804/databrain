@@ -331,6 +331,7 @@ impl McpServer {
             cancel,
             results: parking_lot::Mutex::new(vec![]),
             provider_id: None,
+            trace: None,
         };
         let o = ctx.call(name, args).await;
         let is_err = o.content.starts_with("ERROR");

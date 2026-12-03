@@ -1,4 +1,5 @@
-import { BookOpen, History, MessageSquarePlus, Settings2, Sparkles, X } from "lucide-react";
+import { useState } from "react";
+import { Activity, BookOpen, History, MessageSquarePlus, Settings2, Sparkles, X } from "lucide-react";
 import { useStore } from "../store";
 import { useAi } from "../aiStore";
 import { kbd } from "../lib/platform";
@@ -6,6 +7,7 @@ import { ChatTabs } from "./ai/ChatTabs";
 import { Chat } from "./ai/Chat";
 import { Sessions } from "./ai/Sessions";
 import { Knowledge } from "./ai/Knowledge";
+import { ConversationTrace } from "./ai/ConversationTrace";
 
 export { SqlBlock } from "./ai/ChatItems";
 
@@ -16,6 +18,9 @@ export function AiPanel() {
   const newChat = useAi((s) => s.newChat);
   const activeChatId = useAi((s) => s.activeChatId);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
+  // The conversation in front, once it has a session (a first question sent).
+  const traceSession = useAi((s) => s.chats.find((c) => c.id === s.activeChatId)?.sessionId ?? null);
+  const [tracing, setTracing] = useState<string | null>(null);
 
   const tab = (v: typeof view, icon: React.ReactNode, label: string) => (
     <button
@@ -36,6 +41,15 @@ export function AiPanel() {
         {tab("history", <History size={13} />, "History")}
         {tab("knowledge", <BookOpen size={13} />, "Knowledge")}
         <div className="ml-auto flex items-center">
+          <button
+            className="icon-btn"
+            title="Conversation trace: what the assistant did, step by step"
+            aria-label="Conversation trace"
+            disabled={!traceSession}
+            onClick={() => traceSession && setTracing(traceSession)}
+          >
+            <Activity size={14} />
+          </button>
           <button className="icon-btn" title="New chat (opens next to the others)" aria-label="New chat" onClick={() => newChat()}>
             <MessageSquarePlus size={14} />
           </button>
@@ -51,6 +65,7 @@ export function AiPanel() {
       {view === "chat" && <Chat key={activeChatId} chatId={activeChatId} />}
       {view === "history" && <Sessions />}
       {view === "knowledge" && <Knowledge />}
+      {tracing && <ConversationTrace sessionId={tracing} onClose={() => setTracing(null)} />}
     </div>
   );
 }

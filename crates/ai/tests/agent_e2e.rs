@@ -112,7 +112,11 @@ async fn mock_server(requests: Arc<Mutex<Vec<Value>>>, respond: impl Fn(&Value) 
                 let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 requests.lock().push(req.clone());
                 let out = respond(&req);
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                // A request id and a rate limit, as OpenAI sends them (the trace reads them).
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-request-id: req-mock\r\nx-ratelimit-remaining-requests: 99\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
                 let _ = s.write_all(resp.as_bytes()).await;
             });
         }
@@ -263,6 +267,7 @@ async fn denied_approval_and_blocked_writes() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let o = ctx.call("run_query", &json!({"sql": "select 1"})).await;
     assert!(o.content.contains("declined"), "{}", o.content);
@@ -290,6 +295,7 @@ async fn denied_approval_and_blocked_writes() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -440,6 +446,7 @@ async fn mcp_server_lists_and_calls_tools() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let (app, mcp) = (ctx(databrain_ai::Caller::Agent), ctx(databrain_ai::Caller::Mcp));
     for t in databrain_ai::tools::specs(true) {
@@ -613,6 +620,15 @@ async fn kiro_provider_drives_databrain_tools_over_acp_and_mcp() {
     // Kiro bills credits, not tokens: the turn's credits count in the provider's usage.
     assert_eq!(f.ws.ai_credit_total(&rec.id, 0).unwrap(), 0.25);
     assert_eq!(f.ws.ai_token_totals(&rec.id, 0).unwrap(), (0, 0));
+    // Its trace: one model step for the whole turn (Kiro runs its own
+    // steps), with its credits, and DataBrain's tool steps as for any provider.
+    let t = &f.ws.ai_traces_of_session(&sid).unwrap()[0];
+    assert_eq!((t.provider_kind.as_deref(), t.status.as_deref()), (Some("kiro"), Some("done")));
+    let steps = f.ws.ai_trace_steps(&t.id, None, 200).unwrap();
+    let model: Vec<_> = steps.iter().filter(|s| s.kind == "model").collect();
+    assert_eq!(model.len(), 1, "{steps:?}");
+    assert_eq!(model[0].data["credits"], json!(0.25));
+    assert!(steps.iter().any(|s| s.kind == "tool" && s.tool.as_deref() == Some("list_tables") && s.duration_ms.is_some()), "{steps:?}");
 
     // Models come from the ACP session.
     let (p, _, _) = databrain_ai::provider_for(&rec, f.secrets.clone()).unwrap();
@@ -761,6 +777,7 @@ async fn ai_tools_use_output_handles_with_source_policies() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             engine.run_and_wait(&hub, r, None).await.unwrap()
         }
@@ -778,6 +795,7 @@ async fn ai_tools_use_output_handles_with_source_policies() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     // Handles work wherever a result id was accepted.
     let o = ctx.call("result_summary", &json!({"result_id": "by_country"})).await;
@@ -908,6 +926,7 @@ async fn output_columns_stay_masked_in_duckdb() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     engine.run_and_wait(&f.hub, r, None).await.unwrap();
     let ctx = databrain_ai::ToolContext {
@@ -920,6 +939,7 @@ async fn output_columns_stay_masked_in_duckdb() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     for sql in [
         "with c(a, b, x) as (select * from results.people) select x from c order by a",
@@ -976,6 +996,7 @@ async fn pii_rules_follow_tables_through_views() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let o = ctx.call("run_query", &json!({"sql": "select id, name, contact from v_people order by id"})).await;
     assert!(!o.content.contains("@x.io"), "run_query: {}", o.content);
@@ -1056,6 +1077,7 @@ async fn table_access_rules() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let o = ctx.call("run_query", &json!({"sql": "select country, sum(amount) from orders group by 1"})).await;
     assert!(o.content.contains("returned 2 rows"), "{}", o.content);
@@ -1086,6 +1108,7 @@ async fn table_access_rules() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     assert!(mcp.call("run_query", &json!({"sql": "select email from customers"})).await.content.starts_with("ERROR"));
 
@@ -1111,6 +1134,7 @@ async fn table_access_rules() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             let o = engine.run_and_wait(&hub, r, None).await.unwrap();
             assert!(o.iter().all(|x| x.error.is_none()), "{:?}", o[0].error);
@@ -1200,6 +1224,7 @@ async fn knowledge_index_plan_scope_and_cancel() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     engine.run_and_wait(&f.hub, r, None).await.unwrap();
     // The setup tab's session holds the file; Windows lets one session open it.
@@ -1288,6 +1313,7 @@ async fn knowledge_index_plan_scope_and_cancel() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     // Each DuckDB session opens the file on its own (one writer at a time).
     engine.disconnect(&conn);
@@ -1333,6 +1359,7 @@ async fn knowledge_note_tools_add_list_update() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let o = ctx.call("add_knowledge_note", &json!({"target": "main.orders", "note": "status 2 = shipped"})).await;
     assert!(o.content.contains("review"), "{}", o.content);
@@ -1448,6 +1475,7 @@ async fn note_targets_must_be_real_tables() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let o = ctx.call("add_knowledge_note", &json!({"target": "orders or ghost", "note": "x"})).await;
     assert!(o.content.starts_with("ERROR") && o.content.contains("ghost"), "{}", o.content);
@@ -1473,6 +1501,7 @@ async fn creates_a_job_across_connections() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let c = ctx(true);
     let conns = c.call("list_connections", &json!({})).await.content;
@@ -1597,6 +1626,7 @@ async fn job_names_and_versions_stay_the_users() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let c = ctx(Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }));
     let job = |step: &str| json!({"name": "Sales", "steps": [{"name": step, "connection": profile.name, "sql": "select country, amount from orders"}]});
@@ -1657,6 +1687,7 @@ async fn jobs_follow_the_ai_policy() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let save = |name: &str, policy: AiPolicy, env: EnvTag| {
         f.ws.save_connection(ConnectionProfile { id: String::new(), name: name.into(), ai_policy: policy, env, ..profile.clone() }).unwrap()
@@ -1747,6 +1778,7 @@ async fn functions_that_could_write_need_the_user() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let declines = Arc::new(Host { approvals: AtomicUsize::new(0), approve: false });
     let agent = ctx(databrain_ai::Caller::Agent, declines.clone());
@@ -1819,6 +1851,7 @@ async fn index_tables_adds_missing_tables_after_approval() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let missing = ctx(true).call("describe_table", &json!({"table": "orders"})).await;
     assert!(missing.content.contains("index_tables"), "{}", missing.content);
@@ -1855,6 +1888,7 @@ async fn describe_table_offline_answers_from_the_cache_without_waiting_each_time
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     // The cache was cleared: both tables are kept for the AI (stale).
     f.ws.meta_clear(&f.conn).unwrap();
@@ -1942,6 +1976,7 @@ async fn documented_joins_are_checked_reviewed_and_used() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let join = |left: &str, lc: &[&str], right: &str, rc: &[&str], source: &str| json!({"left_table": left, "left_columns": lc, "right_table": right, "right_columns": rc, "source": source});
     // Checked: tables in the index, columns that exist, a source, matching sides.
@@ -2042,6 +2077,7 @@ async fn ai_tools_see_only_the_tables_the_scope_allows() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let missing = |c: &str| c.starts_with("ERROR") && c.contains("not available to the AI");
     // describe_table
@@ -2140,6 +2176,7 @@ async fn a_connections_rules_hold_wherever_it_is_reached_from() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: Some(provider.into()),
+        trace: None,
     };
     let yes = || -> Arc<dyn ToolHost> { Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }) };
 
@@ -2202,6 +2239,7 @@ async fn a_connections_rules_hold_wherever_it_is_reached_from() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let rid = f.engine.run_and_wait(&f.hub, r, None).await.unwrap()[0].result.as_ref().unwrap().id.clone();
     let grid = ctx("cloud", Arc::new(Grid(rid.clone())));
@@ -2321,6 +2359,7 @@ async fn approvals_only_the_user_may_give_are_marked() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     ctx.call("run_query", &json!({"sql": "select write_fn()"})).await;
     ctx.call("run_query", &json!({"sql": "select count(*) from orders"})).await;
@@ -2385,6 +2424,7 @@ async fn run_job_approval_covers_the_jobs_after_it() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     ctx.call("run_job", &json!({"job": "Lead"})).await;
     let asked = host.0.lock().clone();
@@ -2526,6 +2566,7 @@ async fn combined_statements_reach_the_ai_only_when_every_part_allows_it() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: Some(provider.into()),
+        trace: None,
     };
     let o = ctx(fine, "cloud").call("get_editor", &json!({})).await.content;
     assert!(o.contains("select id from orders"), "{o}");
@@ -2586,6 +2627,7 @@ fn start_slow(f: &Fixture, conn: &str, key: &str, origin: Origin, sql: &str) -> 
             only_part: None,
             reuse_parts: false,
             ai_parts: None,
+            ai_step: None,
         })
         .unwrap();
     match r {
@@ -2664,6 +2706,7 @@ async fn the_assistant_sees_and_stops_running_queries() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             };
             engine.run_and_wait(&hub, req, None).await
         })
@@ -2754,6 +2797,7 @@ async fn mcp_busy_names_the_running_query_and_a_stop_says_not_to_rerun() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let mcp = Arc::new(mcp);
     let first = {
@@ -2890,6 +2934,7 @@ async fn running_queries_refused_cases() {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: None,
+                    ai_step: None,
                 },
                 None,
             )
@@ -2963,6 +3008,7 @@ async fn audit_entries_name_the_connection_used() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     // Entries since `from`, oldest first: (tool, decision, connection).
     let since = |from: i64| {
@@ -3041,6 +3087,7 @@ async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: provider.map(str::to_string),
+        trace: None,
     };
     let yes = || -> Arc<dyn ToolHost> { Arc::new(Host { approvals: AtomicUsize::new(0), approve: true }) };
     let no = || -> Arc<dyn ToolHost> { Arc::new(Host { approvals: AtomicUsize::new(0), approve: false }) };
@@ -3123,6 +3170,7 @@ async fn audit_connections_cant_be_forged_and_refusals_are_placed() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -3237,6 +3285,7 @@ async fn edited_sql_is_checked_again_before_it_runs() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     let last = || f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
     let executed = |from: i64| f.ws.list_audit(100).unwrap().into_iter().any(|a| a.id > from && a.tool == "run_query" && a.decision == "executed");
@@ -3323,6 +3372,7 @@ async fn edited_sql_is_checked_again_before_it_runs() {
                 only_part: None,
                 reuse_parts: false,
                 ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -3490,6 +3540,7 @@ async fn malformed_tool_arguments_run_nothing() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: None,
+        trace: None,
     };
     for args in [json!({"_raw": "{\"sql\":\"delete from orders"}), json!("delete from orders"), json!(["delete from orders"])] {
         let from = f.ws.list_audit(1).unwrap().first().map(|a| a.id).unwrap_or(0);
@@ -3593,6 +3644,7 @@ async fn tool_calls_record_their_rules() {
         cancel: Default::default(),
         results: Mutex::new(vec![]),
         provider_id: Some("p1".into()),
+        trace: None,
     };
     let yes = || Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
     let app = ctx(databrain_ai::Caller::Agent, yes());
@@ -3674,4 +3726,136 @@ async fn tool_calls_record_their_rules() {
     assert_eq!(a.record.rules, [Rule::AskRead]);
     assert_eq!(b.record.rules, [Rule::WritesOff { kind: databrain_connector_core::sql::StatementKind::Dml }]);
     assert!(a.record.audit_ids.iter().all(|id| !b.record.audit_ids.contains(id)));
+}
+
+/// A turn keeps its trace: the question, each model request with what the
+/// provider reported, each tool call with the rule that decided it, its
+/// approval and what went back to the model (column names, never values),
+/// the answer and how it ended; the query's history row names its step.
+/// A masked column's value and a secret in an argument are in no step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_keeps_its_trace() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |req| {
+        let n = req["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "tool").count());
+        match n {
+            0 => tool_call("c1", "run_query", json!({"sql": "select name, email from customers -- copied from postgres://ann:sekrit-1@db/app", "purpose": "People"})),
+            _ => sse(&[
+                json!({"id": "gen-1", "model": "mock-1-0613", "choices": [{"delta": {"content": "Three people."}, "finish_reason": "stop"}]}),
+                json!({"id": "gen-1", "model": "mock-1-0613", "choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 64}}}),
+            ]),
+        }
+    })
+    .await;
+    let policy = AiPolicy { share_result_rows: true, pii_columns: vec!["email".into()], ..Default::default() };
+    let f = fixture(port, policy).await;
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 8 };
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let events = Arc::new(Events::default());
+    let text = agent.run(req(&f), "turn-1".into(), host.clone(), events.clone(), Default::default()).await.unwrap();
+    assert_eq!(text, "Three people.");
+    let sid = f.ws.list_ai_sessions(Some(&f.conn), 10).unwrap()[0].id.clone();
+    let traces = f.ws.ai_traces_of_session(&sid).unwrap();
+    assert_eq!(traces.len(), 1);
+    let t = &traces[0];
+    assert_eq!(
+        (t.id.as_str(), t.status.as_deref(), t.provider_kind.as_deref(), t.model.as_deref()),
+        ("turn-1", Some("done"), Some("openai_compatible"), Some("mock-1"))
+    );
+    let steps = f.ws.ai_trace_steps(&t.id, None, 200).unwrap();
+    let kinds: Vec<&str> = steps.iter().map(|s| s.kind.as_str()).collect();
+    assert_eq!(kinds, ["user", "model", "tool", "model", "answer", "end"]);
+    // The model requests: what the provider said, from its headers and body.
+    let report = &steps[3].data["report"];
+    assert_eq!(report["request_id"], "gen-1", "the body's generation id, after the header's");
+    assert_eq!(
+        (report["model"].as_str(), report["cached_input_tokens"].as_u64(), report["requests_remaining"].as_u64()),
+        (Some("mock-1-0613"), Some(64), Some(99))
+    );
+    assert_eq!(steps[1].data["report"]["request_id"], "req-mock");
+    assert_eq!(steps[1].data["tool_calls"], 1);
+    assert_eq!(steps[3].data["outcome"], "ok");
+    // The tool call: its rule, decision, approval and audit; what went back.
+    let tool = &steps[2];
+    assert_eq!((tool.tool.as_deref(), tool.connection_id.as_deref(), tool.decision.as_deref()), (Some("run_query"), Some(f.conn.as_str()), Some("executed")));
+    assert_eq!(tool.rule, Some(json!([{"code": "ask_read"}])));
+    assert_eq!(tool.data["approval"]["by"], "user");
+    assert_eq!(tool.data["approval"]["kind"], "ask");
+    assert!(tool.audit_id.is_some());
+    let result = &tool.data["results"][0];
+    assert_eq!((result["rows"].as_u64(), result["rows_sent"].as_u64(), result["masked"].clone()), (Some(3), Some(3), json!(["email"])));
+    assert_eq!(result["whole"], false);
+    // The query's history row names the step.
+    let ran = f.ws.history_of_ai_step(tool.id).unwrap();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].sql.starts_with("select name, email"));
+    // No masked value, no secret, anywhere in the trace.
+    let all = serde_json::to_string(&steps).unwrap();
+    for leak in ["a@x.io", "b@x.io", "sekrit-1"] {
+        assert!(!all.contains(leak), "{leak} in the trace: {all}");
+    }
+    assert!(all.contains("***"), "the secret is replaced");
+    // The UI got each step as it was recorded.
+    let sent = events.0.lock().iter().filter(|e| matches!(e, AgentEvent::TraceStep { .. })).count();
+    assert!(sent >= steps.len(), "{sent} steps sent");
+
+    // Traces off: none kept, none sent; the turn is as before.
+    f.ws.set_setting(databrain_workspace::TRACE_SETTING, &json!(false)).unwrap();
+    let events = Arc::new(Events::default());
+    let mut again = req(&f);
+    again.session_id = Some(sid.clone());
+    agent.run(again, "turn-2".into(), host, events.clone(), Default::default()).await.unwrap();
+    assert_eq!(f.ws.ai_traces_of_session(&sid).unwrap().len(), 1);
+    assert!(!events.0.lock().iter().any(|e| matches!(e, AgentEvent::TraceStep { .. })));
+}
+
+/// The Auto-approve flag is a record only: the same answer with and
+/// without it has the same outcome, a card only the user may approve too
+/// (the UI never auto-answers those), and the trace says who answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auto_flag_only_says_who_answered() {
+    struct Answers(bool);
+    #[async_trait::async_trait]
+    impl ToolHost for Answers {
+        async fn approve(&self, _: &str, _: &str, d: &Value) -> Option<Value> {
+            let mut v = d.clone();
+            if self.0 {
+                v["__auto"] = json!(true);
+            }
+            Some(v)
+        }
+    }
+    let port = mock_openai(Arc::new(Mutex::new(Vec::new()))).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let trace = databrain_ai::trace::Tracer::open(
+        f.ws.clone(),
+        databrain_workspace::NewAiTrace { id: "t-auto".into(), caller: "app".into(), owner: "app:test".into(), ..Default::default() },
+        None,
+    );
+    let ctx = |auto: bool| databrain_ai::ToolContext {
+        engine: f.engine.clone(),
+        hub: f.hub.clone(),
+        profile: f.ws.get_connection(&f.conn).unwrap(),
+        session_id: Some("s".into()),
+        caller: databrain_ai::Caller::Agent,
+        host: Arc::new(Answers(auto)),
+        cancel: Default::default(),
+        results: Mutex::new(vec![]),
+        provider_id: None,
+        trace: trace.clone(),
+    };
+    // An ask, and a confirm (a function that could write, writes off).
+    for sql in ["select country from orders", "select mystery(country) from orders"] {
+        let (plain, auto) = (ctx(false).call("run_query", &json!({"sql": sql})).await, ctx(true).call("run_query", &json!({"sql": sql})).await);
+        assert_eq!(plain.content.starts_with("ERROR"), auto.content.starts_with("ERROR"), "{sql}: {} / {}", plain.content, auto.content);
+        assert_eq!(plain.record.rules, auto.record.rules);
+        assert_eq!(plain.record.approval.as_ref().unwrap()["by"], "user");
+        assert_eq!(auto.record.approval.as_ref().unwrap()["by"], "auto");
+        assert_eq!(plain.record.decisions, auto.record.decisions, "{sql}");
+    }
+    // The flag never reaches the tool's arguments or the audit.
+    assert!(f.ws.list_audit(20).unwrap().iter().all(|a| a.args.get("__auto").is_none()));
+    let steps = f.ws.ai_trace_steps("t-auto", None, 200).unwrap();
+    assert_eq!(steps.len(), 4);
+    assert!(steps.iter().all(|s| s.kind == "tool" && s.duration_ms.is_some()));
 }

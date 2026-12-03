@@ -239,6 +239,8 @@ interface AiState extends Mirrored {
   /** Send a waiting question now (after a failure or Stop, when it is not sent on its own). */
   sendQueued: (id: string) => void;
   loadSession: (id: string) => Promise<void>;
+  /** Bumped when a trace step is recorded (an open conversation trace reloads). */
+  traceTick: number;
   respondApproval: (itemId: string, approved: boolean, editedSql?: string, auto?: boolean) => Promise<void>;
   /** Keep the SQL the user typed in an approval card (kept across panel switches; sent by any approval of it). */
   setApprovalSql: (itemId: string, sql: string) => void;
@@ -589,6 +591,9 @@ export const useAi = create<AiState>((set, get) => {
       case "metering":
         update(id, (c) => ({ credits: c.credits + e.credits, contextPercent: e.context_percent ?? c.contextPercent }));
         break;
+      case "trace_step":
+        set({ traceTick: get().traceTick + 1 });
+        break;
       case "finished":
       case "failed": {
         // The budget moved: refresh it if it is shown.
@@ -745,6 +750,7 @@ export const useAi = create<AiState>((set, get) => {
       set({ alsoConnections: uniq });
     },
     usage: {},
+    traceTick: 0,
     loadUsage: async (providerId, force = false) => {
       const cur = get().usage[providerId];
       if (cur?.loading || (!force && cur?.data && Date.now() - cur.at < 60_000)) return;
@@ -1147,7 +1153,8 @@ export const useAi = create<AiState>((set, get) => {
       patchItem(c.id, itemId, { sending: true } as Partial<ChatItem>);
       try {
         // Shown as decided only once the backend took the answer; false = nothing waits any more.
-        const delivered = await api.aiRespond(item.requestId, { approved, detail });
+        // `auto`: Auto-approve answered (kept in the trace; the backend never decides on it).
+        const delivered = await api.aiRespond(item.requestId, { approved, detail, auto: !!auto });
         patchItem(c.id, itemId, { state: delivered ? (approved ? "approved" : "denied") : "expired", detail, auto: delivered && !!auto, sending: false } as Partial<ChatItem>);
       } catch (e) {
         patchItem(c.id, itemId, { sending: false } as Partial<ChatItem>);

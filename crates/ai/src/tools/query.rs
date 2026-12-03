@@ -173,6 +173,7 @@ impl ToolContext {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: None,
+                    ai_step: super::current_step(),
                 },
                 Some(self.cancel.clone()),
                 limit.as_ref(),
@@ -461,6 +462,17 @@ impl ToolContext {
         let mask = if masked_at_load { vec![false; names.len()] } else { self.pii_mask(result_id, &names, 0) };
         let mut g = rs.lock();
         let info = g.info();
+        // What goes back, for the trace: counts and column names, never a value.
+        let masked: Vec<&String> = names.iter().zip(&mask).filter(|(_, m)| **m).map(|(n, _)| n).collect();
+        super::note(|r| {
+            r.results.push(json!({
+                "rows": info.total_rows,
+                "rows_sent": if pol.share_result_rows { (pol.max_rows_to_model as usize).min(info.total_rows) } else { 0 },
+                "shared": pol.share_result_rows,
+                "masked": masked,
+                "whole": !names.is_empty() && masked.len() == names.len(),
+            }))
+        });
         let view = ViewSpec::default();
         let mut s = String::from("Columns:\n");
         if info.on_disk {
@@ -713,6 +725,7 @@ impl ToolContext {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: None,
+                    ai_step: super::current_step(),
                 },
                 Some(self.cancel.clone()),
                 limit.as_ref(),
@@ -810,6 +823,7 @@ impl ToolContext {
                     only_part: None,
                     reuse_parts: false,
                     ai_parts: None,
+                    ai_step: super::current_step(),
                 },
                 Some(self.cancel.clone()),
                 limit.as_ref(),

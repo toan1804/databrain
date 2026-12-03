@@ -150,6 +150,7 @@ async fn explorer_reads_return_rows_and_refuse_writes() {
     only_part: None,
     reuse_parts: false,
     ai_parts: None,
+    ai_step: None,
     };
     for o in st.engine.run_and_wait(&st.hub, setup, None).await.unwrap() {
         assert!(o.error.is_none(), "{:?}", o.error);

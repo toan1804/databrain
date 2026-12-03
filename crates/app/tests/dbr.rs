@@ -381,6 +381,7 @@ async fn rows_come_while_the_query_runs() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     let run = tokio::spawn(async move { engine.run_and_wait(&hub, req, None).await });
     let first = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
@@ -438,6 +439,7 @@ async fn tapped_rows_are_the_stored_result() {
             only_part: None,
             reuse_parts: false,
             ai_parts: None,
+            ai_step: None,
         };
         let run = {
             let (engine, hub) = (st.engine.clone(), st.hub.clone());

@@ -122,6 +122,7 @@ impl Fx {
             cancel: Default::default(),
             results: Mutex::new(vec![]),
             provider_id: provider.map(str::to_string),
+            trace: None,
         }
     }
 }
@@ -667,6 +668,7 @@ async fn the_outer_query_reads_only_outputs_the_assistant_may_read() {
         only_part: None,
         reuse_parts: false,
         ai_parts: None,
+        ai_step: None,
     };
     fx.engine.run_and_wait(&fx.hub, req, None).await.unwrap();
     let sql = JOIN.replace("order by o.amount desc", "where c.id in (select id from results.secret) order by o.amount desc");

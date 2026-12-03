@@ -922,6 +922,7 @@ impl QueryEngine {
             run_id: Some(run.job_id.clone()),
             stmt_index: Some(run.index as i64),
             trace_json: trace.as_ref().map(crate::QueryTrace::to_json),
+            ai_step: req.ai_step,
         };
         (outcome.map(|_| output.expect("an output for a result")), history)
     }
@@ -1285,6 +1286,7 @@ mod tests {
             only_part: None,
             reuse_parts: false,
             ai_parts: None,
+            ai_step: None,
         };
         let owner = |r: &RunRequest| match SessionRole::parse(&part_session(r, "o")) {
             SessionRole::Part { tab, name } => {

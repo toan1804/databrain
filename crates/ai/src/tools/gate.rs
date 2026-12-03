@@ -41,6 +41,31 @@ impl ToolContext {
             _ => detail.clone(),
         };
         let detail = &asked;
+        // For the trace: the card, when it was asked and answered, by whom.
+        let kind = if only_user {
+            "confirm"
+        } else if detail.get("combined").and_then(Value::as_bool) == Some(true) {
+            "combined"
+        } else {
+            "ask"
+        };
+        let asked_at = crate::trace::now_ms();
+        let approval = |by: &str, approved: Option<&Value>| {
+            let proposed = detail.get("sql").and_then(Value::as_str);
+            let ran = approved.and_then(|v| v.get("sql")).and_then(Value::as_str);
+            let edited = ran.is_some() && ran != proposed;
+            let record = serde_json::json!({
+                "kind": kind,
+                "question": summary,
+                "asked_at": asked_at,
+                "answered_at": crate::trace::now_ms(),
+                "by": by,
+                "edited": edited,
+                "proposed_sql": if edited { proposed } else { None },
+                "approved_sql": if edited { ran } else { None },
+            });
+            super::note(|r| r.approval = Some(record));
+        };
         match decision {
             Decision::Allow => {
                 self.audit_on(on, tool, detail, "allowed", None);
@@ -48,6 +73,7 @@ impl ToolContext {
             }
             Decision::Deny(reason) => Err(AiError::Policy(reason)),
             Decision::Confirm(reason) if self.caller == Caller::Mcp => {
+                approval("blocked", None);
                 self.audit_on(on, tool, detail, "blocked", Some(&reason));
                 Err(AiError::Policy(format!("{reason}. Only the user can approve this, in DataBrain's assistant; an MCP client can't")))
             }
@@ -57,10 +83,12 @@ impl ToolContext {
                     // the call already went through it, so DataBrain doesn't
                     // ask again (whatever "AI may run queries" says).
                     if approvers.client_approves {
+                        approval("mcp_client", None);
                         self.audit_on(on, tool, detail, "approved by MCP client", Some(&reason));
                         return Ok(detail.clone());
                     }
                     if !self.host.can_ask() {
+                        approval("blocked", None);
                         self.audit_on(on, tool, detail, "blocked", Some(&reason));
                         return Err(AiError::Policy(format!(
                             "{reason}. DataBrain asks the user before this, and {}. {}",
@@ -74,18 +102,33 @@ impl ToolContext {
                 let answer = tokio::select! {
                     a = self.host.approve(tool, &question, detail) => a,
                     _ = self.cancel.cancelled() => {
+                        approval("stopped", None);
                         self.audit_on(on, tool, detail, "denied", Some("stopped"));
                         return Err(AiError::Cancelled);
                     }
                 };
                 match answer {
-                    Some(v) => {
+                    Some(mut v) => {
+                        // Auto-approve's answer says so (the app's host): a record
+                        // only, never read to decide; taken off the arguments.
+                        let auto = v.as_object_mut().and_then(|m| m.remove("__auto")).and_then(|a| a.as_bool()) == Some(true);
+                        approval(
+                            if auto {
+                                "auto"
+                            } else if self.caller == Caller::Mcp {
+                                "mcp_user"
+                            } else {
+                                "user"
+                            },
+                            Some(&v),
+                        );
                         self.audit_on(on, tool, &v, "approved", None);
                         Ok(v)
                     }
                     // The question went out but no answer came back (the client
                     // didn't show it, or went away): say so, not "declined".
                     None if self.caller == Caller::Mcp && !self.host.can_ask() => {
+                        approval("no_answer", None);
                         self.audit_on(on, tool, detail, "denied", Some("no answer"));
                         Err(AiError::Policy(format!(
                             "{reason}. DataBrain asked the user through this MCP client, but {}. {}",
@@ -94,6 +137,7 @@ impl ToolContext {
                         )))
                     }
                     None => {
+                        approval("declined", None);
                         self.audit_on(on, tool, detail, "denied", None);
                         Err(AiError::Policy("the user declined".into()))
                     }
