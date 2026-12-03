@@ -1,7 +1,7 @@
 # Design: traces of the assistant's work and of each query
 
-Status: third draft for review (2026-12-03), with the decisions from the
-first two reviews (§0). Nothing built.
+Status: approved (2026-12-03), with the decisions from three reviews
+(§0). Built in the PRs of §9.
 
 A trace answers two questions after the fact. What did the assistant (or an
 MCP client) do in this conversation, and why was each step allowed? And
