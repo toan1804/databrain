@@ -44,6 +44,37 @@ impl Parse {
     }
 }
 
+/// Why `sql` doesn't parse, as DataBrain's parser reads `kind`'s SQL: the
+/// parser's message (without its location) and the byte offset it points
+/// at, when it gives one. `None` when it parses (or isn't SQL).
+pub fn syntax_error(sql: &str, kind: ConnectorKind) -> Option<(String, Option<usize>)> {
+    if !kind.traits().language.is_sql() {
+        return None;
+    }
+    let e = Parse::of(sql, kind).statements.err()?;
+    let text = match e {
+        ParserError::ParserError(m) | ParserError::TokenizerError(m) => m,
+        ParserError::RecursionLimitExceeded => return Some(("nested too deeply to read".into(), None)),
+    };
+    // "… at Line: 1, Column: 85": 1-based, the column in characters.
+    let (message, at) = match text.rsplit_once(" at Line: ") {
+        Some((m, loc)) => {
+            let mut nums = loc.split(", Column: ").map(|n| n.trim().parse::<usize>().ok());
+            let at = match (nums.next().flatten(), nums.next().flatten()) {
+                (Some(line), Some(col)) if line >= 1 && col >= 1 => {
+                    let start = sql.split_inclusive('\n').take(line - 1).map(str::len).sum::<usize>();
+                    let rest = &sql[start.min(sql.len())..];
+                    Some(start + rest.char_indices().nth(col - 1).map_or(rest.len(), |(i, _)| i))
+                }
+                _ => None,
+            };
+            (m.to_string(), at)
+        }
+        None => (text, None),
+    };
+    Some((message, at))
+}
+
 /// A statement of a script, read once: its place in the script, the
 /// parser's reading and its classification.
 #[derive(Debug, Clone)]
@@ -149,5 +180,23 @@ mod tests {
         assert!(!refused.read_only_allows() && refused.classification().kind != StatementKind::Read);
         let unparsed = ParsedStatement::new("selec * fro t", ConnectorKind::Postgres);
         assert!(unparsed.statements().is_none() && !unparsed.read_only_allows() && unparsed.unknown_functions() == ["(SQL that could not be parsed)"]);
+    }
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    /// A syntax error says what the parser expected and where (a byte
+    /// offset, the second line here); a query that parses has none.
+    #[test]
+    fn a_syntax_error_says_what_and_where() {
+        let sql = "select *\nfrom a union all b";
+        let (msg, at) = syntax_error(sql, ConnectorKind::Duckdb).expect("an error");
+        assert!(msg.contains("found: b"), "{msg}");
+        assert!(!msg.contains("Line:"), "{msg}");
+        assert_eq!(at, Some(sql.find(" b").unwrap() + 1), "{msg}");
+        assert_eq!(syntax_error("select * from a union all select * from b", ConnectorKind::Duckdb), None);
+        assert_eq!(syntax_error("db.t.find({})", ConnectorKind::Mongodb), None, "not SQL");
     }
 }

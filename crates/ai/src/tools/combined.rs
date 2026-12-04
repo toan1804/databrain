@@ -145,6 +145,16 @@ impl ToolContext {
         let outer = parsed.outer_sql(text, |_| "(SELECT NULL)".into());
         let review = policy::review_sql(&results, &outer);
         super::note_rule(Rule::Outer { rule: Box::new(review.rule.clone()) });
+        // It doesn't parse (so it would be refused as unknown): its syntax
+        // error, for the model to fix.
+        if !review.kind.is_read()
+            && let Some((why, _)) = databrain_connector_core::sql::syntax_error(&outer, ConnectorKind::Duckdb)
+        {
+            super::note_rule(Rule::CombinedRefused { part: None, why: CombinedWhy::MustRead });
+            return Err(AiError::Policy(format!(
+                "syntax error in the query around the parts (DuckDB SQL): {why}. DataBrain reads it before it runs and refuses what it can't read: write it in plain SQL"
+            )));
+        }
         if let Decision::Deny(r) = &review.decision {
             return Err(AiError::Policy(format!("the query around the parts (DuckDB, on \"{}\"): {r}", results.name)));
         }

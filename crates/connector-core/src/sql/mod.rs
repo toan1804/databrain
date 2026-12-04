@@ -28,7 +28,7 @@ pub use params::{
     ParamMap, ParamSpan, ParamValue, find_parameters, quote_string, render_param, substitute_known_parameters, substitute_parameters, substitute_with_map,
     written_position,
 };
-pub use parsed::{ParsedStatement, parse_script};
+pub use parsed::{ParsedStatement, parse_script, syntax_error};
 pub(crate) use read_only::pg_parsable_operators;
 pub use read_only::{read_only_allows, unknown_functions};
 pub use redact::{redact_key_values, redact_secrets, redact_text, redact_url_passwords};

@@ -192,6 +192,12 @@ async fn parts_name_only_connections_the_assistant_may_use() {
     assert!(closed.contains("no connection the assistant may use is named \"Closed\""), "{closed}");
     let near = fx.ctx(host.clone(), None).call("run_query", &json!({"sql": ask("Close")})).await.content;
     assert!(near.starts_with("ERROR") && !near.contains("Closed"), "no hint at a connection it may not use: {near}");
+    // An outer query that doesn't parse: its syntax error, for the model to fix; nothing asked.
+    let typo = "with o as (@Shop select id from orders), c as (@Close select id from customers) select * from o union all c";
+    fx.crm("Close", open());
+    let e = fx.ctx(host.clone(), None).call("run_query", &json!({"sql": typo})).await.content;
+    assert!(e.starts_with("ERROR") && e.contains("syntax error in the query around the parts") && e.contains("found: c"), "{e}");
+    assert!(!e.contains("must only read"), "{e}");
     // By id too.
     let id = fx.ws.list_connections().unwrap().into_iter().find(|c| c.name == "Closed").unwrap().id;
     let by_id = fx.ctx(host.clone(), None).call("run_query", &json!({"sql": JOIN.replace("@CRM", &format!("@id:{id}"))})).await.content;
@@ -632,8 +638,8 @@ async fn rows_of_the_join_are_shared_only_when_every_part_shares() {
     assert!(o.contains("returned 3 rows") && o.contains("Rows and column names aren't shared") && o.contains("part `c` (\"CRM\")"), "{o}");
     // Nor its column names (a query can name columns after values).
     assert!(!o.contains("email") && !o.contains("amount"), "{o}");
-    // A PIVOT naming its columns after the values it reads isn't run (DuckDB's
-    // PIVOT reads as neither a read nor a write).
+    // A PIVOT naming its columns after the values it reads isn't run (DataBrain's
+    // parser doesn't read DuckDB's PIVOT, so it can't be shown to only read).
     let pivot = "with o as (@Shop select customer_id, amount from orders), c as (@CRM select id, name from customers) \
                  pivot (select c.name, o.amount from o join c on c.id = o.customer_id) on name using sum(amount)";
     let p = ctx.call("run_query", &json!({"sql": pivot})).await.content;

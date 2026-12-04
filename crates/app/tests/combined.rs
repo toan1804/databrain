@@ -181,6 +181,21 @@ async fn only_reads_run_and_nothing_runs_when_one_part_is_refused() {
     // The outer query, in DuckDB.
     let e = refused("with a as (@crm select 1 as x) insert into t select * from a").await;
     assert!(e.message.contains("The query that reads the parts must only read"), "{}", e.message);
+    // An outer query with a syntax error (`union all b` for `union all
+    // select * from b`): the syntax error, where it is written, not "must
+    // only read"; nothing runs. Written right, it runs.
+    let typo = "with a as (@crm select 1 as a_1), b as (@\"Sales DB\" select 1 from orders) select * from a union all b";
+    let e = refused(typo).await;
+    assert!(e.message.starts_with("Syntax error in the query that reads the parts: ") && e.message.contains("found: b"), "{}", e.message);
+    assert!(!e.message.contains("must only read"), "{}", e.message);
+    assert_eq!((e.code.as_deref(), e.position), (Some("syntax"), Some(typo.len() as u32)), "at the last `b`: {e:?}");
+    let fixed = typo.replace("union all b", "union all select * from b");
+    let out = s.ok(&s.sales, &fixed).await;
+    assert_eq!(s.rows(&out[0]).len(), 4, "a's row and b's three");
+    // A syntax error after the parts, in a statement of its own text: where it is written.
+    let early = "with a as (@crm select 1 as x), b as (@crm select 2 as y) select * fro a, b";
+    let e = refused(early).await;
+    assert_eq!(e.position, Some(early.find("fro").unwrap() as u32 + 1), "{e:?}");
     // An unknown connection: the close names, never another connection.
     let e = refused("with a as (@cmr select 1) select * from a").await;
     assert!(e.message.contains("Part `a`: no connection named \"cmr\"; did you mean \"crm\"?"), "{}", e.message);
