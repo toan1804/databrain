@@ -16,9 +16,16 @@ const QUERY_TOOLS = new Set(["run_query", "query_outputs", "get_sample_rows"]);
 /** How long an MCP server's open trace may go without a step before it reads as ended (its process killed). */
 const MCP_QUIET_MS = 60_000;
 
-/** An MCP server's trace still running: not ended, and a step within the last minute. */
-export function mcpRunning(t: AiTrace, lastStepAt: number | undefined, now = Date.now()): boolean {
-  return t.ended_at == null && now - (lastStepAt ?? t.started_at) < MCP_QUIET_MS;
+/**
+ * An MCP server's open trace: `active` (a call running, or one in the last
+ * minute), `quiet` (open, no call for a minute: the client is idle, or its
+ * process was stopped without ending it), or `ended`.
+ */
+export function mcpState(t: AiTrace, steps: AiTraceStep[], now = Date.now()): "active" | "quiet" | "ended" {
+  if (t.ended_at != null) return "ended";
+  if (steps.some((s) => s.duration_ms == null && s.kind === "tool")) return "active";
+  const last = Math.max(t.started_at, ...steps.map((s) => s.started_at + (s.duration_ms ?? 0)));
+  return now - last < MCP_QUIET_MS ? "active" : "quiet";
 }
 
 /** A conversation's trace (`sessionId`), or an MCP server process's (`traceId`): each turn's steps on its own time axis. */
@@ -38,9 +45,10 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
       const t = sessionId ? await api.aiTraces(sessionId) : await api.aiTrace(traceId!).then((x) => (x ? [x] : []));
       const before = known.current;
       // Only a turn that is new or changed (a running one) is read again: its newest page, merged.
+      // An open MCP trace: always (a step finishes in place, its count unchanged).
       const changed = t.filter((x) => {
         const was = before.turns.find((b) => b.id === x.id);
-        return !was || was.steps !== x.steps || was.ended_at !== x.ended_at;
+        return !was || was.steps !== x.steps || was.ended_at !== x.ended_at || (x.caller === "mcp" && x.ended_at == null);
       });
       const pages = await Promise.all(changed.map((x) => api.aiTraceSteps(x.id)));
       const next = { ...before.steps };
@@ -61,12 +69,13 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
   useEffect(() => {
     void load();
   }, [load, tick, poll]);
-  const live = !!traceId && !!turns?.[0] && mcpRunning(turns[0], steps[turns[0].id]?.at(-1)?.started_at);
+  const state = traceId && turns?.[0] ? mcpState(turns[0], steps[turns[0].id] ?? []) : null;
+  // Every 2 s while active, every 10 s while quiet (it may go on), not once ended.
   useEffect(() => {
-    if (!live) return;
-    const t = setTimeout(() => setPoll((p) => p + 1), 2000);
+    if (!state || state === "ended") return;
+    const t = setTimeout(() => setPoll((p) => p + 1), state === "active" ? 2000 : 10_000);
     return () => clearTimeout(t);
-  }, [live, poll]);
+  }, [state, poll]);
 
   const earlier = async (t: AiTrace) => {
     const have = steps[t.id] ?? [];
@@ -93,7 +102,7 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
                   {t.caller === "mcp" ? (t.client ?? "MCP client") : `Turn ${i + 1}`}
                   <span className="font-normal text-muted">
                     {t.caller === "mcp"
-                      ? `${t.ended_at != null ? endedText(t) : live ? "Running" : "Ended without saying (its process stopped)"} · ${formatDuration(end - t.started_at)} · the client's model is not visible to DataBrain`
+                      ? `${t.ended_at != null ? endedText(t) : state === "active" ? "Running" : "Open, no call in the last minute (idle, or its process stopped)"} · ${formatDuration(end - t.started_at)} · the client's model is not visible to DataBrain`
                       : `${[t.provider_kind, t.model].filter(Boolean).join(" · ")} · ${endedText(t)} · ${formatDuration(end - t.started_at)}`}
                   </span>
                 </h3>

@@ -5,7 +5,7 @@ import { useAi } from "../../aiStore";
 import { api } from "../../lib/api";
 import type { AiTraceStep } from "../../lib/bindings/AiTraceStep";
 import { useStore } from "../../store";
-import { ConversationTrace, mcpRunning } from "./ConversationTrace";
+import { ConversationTrace, mcpState } from "./ConversationTrace";
 
 const step = (seq: number, s: Partial<AiTraceStep>): AiTraceStep =>
   ({ id: seq, trace_id: "run-1", seq, kind: "tool", started_at: 1000 + seq * 10, duration_ms: 5, tool: null, connection_id: null, decision: null, rule: null, audit_id: null, message_id: null, group_id: null, data: {}, ...s }) as AiTraceStep;
@@ -76,9 +76,10 @@ describe("the conversation trace", () => {
     expect(section).toHaveTextContent("Running");
     expect(section).toHaveTextContent("the client's model is not visible to DataBrain");
     await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(1), { timeout: 3500 });
-    // Quiet for a minute without an end: its process stopped.
-    expect(mcpRunning(mcp as never, now - 61_000, now)).toBe(false);
-    expect(mcpRunning({ ...mcp, ended_at: now } as never, now, now)).toBe(false);
-    expect(mcpRunning(mcp as never, now - 1000, now)).toBe(true);
+    // A call running for minutes is active; quiet a minute without one: quiet, not ended.
+    expect(mcpState(mcp as never, [step(1, { started_at: now - 300_000, duration_ms: null })], now)).toBe("active");
+    expect(mcpState({ ...mcp, started_at: now - 200_000 } as never, [step(1, { started_at: now - 120_000, duration_ms: 5 })], now)).toBe("quiet");
+    expect(mcpState(mcp as never, [step(1, { started_at: now - 1000, duration_ms: 5 })], now)).toBe("active");
+    expect(mcpState({ ...mcp, ended_at: now } as never, [], now)).toBe("ended");
   });
 });

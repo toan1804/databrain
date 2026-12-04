@@ -384,11 +384,23 @@ impl Workspace {
         self.ai_traces_where("t.caller = 'mcp' ORDER BY t.started_at DESC, t.id DESC LIMIT ?1", params![limit])
     }
 
-    /// Delete MCP servers' traces begun before `cutoff` (ms), and their steps.
+    /// Delete MCP servers' traces last active before `cutoff` (ms): ended,
+    /// or with no step since (a server running for longer than the
+    /// retention keeps its trace while it records), and their steps.
     pub(crate) fn prune_mcp_traces(&self, cutoff: i64) -> Result<usize> {
         let c = self.conn.lock();
-        c.execute("DELETE FROM ai_trace_steps WHERE trace_id IN (SELECT id FROM ai_traces WHERE caller = 'mcp' AND started_at < ?1)", [cutoff])?;
-        Ok(c.execute("DELETE FROM ai_traces WHERE caller = 'mcp' AND started_at < ?1", [cutoff])?)
+        let ids: Vec<String> = c
+            .prepare(
+                "SELECT t.id FROM ai_traces t WHERE t.caller = 'mcp' \
+                 AND COALESCE(t.ended_at, (SELECT MAX(s.started_at + COALESCE(s.duration_ms, 0)) FROM ai_trace_steps s WHERE s.trace_id = t.id), t.started_at) < ?1",
+            )?
+            .query_map([cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            c.execute("DELETE FROM ai_trace_steps WHERE trace_id = ?1", [id])?;
+            c.execute("DELETE FROM ai_traces WHERE id = ?1", [id])?;
+        }
+        Ok(ids.len())
     }
 
     /// Delete the traces of conversation `session_id` and their steps.
@@ -527,5 +539,23 @@ mod tests {
         // Nothing to fold: nothing changes.
         assert_eq!(ws.ai_trace_fold("mcp-1", 2000).unwrap(), 0);
         assert_eq!(ws.ai_mcp_traces(10).unwrap()[0].client.as_deref(), Some("Claude 1.0"));
+    }
+
+    /// MCP traces go past the retention by their last activity: one still
+    /// recording stays, however long ago it began.
+    #[test]
+    fn mcp_traces_are_pruned_by_their_last_activity() {
+        let ws = Workspace::open_in_memory().unwrap();
+        for id in ["old", "busy"] {
+            ws.ai_trace_open(&NewAiTrace { id: id.into(), caller: "mcp".into(), owner: "mcp:1".into(), ..Default::default() }).unwrap();
+        }
+        let now = now_ms();
+        ws.ai_trace_add_steps("old", &[NewAiStep { kind: "tool".into(), started_at: now - 10_000, ..Default::default() }]).unwrap();
+        ws.ai_trace_add_steps("busy", &[NewAiStep { kind: "tool".into(), started_at: now, ..Default::default() }]).unwrap();
+        ws.conn.lock().execute("UPDATE ai_traces SET started_at = ?1", [now - 20_000]).unwrap();
+        assert_eq!(ws.prune_mcp_traces(now - 5_000).unwrap(), 1);
+        let left: Vec<String> = ws.ai_mcp_traces(10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(left, ["busy"]);
+        assert!(ws.ai_trace_steps("old", None, 10).unwrap().is_empty());
     }
 }

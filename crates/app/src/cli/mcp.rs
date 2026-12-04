@@ -51,8 +51,9 @@ where
     engine.set_owner_kind("mcp");
     let server = McpServer::new(engine, hub);
     let r = serve_until_closed(&server, reader, writer).await;
-    // The client closed it: its trace ends (a killed process leaves it open; its audit stays).
-    server.end_trace("done");
+    // The client closed it (or the connection failed): its trace ends. A
+    // killed process leaves it open; its audit stays.
+    server.end_trace(if r.is_ok() { "done" } else { "failed" });
     r
 }
 

@@ -385,7 +385,7 @@ impl QueryEngine {
     /// Whether traces are kept: the setting, read again at most once a
     /// second (a change in the app reaches the MCP server and the job
     /// runner within a second, without a read per run).
-    pub(crate) fn traced(&self) -> bool {
+    pub fn traced(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let mut read = self.trace_read.lock();
         if read.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {

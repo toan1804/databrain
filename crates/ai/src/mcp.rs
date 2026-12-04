@@ -229,6 +229,9 @@ const FOLD_EVERY: usize = 100;
 #[derive(Default)]
 pub struct McpTrace {
     tracer: parking_lot::Mutex<Option<Arc<crate::trace::Tracer>>>,
+    /// Who the client said it is (`initialize`): a trace opened later (traces
+    /// turned on meanwhile) is named by it too.
+    client: parking_lot::Mutex<Option<Option<String>>>,
     /// Steps added since the last fold.
     added: std::sync::atomic::AtomicUsize,
 }
@@ -238,15 +241,27 @@ impl McpServer {
         Self { engine, hub, trace: McpTrace::default() }
     }
 
+    /// The trace a call is recorded in: none while traces are off (read
+    /// again at most once a second, so turning them off in the app stops a
+    /// running server's), opened on the first call once they're on.
     fn tracer(&self) -> Option<Arc<crate::trace::Tracer>> {
+        if !self.engine.traced() {
+            return None;
+        }
+        if let Some(t) = self.trace.tracer.lock().clone() {
+            return Some(t);
+        }
+        let client = self.trace.client.lock().clone()?;
+        self.open_trace(client);
         self.trace.tracer.lock().clone()
     }
 
     /// Open the trace when the client says who it is (traces on; once).
     fn open_trace(&self, client: Option<String>) {
         let ws = self.engine.workspace();
+        self.trace.client.lock().get_or_insert_with(|| client.clone());
         let mut t = self.trace.tracer.lock();
-        if t.is_some() || !ws.trace_enabled() {
+        if t.is_some() || !self.engine.traced() {
             return;
         }
         *t = crate::trace::Tracer::open(

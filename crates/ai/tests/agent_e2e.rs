@@ -3936,3 +3936,45 @@ async fn a_busy_mcp_client_keeps_its_newest_steps_and_summaries() {
     assert_eq!(blocked.decision.as_deref(), Some("blocked"));
     assert_eq!(f.ws.list_audit(5000).unwrap().iter().filter(|a| a.tool == "list_tables").count(), 2500, "every call in the audit");
 }
+
+/// A running MCP server follows the trace setting: off, its calls aren't
+/// recorded; on again, they are, and a server started while it was off
+/// opens its trace on its first call, named by its client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_mcp_server_follows_the_trace_setting() {
+    let port = mock_openai(Arc::new(Mutex::new(Vec::new()))).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let msg = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let call = |id: u64| msg(id, "tools/call", json!({"name": "list_tables", "arguments": {"connection": "Shop"}}));
+    let init = msg(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "late", "version": "1"}}));
+    let set = |on: bool| {
+        f.ws.set_setting(databrain_workspace::TRACE_SETTING, &json!(on)).unwrap();
+        // Read again at most once a second.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    };
+    let steps = |id: &str| f.ws.ai_trace_steps(id, None, 200).unwrap().iter().filter(|s| s.kind == "tool").count();
+
+    let server = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
+    server.handle(&init).await;
+    server.handle(&call(2)).await;
+    let id = f.ws.ai_mcp_traces(5).unwrap()[0].id.clone();
+    assert_eq!(steps(&id), 1);
+    set(false);
+    server.handle(&call(3)).await;
+    assert_eq!(steps(&id), 1, "off: not recorded");
+    set(true);
+    server.handle(&call(4)).await;
+    assert_eq!(steps(&id), 2, "on again: recorded");
+
+    // Started while off: its trace opens on its first call once on.
+    set(false);
+    let late = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
+    late.handle(&init).await;
+    late.handle(&call(5)).await;
+    assert_eq!(f.ws.ai_mcp_traces(5).unwrap().len(), 1);
+    set(true);
+    late.handle(&call(6)).await;
+    let traces = f.ws.ai_mcp_traces(5).unwrap();
+    assert_eq!((traces.len(), traces[0].client.as_deref()), (2, Some("late 1")));
+    assert_eq!(steps(&traces[0].id), 1);
+}
