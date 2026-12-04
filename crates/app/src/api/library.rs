@@ -39,6 +39,15 @@ pub fn history_trace(state: &AppState, id: i64) -> Result<Option<databrain_query
     Ok(state.workspace.history_trace(id)?.and_then(|t| serde_json::from_str(&t).ok()))
 }
 
+/// The conversation turn or MCP client trace whose step ran History entry
+/// `id` (an assistant's or MCP client's query), while it is kept.
+pub fn history_ai_trace(state: &AppState, id: i64) -> Result<Option<databrain_workspace::AiTrace>> {
+    let ws = &state.workspace;
+    let Some(step) = ws.history_ai_step(id)? else { return Ok(None) };
+    let Some(step) = ws.ai_trace_step(step)? else { return Ok(None) };
+    Ok(ws.ai_trace(&step.trace_id)?)
+}
+
 /// Every entry of these combined statements' groups (the join and its parts).
 pub fn history_groups(state: &AppState, group_ids: Vec<String>) -> Result<Vec<HistoryEntry>> {
     Ok(state.workspace.history_groups(&group_ids)?)

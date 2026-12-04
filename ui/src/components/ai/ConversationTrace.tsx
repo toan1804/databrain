@@ -9,6 +9,7 @@ import { formatDuration } from "../../lib/util";
 import { useStore } from "../../store";
 import { TraceView } from "../results/TraceView";
 import { Modal } from "../ui";
+import { ExportTrace, exportTrace } from "./ExportTrace";
 
 /** Tools whose step ran queries: their query traces open from the step. */
 const QUERY_TOOLS = new Set(["run_query", "query_outputs", "get_sample_rows"]);
@@ -39,6 +40,8 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
   const name = (id: string) => connections.find((c) => c.id === id)?.name ?? id;
   // What is loaded of each turn, kept across reloads (earlier pages too).
   const known = useRef<{ turns: AiTrace[]; steps: Record<string, AiTraceStep[]> }>({ turns: [], steps: {} });
+  // "Include SQL and error text": one choice for the whole export and each turn's.
+  const [withText, setWithText] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -86,7 +89,16 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
   };
 
   return (
-    <Modal title={traceId ? "MCP client trace" : "Conversation trace"} onClose={onClose} width={720}>
+    <Modal
+      title={traceId ? "MCP client trace" : "Conversation trace"}
+      onClose={onClose}
+      width={720}
+      footer={
+        turns?.length ? (
+          <ExportTrace of={traceId ? { kind: "trace", trace_id: traceId } : { kind: "conversation", session_id: sessionId! }} include={withText} onInclude={setWithText} />
+        ) : undefined
+      }
+    >
       {turns === null ? (
         <p className="text-[12px] text-muted">Loading…</p>
       ) : turns.length === 0 ? (
@@ -105,6 +117,11 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
                       ? `${t.ended_at != null ? endedText(t) : state === "active" ? "Running" : "Open, no call in the last minute (idle, or its process stopped)"} · ${formatDuration(end - t.started_at)} · the client's model is not visible to DataBrain`
                       : `${[t.provider_kind, t.model].filter(Boolean).join(" · ")} · ${endedText(t)} · ${formatDuration(end - t.started_at)}`}
                   </span>
+                  {t.caller !== "mcp" && turns.length > 1 && (
+                    <button className="ml-auto text-[11px] font-normal text-accent hover:underline" onClick={() => void exportTrace({ kind: "trace", trace_id: t.id }, withText)}>
+                      Export turn…
+                    </button>
+                  )}
                 </h3>
                 {list.length > 0 && list[0].seq > 1 && (
                   <button className="btn-ghost mb-1 px-1.5 py-0.5 text-[11px]" onClick={() => void earlier(t)}>

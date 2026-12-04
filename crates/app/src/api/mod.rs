@@ -27,6 +27,7 @@ mod outputs;
 mod queries;
 mod results;
 mod running;
+mod trace_export;
 pub use connections::*;
 pub use drivers::*;
 pub use explorer::*;
@@ -37,6 +38,7 @@ pub use outputs::*;
 pub use queries::*;
 pub use results::*;
 pub use running::*;
+pub use trace_export::*;
 
 /// Largest page the grid may request at once.
 const MAX_PAGE: usize = 5_000;

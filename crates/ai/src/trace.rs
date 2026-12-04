@@ -115,6 +115,10 @@ impl Tracer {
         if let Err(e) = self.ws.ai_trace_end(&self.id, status, reason) {
             tracing::warn!("trace not ended: {e}");
         }
+        // At most 50,000 steps kept across every trace: the oldest ended go.
+        if let Err(e) = self.ws.ai_trace_cap(databrain_workspace::ai_trace::STEPS_MAX) {
+            tracing::warn!("traces not capped: {e}");
+        }
     }
 }
 

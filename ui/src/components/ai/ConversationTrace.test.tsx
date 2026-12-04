@@ -6,6 +6,9 @@ import { api } from "../../lib/api";
 import type { AiTraceStep } from "../../lib/bindings/AiTraceStep";
 import { useStore } from "../../store";
 import { ConversationTrace, mcpState } from "./ConversationTrace";
+import { traceFileName } from "./ExportTrace";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(async () => "/tmp/c.trace.json") }));
 
 const step = (seq: number, s: Partial<AiTraceStep>): AiTraceStep =>
   ({ id: seq, trace_id: "run-1", seq, kind: "tool", started_at: 1000 + seq * 10, duration_ms: 5, tool: null, connection_id: null, decision: null, rule: null, audit_id: null, message_id: null, group_id: null, data: {}, ...s }) as AiTraceStep;
@@ -81,5 +84,26 @@ describe("the conversation trace", () => {
     expect(mcpState({ ...mcp, started_at: now - 200_000 } as never, [step(1, { started_at: now - 120_000, duration_ms: 5 })], now)).toBe("quiet");
     expect(mcpState(mcp as never, [step(1, { started_at: now - 1000, duration_ms: 5 })], now)).toBe("active");
     expect(mcpState({ ...mcp, ended_at: now } as never, [], now)).toBe("ended");
+  });
+
+  it("exports the conversation, or one turn, with the same text choice", async () => {
+    const user = userEvent.setup();
+    const turn = (id: string, at: number) => ({ id, session_id: "s1", caller: "app", owner: "app:1", client: null, provider_id: "p", provider_kind: "openai", model: "m", connection_id: "c1", started_at: at, ended_at: at + 10, status: "done", end_reason: null, steps: 0 });
+    vi.spyOn(api, "aiTraces").mockResolvedValue([turn("run-1", 1000), turn("run-2", 2000)] as never);
+    vi.spyOn(api, "aiTraceSteps").mockResolvedValue([]);
+    const exported = vi.spyOn(api, "exportTrace").mockResolvedValue();
+    render(<ConversationTrace sessionId="s1" onClose={() => {}} />);
+    await screen.findByRole("region", { name: "Turn 2" });
+    await user.click(screen.getByRole("button", { name: /Export trace/ }));
+    await waitFor(() => expect(exported).toHaveBeenLastCalledWith({ kind: "conversation", session_id: "s1" }, false, "/tmp/c.trace.json"));
+    await user.click(screen.getByRole("checkbox", { name: "Include SQL and error text (redacted)" }));
+    await user.click(screen.getAllByRole("button", { name: "Export turn…" })[1]);
+    await waitFor(() => expect(exported).toHaveBeenLastCalledWith({ kind: "trace", trace_id: "run-2" }, true, "/tmp/c.trace.json"));
+  });
+
+  it("names an export by what it holds", () => {
+    const day = new Date("2026-03-04T10:00:00Z");
+    expect(traceFileName({ kind: "run", history_id: 7 }, day)).toBe("databrain-run-7-2026-03-04.trace.json");
+    expect(traceFileName({ kind: "conversation", session_id: "abcdef123456" }, day)).toBe("databrain-conversation-abcdef12-2026-03-04.trace.json");
   });
 });

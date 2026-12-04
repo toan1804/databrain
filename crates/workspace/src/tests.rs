@@ -920,3 +920,33 @@ fn a_history_row_keeps_its_trace() {
     ws.set_setting(crate::TRACE_SETTING, &serde_json::json!("nonsense")).unwrap();
     assert!(ws.trace_enabled(), "unreadable: the default");
 }
+
+/// History's filters by where the run came from, how long it took, and
+/// which part of it took longest (from its trace).
+#[test]
+fn history_filters_by_origin_time_and_the_slowest_part() {
+    let ws = Workspace::open_in_memory().unwrap();
+    let trace = |session: u64, server: u64, fetch: u64| {
+        format!(
+            r#"{{"phases":[{{"phase":"session","start_us":0,"us":{session}}},{{"phase":"server","start_us":1,"us":{server}}},{{"phase":"first_row","start_us":2,"us":{fetch}}},{{"phase":"fetch","start_us":3,"us":{fetch}}}]}}"#
+        )
+    };
+    let add = |sql: &str, origin: Origin, ms: i64, t: Option<String>| {
+        ws.add_history(NewHistory { sql: sql.into(), origin, duration_ms: ms, trace_json: t, ..Default::default() }).unwrap();
+    };
+    add("connecting", Origin::User, 9000, Some(trace(8_000_000, 100, 100)));
+    add("on the server", Origin::Ai, 4000, Some(trace(10, 3_000_000, 100)));
+    add("downloading", Origin::Mcp, 2000, Some(trace(10, 100, 600_000)));
+    add("untraced", Origin::User, 7000, None);
+    let found = |q: HistoryQuery| -> Vec<String> { ws.list_history(&q).unwrap().into_iter().map(|e| e.sql).collect() };
+    assert_eq!(found(HistoryQuery { took_longest: Some(crate::SlowPart::Session), ..Default::default() }), ["connecting"]);
+    assert_eq!(found(HistoryQuery { took_longest: Some(crate::SlowPart::Server), ..Default::default() }), ["on the server"]);
+    assert_eq!(
+        found(HistoryQuery { took_longest: Some(crate::SlowPart::Download), ..Default::default() }),
+        ["downloading"],
+        "first rows and fetching together"
+    );
+    assert_eq!(found(HistoryQuery { slower_than_ms: Some(5000), ..Default::default() }), ["untraced", "connecting"]);
+    assert_eq!(found(HistoryQuery { origin: Some(Origin::Mcp), ..Default::default() }), ["downloading"]);
+    assert_eq!(found(HistoryQuery { origin: Some(Origin::User), slower_than_ms: Some(8000), ..Default::default() }), ["connecting"]);
+}

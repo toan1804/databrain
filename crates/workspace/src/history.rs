@@ -111,6 +111,41 @@ pub struct HistoryQuery {
     #[serde(default)]
     #[ts(optional)]
     pub status: Option<RunStatus>,
+    /// Only entries run from here (the editor, the assistant, MCP, a job…).
+    #[serde(default)]
+    #[ts(optional)]
+    pub origin: Option<Origin>,
+    /// Only entries that took longer than this (ms).
+    #[serde(default)]
+    #[ts(as = "Option<f64>", optional)]
+    pub slower_than_ms: Option<i64>,
+    /// Only entries whose trace says this part took longest (traced ones).
+    #[serde(default)]
+    #[ts(optional)]
+    pub took_longest: Option<SlowPart>,
+}
+
+/// Where a statement's time went, as History's filter groups its trace's phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SlowPart {
+    /// Getting the session (connecting, signing in).
+    Session,
+    /// On the server.
+    Server,
+    /// The rows coming (first rows, fetching, finishing).
+    Download,
+}
+
+impl SlowPart {
+    fn as_str(self) -> &'static str {
+        match self {
+            SlowPart::Session => "session",
+            SlowPart::Server => "server",
+            SlowPart::Download => "download",
+        }
+    }
 }
 
 /// Search words of a history search: whitespace-separated, `"…"` keeps a
@@ -216,6 +251,17 @@ impl Workspace {
         Ok(id)
     }
 
+    /// History entry `id`.
+    pub fn history_entry(&self, id: i64) -> Result<Option<HistoryEntry>> {
+        let c = self.conn.lock();
+        Ok(c.query_row(
+            &format!("SELECT {HISTORY_COLUMNS} FROM query_history h LEFT JOIN connections c ON c.id = h.connection_id WHERE h.id = ?1"),
+            [id],
+            history_row,
+        )
+        .optional()?)
+    }
+
     /// History entry `id`'s trace (JSON), when it has one. Never read by
     /// [`Self::list_history`]: a list doesn't carry every entry's trace.
     pub fn history_trace(&self, id: i64) -> Result<Option<String>> {
@@ -240,15 +286,30 @@ impl Workspace {
                     OR h.group_id IN (SELECT g.group_id FROM query_history g WHERE g.connection_id = ?1 AND g.group_id IS NOT NULL)) \
                AND (?2 IS NULL OR h.id < ?2) \
                AND (?4 = 0 OR h.origin NOT IN ('ai', 'mcp')) \
-               AND (?5 IS NULL OR h.status = ?5)",
+               AND (?5 IS NULL OR h.status = ?5) \
+               AND (?6 IS NULL OR h.origin = ?6) \
+               AND (?7 IS NULL OR h.duration_ms > ?7) \
+               AND (?8 IS NULL OR (h.trace_json IS NOT NULL AND ( \
+                    SELECT CASE WHEN json_extract(p.value, '$.phase') IN ('first_row', 'fetch', 'finish') THEN 'download' ELSE json_extract(p.value, '$.phase') END AS part \
+                    FROM json_each(h.trace_json, '$.phases') p \
+                    WHERE json_extract(p.value, '$.phase') IN ('session', 'server', 'first_row', 'fetch', 'finish') \
+                    GROUP BY part ORDER BY SUM(json_extract(p.value, '$.us')) DESC LIMIT 1) = ?8))",
         );
         for i in 0..terms.len() {
-            let n = i + 6;
+            let n = i + 9;
             sql.push_str(&format!(" AND (h.sql LIKE ?{n} ESCAPE '\\' OR h.error LIKE ?{n} ESCAPE '\\' OR c.name LIKE ?{n} ESCAPE '\\')"));
         }
         sql.push_str(" ORDER BY h.id DESC LIMIT ?3");
-        let mut values: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(q.connection_id.clone()), Box::new(q.before), Box::new(limit), Box::new(q.exclude_ai), Box::new(q.status.map(RunStatus::as_str))];
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(q.connection_id.clone()),
+            Box::new(q.before),
+            Box::new(limit),
+            Box::new(q.exclude_ai),
+            Box::new(q.status.map(RunStatus::as_str)),
+            Box::new(q.origin.map(|o| o.as_str())),
+            Box::new(q.slower_than_ms),
+            Box::new(q.took_longest.map(SlowPart::as_str)),
+        ];
         values.extend(terms.into_iter().map(|t| Box::new(t) as Box<dyn rusqlite::ToSql>));
         let mut stmt = c.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| v.as_ref())), history_row)?.collect::<rusqlite::Result<Vec<_>>>()?;

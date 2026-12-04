@@ -15,6 +15,8 @@ pub const STEP_DATA_MAX: usize = 8192;
 const TEXT_MAX: usize = 4096;
 /// Steps a page of [`Workspace::ai_trace_steps`] holds at most.
 pub const STEPS_PAGE: u32 = 200;
+/// Most steps kept across every trace ([`Workspace::ai_trace_cap`]).
+pub const STEPS_MAX: i64 = 50_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct NewAiTrace {
@@ -379,6 +381,34 @@ impl Workspace {
         Ok(fold)
     }
 
+    /// At most `max` steps across every trace: past it the oldest ended
+    /// traces go first, with their steps (the audit keeps every call). How
+    /// many traces went.
+    pub fn ai_trace_cap(&self, max: i64) -> Result<usize> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut total: i64 = tx.query_row("SELECT COUNT(*) FROM ai_trace_steps", [], |r| r.get(0))?;
+        if total <= max {
+            return Ok(0);
+        }
+        let old: Vec<(String, i64)> = tx
+            .prepare("SELECT t.id, (SELECT COUNT(*) FROM ai_trace_steps s WHERE s.trace_id = t.id) FROM ai_traces t WHERE t.ended_at IS NOT NULL ORDER BY t.started_at, t.id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut gone = 0;
+        for (id, n) in old {
+            if total <= max {
+                break;
+            }
+            tx.execute("DELETE FROM ai_trace_steps WHERE trace_id = ?1", [&id])?;
+            tx.execute("DELETE FROM ai_traces WHERE id = ?1", [&id])?;
+            total -= n;
+            gone += 1;
+        }
+        tx.commit()?;
+        Ok(gone)
+    }
+
     /// MCP servers' traces (one per server process), newest first.
     pub fn ai_mcp_traces(&self, limit: u32) -> Result<Vec<AiTrace>> {
         self.ai_traces_where("t.caller = 'mcp' ORDER BY t.started_at DESC, t.id DESC LIMIT ?1", params![limit])
@@ -557,5 +587,25 @@ mod tests {
         let left: Vec<String> = ws.ai_mcp_traces(10).unwrap().into_iter().map(|t| t.id).collect();
         assert_eq!(left, ["busy"]);
         assert!(ws.ai_trace_steps("old", None, 10).unwrap().is_empty());
+    }
+
+    /// Past the cap, the oldest ended traces go first; an open one stays.
+    #[test]
+    fn the_step_cap_drops_the_oldest_ended_traces() {
+        let ws = Workspace::open_in_memory().unwrap();
+        for (id, at) in [("a", 1), ("b", 2), ("open", 0), ("c", 3)] {
+            ws.ai_trace_open(&NewAiTrace { id: id.into(), caller: "app".into(), owner: "app:1".into(), ..Default::default() }).unwrap();
+            ws.ai_trace_add_steps(id, &(0..10).map(|i| NewAiStep { kind: "tool".into(), started_at: i, ..Default::default() }).collect::<Vec<_>>()).unwrap();
+            ws.conn.lock().execute("UPDATE ai_traces SET started_at = ?2 WHERE id = ?1", rusqlite::params![id, at]).unwrap();
+            if id != "open" {
+                ws.ai_trace_end(id, "done", None).unwrap();
+            }
+        }
+        assert_eq!(ws.ai_trace_cap(40).unwrap(), 0, "under the cap");
+        assert_eq!(ws.ai_trace_cap(25).unwrap(), 2, "a and b");
+        assert!(ws.ai_trace("a").unwrap().is_none() && ws.ai_trace("b").unwrap().is_none());
+        assert!(ws.ai_trace("open").unwrap().is_some() && ws.ai_trace("c").unwrap().is_some());
+        assert_eq!(ws.ai_trace_cap(5).unwrap(), 1, "only ended ones go");
+        assert!(ws.ai_trace("open").unwrap().is_some());
     }
 }

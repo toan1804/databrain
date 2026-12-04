@@ -289,6 +289,9 @@ impl McpServer {
         if let Err(e) = self.engine.workspace().ai_trace_fold(t.id(), MCP_TRACE_STEPS) {
             tracing::warn!("trace not folded: {e}");
         }
+        if let Err(e) = self.engine.workspace().ai_trace_cap(databrain_workspace::ai_trace::STEPS_MAX) {
+            tracing::warn!("traces not capped: {e}");
+        }
     }
 
     /// End this process's trace (the client closed it, or the process ends).

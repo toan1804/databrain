@@ -3231,3 +3231,115 @@ async fn type_hints_read_cached_columns() {
     let pg = save_profile(&st, "Pg", ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "u".into() }), None);
     assert!(crate::ai_api::type_hints(&st, &pg.id, "select * from docs where recid = 7", None, vec![]).await.unwrap().hints.is_empty());
 }
+
+/// "Export trace…": by default no SQL, error text, arguments or passwords
+/// leave (only their shapes); with the text asked for, the SQL and errors
+/// are there, redacted. Connections by name and kind only.
+#[test]
+fn a_trace_export_leaves_text_out_unless_asked() {
+    use databrain_workspace::{NewAiStep, NewAiTrace, NewHistory, Origin, RunStatus};
+    let (st, _sink, dir) = state();
+    let mut c = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "svc_user".into() });
+    c.host = Some("db.internal.example".into());
+    let p = save_profile(&st, "Shop", c, Some("hunter2-secret"));
+    let ws = &st.workspace;
+    let sid = ws
+        .save_ai_session(databrain_workspace::AiSessionRecord {
+            id: String::new(),
+            title: "t".into(),
+            connection_id: None,
+            provider_id: None,
+            model: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap()
+        .id;
+    ws.ai_trace_open(&NewAiTrace {
+        id: "t1".into(),
+        session_id: Some(sid.clone()),
+        caller: "app".into(),
+        owner: "me".into(),
+        client: None,
+        provider_id: None,
+        provider_kind: Some("openai".into()),
+        model: Some("m".into()),
+        connection_id: Some(p.id.clone()),
+    })
+    .unwrap();
+    let step = |kind: &str, data: serde_json::Value| NewAiStep {
+        kind: kind.into(),
+        started_at: 1,
+        duration_ms: Some(2),
+        tool: (kind == "tool").then(|| "run_query".into()),
+        connection_id: Some(p.id.clone()),
+        decision: Some("allowed".into()),
+        rule: None,
+        audit_id: None,
+        message_id: None,
+        group_id: None,
+        data,
+    };
+    let ids = ws
+        .ai_trace_add_steps(
+            "t1",
+            &[
+                step("model", serde_json::json!({"input_tokens": 10})),
+                step("tool", serde_json::json!({"args": {"sql": "select email from users where name = 'Ann Lee'", "purpose": "Find Ann Lee"}})),
+            ],
+        )
+        .unwrap();
+    ws.ai_trace_end("t1", "done", None).unwrap();
+    ws.add_history(NewHistory {
+        origin: Origin::Ai,
+        connection_id: Some(p.id.clone()),
+        sql: "alter user bob identified by 'pw-123'; select email from users where name = 'Ann Lee'".into(),
+        started_at: 1,
+        duration_ms: 5,
+        rows: None,
+        status: Some(RunStatus::Error),
+        error: Some("ERROR: relation \"users_ann_lee\" does not exist (SQLSTATE 42P01)".into()),
+        output_handle: None,
+        result_id: None,
+        group_id: None,
+        group_join: false,
+        run_id: None,
+        stmt_index: None,
+        trace_json: None,
+        ai_step: Some(ids[1]),
+    })
+    .unwrap();
+
+    let of = TraceExportOf::Conversation { session_id: sid };
+    let path = dir.path().join("trace.json");
+    export_trace(&st, &of, false, path.to_str().unwrap()).unwrap();
+    let out = std::fs::read_to_string(&path).unwrap();
+    for leak in ["Ann Lee", "select email", "users_ann_lee", "pw-123", "hunter2", "db.internal", "svc_user"] {
+        assert!(!out.contains(leak), "{leak} in {out}");
+    }
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["text_included"], false);
+    assert_eq!(v["connections"], serde_json::json!([{"id": p.id, "name": "Shop", "kind": "postgres"}]));
+    assert_eq!(v["traces"][0]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(v["queries"][0]["step_id"], ids[1]);
+    assert_eq!(v["queries"][0]["sql"]["kind"], "alter");
+    assert_eq!(v["queries"][0]["error"]["code"], "SQLSTATE 42P01");
+
+    let with = trace_export(&st, &of, true).unwrap().to_string();
+    assert!(with.contains("select email from users") && with.contains("users_ann_lee"), "{with}");
+    for leak in ["pw-123", "hunter2", "db.internal", "svc_user"] {
+        assert!(!with.contains(leak), "{leak} in {with}");
+    }
+
+    // One run: the History entry alone.
+    let h = ws.list_history(&HistoryQuery::default()).unwrap()[0].id;
+    let run = trace_export(&st, &TraceExportOf::Run { history_id: h }, false).unwrap();
+    assert_eq!(run["traces"], serde_json::json!([]));
+    assert_eq!(run["queries"][0]["history_id"], h);
+    assert!(trace_export(&st, &TraceExportOf::Run { history_id: h + 99 }, false).is_err());
+
+    // History's "Open in the conversation trace": the turn that ran it.
+    assert_eq!(history_ai_trace(&st, h).unwrap().map(|t| t.id).as_deref(), Some("t1"));
+    let mine = ws.add_history(NewHistory { origin: Origin::User, sql: "select 1".into(), connection_id: Some(p.id.clone()), ..Default::default() }).unwrap();
+    assert_eq!(history_ai_trace(&st, mine).unwrap(), None);
+}
