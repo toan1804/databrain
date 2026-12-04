@@ -232,6 +232,7 @@ UI: fetch_page(result_id, view, offset, limit ≤ 5,000) → rows as display str
 - `run_and_wait` is the same run for the AI, MCP and job steps. Its outcome comes on a channel of its own, so a lagging event subscriber can't lose the end of a run.
 - `connect.rs` resolves credentials, opens the SSH tunnel and applies the connect timeout. `probe.rs` does a DNS and TCP check first so a test tells "unknown host", "refused" and "no answer" apart.
 - Every run is written to `query_history` with its origin.
+- Traces (docs/design/ai-and-query-trace.md): with `trace_enabled` (on by default, read at most once a second), each statement gets a `QueryTrace` (`trace.rs`: the phases from getting the session to the last rows, the fetch, a stop and who asked for it, what the server reported with the result through `StreamEvent::Server`), kept as numbers and codes only in `query_history.trace_json` and sent with `StatementFinished`/`StatementFailed`. A combined query's join and each part have their own. Server details (`server_details.rs` here, `Session::server_details`) reads what the server kept of a finished run when the user clicks, on the metadata session; only the app can ask.
 - Running queries (docs/design/running-queries.md): a run's entry in the engine's `jobs` holds a `RunInfo` (origin, start, statement, its SQL) from its start to its end, listed by `QueryEngine::running`. Each process's engine publishes its runs that last over 2 s to `running_queries` in the workspace every 2 s (`running.rs`: upsert, remove the ended, take the stops asked for them, drop rows of a process not seen for 60 s), so the app lists the MCP server's, `dbr -i`'s and the background runner's (`running_everywhere`) and stops them through the table (`running_ask_stop`). The app sends the list to the UI as `running-queries` (`api::watch_running`).
 - Sessions, the run loop, cancellation, transactions, outputs and which safety check lives where: [QUERY_ENGINE.md](QUERY_ENGINE.md).
 
@@ -267,13 +268,13 @@ UI: fetch_page(result_id, view, offset, limit ≤ 5,000) → rows as display str
 
 ## 10. Workspace store
 
-`crates/workspace` is one SQLite file, `<app data>/workspace.db`, opened with `rusqlite`. `MIGRATIONS` in `lib.rs` is applied from `PRAGMA user_version`, one transaction per step (13 versions today). The file uses `foreign_keys` and `secure_delete`.
+`crates/workspace` is one SQLite file, `<app data>/workspace.db`, opened with `rusqlite`. `MIGRATIONS` in `migrations.rs` is applied from `PRAGMA user_version`, one transaction per step (32 versions today). The file uses `foreign_keys` and `secure_delete`.
 
 | Area | Tables |
 |---|---|
 | Core | `connections`, `folders`, `saved_queries`, `query_history`, `tabs`, `settings`, `maintenance` |
 | Explorer cache | `meta_catalogs`, `meta_schemas`, `meta_objects`, `meta_columns`, `meta_conn_state` |
-| AI | `ai_providers`, `ai_sessions`, `ai_messages`, `ai_audit` |
+| AI | `ai_providers`, `ai_sessions`, `ai_messages`, `ai_audit`; traces: `ai_traces` (one per app turn or MCP server process), `ai_trace_steps` (at most 50,000 across all, `ai_trace_cap`) |
 | Knowledge | `kn_notes`, `kn_state`, `kn_schema_state`, FTS5 `kn_fts`; learned from history: `kn_joins`, `kn_join_seen`, `kn_table_seen`, `kn_learn_state` |
 | Notebooks, jobs, outputs | `notebooks`, `jobs`, `job_runs` (with run logs and leases), `outputs` |
 
@@ -370,6 +371,7 @@ loop until no tool calls or max_steps (12, set by the app):
 - Each run has a `CancellationToken`. Stop cancels the model stream and any query the run started.
 - Every gated tool call is written to `ai_audit` with its decision (`allowed`, `approved`, `denied`, `blocked`, `error`, `approved by MCP client`).
 - Several conversations run at once, each with its own run, approvals and auto-approve state.
+- Each turn has a trace (`crates/ai/src/trace.rs` `Tracer`, written to `ai_traces`/`ai_trace_steps` as it happens and sent to the UI as `AgentEvent::TraceStep`): the question, each model request with what the provider reported (`ChatEvent::Report`), each tool call with the rules that decided it (`CallRecord`: a record only, nothing reads it to decide), the approval and what went back, and how the turn ended. A query a tool runs names its step (`RunRequest.ai_step`), so its query trace opens from the step. Kiro turns record one model step and the tools Kiro ran itself (their lengths, not their text). Export (`api/trace_export.rs`) leaves SQL and every other text out unless asked.
 
 ### 13.3 Tools
 
@@ -461,6 +463,7 @@ Auth is the `kiro-cli login` browser session (run in the user's terminal and det
 - `Confirm` decisions are never approved over MCP.
 - `create_job`, `update_job` and `run_job` are not offered over MCP (`tools::APP_ONLY_TOOLS`) and are refused if called: jobs are created, changed and run in DataBrain's assistant.
 - Settings → MCP shows the client config (`ai_api::mcp_config`), which points at the `databrain-mcp` binary next to the app.
+- Each server process keeps one trace (`McpServer.trace`), opened at `initialize` (or at the first call once tracing is on) and ended when the client closes; each call's step is written as it begins, so its queries name it. Past 2,000 steps the oldest fold into one summary per tool (`ai_trace_fold`); the audit keeps every call. The app lists these traces under "MCP clients" and reads an open one again while it runs.
 
 ---
 
