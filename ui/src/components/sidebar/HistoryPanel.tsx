@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Activity, AlertCircle, Ban, CheckCircle2, ChevronDown, ChevronRight, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
+import { Activity, AlertCircle, MessagesSquare, Ban, CheckCircle2, ChevronDown, ChevronRight, Sparkles, History, Loader2, Play, Plug, Square, SquarePen, SquareTerminal, Table2, Trash2, Workflow } from "lucide-react";
 import { api, toError } from "../../lib/api";
 import type { HistoryClear, HistoryEntry, Origin, RunningQuery, RunStatus } from "../../lib/types";
+import type { SlowPart } from "../../lib/bindings/SlowPart";
 import { useJobs } from "../../jobsStore";
 import { shownRuns, useRunning } from "../../runningStore";
 import { formatCount, formatDuration, relativeTime, sqlPreview } from "../../lib/util";
@@ -12,6 +13,8 @@ import { MenuItem, MenuSeparator, Modal, Popover } from "../ui";
 import { PanelHeader, SearchBox } from "./primitives";
 import { TraceView } from "../results/TraceView";
 import type { QueryTrace } from "../../lib/bindings/QueryTrace";
+import { ExportTrace } from "../ai/ExportTrace";
+import { ConversationTrace } from "../ai/ConversationTrace";
 
 // ------------------------------------------------------------------ history
 
@@ -203,6 +206,11 @@ export function HistoryPanel() {
   // Filters: one connection, how the run ended. Remembered for the session.
   const [connFilter, setConnFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<RunStatus | "">("");
+  // Origin, the part that took longest (traced runs), slower than N s.
+  const [originFilter, setOriginFilter] = useState<Origin | "">("");
+  const [slowPart, setSlowPart] = useState<SlowPart | "">("");
+  const [slowerThan, setSlowerThan] = useState("");
+  const filtered = !!(connFilter || statusFilter || originFilter || slowPart || slowerThan);
   // `runOn`: where "Run again" opens it (a combined statement's: a tab on one of its parts' connections).
   const [menu, setMenu] = useState<{ x: number; y: number; entry: HistoryEntry; runOn: string | null } | null>(null);
   const [items, setItems] = useState<HistoryEntry[]>([]);
@@ -217,6 +225,20 @@ export function HistoryPanel() {
         trace
           ? setTraced({ entry, trace })
           : toast("No trace for this run: it ran with traces off (Settings → Queries) or before DataBrain kept them", "info"),
+      )
+      .catch((e) => toast(toError(e).message, "error"));
+  // "Open in the conversation trace" of an assistant's or MCP client's entry.
+  const [aiTrace, setAiTrace] = useState<{ sessionId?: string; traceId?: string } | null>(null);
+  const openAiTrace = (entry: HistoryEntry) =>
+    void api
+      .historyAiTrace(entry.id)
+      .then((t) =>
+        t
+          ? setAiTrace(t.session_id ? { sessionId: t.session_id } : { traceId: t.id })
+          : toast(
+              "No conversation trace for this query: it ran with traces off, its trace was deleted, or its call is no longer kept on its own (a busy MCP client's older calls are folded into a summary)",
+              "info",
+            ),
       )
       .catch((e) => toast(toError(e).message, "error"));
   const [loading, setLoading] = useState(false);
@@ -234,8 +256,19 @@ export function HistoryPanel() {
   const busy = useRef(false);
   const query = useCallback(
     (before: number | null) =>
-      api.listHistory({ search: search || null, limit: HISTORY_PAGE, before, exclude_ai: !showAi, connection_id: connFilter || null, status: statusFilter || undefined }),
-    [search, showAi, connFilter, statusFilter],
+      api.listHistory({
+        search: search || null,
+        limit: HISTORY_PAGE,
+        before,
+        // An assistant or MCP origin asked for shows them, whatever the AI toggle says.
+        exclude_ai: !showAi && originFilter !== "ai" && originFilter !== "mcp",
+        connection_id: connFilter || null,
+        status: statusFilter || undefined,
+        origin: originFilter || undefined,
+        took_longest: slowPart || undefined,
+        slower_than_ms: slowerThan ? Number(slowerThan) * 1000 : undefined,
+      }),
+    [search, showAi, connFilter, statusFilter, originFilter, slowPart, slowerThan],
   );
 
   /** Counts the searches: an answer for an older one (typed over since) is dropped. */
@@ -361,6 +394,38 @@ export function HistoryPanel() {
           <option value="cancelled">Stopped</option>
         </select>
       </div>
+      <div className="flex gap-1 px-2 pb-1.5">
+        <select className="field h-7 min-w-0 flex-1 py-0 text-[11.5px]" aria-label="Run from" value={originFilter} onChange={(e) => setOriginFilter(e.target.value as Origin | "")}>
+          <option value="">Run from anywhere</option>
+          <option value="user">You (editor)</option>
+          <option value="ai">AI assistant</option>
+          <option value="mcp">MCP client</option>
+          <option value="job">Job</option>
+          <option value="explorer">Explorer</option>
+          <option value="cli">Terminal</option>
+        </select>
+        <select
+          className="field h-7 min-w-0 flex-1 py-0 text-[11.5px]"
+          aria-label="Took longest"
+          title="The part of the run that took longest (runs traced with traces on)"
+          value={slowPart}
+          onChange={(e) => setSlowPart(e.target.value as SlowPart | "")}
+        >
+          <option value="">Any part</option>
+          <option value="session">Slowest: session</option>
+          <option value="server">Slowest: server</option>
+          <option value="download">Slowest: download</option>
+        </select>
+        <select className="field h-7 w-[78px] py-0 text-[11.5px]" aria-label="Slower than" value={slowerThan} onChange={(e) => setSlowerThan(e.target.value)}>
+          <option value="">Any time</option>
+          <option value="1">&gt; 1 s</option>
+          <option value="5">&gt; 5 s</option>
+          <option value="10">&gt; 10 s</option>
+          <option value="30">&gt; 30 s</option>
+          <option value="60">&gt; 1 min</option>
+          <option value="600">&gt; 10 min</option>
+        </select>
+      </div>
       {menu && (
         <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="max-h-[60vh] overflow-auto">
           <MenuItem
@@ -388,6 +453,16 @@ export function HistoryPanel() {
               showTrace(menu.entry);
             }}
           />
+          {(menu.entry.origin === "ai" || menu.entry.origin === "mcp") && (
+            <MenuItem
+              icon={<MessagesSquare size={13} />}
+              label="Open in the conversation trace"
+              onClick={() => {
+                setMenu(null);
+                openAiTrace(menu.entry);
+              }}
+            />
+          )}
           <MenuSeparator />
           <div className="px-2 pb-0.5 pt-1 text-[11px] text-muted">Run on another connection</div>
           {connections
@@ -406,11 +481,12 @@ export function HistoryPanel() {
         </Popover>
       )}
       {traced && (
-        <Modal title="Trace" onClose={() => setTraced(null)} width={560}>
+        <Modal title="Trace" onClose={() => setTraced(null)} width={560} footer={<ExportTrace of={{ kind: "run", history_id: traced.entry.id }} />}>
           <div className="mb-2 truncate font-mono text-[11.5px] text-muted">{sqlPreview(traced.entry.sql, 160)}</div>
           <TraceView trace={traced.trace} durationMs={traced.entry.duration_ms} />
         </Modal>
       )}
+      {aiTrace && <ConversationTrace {...aiTrace} onClose={() => setAiTrace(null)} />}
       {clearing && (
         <ClearHistoryDialog
           onClose={() => setClearing(false)}
@@ -433,8 +509,8 @@ export function HistoryPanel() {
         {items.length === 0 && !loading && (
           <div className="px-3 py-8 text-center text-[12.5px] text-muted">
             <History size={26} className="mx-auto mb-3 opacity-50" />
-            {search || connFilter || statusFilter ? "No matches" : "Queries you run appear here."}
-            {!showAi && (
+            {search || filtered ? "No matches" : "Queries you run appear here."}
+            {!showAi && originFilter !== "ai" && originFilter !== "mcp" && (
               <div className="mt-1 text-[11px]">
                 AI queries are hidden ·{" "}
                 <button className="text-accent underline" onClick={toggleAi}>

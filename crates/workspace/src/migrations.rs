@@ -630,6 +630,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX ai_trace_steps_trace ON ai_trace_steps (trace_id, seq);
     "#,
+    // v32: the queries a trace step ran, read per step (its query trace,
+    // the trace export).
+    r#"
+    CREATE INDEX query_history_ai_step ON query_history (ai_step) WHERE ai_step IS NOT NULL;
+    "#,
 ];
 
 impl Workspace {

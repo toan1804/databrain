@@ -27,7 +27,7 @@ mod tabs_settings;
 #[cfg(test)]
 mod tests;
 
-pub use ai::{AiMessageRecord, AiProviderRecord, AiSessionRecord, AuditEntry};
+pub use ai::{AiMessageRecord, AiProviderRecord, AiSessionRecord, AuditEntry, redact_json};
 pub use ai_scope::{AiCatalog, ScopeRule, scope_allows};
 pub use ai_trace::{AiTrace, AiTraceStep, NewAiStep, NewAiTrace};
 pub use jobs::{
@@ -50,7 +50,7 @@ pub use connection_lookup::{SqlPart, SqlPieces, find_connection, part_connection
 pub use connections::{AiPolicy, ConnectionProfile, EnvTag, RunQueryPolicy};
 pub use history::{
     AI_HISTORY_RETENTION_SETTING, HISTORY_LIMIT, HISTORY_RETENTION_DEFAULT_DAYS, HISTORY_RETENTION_SETTING, HistoryClear, HistoryEntry, HistoryQuery,
-    NewHistory, RunStatus, history_terms,
+    NewHistory, RunStatus, SlowPart, history_terms,
 };
 pub use learned::{DocState, Documented, JoinDoc, JoinSighting, JoinStatus, LearnState, LearnedJoin, TableUsage};
 pub use library::{Folder, FolderKind, Origin, SavedQuery};

@@ -362,8 +362,8 @@ fn schema_version_guard_and_backup() {
     {
         let c = Connection::open(&path).unwrap();
         c.pragma_update(None, "user_version", 19i64).unwrap();
-        // Undo v31, v30, v29, v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
-        c.execute_batch("DROP TABLE ai_trace_steps; DROP TABLE ai_traces; ALTER TABLE query_history DROP COLUMN run_id; ALTER TABLE query_history DROP COLUMN stmt_index; ALTER TABLE query_history DROP COLUMN trace_json; ALTER TABLE query_history DROP COLUMN ai_step; DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
+        // Undo v32, v31, v30, v29, v28, v27, v26, v25 (its view goes with v20's below), v24, v23, v22 and v21.
+        c.execute_batch("DROP INDEX query_history_ai_step; DROP TABLE ai_trace_steps; DROP TABLE ai_traces; ALTER TABLE query_history DROP COLUMN run_id; ALTER TABLE query_history DROP COLUMN stmt_index; ALTER TABLE query_history DROP COLUMN trace_json; ALTER TABLE query_history DROP COLUMN ai_step; DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits; DROP TABLE job_watermarks; DROP TABLE job_watermarks_pending; DROP TABLE job_after_pending; ALTER TABLE job_runs DROP COLUMN ai; DROP TABLE meta_views;").unwrap();
         // Undo v20, as an older version left it: schema `s`
         // indexed in full (index scope `*`), `hr.teams` indexed on its own,
         // and `hr.salaries` only seen in the explorer.
@@ -775,7 +775,7 @@ fn an_earlier_draft_of_v22_is_repaired() {
         // At v22, which then held v23's tables too: v23 runs over them.
         // Later migrations are taken back too, so they can run again.
         c.pragma_update(None, "user_version", 22i64).unwrap();
-        c.execute_batch("DROP TABLE ai_trace_steps; DROP TABLE ai_traces; ALTER TABLE query_history DROP COLUMN run_id; ALTER TABLE query_history DROP COLUMN stmt_index; ALTER TABLE query_history DROP COLUMN trace_json; ALTER TABLE query_history DROP COLUMN ai_step; DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
+        c.execute_batch("DROP INDEX query_history_ai_step; DROP TABLE ai_trace_steps; DROP TABLE ai_traces; ALTER TABLE query_history DROP COLUMN run_id; ALTER TABLE query_history DROP COLUMN stmt_index; ALTER TABLE query_history DROP COLUMN trace_json; ALTER TABLE query_history DROP COLUMN ai_step; DROP INDEX query_history_group; ALTER TABLE query_history DROP COLUMN group_id; ALTER TABLE query_history DROP COLUMN group_join; DROP TABLE running_queries; DROP TABLE conn_writes; DROP TABLE conn_writes_open; ALTER TABLE meta_columns DROP COLUMN described; DROP TABLE meta_tables_changed; CREATE TABLE kn_objects (connection_id TEXT NOT NULL, schema_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, comment TEXT, row_estimate INTEGER, columns_json TEXT NOT NULL, fks_json TEXT NOT NULL, content_hash TEXT NOT NULL, indexed_at INTEGER NOT NULL, PRIMARY KEY (connection_id, schema_name, name)); DROP VIEW ai_objects; DROP TABLE ai_kept; ALTER TABLE ai_usage DROP COLUMN credits;").unwrap();
         c.execute_batch(
             "DROP TABLE job_after_pending; \
              CREATE TABLE job_after_pending (job_id TEXT PRIMARY KEY, after TEXT NOT NULL, added_at INTEGER NOT NULL); \
@@ -919,4 +919,44 @@ fn a_history_row_keeps_its_trace() {
     assert!(!ws.trace_enabled());
     ws.set_setting(crate::TRACE_SETTING, &serde_json::json!("nonsense")).unwrap();
     assert!(ws.trace_enabled(), "unreadable: the default");
+}
+
+/// History's filters by where the run came from, how long it took, and
+/// which part of it took longest (from its trace).
+#[test]
+fn history_filters_by_origin_time_and_the_slowest_part() {
+    let ws = Workspace::open_in_memory().unwrap();
+    let trace = |session: u64, server: u64, fetch: u64| {
+        format!(
+            r#"{{"phases":[{{"phase":"session","start_us":0,"us":{session}}},{{"phase":"server","start_us":1,"us":{server}}},{{"phase":"first_row","start_us":2,"us":{fetch}}},{{"phase":"fetch","start_us":3,"us":{fetch}}}]}}"#
+        )
+    };
+    let add = |sql: &str, origin: Origin, ms: i64, t: Option<String>| {
+        ws.add_history(NewHistory { sql: sql.into(), origin, duration_ms: ms, trace_json: t, ..Default::default() }).unwrap();
+    };
+    add("connecting", Origin::User, 9000, Some(trace(8_000_000, 100, 100)));
+    add("on the server", Origin::Ai, 4000, Some(trace(10, 3_000_000, 100)));
+    add("downloading", Origin::Mcp, 2000, Some(trace(10, 100, 600_000)));
+    add("untraced", Origin::User, 7000, None);
+    // A combined statement's join: its parts took the time, not DuckDB's few ms on the server.
+    add(
+        "combined",
+        Origin::User,
+        3000,
+        Some(
+            r#"{"phases":[{"phase":"parts","start_us":0,"us":2900000},{"phase":"join","start_us":1,"us":9000},{"phase":"server","start_us":2,"us":8000}]}"#
+                .into(),
+        ),
+    );
+    let found = |q: HistoryQuery| -> Vec<String> { ws.list_history(&q).unwrap().into_iter().map(|e| e.sql).collect() };
+    assert_eq!(found(HistoryQuery { took_longest: Some(crate::SlowPart::Session), ..Default::default() }), ["connecting"]);
+    assert_eq!(found(HistoryQuery { took_longest: Some(crate::SlowPart::Server), ..Default::default() }), ["on the server"]);
+    assert_eq!(
+        found(HistoryQuery { took_longest: Some(crate::SlowPart::Download), ..Default::default() }),
+        ["downloading"],
+        "first rows and fetching together"
+    );
+    assert_eq!(found(HistoryQuery { slower_than_ms: Some(5000), ..Default::default() }), ["untraced", "connecting"]);
+    assert_eq!(found(HistoryQuery { origin: Some(Origin::Mcp), ..Default::default() }), ["downloading"]);
+    assert_eq!(found(HistoryQuery { origin: Some(Origin::User), slower_than_ms: Some(8000), ..Default::default() }), ["connecting"]);
 }

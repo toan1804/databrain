@@ -323,7 +323,7 @@ impl Workspace {
 }
 
 /// Every string in `v` without passwords and keys ([`redact_text`](databrain_connector_core::sql::redact_text)).
-pub(crate) fn redact_json(v: &serde_json::Value) -> serde_json::Value {
+pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::String(s) => serde_json::Value::String(databrain_connector_core::sql::redact_text(s)),
         serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(redact_json).collect()),

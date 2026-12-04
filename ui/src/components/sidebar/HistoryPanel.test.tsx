@@ -8,6 +8,9 @@ import { api } from "../../lib/api";
 import { useStore } from "../../store";
 import { HistoryPanel } from "./HistoryPanel";
 
+const savePath = vi.hoisted(() => ({ value: "/tmp/run.trace.json" as string | null }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(async () => savePath.value) }));
+
 const entry: HistoryEntry = {
   id: 7,
   connection_id: "pg",
@@ -44,6 +47,20 @@ describe("History panel", () => {
     await user.selectOptions(screen.getByRole("combobox", { name: "Connection" }), "pg");
     await user.selectOptions(screen.getByRole("combobox", { name: "Status" }), "error");
     await waitFor(() => expect(queries.at(-1)).toMatchObject({ connection_id: "pg", status: "error" }));
+  });
+
+  it("sends the origin, the slowest part and the slower-than filters", async () => {
+    const user = userEvent.setup();
+    render(<HistoryPanel />);
+    await screen.findByText(/select count/);
+    expect(queries.at(-1)).toMatchObject({ exclude_ai: true, origin: undefined, took_longest: undefined, slower_than_ms: undefined });
+    await user.selectOptions(screen.getByRole("combobox", { name: "Run from" }), "mcp");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Took longest" }), "server");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Slower than" }), "10");
+    // Asking for MCP's runs shows them though AI queries are hidden.
+    await waitFor(() => expect(queries.at(-1)).toMatchObject({ origin: "mcp", exclude_ai: false, took_longest: "server", slower_than_ms: 10_000 }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Run from" }), "job");
+    await waitFor(() => expect(queries.at(-1)).toMatchObject({ origin: "job", exclude_ai: true }));
   });
 
   it("runs an entry again in a new tab, on its connection or another one", async () => {
@@ -89,6 +106,52 @@ describe("History traces", () => {
     await user.click(screen.getByRole("button", { name: "Trace" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining("traces off"), "info"));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("exports a run's trace without its SQL unless the box is ticked", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "historyTrace").mockResolvedValue({ phases: [{ phase: "server", start_us: 0, us: 9000 }] } as never);
+    const exported = vi.spyOn(api, "exportTrace").mockResolvedValue();
+    render(<HistoryPanel />);
+    await user.pointer({ keys: "[MouseRight]", target: await screen.findByText(/select count/) });
+    await user.click(screen.getByRole("button", { name: "Trace" }));
+    await screen.findByRole("dialog");
+    const box = screen.getByRole("checkbox", { name: "Include SQL and error text (redacted)" }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    await user.click(screen.getByRole("button", { name: /Export trace/ }));
+    await waitFor(() => expect(exported).toHaveBeenLastCalledWith({ kind: "run", history_id: 7 }, false, "/tmp/run.trace.json"));
+    await user.click(box);
+    await user.click(screen.getByRole("button", { name: /Export trace/ }));
+    await waitFor(() => expect(exported).toHaveBeenLastCalledWith({ kind: "run", history_id: 7 }, true, "/tmp/run.trace.json"));
+    // Cancelled where to save: nothing written.
+    savePath.value = null;
+    await user.click(screen.getByRole("button", { name: /Export trace/ }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(exported).toHaveBeenCalledTimes(2);
+    savePath.value = "/tmp/run.trace.json";
+  });
+
+  it("opens an assistant's entry in its conversation trace, and only an assistant's", async () => {
+    const user = userEvent.setup();
+    const toast = vi.fn();
+    useStore.setState({ toast });
+    vi.spyOn(api, "listHistory").mockResolvedValue([{ ...entry, origin: "ai" }]);
+    const which = vi.spyOn(api, "historyAiTrace").mockResolvedValue({ id: "turn-1", session_id: "s1", caller: "app" } as never);
+    const traces = vi.spyOn(api, "aiTraces").mockResolvedValue([]);
+    render(<HistoryPanel />);
+    await user.pointer({ keys: "[MouseRight]", target: await screen.findByText(/select count/) });
+    await user.click(screen.getByRole("button", { name: "Open in the conversation trace" }));
+    await waitFor(() => expect(traces).toHaveBeenCalledWith("s1"));
+    expect(which).toHaveBeenCalledWith(7);
+    expect((await screen.findByRole("dialog")).textContent).toContain("Conversation trace");
+  });
+
+  it("has no conversation trace for the user's own entry", async () => {
+    const user = userEvent.setup();
+    render(<HistoryPanel />);
+    await user.pointer({ keys: "[MouseRight]", target: await screen.findByText(/select count/) });
+    expect(screen.getByRole("button", { name: "Trace" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open in the conversation trace" })).toBeNull();
   });
 });
 

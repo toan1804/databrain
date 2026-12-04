@@ -25,9 +25,8 @@ pub fn scrub_keys(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
         // `Bearer <token>` / `Basic <token>`: the word kept, the token not.
-        if let Some(n) = ["bearer ", "basic "].iter().find(|p| lower.starts_with(**p)).map(|p| p.len()) {
+        if let Some(n) = ["bearer ", "basic "].iter().find(|p| rest.get(..p.len()).is_some_and(|w| w.eq_ignore_ascii_case(p))).map(|p| p.len()) {
             out.push_str(&rest[..n]);
             let end = rest[n..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',').map_or(rest.len(), |i| n + i);
             out.push_str("***");
@@ -114,6 +113,10 @@ impl Tracer {
         }
         if let Err(e) = self.ws.ai_trace_end(&self.id, status, reason) {
             tracing::warn!("trace not ended: {e}");
+        }
+        // At most 50,000 steps kept across every trace: the oldest ended go.
+        if let Err(e) = self.ws.ai_trace_cap(databrain_workspace::ai_trace::STEPS_MAX) {
+            tracing::warn!("traces not capped: {e}");
         }
     }
 }
@@ -230,6 +233,7 @@ mod tests {
             ("invalid x-api-key sk-ant-api03-Zz9_8yy-77777777777777", "invalid x-api-key ***"),
             ("API key not valid: AIzaSyD-abcdefghijklmnopqrstu (400)", "API key not valid: *** (400)"),
             ("Authorization: Bearer tok123.abc failed", "Authorization: Bearer *** failed"),
+            ("AUTHORIZATION: BEARER tok123.abc", "AUTHORIZATION: BEARER ***"),
             ("bad ksk_0123456789abcdef0123", "bad ***"),
         ] {
             assert_eq!(scrub_keys(text), want, "{text}");
@@ -238,5 +242,10 @@ mod tests {
         for text in ["sk-short", "task-scheduler-01234567890123 ran", "the risk-free rate", "deep tissue"] {
             assert_eq!(scrub_keys(text), text);
         }
+        // Linear: a long text (an exported trace's) is not read again per character.
+        let long = "é select 1 ".repeat(200_000);
+        let t = std::time::Instant::now();
+        assert_eq!(scrub_keys(&long), long);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
     }
 }

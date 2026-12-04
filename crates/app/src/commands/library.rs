@@ -62,6 +62,19 @@ pub(crate) async fn history_trace(state: State<'_, AppState>, id: i64) -> R<Opti
     api::history_trace(&state, id)
 }
 
+/// The assistant's or MCP client's trace that ran History entry `id`.
+#[tauri::command]
+pub(crate) async fn history_ai_trace(state: State<'_, AppState>, id: i64) -> R<Option<databrain_workspace::AiTrace>> {
+    api::history_ai_trace(&state, id)
+}
+
+/// "Export trace…": a conversation's, a turn's, an MCP client's or a run's
+/// trace to `path` (JSON). SQL and error text only with `include_text`.
+#[tauri::command]
+pub(crate) async fn export_trace(state: State<'_, AppState>, of: api::TraceExportOf, include_text: bool, path: String) -> R<()> {
+    api::export_trace(&state, &of, include_text, &paths::checked_str(&path, paths::Purpose::WriteJson)?)
+}
+
 #[tauri::command]
 pub(crate) async fn history_groups(state: State<'_, AppState>, group_ids: Vec<String>) -> R<Vec<HistoryEntry>> {
     api::history_groups(&state, group_ids)

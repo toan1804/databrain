@@ -149,6 +149,7 @@ import type { TypedColumn } from "./bindings/TypedColumn";
 import type { QueryTrace } from "./bindings/QueryTrace";
 import type { AiTrace } from "./bindings/AiTrace";
 import type { AiTraceStep } from "./bindings/AiTraceStep";
+import type { TraceExportOf } from "./bindings/TraceExportOf";
 export type { ExportPhase, ExportProgressEvent, LoadProgressEvent, OracleAgentEvent, UpdateProgress };
 
 export const isTauri = (): boolean =>
@@ -596,6 +597,10 @@ export const api = {
   listHistory: (query: HistoryQuery) => call<HistoryEntry[]>("list_history", { query }),
   historyGroups: (groupIds: string[]) => call<HistoryEntry[]>("history_groups", { groupIds }),
   historyTrace: (id: number) => call<QueryTrace | null>("history_trace", { id }),
+  /** The assistant's turn or MCP client trace that ran History entry `id` (null for the user's own). */
+  historyAiTrace: (id: number) => call<AiTrace | null>("history_ai_trace", { id }),
+  /** "Export trace…" to `path` (JSON); SQL and error text only with `includeText` (redacted). */
+  exportTrace: (of: TraceExportOf, includeText: boolean, path: string) => call<void>("export_trace", { of, includeText, path }),
   /** Deletes the entries and the results they produced (not pinned or on-screen ones). Returns how many went. */
   deleteHistoryEntry: (id: number) => call<void>("delete_history_entry", { id }),
   deleteHistoryGroup: (groupId: string) => call<void>("delete_history_group", { groupId }),

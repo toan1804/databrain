@@ -15,6 +15,8 @@ pub const STEP_DATA_MAX: usize = 8192;
 const TEXT_MAX: usize = 4096;
 /// Steps a page of [`Workspace::ai_trace_steps`] holds at most.
 pub const STEPS_PAGE: u32 = 200;
+/// Most steps kept across every trace ([`Workspace::ai_trace_cap`]).
+pub const STEPS_MAX: i64 = 50_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct NewAiTrace {
@@ -379,6 +381,47 @@ impl Workspace {
         Ok(fold)
     }
 
+    /// At most `max` steps across every trace: past it the traces that
+    /// ended first go first, then open ones with no step for a day (their
+    /// process was killed), with their steps (the audit keeps every call).
+    /// How many traces went.
+    pub fn ai_trace_cap(&self, max: i64) -> Result<usize> {
+        let mut c = self.conn.lock();
+        // Counted first without the write lock: under the cap (nearly
+        // always) a turn's end takes no lock from the MCP process.
+        let total: i64 = c.query_row("SELECT COUNT(*) FROM ai_trace_steps", [], |r| r.get(0))?;
+        if total <= max {
+            return Ok(0);
+        }
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut total: i64 = tx.query_row("SELECT COUNT(*) FROM ai_trace_steps", [], |r| r.get(0))?;
+        let stale = now_ms() - 24 * 3600 * 1000;
+        let old: Vec<(String, i64)> = tx
+            .prepare(
+                "SELECT id, n FROM ( \
+                   SELECT t.id, (SELECT COUNT(*) FROM ai_trace_steps s WHERE s.trace_id = t.id) AS n, \
+                          COALESCE(t.ended_at, (SELECT MAX(s.started_at + COALESCE(s.duration_ms, 0)) FROM ai_trace_steps s WHERE s.trace_id = t.id), t.started_at) AS last, \
+                          t.ended_at IS NULL AS open \
+                   FROM ai_traces t) \
+                 WHERE open = 0 OR last < ?1 \
+                 ORDER BY open, last, id",
+            )?
+            .query_map([stale], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut gone = 0;
+        for (id, n) in old {
+            if total <= max {
+                break;
+            }
+            tx.execute("DELETE FROM ai_trace_steps WHERE trace_id = ?1", [&id])?;
+            tx.execute("DELETE FROM ai_traces WHERE id = ?1", [&id])?;
+            total -= n;
+            gone += 1;
+        }
+        tx.commit()?;
+        Ok(gone)
+    }
+
     /// MCP servers' traces (one per server process), newest first.
     pub fn ai_mcp_traces(&self, limit: u32) -> Result<Vec<AiTrace>> {
         self.ai_traces_where("t.caller = 'mcp' ORDER BY t.started_at DESC, t.id DESC LIMIT ?1", params![limit])
@@ -557,5 +600,30 @@ mod tests {
         let left: Vec<String> = ws.ai_mcp_traces(10).unwrap().into_iter().map(|t| t.id).collect();
         assert_eq!(left, ["busy"]);
         assert!(ws.ai_trace_steps("old", None, 10).unwrap().is_empty());
+    }
+
+    /// Past the cap, the traces that ended first go first (not those that
+    /// started first); an open one stays unless it has had no step for a day.
+    #[test]
+    fn the_step_cap_drops_the_oldest_ended_traces() {
+        let ws = Workspace::open_in_memory().unwrap();
+        let now = now_ms();
+        // (id, started, ended): "long" started first but ended last.
+        for (id, at, end) in [("a", 10, Some(20)), ("b", 11, Some(30)), ("long", 1, Some(40)), ("open", 0, None), ("c", 12, Some(50))] {
+            ws.ai_trace_open(&NewAiTrace { id: id.into(), caller: "app".into(), owner: "app:1".into(), ..Default::default() }).unwrap();
+            ws.ai_trace_add_steps(id, &(0..10).map(|i| NewAiStep { kind: "tool".into(), started_at: now + i, ..Default::default() }).collect::<Vec<_>>())
+                .unwrap();
+            ws.conn.lock().execute("UPDATE ai_traces SET started_at = ?2, ended_at = ?3 WHERE id = ?1", rusqlite::params![id, at, end]).unwrap();
+        }
+        assert_eq!(ws.ai_trace_cap(50).unwrap(), 0, "under the cap");
+        assert_eq!(ws.ai_trace_cap(30).unwrap(), 2, "a and b");
+        assert!(ws.ai_trace("a").unwrap().is_none() && ws.ai_trace("b").unwrap().is_none());
+        assert!(ws.ai_trace("long").unwrap().is_some(), "ended after b, though it started first");
+        assert_eq!(ws.ai_trace_cap(5).unwrap(), 2, "only ended ones go");
+        assert!(ws.ai_trace("open").unwrap().is_some());
+        // An open trace whose process was killed a day ago goes too.
+        ws.conn.lock().execute("UPDATE ai_trace_steps SET started_at = ?1 WHERE trace_id = 'open'", [now - 25 * 3600 * 1000]).unwrap();
+        assert_eq!(ws.ai_trace_cap(5).unwrap(), 1);
+        assert!(ws.ai_trace("open").unwrap().is_none());
     }
 }
