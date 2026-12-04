@@ -2645,6 +2645,14 @@ async fn a_sessions_server_id_waits_for_its_statement() {
     r.row_limit = None;
     let job = started(f.engine.run(r).unwrap());
     until_started(&f.sink, &job).await;
+    // The statement starts before its session is open (slow on Windows): wait for the session.
+    let key = (f.conn_id.clone(), "tab1".to_string());
+    for _ in 0..500 {
+        if f.engine.sessions.lock().contains_key(&key) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let e = f.engine.session_server_id(&f.conn_id, "tab1").await.unwrap_err();
     assert!(e.message.contains("A query is running"), "{e:?}");
     assert_eq!(f.engine.session_id_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
