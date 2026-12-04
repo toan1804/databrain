@@ -2,9 +2,9 @@
 //! §4.3). `#[ignore]`d: run with `cargo test -- --ignored` (CI's live job).
 //! Each database is skipped unless its `DATABRAIN_<DB>_HOST` is set. A
 //! statement runs in a tab; Server details then reads what the server kept
-//! of it, on the metadata session, with the session's id read on the
-//! first click, or says which privilege or setting is missing, from the
-//! server's own error.
+//! of it, on the metadata session (found by its text: "Find runs again on
+//! the server" is off), or says which privilege or setting is missing,
+//! from the server's own error.
 
 use std::sync::Arc;
 
@@ -65,7 +65,7 @@ fn connect(st: &AppState, env: &str, kind: ConnectorKind, user: &str) -> Option<
 }
 
 /// Run `sql` in tab `tab`; the request Server details gets for it (its
-/// trace's ids, the tab's session, from History).
+/// trace's ids, from History).
 async fn ran(st: &AppState, conn: &str, tab: &str, sql: &str) -> ServerDetailsRequest {
     let r = RunRequest {
         connection_id: conn.into(),
@@ -93,7 +93,6 @@ async fn ran(st: &AppState, conn: &str, tab: &str, sql: &str) -> ServerDetailsRe
     let h = st.workspace.list_history(&HistoryQuery { connection_id: Some(conn.into()), limit: Some(1), ..Default::default() }).unwrap().remove(0);
     let trace = api::history_trace(st, h.id).unwrap().expect("traced");
     ServerDetailsRequest {
-        session_key: Some(tab.into()),
         query_id: trace.server.and_then(|s| s.query_id),
         session_id: trace.session_id,
         sql: h.sql,
@@ -133,7 +132,7 @@ async fn server_details_on_real_servers() {
     if let Some(my) = connect(&st, "MYSQL", ConnectorKind::Mysql, "root") {
         tried += 1;
         let req = ran(&st, &my, "tab-my", "select table_name from information_schema.tables limit 3").await;
-        assert_eq!(req.session_id, None, "not read until asked");
+        assert_eq!(req.session_id, None, "not read with the setting off");
         let d = api::server_details(&st, &my, req).await.unwrap();
         let got = items(&d);
         assert!(got.iter().any(|(l, v)| l == "Rows sent" && v == "3"), "{got:?}");
@@ -151,12 +150,13 @@ async fn server_details_on_real_servers() {
         }
     }
 
-    // SQL Server: sa reads the plan cache's statistics.
+    // SQL Server: sa reads the plan cache's statistics (no literal: simple
+    // parameterization would cache it under another text).
     if let Some(ms) = connect(&st, "MSSQL", ConnectorKind::Mssql, "sa") {
         tried += 1;
-        let req = ran(&st, &ms, "tab-ms", "select name from sys.databases where database_id < 3").await;
+        let req = ran(&st, &ms, "tab-ms", "select name from sys.databases").await;
         let got = items(&api::server_details(&st, &ms, req).await.unwrap());
-        assert!(got.iter().any(|(l, v)| l == "Last run: rows" && v == "2"), "{got:?}");
+        assert!(got.iter().any(|(l, v)| l == "Last run: rows" && v.parse::<u64>().is_ok_and(|n| n >= 4)), "{got:?}");
     }
 
     // Oracle: system reads V$SQL.

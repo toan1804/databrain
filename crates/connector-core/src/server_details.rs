@@ -97,9 +97,14 @@ fn query_id(run: &RunRef) -> Option<&str> {
         .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')))
 }
 
-/// The user's name in a grant, or a placeholder.
-fn user_of(run: &RunRef) -> String {
-    run.user.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| "your_user".into())
+/// The user's name in a grant, or a placeholder: as it is where it reads
+/// the same unquoted (a plain name; lower case on PostgreSQL), else quoted.
+fn user_of(run: &RunRef, kind: ConnectorKind) -> String {
+    let Some(u) = run.user.as_deref().filter(|u| !u.is_empty()) else { return "your_user".into() };
+    let plain = u.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && (kind != ConnectorKind::Postgres || !u.chars().any(|c| c.is_ascii_uppercase()));
+    if plain { u.to_string() } else { quote_ident(kind, u) }
 }
 
 /// The run's start, in Unix seconds, a minute early (clocks differ).
@@ -141,10 +146,11 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
     let since = since_secs(run);
     Ok(match kind {
         ConnectorKind::Postgres if run.redshift => {
+            // SYS_QUERY_HISTORY.QUERY_TEXT: the first 4,000 characters.
             let lit = quote_literal_pg(prefix(run.sql.trim(), 4000));
             let by = match session_id(run) {
-                Some(pid) => format!("session_id = {pid}"),
-                None => format!("query_text = {lit}"),
+                Some(pid) => format!("session_id = {pid} AND query_text = {lit}"),
+                None => format!("user_id = current_user_id AND query_text = {lit}"),
             };
             Plan {
                 check: None,
@@ -152,7 +158,7 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
                     "SELECT query_id AS \"Query id\", status AS \"Status\", queue_time / 1000 AS \"Queued (ms)\", compile_time / 1000 AS \"Compile (ms)\", \
                      execution_time / 1000 AS \"Execution (ms)\", elapsed_time / 1000 AS \"Elapsed (ms)\", returned_rows AS \"Rows returned\", returned_bytes AS \"Bytes returned\" \
                      FROM sys_query_history WHERE {by} AND start_time >= TIMESTAMP 'epoch' + {since} * INTERVAL '1 second' \
-                     AND query_type <> 'UTILITY' ORDER BY ABS(DATEDIFF(ms, start_time, TIMESTAMP 'epoch' + {} * INTERVAL '1 millisecond')) LIMIT 1",
+                     ORDER BY ABS(DATEDIFF(ms, start_time, TIMESTAMP 'epoch' + {} * INTERVAL '1 millisecond')) LIMIT 1",
                     run.started_at_ms
                 ),
                 source: "SYS_QUERY_HISTORY",
@@ -165,39 +171,55 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
             let lit = quote_literal_pg(&run.sql);
             let mean = if v >= 13 { "mean_exec_time" } else { "mean_time" };
             let total = if v >= 13 { "total_exec_time" } else { "total_time" };
-            // PG 14+: the session's last query's id, while it is still this run.
-            let by_id = match session_id(run) {
-                Some(pid) if v >= 14 => format!("s.queryid = (SELECT a.query_id FROM pg_stat_activity a WHERE a.pid = {pid} AND a.query = {lit}) OR "),
-                _ => String::new(),
+            // PG 14+: the query id of the session whose last query is this
+            // text (read from the catalog session: the user's is left as it
+            // is), that session first when its pid is known.
+            let by_id = if v >= 14 {
+                let first = session_id(run).map(|pid| format!("(a.pid = {pid}) DESC, ")).unwrap_or_default();
+                format!(
+                    "s.queryid = (SELECT a.query_id FROM pg_stat_activity a WHERE a.query = {lit} AND a.pid <> pg_backend_pid() \
+                     AND a.usename = current_user AND a.datname = current_database() ORDER BY {first}a.state_change DESC LIMIT 1) OR "
+                )
+            } else {
+                String::new()
             };
             Plan {
                 check: None,
                 sql: format!(
                     "SELECT s.calls AS \"Calls\", round(s.{mean}::numeric, 2) AS \"Mean time (ms)\", round(s.{total}::numeric, 2) AS \"Total time (ms)\", \
                      s.rows AS \"Rows\", s.shared_blks_hit AS \"Shared blocks hit\", s.shared_blks_read AS \"Shared blocks read\" \
-                     FROM pg_stat_statements s WHERE {by_id}s.query = {lit} ORDER BY s.calls DESC LIMIT 1"
+                     FROM pg_stat_statements s WHERE ({by_id}s.query = {lit}) \
+                     AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND s.userid = (SELECT oid FROM pg_roles WHERE rolname = current_user) \
+                     ORDER BY s.calls DESC LIMIT 1"
                 ),
                 source: "pg_stat_statements",
                 note: Some("Totals for this query text over every run, not this run alone."),
-                not_found: "Not in pg_stat_statements: it keeps a query with its values replaced ($1), so DataBrain finds it by its session's last query, and that session has run another since (turn on \"Find runs again on the server\" in Settings → Queries).".into(),
+                not_found: "Not in pg_stat_statements: it keeps a query with its values replaced ($1), so DataBrain finds it by the session that ran it last, and that session has run another since.".into(),
             }
         }
         ConnectorKind::Mysql => {
             let lit = quote_string(&run.sql, kind);
             let thread = session_id(run).map(|t| format!("t.PROCESSLIST_ID = {t} AND ")).unwrap_or_default();
             Plan {
-                check: Some(("SELECT @@performance_schema".into(), performance_schema_off as Judge)),
+                check: Some((
+                    "SELECT @@performance_schema, (SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME = 'events_statements_history')".into(),
+                    performance_schema_off as Judge,
+                )),
+                // This user's other sessions; the text whole, or as far as
+                // the server kept it (performance_schema_max_sql_text_length,
+                // 1,024 by default); the newest run first.
                 sql: format!(
                     "SELECT ROUND(h.TIMER_WAIT / 1000000000, 2) AS `Time (ms)`, ROUND(h.LOCK_TIME / 1000000000, 2) AS `Lock time (ms)`, \
                      h.ROWS_EXAMINED AS `Rows examined`, h.ROWS_SENT AS `Rows sent`, h.CREATED_TMP_TABLES AS `Temporary tables`, \
                      h.CREATED_TMP_DISK_TABLES AS `Temporary tables on disk`, IF(h.NO_INDEX_USED = 1, 'yes', 'no') AS `No index used` \
                      FROM performance_schema.events_statements_history h JOIN performance_schema.threads t ON t.THREAD_ID = h.THREAD_ID \
-                     WHERE {thread}CHAR_LENGTH(h.SQL_TEXT) > 0 AND LEFT({lit}, CHAR_LENGTH(h.SQL_TEXT)) = h.SQL_TEXT \
-                     ORDER BY h.EVENT_ID DESC LIMIT 1"
+                     WHERE {thread}t.PROCESSLIST_ID <> CONNECTION_ID() AND t.PROCESSLIST_USER = SUBSTRING_INDEX(USER(), '@', 1) \
+                     AND (h.SQL_TEXT = {lit} OR (CHAR_LENGTH(h.SQL_TEXT) >= 1024 AND LEFT({lit}, CHAR_LENGTH(h.SQL_TEXT)) = h.SQL_TEXT)) \
+                     ORDER BY h.TIMER_START DESC LIMIT 1"
                 ),
                 source: "performance_schema",
                 note: Some("This run, as the server timed it."),
-                not_found: "No longer in the server's recent history: it keeps the last 10 statements of each session.".into(),
+                not_found: "No longer in the server's recent history: it keeps the last 10 statements of each session, while the session is open.".into(),
             }
         }
         ConnectorKind::Mssql => {
@@ -215,14 +237,15 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
                      qs.last_worker_time / 1000.0 AS [Last run: CPU (ms)], qs.last_logical_reads AS [Last run: logical reads], \
                      qs.last_rows AS [Last run: rows], qs.total_elapsed_time / 1000.0 AS [All runs: elapsed (ms)] \
                      FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t \
-                     WHERE SUBSTRING(t.text, qs.statement_start_offset / 2 + 1, \
+                     WHERE qs.last_execution_time >= DATEADD(minute, DATEDIFF(minute, GETUTCDATE(), GETDATE()), DATEADD(second, {since}, '19700101')) \
+                     AND (SUBSTRING(t.text, qs.statement_start_offset / 2 + 1, \
                        (CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2 + 1) = {lit} \
-                       OR t.text = {lit} \
+                       OR t.text = {lit}) \
                      ORDER BY {first}qs.last_execution_time DESC"
                 ),
                 source: "sys.dm_exec_query_stats",
                 note: Some("The last run of this statement on the server (its plan may have been run by others since)."),
-                not_found: "Not in the server's plan cache: it may have been evicted, or the statement was sent differently.".into(),
+                not_found: "Not in the server's plan cache: it may have been evicted, or SQL Server cached it with its values made parameters (simple parameterization).".into(),
             }
         }
         ConnectorKind::Oracle => {
@@ -238,7 +261,7 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
                     "SELECT s.executions AS \"Executions\", ROUND(s.elapsed_time / 1000 / GREATEST(s.executions, 1), 1) AS \"Elapsed per run (ms)\", \
                      ROUND(s.cpu_time / 1000 / GREATEST(s.executions, 1), 1) AS \"CPU per run (ms)\", ROUND(s.elapsed_time / 1000, 1) AS \"Elapsed, all runs (ms)\", \
                      s.buffer_gets AS \"Buffer gets\", s.disk_reads AS \"Disk reads\", s.rows_processed AS \"Rows\", s.sql_id AS \"SQL id\" \
-                     FROM v$sql s WHERE s.sql_text = {lit} ORDER BY {first}s.last_active_time DESC FETCH FIRST 1 ROWS ONLY"
+                     FROM v$sql s WHERE s.sql_text = {lit} AND s.parsing_user_id = UID ORDER BY {first}s.last_active_time DESC FETCH FIRST 1 ROWS ONLY"
                 ),
                 source: "V$SQL",
                 note: Some("Per run (averaged over every run of this statement) and in total."),
@@ -254,8 +277,8 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
                 check: None,
                 sql: format!(
                     "SELECT query_duration_ms AS `Duration (ms)`, read_rows AS `Rows read`, read_bytes AS `Bytes read`, result_rows AS `Rows returned`, \
-                     memory_usage AS `Peak memory (bytes)` FROM system.query_log \
-                     WHERE {by} AND type = 'QueryFinish' AND event_date >= toDate(fromUnixTimestamp({since})) AND event_time >= fromUnixTimestamp({since}) \
+                     memory_usage AS `Peak memory (bytes)`, if(type = 'QueryFinish', 'finished', 'failed') AS `Status` FROM system.query_log \
+                     WHERE {by} AND type IN ('QueryFinish', 'ExceptionWhileProcessing') AND event_date >= toDate(fromUnixTimestamp({since})) AND event_time >= fromUnixTimestamp({since}) \
                      ORDER BY event_time DESC LIMIT 1"
                 ),
                 source: "system.query_log",
@@ -285,13 +308,21 @@ pub fn plan(kind: ConnectorKind, run: &RunRef, version: &str) -> std::result::Re
     })
 }
 
-/// MySQL and MariaDB: `@@performance_schema` off.
+/// MySQL and MariaDB: `@@performance_schema` off, or its statement
+/// history not kept (the `events_statements_history` consumer).
 fn performance_schema_off(row: &[Option<String>], _: &RunRef) -> Option<ServerDetails> {
     let on = row.first().and_then(|v| v.as_deref()).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
-    (!on).then(|| {
-        ServerDetails::missing(
+    if !on {
+        return Some(ServerDetails::missing(
             "performance_schema is off on this server (MariaDB's default), so it keeps no statement statistics.",
             Some("# In the server's config, under [mysqld], then restart the server:\nperformance_schema=ON".into()),
+        ));
+    }
+    let history = row.get(1).and_then(|v| v.as_deref()).is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+    (!history).then(|| {
+        ServerDetails::missing(
+            "performance_schema is on, but it doesn't keep each session's recent statements (the events_statements_history consumer is off).",
+            Some("UPDATE performance_schema.setup_consumers SET ENABLED = 'YES' WHERE NAME = 'events_statements_history';\n# To keep it after a restart, under [mysqld]:\nperformance-schema-consumer-events-statements-history=ON".into()),
         )
     })
 }
@@ -302,7 +333,7 @@ fn performance_schema_off(row: &[Option<String>], _: &RunRef) -> Option<ServerDe
 pub fn refusal(kind: ConnectorKind, e: &ConnectorError, run: &RunRef, version: &str) -> Option<ServerDetails> {
     let code = e.code.as_deref().unwrap_or("");
     let msg = e.message.to_ascii_lowercase();
-    let user = user_of(run);
+    let user = user_of(run, kind);
     match kind {
         ConnectorKind::Postgres if run.redshift => (code == "42501" || msg.contains("permission denied"))
             .then(|| ServerDetails::missing("Your user can't read SYS_QUERY_HISTORY.", Some(format!("GRANT ROLE sys:monitor TO {user};")))),
@@ -326,19 +357,21 @@ pub fn refusal(kind: ConnectorKind, e: &ConnectorError, run: &RunRef, version: &
             }
         }
         ConnectorKind::Mysql => (code.starts_with("1142") || code.starts_with("1044") || msg.contains("command denied")).then(|| {
+            let name = run.user.as_deref().filter(|u| !u.is_empty()).unwrap_or("your_user");
             ServerDetails::missing(
                 "Your user can't read performance_schema.",
-                Some(format!("GRANT SELECT ON performance_schema.* TO '{}'@'%';", user.replace('\'', "''"))),
+                Some(format!("GRANT SELECT ON performance_schema.* TO {}@'%';", quote_string(name, kind))),
             )
         }),
         ConnectorKind::Mssql => {
             (code.starts_with("297 ") || code.starts_with("300 ") || msg.contains("view server state") || msg.contains("view server performance state")).then(
                 || {
                     let new = major(version, "SQL Server").is_some_and(|y| y >= 2022);
+                    let login = quote_ident(kind, run.user.as_deref().filter(|u| !u.is_empty()).unwrap_or("your_login"));
                     let (what, grant) = if new {
-                        ("VIEW SERVER PERFORMANCE STATE", format!("GRANT VIEW SERVER PERFORMANCE STATE TO [{user}];"))
+                        ("VIEW SERVER PERFORMANCE STATE", format!("GRANT VIEW SERVER PERFORMANCE STATE TO {login};"))
                     } else {
-                        ("VIEW SERVER STATE", format!("GRANT VIEW SERVER STATE TO [{user}];"))
+                        ("VIEW SERVER STATE", format!("GRANT VIEW SERVER STATE TO {login};"))
                     };
                     ServerDetails::missing(format!("Your login can't read query statistics: it needs {what}."), Some(grant))
                 },
@@ -447,7 +480,10 @@ mod tests {
         let mut r = run("select * from t");
         r.session_id = Some("4242".into());
         let pg = plan(ConnectorKind::Postgres, &r, "PostgreSQL 16.2 on aarch64").unwrap();
-        assert!(pg.sql.contains("pg_stat_statements") && pg.sql.contains("a.pid = 4242") && pg.sql.contains("mean_exec_time"), "{}", pg.sql);
+        assert!(pg.sql.contains("pg_stat_statements") && pg.sql.contains("(a.pid = 4242) DESC") && pg.sql.contains("mean_exec_time"), "{}", pg.sql);
+        // Without the id: the session whose last query it is, never the catalog session itself.
+        let no_id = plan(ConnectorKind::Postgres, &run("select * from t"), "PostgreSQL 16.2").unwrap();
+        assert!(no_id.sql.contains("a.pid <> pg_backend_pid()") && !no_id.sql.contains("DESC, a.state_change"), "{}", no_id.sql);
         let pg12 = plan(ConnectorKind::Postgres, &r, "PostgreSQL 12.9").unwrap();
         assert!(pg12.sql.contains("mean_time") && !pg12.sql.contains("query_id"), "{}", pg12.sql);
         r.redshift = true;
@@ -456,6 +492,8 @@ mod tests {
         r.redshift = false;
         let my = plan(ConnectorKind::Mysql, &r, "").unwrap();
         assert!(my.sql.contains("events_statements_history") && my.sql.contains("PROCESSLIST_ID = 4242") && my.check.is_some());
+        // Not a newer, shorter statement that starts the same: the text whole unless the server cut it.
+        assert!(my.sql.contains("h.SQL_TEXT = 'select * from t' OR (CHAR_LENGTH(h.SQL_TEXT) >= 1024"), "{}", my.sql);
         assert!(plan(ConnectorKind::Mssql, &r, "").unwrap().sql.contains("session_id = 4242"));
         assert!(plan(ConnectorKind::Oracle, &r, "").unwrap().sql.contains("x.sid = 4242"));
         r.query_id = Some("q-1".into());
@@ -470,9 +508,12 @@ mod tests {
     fn performance_schema_off_is_explained() {
         let p = plan(ConnectorKind::Mysql, &run("select 1"), "").unwrap();
         let (_, judge) = p.check.unwrap();
-        assert!(judge(&[Some("1".into())], &run("x")).is_none());
-        let off = judge(&[Some("0".into())], &run("x"));
+        assert!(judge(&[Some("1".into()), Some("YES".into())], &run("x")).is_none());
+        let off = judge(&[Some("0".into()), None], &run("x"));
         assert!(matches!(&off, Some(ServerDetails::Missing { grant: Some(g), .. }) if g.contains("performance_schema=ON")), "{off:?}");
+        // On, but not keeping each session's statements.
+        let no_history = judge(&[Some("1".into()), Some("NO".into())], &run("x"));
+        assert!(matches!(&no_history, Some(ServerDetails::Missing { grant: Some(g), .. }) if g.contains("events_statements_history")), "{no_history:?}");
     }
 
     /// Each missing privilege, from the server's own error, with the grant
@@ -515,6 +556,19 @@ mod tests {
         rs.redshift = true;
         assert!(
             matches!(refusal(ConnectorKind::Postgres, &e("42501", "permission denied for relation sys_query_history"), &rs, ""), Some(ServerDetails::Missing { grant: Some(g), .. }) if g.contains("sys:monitor"))
+        );
+        // A user name that isn't a plain one is quoted as the database quotes it.
+        let odd = RunRef { user: Some("Ann]x'".into()), ..r.clone() };
+        let g = |kind, err: ConnectorError, version: &str| match refusal(kind, &err, &odd, version) {
+            Some(ServerDetails::Missing { grant, .. }) => grant.unwrap_or_default(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(g(ConnectorKind::Mssql, e("297 (line 1)", "x"), "").as_str(), "GRANT VIEW SERVER STATE TO [Ann]]x'];");
+        assert_eq!(g(ConnectorKind::Mysql, e("1142 (42000)", "x"), "").as_str(), "GRANT SELECT ON performance_schema.* TO 'Ann]x'''@'%';");
+        assert_eq!(g(ConnectorKind::Postgres, e("42501", "permission denied"), "").as_str(), "GRANT pg_read_all_stats TO \"Ann]x'\";");
+        let upper = RunRef { user: Some("Ann".into()), ..r.clone() };
+        assert!(
+            matches!(refusal(ConnectorKind::Postgres, &e("42501", "permission denied"), &upper, ""), Some(ServerDetails::Missing { grant: Some(g), .. }) if g == "GRANT pg_read_all_stats TO \"Ann\";")
         );
         // Not a privilege: as the server wrote it.
         assert_eq!(refusal(ConnectorKind::Postgres, &e("57P01", "terminating connection due to administrator command"), &r, ""), None);

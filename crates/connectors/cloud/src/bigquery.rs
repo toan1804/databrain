@@ -676,7 +676,8 @@ impl Session for BqSession {
         self.0.dry_run(sql).await.map(Some)
     }
 
-    /// Server details: `jobs.get` for the run's job (free).
+    /// Server details: `jobs.get` for the run's job (free), in the
+    /// connection's location (a job that ran elsewhere is not found there).
     async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
         use databrain_connector_core::ServerDetails;
         let Some(id) = run.query_id.as_deref().filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) else {

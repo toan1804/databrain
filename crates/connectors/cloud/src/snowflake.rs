@@ -941,7 +941,7 @@ impl Session for SfSession {
         if !run.confirmed {
             let lit = databrain_connector_core::sql::quote_string(&wh, ConnectorKind::Snowflake);
             let (names, rows) = query_table(self, databrain_connector_core::Statement::internal(&format!("SHOW WAREHOUSES LIKE {lit}"))).await?;
-            if warehouse_suspended(&names, &rows) {
+            if warehouse_suspended(&names, &rows, &wh) {
                 return Ok(ServerDetails::Confirm {
                     message: format!(
                         "Reading query history needs the warehouse {wh}, which is suspended: reading it resumes the warehouse, which uses credits."
@@ -1272,10 +1272,15 @@ fn explain_global_stats(raw: &str) -> CostEstimate {
     }
 }
 
-/// `SHOW WAREHOUSES` says the warehouse is suspended (its `state` column).
-fn warehouse_suspended(names: &[String], rows: &[Vec<Option<String>>]) -> bool {
-    let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case("state")) else { return false };
-    rows.first().and_then(|r| r.get(i).cloned().flatten()).is_some_and(|s| s.eq_ignore_ascii_case("SUSPENDED") || s.eq_ignore_ascii_case("SUSPENDING"))
+/// `SHOW WAREHOUSES` says warehouse `wh` is suspended (its row by name:
+/// `LIKE` takes `_` for any character; its `state` column).
+fn warehouse_suspended(names: &[String], rows: &[Vec<Option<String>>], wh: &str) -> bool {
+    let col = |n: &str| names.iter().position(|c| c.eq_ignore_ascii_case(n));
+    let (Some(name), Some(state)) = (col("name"), col("state")) else { return false };
+    rows.iter()
+        .find(|r| r.get(name).cloned().flatten().is_some_and(|n| n.eq_ignore_ascii_case(wh)))
+        .and_then(|r| r.get(state).cloned().flatten())
+        .is_some_and(|s| s.eq_ignore_ascii_case("SUSPENDED") || s.eq_ignore_ascii_case("SUSPENDING"))
 }
 
 #[cfg(test)]
@@ -1456,7 +1461,8 @@ mod literal_tests {
                 let data = if body.contains("CURRENT_WAREHOUSE") {
                     json!({"rowtype": [{"name": "W"}], "rowset": [["WH"]]})
                 } else if body.contains("SHOW WAREHOUSES") {
-                    json!({"rowtype": [{"name": "name"}, {"name": "state"}], "rowset": [["WH", "SUSPENDED"]]})
+                    // `LIKE 'WH'`: `_` would match others too; the one by name counts.
+                    json!({"rowtype": [{"name": "name"}, {"name": "state"}], "rowset": [["WHX", "STARTED"], ["WH", "SUSPENDED"]]})
                 } else {
                     json!({"rowtype": [{"name": "Execution (ms)"}, {"name": "Bytes scanned"}], "rowset": [["120", "4096"]]})
                 };

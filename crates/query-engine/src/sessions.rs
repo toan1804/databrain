@@ -173,7 +173,9 @@ impl QueryEngine {
     }
 
     /// The id on the server of the session `session_key` of `connection_id`
-    /// uses, read now if it wasn't (Server details' first click). `None`:
+    /// uses, read now if it wasn't (the live tests check `session_id_sql`
+    /// with it; Server details doesn't: the read would change what the
+    /// session says of its last statement). `None`:
     /// no such session open, or the database has no such id. Refused while
     /// a statement runs in that session (the read never runs beside one).
     pub async fn session_server_id(&self, connection_id: &str, session_key: &str) -> Result<Option<String>> {

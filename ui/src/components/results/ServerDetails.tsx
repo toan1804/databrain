@@ -13,14 +13,11 @@ export interface DetailsTarget {
   sql: string;
   startedAt: number;
   durationMs: number;
-  /** The tab it ran in: its session's id is read on the first click when the trace has none. */
-  sessionKey?: string;
 }
 
 /** The request for `target`'s run, with its trace's ids. */
 export function detailsRequest(target: DetailsTarget, trace: QueryTrace, confirmed = false): ServerDetailsRequest {
   return {
-    session_key: target.sessionKey ?? null,
     query_id: trace.server?.query_id ?? null,
     session_id: trace.session_id ?? null,
     sql: target.sql,
@@ -79,7 +76,7 @@ export function ServerDetails({ target, trace }: { target: DetailsTarget; trace:
           {answer.kind === "confirm" && (
             <div className="flex items-center gap-2">
               <p className="flex-1 text-muted">{answer.message}</p>
-              <button type="button" className="btn-ghost border border-line px-2 py-0.5" onClick={() => void read(true)}>
+              <button type="button" className="btn-ghost border border-line px-2 py-0.5" disabled={busy} onClick={() => void read(true)}>
                 Read anyway
               </button>
             </div>

@@ -13,7 +13,7 @@ type StatementRun = import("../../store").StatementRun;
 type TabRun = import("../../store").TabRun;
 
 const trace = { phases: [{ phase: "server", start_us: 0, us: 9000 }], server: { query_id: "q-1" }, session_id: "4242" } as never;
-const target = { connectionId: "pg", sql: "select 1", startedAt: 1000, durationMs: 9, sessionKey: "tab1" };
+const target = { connectionId: "pg", sql: "select 1", startedAt: 1000, durationMs: 9 };
 
 beforeEach(() => {
   useStore.setState({ toast: vi.fn(), slowQuerySeconds: 0 });
@@ -32,7 +32,6 @@ describe("Server details", () => {
     expect(asked).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /Server details/ }));
     expect(asked).toHaveBeenCalledWith("pg", {
-      session_key: "tab1",
       query_id: "q-1",
       session_id: "4242",
       sql: "select 1",
@@ -80,16 +79,16 @@ describe("Server details", () => {
     expect(await screen.findByText("terminating connection due to administrator command")).toBeInTheDocument();
   });
 
-  it("is under each finished statement in Messages, on its tab's session; not for a combined query's join", () => {
+  it("is under each finished statement in Messages; not for a combined query's join", () => {
     const stmt = (t: unknown) =>
       ({ status: "done", notices: [], durationMs: 9, startedAt: 1000, rowsAffected: null, plan: { index: 0, sql: "select 1", start: 0, end: 8 }, trace: t }) as unknown as StatementRun;
     const run = (s: StatementRun) => ({ jobId: "j", running: false, startedAt: 0, statements: [s] }) as unknown as TabRun;
-    const { rerender } = render(<Messages run={run(stmt(trace))} tabId="tab1" connectionId="pg" />);
+    const { rerender } = render(<Messages run={run(stmt(trace))} connectionId="pg" />);
     expect(screen.getByRole("button", { name: /Server details/ })).toBeInTheDocument();
-    rerender(<Messages run={run(stmt({ ...(trace as object), combined: { parts: [] } }))} tabId="tab1" connectionId="pg" />);
+    rerender(<Messages run={run(stmt({ ...(trace as object), combined: { parts: [] } }))} connectionId="pg" />);
     expect(screen.queryByRole("button", { name: /Server details/ })).toBeNull();
     // No connection (Results): nothing to ask.
-    rerender(<Messages run={run(stmt(trace))} tabId="tab1" />);
+    rerender(<Messages run={run(stmt(trace))} />);
     expect(screen.queryByRole("button", { name: /Server details/ })).toBeNull();
   });
 });

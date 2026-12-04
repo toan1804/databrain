@@ -396,7 +396,12 @@ impl Session for MongoSession {
     /// tag (`comment`) in the connection's database's `system.profile`.
     async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
         use databrain_connector_core::ServerDetails;
-        let Some(tag) = run.query_id.as_deref().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) else {
+        // DataBrain's tags: `databrain:<hex>`.
+        let Some(tag) = run
+            .query_id
+            .as_deref()
+            .filter(|t| !t.is_empty() && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')))
+        else {
             return Ok(ServerDetails::NotFound { message: "This command has no tag to find it by (MongoDB before 4.4, or a comment of your own).".into() });
         };
         let Ok(db) = self.db(None) else {
@@ -417,7 +422,8 @@ impl Session for MongoSession {
         }
         let found = db
             .collection::<Document>("system.profile")
-            .find_one(doc! {"$or": [{"command.comment": tag}, {"originatingCommand.comment": tag}]})
+            // The command itself, not a getMore of its cursor.
+            .find_one(doc! {"command.comment": tag, "op": {"$ne": "getmore"}})
             .sort(doc! {"ts": -1})
             .await;
         match found {
@@ -675,7 +681,7 @@ mod tests {
         q("db.runCommand({profile: 0})").await.unwrap();
         let (_, report) = q("db.t.find({a: 1})").await.unwrap();
         let run = RunRef { query_id: report.query_id.clone(), ..Default::default() };
-        assert!(run.query_id.is_some(), "tagged");
+        assert!(run.query_id.as_deref().is_some_and(|t| t.starts_with("databrain:")), "tagged: {run:?}");
         assert!(matches!(s.server_details(&run).await.unwrap(), ServerDetails::Missing { grant: Some(g), .. } if g.contains("setProfilingLevel")));
         // Every command recorded (slowms 0 at level 1 would do too).
         q("db.runCommand({profile: 2})").await.unwrap();

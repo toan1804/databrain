@@ -130,14 +130,14 @@ export function DoneView({ stmt }: { stmt: StatementRun }) {
   );
 }
 
-/** Where statement `s` of `run` ran, for Server details (a part: its own connection, no tab session). */
-function detailsOf(run: TabRun, s: StatementRun, tabId?: string, tabConnection?: string | null) {
+/** Where statement `s` of `run` ran, for Server details (a part: its own connection). */
+function detailsOf(run: TabRun, s: StatementRun, tabConnection?: string | null) {
   const connectionId = s.part ? s.output?.connection_id : (run.connectionId ?? tabConnection ?? undefined);
   if (!connectionId || s.startedAt === undefined || s.durationMs === undefined || (s.status !== "done" && s.status !== "error")) return undefined;
-  return { connectionId, sql: s.plan.sql, startedAt: s.startedAt, durationMs: s.durationMs, sessionKey: s.part ? undefined : (run.sessionKey ?? tabId) };
+  return { connectionId, sql: s.plan.sql, startedAt: s.startedAt, durationMs: s.durationMs };
 }
 
-export function Messages({ run, tabId, connectionId }: { run: TabRun; tabId?: string; connectionId?: string | null }) {
+export function Messages({ run, connectionId }: { run: TabRun; connectionId?: string | null }) {
   const slowMs = useStore((s) => s.slowQuerySeconds) * 1000;
   return (
     <div className="h-full overflow-auto p-3 font-mono text-[12px] select-text">
@@ -170,7 +170,7 @@ export function Messages({ run, tabId, connectionId }: { run: TabRun; tabId?: st
             <details className="mt-1 pl-6" open={slowMs > 0 && (s.durationMs ?? 0) >= slowMs}>
               <summary className="cursor-pointer font-sans text-[11.5px] text-muted select-none">Trace</summary>
               <div className="mt-1 max-w-xl">
-                <TraceView trace={s.trace} durationMs={s.durationMs} details={detailsOf(run, s, tabId, connectionId)} />
+                <TraceView trace={s.trace} durationMs={s.durationMs} details={detailsOf(run, s, connectionId)} />
               </div>
             </details>
           )}

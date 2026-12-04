@@ -2,15 +2,13 @@
 
 /**
  * The run Server details looks up, as the app knows it: its trace's ids,
- * its text and times, and the session it ran in when that may still be
- * open (a tab's).
+ * its text and times. Nothing runs on the session it ran in: reading
+ * that session's id there would change what it says of its last
+ * statement (MySQL's `ROW_COUNT()`, SQL Server's `@@ROWCOUNT`, the
+ * statement PostgreSQL and Oracle show for it). Without the id ("Find runs
+ * again on the server" off) the run is found by its text.
  */
-export type ServerDetailsRequest = { 
-/**
- * The tab (session key) it ran in: its session's server id is read
- * now when the trace has none (the first click).
- */
-session_key?: string | null, query_id?: string | null, session_id?: string | null, sql: string, started_at_ms: number, duration_ms: number, 
+export type ServerDetailsRequest = { query_id?: string | null, session_id?: string | null, sql: string, started_at_ms: number, duration_ms: number, 
 /**
  * The user agreed to what it costs (a [`ServerDetails::Confirm`]).
  */

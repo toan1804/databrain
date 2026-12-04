@@ -2745,11 +2745,10 @@ impl Session for DetailsSession {
     }
 }
 
-/// Server details runs on the metadata session, never the tab's; the
-/// session's server id comes from the trace, else is read on the first
-/// click while the tab's session is open (none open: matched by text);
-/// the user is the connection's. A database with no server answers
-/// without opening a session.
+/// Server details runs on the metadata session, never the tab's (nothing
+/// runs there, not even a read of its id: matched by text without the
+/// trace's id); the user is the connection's. A database with no server
+/// answers without opening a session.
 #[tokio::test]
 async fn server_details_ask_the_metadata_session() {
     use crate::ServerDetailsRequest;
@@ -2773,8 +2772,7 @@ async fn server_details_ask_the_metadata_session() {
         })
         .unwrap();
     let engine = QueryEngine::new(reg, ws, Arc::new(MemoryStore::default()), Arc::new(ResultStore::new()), Arc::new(CollectingSink::default()));
-    let req = |key: Option<&str>, sid: Option<&str>| ServerDetailsRequest {
-        session_key: key.map(str::to_string),
+    let req = |_: Option<&str>, sid: Option<&str>| ServerDetailsRequest {
         session_id: sid.map(str::to_string),
         query_id: None,
         sql: "select 1".into(),
@@ -2782,18 +2780,16 @@ async fn server_details_ask_the_metadata_session() {
         duration_ms: 2,
         confirmed: false,
     };
-    // No tab session open: nothing to read the id from.
-    engine.server_details(&p.id, req(Some("tab1"), None)).await.unwrap();
-    // The tab's session open: its id read now.
+    // The tab's session open, its id not in the trace: not read there.
     let tab = engine.session(&p.id, "tab1").await.unwrap();
     engine.server_details(&p.id, req(Some("tab1"), None)).await.unwrap();
     // The trace's id: used as it is.
     engine.server_details(&p.id, req(Some("tab1"), Some("77"))).await.unwrap();
     let got = asked.lock().clone();
-    assert_eq!(got.iter().map(|(_, r)| r.session_id.as_deref()).collect::<Vec<_>>(), [None, Some("4242"), Some("77")]);
+    assert_eq!(got.iter().map(|(_, r)| r.session_id.as_deref()).collect::<Vec<_>>(), [None, Some("77")]);
     assert!(got.iter().all(|(_, r)| r.user.as_deref() == Some("ann") && !r.redshift));
-    // Every read on the one metadata session (the first opened), not the tab's.
-    assert!(got.iter().all(|(s, _)| *s == 0), "{:?}", got.iter().map(|(s, _)| s).collect::<Vec<_>>());
+    // Every read on the one metadata session (opened after the tab's), not the tab's.
+    assert!(got.iter().all(|(s, _)| *s == 1), "{:?}", got.iter().map(|(s, _)| s).collect::<Vec<_>>());
     drop(tab);
 
     // No server: answered without a session.

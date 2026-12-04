@@ -306,14 +306,15 @@ the run again (§4.3), is read only when the user asks (§4.4's setting).
 
 When the session's server id is read:
 
-- **Default (setting off):** on the first Server details click for a
-  run, on the session that ran it, if that session is still open. If it
-  is running another statement, the button waits for it to end (with
-  Cancel) rather than run beside it. If the session has closed (idle
-  timeout, the tab closed, a reconnect), the button says so: "The session
-  that ran this has closed, so the server can't match it to this run. Turn
-  on 'Find runs again on the server' in Settings → Queries to keep this
-  for later runs." What can still be matched without it is shown (below).
+- **Default (setting off):** never. *Changed while building:* the design
+  read it on the first Server details click, on the session that ran the
+  run; that read is itself a statement there, and it changes what the
+  session says of its last one (MySQL's `ROW_COUNT()` and `SHOW WARNINGS`,
+  SQL Server's `@@ROWCOUNT`, the query PostgreSQL's `pg_stat_activity`
+  and Oracle's `PREV_SQL_ID` show for it), and holds the tab while it
+  runs. Server details now runs nothing on the user's session: without
+  the id it finds the run by its text from the metadata session (below),
+  PostgreSQL through the session whose last query is that text.
 - **Setting on:** when each session opens, with the session's setup
   statements where the connector has some (time zone, `SET` options),
   else as one small query. Never per statement.
@@ -323,7 +324,8 @@ where the server keeps statistics by text: PostgreSQL
 (`pg_stat_statements`), SQL Server (`sys.dm_exec_query_stats`), Oracle
 (`V$SQL` by `SQL_FULLTEXT`) and Redshift (`SYS_QUERY_HISTORY` by text and
 start time). Those are totals for that text, said so. MySQL and MariaDB
-keep recent statements per session only, so they need it.
+keep each open session's recent statements: without the id, this user's
+sessions are searched for the text, the newest run first.
 
 DataBrain never adds a comment to the SQL to find a run again: on Oracle
 and SQL Server a different text is a new cursor and a new plan.
@@ -399,8 +401,7 @@ them without a restart:
   audit is a safety record, not a trace).
 - **Find runs again on the server** (`trace_session_ids`, default off):
   reads the session's server id when each session opens (§4.2), so Server
-  details works after the session has closed. Off: the id is read on the
-  first click, while the session is still open. Its help text says what
+  details finds the run by its session. Off: by its text (§4.2). Its help text says what
   it costs: one small query per new session on MySQL/MariaDB,
   PostgreSQL/Redshift, SQL Server and Oracle.
 
@@ -695,8 +696,7 @@ counted in `ai_usage`; they get no trace (v1).
    History filters, retention and the 50,000-step cap.
 6. **Server details button.** `Session::server_details` for every
    connector (§4.3's table), its UI, and the refusal for the assistant and
-   MCP (tested both ways). The first-click id read (session open, busy
-   then idle, closed), the text match without an id, and each missing
+   MCP (tested both ways). The text match without an id, and each missing
    privilege's message and grant statement (from the server's real error
    in the live job, with a login lacking it). Live tests in CI for the
    servers the live job runs; mocks for the cloud ones; each

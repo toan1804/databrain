@@ -27,6 +27,8 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 
 - Inline completion and test data's "Generate values with AI" get no trace (single calls counted in `ai_usage`, §3.5).
 - A provider's rate limit on a refused request (429 with Retry-After) is in the step's error text, not in its report.
+- Server details without the session's id ("Find runs again on the server" off) finds a run by its text: on SQL Server a statement cached with its values made parameters (simple parameterization) isn't found; on PostgreSQL only while the session's last query is still that text, else a statement with no literal (`pg_stat_statements` replaces them).
+- Server details asks BigQuery for a job in the connection's location (a job that ran in another region isn't found), and MongoDB's profiler in the connection's database (a command on another database through `use` isn't found).
 
 - A combined query's join trace has its parts and the join, not yet the pushdown describes or each part's load into DuckDB (§4.1).
 - Databricks' renewed result links and the Oracle thin helper's own exec and fetch times aren't in the trace's server report yet (§4.2): the download code has no way to the stream.
