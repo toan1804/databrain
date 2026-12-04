@@ -128,6 +128,51 @@ fn err(e: mongodb::error::Error) -> ConnectorError {
     }
 }
 
+/// A user that may not read `system.profile` or set the profiler
+/// (Unauthorized, 13): the role to grant.
+fn profile_refusal(e: &mongodb::error::Error, run: &databrain_connector_core::RunRef, db: &str) -> Option<databrain_connector_core::ServerDetails> {
+    let code = match &*e.kind {
+        mongodb::error::ErrorKind::Command(c) => c.code,
+        _ => return None,
+    };
+    (code == 13).then(|| refused_profile(run, db))
+}
+
+fn refused_profile(run: &databrain_connector_core::RunRef, db: &str) -> databrain_connector_core::ServerDetails {
+    let user = run.user.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| "your_user".into());
+    databrain_connector_core::ServerDetails::Missing {
+        message: format!("Your user can't read the profiler's record (system.profile) of the database {db}."),
+        grant: Some(format!(
+            "use {db}\ndb.grantRolesToUser({}, [{{ role: 'dbAdmin', db: {} }}])",
+            serde_json::to_string(&user).unwrap_or_default(),
+            serde_json::to_string(db).unwrap_or_default()
+        )),
+    }
+}
+
+/// Server details from a `system.profile` document.
+fn profile_details(d: &Document) -> databrain_connector_core::ServerDetails {
+    use databrain_connector_core::DetailItem;
+    let num = |k: &str| match d.get(k) {
+        Some(Bson::Int32(n)) => Some(n.to_string()),
+        Some(Bson::Int64(n)) => Some(n.to_string()),
+        Some(Bson::Double(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let mut items = Vec::new();
+    for (label, key) in
+        [("Time (ms)", "millis"), ("Documents examined", "docsExamined"), ("Keys examined", "keysExamined"), ("Documents returned", "nreturned")]
+    {
+        if let Some(value) = num(key) {
+            items.push(DetailItem { label: label.into(), value });
+        }
+    }
+    if let Ok(p) = d.get_str("planSummary") {
+        items.push(DetailItem { label: "Plan".into(), value: p.to_string() });
+    }
+    databrain_connector_core::ServerDetails::Found { source: "system.profile".into(), items, note: None }
+}
+
 pub struct MongoSession {
     client: mongodb::Client,
     /// The connection's database (`db.` refers to it).
@@ -347,6 +392,51 @@ impl Session for MongoSession {
         databrain_connector_core::TxState::None
     }
 
+    /// Server details: the profiler's record of the command, found by its
+    /// tag (`comment`) in the connection's database's `system.profile`.
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
+        use databrain_connector_core::ServerDetails;
+        // DataBrain's tags: `databrain:<hex>`.
+        let Some(tag) = run
+            .query_id
+            .as_deref()
+            .filter(|t| !t.is_empty() && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')))
+        else {
+            return Ok(ServerDetails::NotFound { message: "This command has no tag to find it by (MongoDB before 4.4, or a comment of your own).".into() });
+        };
+        let Ok(db) = self.db(None) else {
+            return Ok(ServerDetails::NotFound {
+                message: "The profiler keeps a record per database: set the connection's database to look the command up there.".into(),
+            });
+        };
+        let name = db.name().to_string();
+        let level = match db.run_command(doc! {"profile": -1}).await {
+            Ok(d) => d.get_i32("was").ok().or_else(|| d.get_f64("was").ok().map(|f| f as i32)).unwrap_or(0),
+            Err(e) => return profile_refusal(&e, run, &name).map(Ok).unwrap_or_else(|| Err(err(e))),
+        };
+        if level == 0 {
+            return Ok(ServerDetails::Missing {
+                message: format!("The profiler is off for the database {name}, so it keeps no record of commands."),
+                grant: Some(format!("use {name}\ndb.setProfilingLevel(1)  // records commands slower than slowms (100 ms by default)")),
+            });
+        }
+        let found = db
+            .collection::<Document>("system.profile")
+            // The command itself, not a getMore of its cursor.
+            .find_one(doc! {"command.comment": tag, "op": {"$ne": "getmore"}})
+            .sort(doc! {"ts": -1})
+            .await;
+        match found {
+            Ok(Some(d)) => Ok(profile_details(&d)),
+            Ok(None) => Ok(ServerDetails::NotFound {
+                message:
+                    "Not in system.profile: at level 1 the profiler records only commands slower than slowms (100 ms by default), and keeps the newest ones."
+                        .into(),
+            }),
+            Err(e) => profile_refusal(&e, run, &name).map(Ok).unwrap_or_else(|| Err(err(e))),
+        }
+    }
+
     async fn server_version(&self) -> Result<String> {
         let d = self.client.database("admin").run_command(doc! {"buildInfo": 1}).await.map_err(err)?;
         Ok(format!("MongoDB {}", d.get_str("version").unwrap_or("?")))
@@ -551,6 +641,56 @@ mod tests {
         let mut c = doc! {"count": "people"};
         tag_command(&mut c, "databrain:1", false);
         assert!(!c.contains_key("comment"));
+    }
+
+    /// Server details from the profiler's document; an unauthorized user
+    /// is told the role, with the user and database quoted.
+    #[test]
+    fn server_details_from_the_profiler() {
+        use databrain_connector_core::{RunRef, ServerDetails};
+        let d = profile_details(&doc! {"millis": 12, "docsExamined": 5000_i64, "nreturned": 3, "keysExamined": 0, "planSummary": "COLLSCAN"});
+        let ServerDetails::Found { items, .. } = d else { panic!() };
+        let got: Vec<(&str, &str)> = items.iter().map(|i| (i.label.as_str(), i.value.as_str())).collect();
+        assert_eq!(got, [("Time (ms)", "12"), ("Documents examined", "5000"), ("Keys examined", "0"), ("Documents returned", "3"), ("Plan", "COLLSCAN")]);
+        let r = refused_profile(&RunRef { user: Some("o'neil".into()), ..Default::default() }, "shop");
+        assert!(
+            matches!(&r, ServerDetails::Missing { grant: Some(g), .. } if g.contains(r#"db.grantRolesToUser("o'neil", [{ role: 'dbAdmin', db: "shop" }])"#)),
+            "{r:?}"
+        );
+    }
+
+    /// Live: Server details reads the profiler's record of a command by its
+    /// tag; with the profiler off it says so.
+    #[ignore = "live: needs DATABRAIN_MONGO_URI (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_server_details_read_the_profiler() {
+        use databrain_connector_core::{RunRef, ServerDetails};
+        let Ok(uri) = std::env::var("DATABRAIN_MONGO_URI") else {
+            panic!("live test: DATABRAIN_MONGO_URI not set (run with --ignored)");
+        };
+        use databrain_auth::{AuthMethod, InlineCredentialSource};
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::None);
+        cfg.options.insert("uri".into(), uri.clone());
+        cfg.database = Some("databrain_details".into());
+        let s = MongoConnector.connect(&cfg, Arc::new(InlineCredentialSource::new(AuthMethod::None, None))).await.unwrap();
+        let q = |t: &'static str| {
+            let s = &s;
+            async move { s.execute(databrain_connector_core::Statement::internal(t), ExecOptions::default()).await.unwrap().collect_reported().await }
+        };
+        q("db.t.insertOne({a: 1})").await.unwrap();
+        q("db.runCommand({profile: 0})").await.unwrap();
+        let (_, report) = q("db.t.find({a: 1})").await.unwrap();
+        let run = RunRef { query_id: report.query_id.clone(), ..Default::default() };
+        assert!(run.query_id.as_deref().is_some_and(|t| t.starts_with("databrain:")), "tagged: {run:?}");
+        assert!(matches!(s.server_details(&run).await.unwrap(), ServerDetails::Missing { grant: Some(g), .. } if g.contains("setProfilingLevel")));
+        // Every command recorded (slowms 0 at level 1 would do too).
+        q("db.runCommand({profile: 2})").await.unwrap();
+        let (_, report) = q("db.t.find({a: 1})").await.unwrap();
+        let d = s.server_details(&RunRef { query_id: report.query_id, ..Default::default() }).await.unwrap();
+        q("db.runCommand({profile: 0})").await.unwrap();
+        q("db.dropDatabase()").await.ok();
+        let ServerDetails::Found { items, .. } = &d else { panic!("{d:?}") };
+        assert!(items.iter().any(|i| i.label == "Documents examined"), "{items:?}");
     }
 
     /// Live: Stop ends the command on the server (it ran on before, its

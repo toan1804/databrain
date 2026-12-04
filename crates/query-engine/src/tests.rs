@@ -2673,3 +2673,128 @@ async fn running_now_says_where_the_statement_is() {
     f.engine.cancel(&job);
     wait_job(&f, &job).await;
 }
+
+/// A server whose sessions answer every statement with 4242 (their id on
+/// the server) and record the runs Server details is asked about, with the
+/// session that was asked.
+struct DetailsServer(Arc<parking_lot::Mutex<Vec<(usize, databrain_connector_core::RunRef)>>>, Arc<std::sync::atomic::AtomicUsize>);
+struct DetailsSession(usize, Arc<parking_lot::Mutex<Vec<(usize, databrain_connector_core::RunRef)>>>);
+
+#[async_trait::async_trait]
+impl databrain_connector_core::Connector for DetailsServer {
+    fn info(&self) -> databrain_connector_core::ConnectorInfo {
+        databrain_connector_core::ConnectorInfo {
+            kind: ConnectorKind::Mysql,
+            traits: ConnectorKind::Mysql.traits(),
+            display_name: "MySQL (test)",
+            default_port: None,
+            uses_file: false,
+            auth_methods: vec![],
+            capabilities: databrain_connector_core::Capabilities { ssh: false },
+            fields: vec![],
+            note: None,
+        }
+    }
+    async fn connect(&self, _: &ConnectionConfig, _: Arc<dyn CredentialSource>) -> databrain_connector_core::Result<Box<dyn Session>> {
+        let n = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(DetailsSession(n, self.0.clone())))
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for DetailsSession {
+    fn kind(&self) -> ConnectorKind {
+        ConnectorKind::Mysql
+    }
+    async fn server_version(&self) -> databrain_connector_core::Result<String> {
+        Ok("8.4".into())
+    }
+    async fn ping(&self) -> databrain_connector_core::Result<()> {
+        Ok(())
+    }
+    async fn execute(
+        &self,
+        _: databrain_connector_core::Statement<'_>,
+        _: ExecOptions,
+    ) -> databrain_connector_core::Result<databrain_connector_core::QueryStream> {
+        use databrain_connector_core::arrow::array::{Int64Array, RecordBatch};
+        use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+        use databrain_connector_core::{ExecSummary, QueryStream, StreamEvent};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![4242]))]).unwrap();
+        let (tx, stream) = QueryStream::channel(4);
+        tokio::spawn(async move {
+            tx.send(StreamEvent::Schema(schema)).await;
+            tx.send(StreamEvent::Batch(batch)).await;
+            tx.send(StreamEvent::Done(ExecSummary::default())).await;
+        });
+        Ok(stream)
+    }
+    async fn list_schemas(&self) -> databrain_connector_core::Result<Vec<SchemaInfo>> {
+        Ok(vec![])
+    }
+    async fn list_objects(&self, _: &str) -> databrain_connector_core::Result<Vec<DbObject>> {
+        Ok(vec![])
+    }
+    async fn describe(&self, _: &str, _: &str) -> databrain_connector_core::Result<ObjectDetail> {
+        Err(ConnectorError::query("no"))
+    }
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> databrain_connector_core::Result<databrain_connector_core::ServerDetails> {
+        self.1.lock().push((self.0, run.clone()));
+        Ok(databrain_connector_core::ServerDetails::NotFound { message: "recorded".into() })
+    }
+}
+
+/// Server details runs on the metadata session, never the tab's (nothing
+/// runs there, not even a read of its id: matched by text without the
+/// trace's id); the user is the connection's. A database with no server
+/// answers without opening a session.
+#[tokio::test]
+async fn server_details_ask_the_metadata_session() {
+    use crate::ServerDetailsRequest;
+    let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reg = ConnectorRegistry::new();
+    reg.register(Arc::new(DetailsServer(asked.clone(), opened.clone())));
+    let ws = Arc::new(Workspace::open_in_memory().unwrap());
+    let p = ws
+        .save_connection(ConnectionProfile {
+            id: String::new(),
+            name: "My".into(),
+            config: ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::Password { user: "ann".into() }),
+            color: None,
+            env: EnvTag::None,
+            folder_id: None,
+            has_secret: false,
+            ai_policy: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    let engine = QueryEngine::new(reg, ws, Arc::new(MemoryStore::default()), Arc::new(ResultStore::new()), Arc::new(CollectingSink::default()));
+    let req = |_: Option<&str>, sid: Option<&str>| ServerDetailsRequest {
+        session_id: sid.map(str::to_string),
+        query_id: None,
+        sql: "select 1".into(),
+        started_at_ms: 1,
+        duration_ms: 2,
+        confirmed: false,
+    };
+    // The tab's session open, its id not in the trace: not read there.
+    let tab = engine.session(&p.id, "tab1").await.unwrap();
+    engine.server_details(&p.id, req(Some("tab1"), None)).await.unwrap();
+    // The trace's id: used as it is.
+    engine.server_details(&p.id, req(Some("tab1"), Some("77"))).await.unwrap();
+    let got = asked.lock().clone();
+    assert_eq!(got.iter().map(|(_, r)| r.session_id.as_deref()).collect::<Vec<_>>(), [None, Some("77")]);
+    assert!(got.iter().all(|(_, r)| r.user.as_deref() == Some("ann") && !r.redshift));
+    // Every read on the one metadata session (opened after the tab's), not the tab's.
+    assert!(got.iter().all(|(s, _)| *s == 1), "{:?}", got.iter().map(|(s, _)| s).collect::<Vec<_>>());
+    drop(tab);
+
+    // No server: answered without a session.
+    let f = fixture(EnvTag::None);
+    let d = f.engine.server_details(&f.conn_id, req(None, None)).await.unwrap();
+    assert!(matches!(d, databrain_connector_core::ServerDetails::Unsupported { reason } if reason.contains("SQLite")));
+    assert!(f.engine.sessions.lock().is_empty());
+}

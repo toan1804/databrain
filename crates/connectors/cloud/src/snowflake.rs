@@ -928,6 +928,30 @@ impl Session for SfSession {
         Ok(out)
     }
 
+    /// Server details: query history needs the warehouse. None in use is
+    /// said; a suspended one is asked about first (reading resumes it,
+    /// which costs credits). `SHOW WAREHOUSES` runs on cloud services only.
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
+        use databrain_connector_core::{ServerDetails, query_table, server_details};
+        let wh =
+            databrain_connector_core::query_text(self, "SELECT CURRENT_WAREHOUSE()").await?.into_iter().next().and_then(|r| r.into_iter().next().flatten());
+        let Some(wh) = wh else {
+            return Ok(ServerDetails::Missing { message: "Reading query history needs a warehouse, and this connection has none in use.".into(), grant: None });
+        };
+        if !run.confirmed {
+            let lit = databrain_connector_core::sql::quote_string(&wh, ConnectorKind::Snowflake);
+            let (names, rows) = query_table(self, databrain_connector_core::Statement::internal(&format!("SHOW WAREHOUSES LIKE {lit}"))).await?;
+            if warehouse_suspended(&names, &rows, &wh) {
+                return Ok(ServerDetails::Confirm {
+                    message: format!(
+                        "Reading query history needs the warehouse {wh}, which is suspended: reading it resumes the warehouse, which uses credits."
+                    ),
+                });
+            }
+        }
+        server_details::by_sql(self, run).await
+    }
+
     /// `EXPLAIN USING JSON`: Snowflake compiles the statement (pruning
     /// included) without running it, and `GlobalStats` says how many
     /// micro-partitions and bytes it would scan. Uses cloud services only.
@@ -1248,6 +1272,17 @@ fn explain_global_stats(raw: &str) -> CostEstimate {
     }
 }
 
+/// `SHOW WAREHOUSES` says warehouse `wh` is suspended (its row by name:
+/// `LIKE` takes `_` for any character; its `state` column).
+fn warehouse_suspended(names: &[String], rows: &[Vec<Option<String>>], wh: &str) -> bool {
+    let col = |n: &str| names.iter().position(|c| c.eq_ignore_ascii_case(n));
+    let (Some(name), Some(state)) = (col("name"), col("state")) else { return false };
+    rows.iter()
+        .find(|r| r.get(name).cloned().flatten().is_some_and(|n| n.eq_ignore_ascii_case(wh)))
+        .and_then(|r| r.get(state).cloned().flatten())
+        .is_some_and(|s| s.eq_ignore_ascii_case("SUSPENDED") || s.eq_ignore_ascii_case("SUSPENDING"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,6 +1449,37 @@ mod literal_tests {
             s.execute(databrain_connector_core::Statement::internal("select 1 as a"), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap();
         assert_eq!(out.batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
         assert_eq!(report.query_id.as_deref(), Some("01b2-q"));
+    }
+
+    /// Server details: a suspended warehouse is asked about before query
+    /// history resumes it; once agreed, the run is read by its query id.
+    #[tokio::test]
+    async fn server_details_ask_before_resuming_the_warehouse() {
+        use databrain_connector_core::{RunRef, ServerDetails, Session};
+        let (origin, log) = crate::mock_http::serve(move |m, p, body| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                let data = if body.contains("CURRENT_WAREHOUSE") {
+                    json!({"rowtype": [{"name": "W"}], "rowset": [["WH"]]})
+                } else if body.contains("SHOW WAREHOUSES") {
+                    // `LIKE 'WH'`: `_` would match others too; the one by name counts.
+                    json!({"rowtype": [{"name": "name"}, {"name": "state"}], "rowset": [["WHX", "STARTED"], ["WH", "SUSPENDED"]]})
+                } else {
+                    json!({"rowtype": [{"name": "Execution (ms)"}, {"name": "Bytes scanned"}], "rowset": [["120", "4096"]]})
+                };
+                (200, json!({"success": true, "code": null, "data": data}).to_string())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let s = SfSession(Arc::new(inner(&origin)));
+        let mut run = RunRef { query_id: Some("01b2-q".into()), sql: "select 1".into(), started_at_ms: 1_700_000_000_000, ..Default::default() };
+        assert!(matches!(s.server_details(&run).await.unwrap(), ServerDetails::Confirm { message } if message.contains("WH")));
+        assert!(statements(&log).iter().all(|q| !q.contains("QUERY_HISTORY")), "nothing read before the user agrees");
+        run.confirmed = true;
+        let d = s.server_details(&run).await.unwrap();
+        assert!(matches!(&d, ServerDetails::Found { items, .. } if items.len() == 2 && items[0].value == "120"), "{d:?}");
+        assert!(statements(&log).iter().any(|q| q.contains("QUERY_HISTORY") && q.contains("query_id = '01b2-q'")));
     }
 
     /// Describing a table asks for it by name (not the schema's tables,

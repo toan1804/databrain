@@ -56,9 +56,9 @@ export function TraceSettings() {
         Find runs again on the server
       </label>
       <p className="text-[11.5px] text-muted">
-        Reads each session's id on the server when it opens, so the server's own statistics for a run can be found after its session closed.
-        Costs one small query per new session on PostgreSQL, Redshift, MySQL, MariaDB, SQL Server and Oracle. Off: no id is read when a session
-        opens.
+        Reads each session's id on the server when it opens, so Server details finds a run's own statistics by the session that ran it. Costs
+        one small query per new session on PostgreSQL, Redshift, MySQL, MariaDB, SQL Server and Oracle. Off: Server details finds a run by its
+        text.
       </p>
     </div>
   );

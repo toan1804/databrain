@@ -474,6 +474,28 @@ fn human_bytes(b: u64) -> String {
     format!("{v:.1} {}", units[i])
 }
 
+/// Server details from a `jobs.get` answer.
+fn job_details(v: &serde_json::Value) -> databrain_connector_core::ServerDetails {
+    use databrain_connector_core::{DetailItem, ServerDetails};
+    let st = &v["statistics"];
+    let n = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64());
+    let mut items = Vec::new();
+    let mut add = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            items.push(DetailItem { label: label.into(), value });
+        }
+    };
+    let (created, started, ended) = (n(&st["creationTime"]), n(&st["startTime"]), n(&st["endTime"]));
+    add("Queued (ms)", created.zip(started).map(|(c, s)| (s - c).max(0).to_string()));
+    add("Run (ms)", started.zip(ended).map(|(s, e)| (e - s).max(0).to_string()));
+    add("Slot time (ms)", n(&st["totalSlotMs"]).map(|x| x.to_string()));
+    add("Bytes processed", n(&st["totalBytesProcessed"]).map(|x| x.to_string()));
+    add("Bytes billed", n(&st["query"]["totalBytesBilled"]).map(|x| x.to_string()));
+    add("From the cache", st["query"]["cacheHit"].as_bool().map(|c| if c { "yes" } else { "no" }.to_string()));
+    add("State", v["status"]["state"].as_str().map(|s| s.to_ascii_lowercase()));
+    ServerDetails::Found { source: "jobs.get".into(), items, note: None }
+}
+
 fn urlencode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -652,6 +674,30 @@ impl Session for BqSession {
     async fn estimate_cost(&self, sql: &databrain_connector_core::Checked) -> Result<Option<CostEstimate>> {
         let sql = sql.sql();
         self.0.dry_run(sql).await.map(Some)
+    }
+
+    /// Server details: `jobs.get` for the run's job (free), in the
+    /// connection's location (a job that ran elsewhere is not found there).
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
+        use databrain_connector_core::ServerDetails;
+        let Some(id) = run.query_id.as_deref().filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) else {
+            return Ok(ServerDetails::NotFound { message: "BigQuery didn't give this run a job id to look it up by.".into() });
+        };
+        let mut url = format!("{}/projects/{}/jobs/{id}", self.0.api, self.0.project);
+        if let Some(l) = &self.0.location {
+            url.push_str(&format!("?location={}", urlencode(l)));
+        }
+        match self.0.call(reqwest::Method::GET, url, None).await {
+            Ok(v) => Ok(job_details(&v)),
+            Err(e) if e.message.contains("(403") => Ok(ServerDetails::Missing {
+                message: "Your account can't read this job's details (the job's creator usually can).".into(),
+                grant: Some("A role with bigquery.jobs.get on the project, e.g. BigQuery Resource Viewer (roles/bigquery.resourceViewer).".into()),
+            }),
+            Err(e) if e.message.contains("(404") => Ok(ServerDetails::NotFound {
+                message: "BigQuery has no such job where DataBrain asked: set the connection's location to the job's region, or it is older than BigQuery keeps jobs (180 days).".into(),
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     async fn table_layout(&self, schema: &str, name: &str) -> Result<databrain_connector_core::TableLayout> {
@@ -1348,6 +1394,33 @@ mod tests {
 
     fn cancels(log: &crate::mock_http::Log) -> Vec<String> {
         log.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p.contains("/jobs/j1/cancel")).map(|(_, p, _)| p.clone()).collect()
+    }
+
+    /// Server details: `jobs.get` for the job, where the connection's jobs
+    /// run; an account that may not read it is told the role.
+    #[tokio::test]
+    async fn server_details_read_the_job() {
+        use databrain_connector_core::{RunRef, ServerDetails, Session};
+        let (origin, log) = crate::mock_http::serve(|m, p, _| match (m, p) {
+            ("GET", "/projects/p1/jobs/j1?location=US") => (
+                200,
+                json!({"status": {"state": "DONE"}, "statistics": {"creationTime": "1000", "startTime": "1250", "endTime": "2250", "totalSlotMs": "800", "totalBytesProcessed": "4096", "query": {"totalBytesBilled": "10485760", "cacheHit": false}}}).to_string(),
+            ),
+            ("GET", "/projects/p1/jobs/j2?location=US") => (403, json!({"error": {"message": "Access Denied"}}).to_string()),
+            _ => (404, json!({"error": {"message": "Not found"}}).to_string()),
+        })
+        .await;
+        let s = BqSession(Arc::new(Inner { location: Some("US".into()), ..load_inner(&origin) }));
+        let run = |id: &str| RunRef { query_id: Some(id.into()), sql: "select 1".into(), ..Default::default() };
+        let d = s.server_details(&run("j1")).await.unwrap();
+        let ServerDetails::Found { items, .. } = &d else { panic!("{d:?}") };
+        let got: Vec<(&str, &str)> = items.iter().map(|i| (i.label.as_str(), i.value.as_str())).collect();
+        assert_eq!(got[..3], [("Queued (ms)", "250"), ("Run (ms)", "1000"), ("Slot time (ms)", "800")]);
+        assert!(got.contains(&("From the cache", "no")));
+        assert!(matches!(s.server_details(&run("j2")).await.unwrap(), ServerDetails::Missing { grant: Some(g), .. } if g.contains("bigquery.jobs.get")));
+        assert!(matches!(s.server_details(&run("j3")).await.unwrap(), ServerDetails::NotFound { .. }));
+        assert!(matches!(s.server_details(&run("j1/../x")).await.unwrap(), ServerDetails::NotFound { .. }));
+        assert_eq!(log.lock().unwrap().len(), 3, "an id that isn't one is never sent");
     }
 
     /// A poll that fails without the server saying how the job ended: the
