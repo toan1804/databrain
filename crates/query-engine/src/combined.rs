@@ -80,8 +80,33 @@ impl CombinedPlan {
         self.parsed.outer_sql(&self.text, |_| {
             let h = &handles[i];
             i += 1;
-            format!("(SELECT * FROM results.{h})")
+            Self::read_of(h)
         })
+    }
+
+    /// What reads part output `h` in the outer query.
+    fn read_of(h: &str) -> String {
+        format!("(SELECT * FROM results.{h})")
+    }
+
+    /// Where byte `at` of [`Self::outer`]`(handles)` is in the text as
+    /// written: outside the parts the same text, inside one the part.
+    fn text_offset(&self, handles: &[String], at: usize) -> usize {
+        let (mut outer, mut written) = (0, 0);
+        for (p, h) in self.parsed.parts.iter().zip(handles) {
+            let before = p.body_span.start - written;
+            if at < outer + before {
+                return written + (at - outer);
+            }
+            outer += before;
+            let read = Self::read_of(h).len();
+            if at < outer + read {
+                return p.body_span.start;
+            }
+            outer += read;
+            written = p.body_span.end;
+        }
+        (written + (at - outer)).min(self.text.len())
     }
 }
 
@@ -288,10 +313,27 @@ impl QueryEngine {
         let plan = CombinedPlan { parts, parsed, text: text.to_string() };
         // The outer query, checked as it will run (outputs' handles are
         // names DuckDB reads, so any stands in for them here).
-        let outer = Checked::new(plan.outer(&vec!["r0".to_string(); plan.parsed.parts.len()]), ConnectorKind::Duckdb).bind(ConnectorKind::Duckdb, params);
+        let stand_in = vec!["r0".to_string(); plan.parsed.parts.len()];
+        let outer_sql = plan.outer(&stand_in);
+        let outer = Checked::new(outer_sql.clone(), ConnectorKind::Duckdb).bind(ConnectorKind::Duckdb, params);
         match outer {
             Err(names) => missing.extend(names.into_iter().filter(|n| !missing.contains(n)).collect::<Vec<_>>()),
             Ok(o) if o.kind() != StatementKind::Read => {
+                // It doesn't parse: its syntax error, where it is in the
+                // text as written (refused as before: nothing runs).
+                if let Some((why, at)) = databrain_connector_core::sql::syntax_error(o.sql(), ConnectorKind::Duckdb) {
+                    // DataBrain's parser, not DuckDB's: DuckDB syntax it doesn't know
+                    // (`PIVOT`) lands here too, refused as it was.
+                    let message = format!(
+                        "Syntax error in the query that reads the parts: {why}. DataBrain reads it before DuckDB runs it, and refuses what it can't read."
+                    );
+                    // An offset into the outer query as bound (`:name`s put in) can't be placed in the text.
+                    let e = match at.filter(|_| o.sql() == outer_sql) {
+                        Some(at) => refused(text, plan.text_offset(&stand_in, at), message),
+                        None => EngineError::new("invalid", message),
+                    };
+                    return Err(EngineError { code: Some("syntax".into()), ..e });
+                }
                 return Err(EngineError::new(
                     "invalid",
                     format!(
