@@ -380,7 +380,7 @@ async fn mcp_server_lists_and_calls_tools() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let port = mock_openai(requests).await;
     let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
-    let server = databrain_ai::mcp::McpServer { engine: f.engine.clone(), hub: f.hub.clone() };
+    let server = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
     let input = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -477,7 +477,7 @@ async fn mcp_asks_the_user_through_elicitation() {
     let port = mock_openai(requests).await;
     // run_query = Ask (the default): every query needs the user.
     let f = fixture(port, AiPolicy { mcp_enabled: true, ..Default::default() }).await;
-    let server = Arc::new(databrain_ai::mcp::McpServer { engine: f.engine.clone(), hub: f.hub.clone() });
+    let server = Arc::new(databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone()));
     let (client, server_io) = tokio::io::duplex(1 << 16);
     let (server_r, server_w) = tokio::io::split(server_io);
     let srv = server.clone();
@@ -2826,7 +2826,7 @@ async fn mcp_offers_the_running_tools_without_a_connection() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let port = mock_openai(requests).await;
     let f = fixture(port, AiPolicy { mcp_enabled: true, ..Default::default() }).await;
-    let server = databrain_ai::mcp::McpServer { engine: f.engine.clone(), hub: f.hub.clone() };
+    let server = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
     let r = server.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
     let tools = r["result"]["tools"].as_array().unwrap();
     let t = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
@@ -2847,7 +2847,7 @@ async fn mcp_disconnect_stops_its_queries() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let port = mock_openai(requests).await;
     let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
-    let server = databrain_ai::mcp::McpServer { engine: f.engine.clone(), hub: f.hub.clone() };
+    let server = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
     let input = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_query", "arguments": {"connection": "Shop", "sql": SLOW}}})
         .to_string();
     let mut out = Vec::new();
@@ -3891,4 +3891,90 @@ async fn a_failed_or_stopped_turn_says_so_in_its_trace() {
     let e = agent.run(req(&f), "stopped".into(), host, Arc::new(Events::default()), cancel).await.unwrap_err();
     assert!(matches!(e, databrain_ai::AiError::Cancelled), "{e:?}");
     assert_eq!(f.ws.ai_trace("stopped").unwrap().unwrap().status.as_deref(), Some("stopped"));
+}
+
+/// A busy MCP client: 2,500 calls leave the newest 2,000 steps in full and
+/// the rest folded into summaries whose counts add up; every call is still
+/// in the audit. Refused and Confirm-blocked calls say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_mcp_client_keeps_its_newest_steps_and_summaries() {
+    let port = mock_openai(Arc::new(Mutex::new(Vec::new()))).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let server = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
+    let msg = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    server.handle(&msg(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "busy", "version": "9"}}))).await;
+    for i in 0..2500u64 {
+        server.handle(&msg(10 + i, "tools/call", json!({"name": "list_tables", "arguments": {"connection": "Shop"}}))).await.unwrap();
+    }
+    // A Confirm over MCP (a function that could write) is blocked, and says so.
+    let r =
+        server.handle(&msg(9000, "tools/call", json!({"name": "run_query", "arguments": {"connection": "Shop", "sql": "select mystery(1)"}}))).await.unwrap();
+    assert_eq!(r["result"]["isError"], json!(true));
+    server.end_trace("done");
+    let t = f.ws.ai_mcp_traces(5).unwrap().remove(0);
+    assert_eq!((t.client.as_deref(), t.status.as_deref()), (Some("busy 9"), Some("done")));
+    let mut steps = Vec::new();
+    let mut before = None;
+    loop {
+        let page = f.ws.ai_trace_steps(&t.id, before, 200).unwrap();
+        let Some(first) = page.first() else { break };
+        before = Some(first.seq);
+        let done = first.seq == 0;
+        steps.splice(0..0, page);
+        if done {
+            break;
+        }
+    }
+    let full = steps.iter().filter(|s| s.kind == "tool").count();
+    assert_eq!(full, 2000, "the newest 2,000 in full");
+    let summary = steps.iter().find(|s| s.kind == "summary" && s.tool.as_deref() == Some("list_tables")).expect("a summary");
+    let folded = summary.data["calls"].as_u64().unwrap() as usize;
+    let kept = steps.iter().filter(|s| s.tool.as_deref() == Some("list_tables") && s.kind == "tool").count();
+    assert_eq!(folded + kept, 2500, "the counts add up");
+    let blocked = steps.iter().rfind(|s| s.tool.as_deref() == Some("run_query")).unwrap();
+    assert_eq!(blocked.data["approval"]["by"], "blocked");
+    assert_eq!(blocked.decision.as_deref(), Some("blocked"));
+    assert_eq!(f.ws.list_audit(5000).unwrap().iter().filter(|a| a.tool == "list_tables").count(), 2500, "every call in the audit");
+}
+
+/// A running MCP server follows the trace setting: off, its calls aren't
+/// recorded; on again, they are, and a server started while it was off
+/// opens its trace on its first call, named by its client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_mcp_server_follows_the_trace_setting() {
+    let port = mock_openai(Arc::new(Mutex::new(Vec::new()))).await;
+    let f = fixture(port, AiPolicy { mcp_enabled: true, run_query: RunQueryPolicy::AutoRead, ..Default::default() }).await;
+    let msg = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let call = |id: u64| msg(id, "tools/call", json!({"name": "list_tables", "arguments": {"connection": "Shop"}}));
+    let init = msg(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "late", "version": "1"}}));
+    let set = |on: bool| {
+        f.ws.set_setting(databrain_workspace::TRACE_SETTING, &json!(on)).unwrap();
+        // Read again at most once a second.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    };
+    let steps = |id: &str| f.ws.ai_trace_steps(id, None, 200).unwrap().iter().filter(|s| s.kind == "tool").count();
+
+    let server = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
+    server.handle(&init).await;
+    server.handle(&call(2)).await;
+    let id = f.ws.ai_mcp_traces(5).unwrap()[0].id.clone();
+    assert_eq!(steps(&id), 1);
+    set(false);
+    server.handle(&call(3)).await;
+    assert_eq!(steps(&id), 1, "off: not recorded");
+    set(true);
+    server.handle(&call(4)).await;
+    assert_eq!(steps(&id), 2, "on again: recorded");
+
+    // Started while off: its trace opens on its first call once on.
+    set(false);
+    let late = databrain_ai::mcp::McpServer::new(f.engine.clone(), f.hub.clone());
+    late.handle(&init).await;
+    late.handle(&call(5)).await;
+    assert_eq!(f.ws.ai_mcp_traces(5).unwrap().len(), 1);
+    set(true);
+    late.handle(&call(6)).await;
+    let traces = f.ws.ai_mcp_traces(5).unwrap();
+    assert_eq!((traces.len(), traces[0].client.as_deref()), (2, Some("late 1")));
+    assert_eq!(steps(&traces[0].id), 1);
 }

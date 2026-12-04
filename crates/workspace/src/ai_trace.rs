@@ -224,22 +224,22 @@ impl Workspace {
 
     /// A conversation's turns' traces, in order.
     pub fn ai_traces_of_session(&self, session_id: &str) -> Result<Vec<AiTrace>> {
-        self.ai_traces_where("t.session_id = ?1", session_id)
+        self.ai_traces_where("t.session_id = ?1 ORDER BY t.started_at, t.id", params![session_id])
     }
 
     /// Trace `id`.
     pub fn ai_trace(&self, id: &str) -> Result<Option<AiTrace>> {
-        Ok(self.ai_traces_where("t.id = ?1", id)?.pop())
+        Ok(self.ai_traces_where("t.id = ?1", params![id])?.pop())
     }
 
-    fn ai_traces_where(&self, cond: &str, arg: &str) -> Result<Vec<AiTrace>> {
+    fn ai_traces_where(&self, cond: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<AiTrace>> {
         let c = self.conn.lock();
         let mut st = c.prepare_cached(&format!(
             "SELECT t.id, t.session_id, t.caller, t.owner, t.client, t.provider_id, t.provider_kind, t.model, t.connection_id, t.started_at, t.ended_at, t.status, t.end_reason, \
-             (SELECT COUNT(*) FROM ai_trace_steps s WHERE s.trace_id = t.id) FROM ai_traces t WHERE {cond} ORDER BY t.started_at, t.id"
+             (SELECT COUNT(*) FROM ai_trace_steps s WHERE s.trace_id = t.id) FROM ai_traces t WHERE {cond}"
         ))?;
         let rows = st
-            .query_map([arg], |r| {
+            .query_map(args, |r| {
                 Ok(AiTrace {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
@@ -296,6 +296,111 @@ impl Workspace {
         ))?;
         let rows = st.query_map([step_id], crate::history::history_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Keep trace `trace_id`'s newest `keep` steps in full; fold the older
+    /// ones into one `summary` step per tool (and per kind for the others):
+    /// how many, refused, who approved, errors, stopped by the time limit,
+    /// total and longest time, first and last time, the audit ids they
+    /// cover. Summaries already there take the new counts in. How many
+    /// steps were folded.
+    pub fn ai_trace_fold(&self, trace_id: &str, keep: usize) -> Result<usize> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM ai_trace_steps WHERE trace_id = ?1 AND kind <> 'summary'", [trace_id], |r| r.get(0))?;
+        let fold = (n as usize).saturating_sub(keep);
+        if fold == 0 {
+            return Ok(0);
+        }
+        let old: Vec<AiTraceStep> = tx
+            .prepare(&format!("SELECT {STEP_COLUMNS} FROM ai_trace_steps WHERE trace_id = ?1 AND kind <> 'summary' ORDER BY seq LIMIT ?2"))?
+            .query_map(params![trace_id, fold as i64], step_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let summaries: Vec<AiTraceStep> = tx
+            .prepare(&format!("SELECT {STEP_COLUMNS} FROM ai_trace_steps WHERE trace_id = ?1 AND kind = 'summary'"))?
+            .query_map([trace_id], step_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        // By tool (or kind): the counts so far.
+        let mut by: std::collections::BTreeMap<String, (Option<i64>, serde_json::Value)> =
+            summaries.into_iter().map(|s| (s.data["of"].as_str().unwrap_or_default().to_string(), (Some(s.id), s.data))).collect();
+        for s in &old {
+            let of = s.tool.clone().unwrap_or_else(|| s.kind.clone());
+            let e = by.entry(of.clone()).or_insert_with(|| {
+                (None, serde_json::json!({"of": of, "kind": s.kind, "calls": 0, "refused": 0, "errors": 0, "time_limit": 0, "total_ms": 0, "longest_ms": 0, "approved_by": {}}))
+            });
+            let d = &mut e.1;
+            let add = |d: &mut serde_json::Value, k: &str, n: i64| d[k] = serde_json::json!(d[k].as_i64().unwrap_or(0) + n);
+            add(d, "calls", 1);
+            if matches!(s.decision.as_deref(), Some("blocked" | "denied")) {
+                add(d, "refused", 1);
+            }
+            if let Some(err) = s.data["error"].as_str() {
+                add(d, "errors", 1);
+                if err.contains("query time limit") {
+                    add(d, "time_limit", 1);
+                }
+            }
+            if let Some(by) = s.data["approval"]["by"].as_str() {
+                let n = d["approved_by"][by].as_i64().unwrap_or(0);
+                d["approved_by"][by] = serde_json::json!(n + 1);
+            }
+            let ms = s.duration_ms.unwrap_or(0);
+            add(d, "total_ms", ms);
+            d["longest_ms"] = serde_json::json!(d["longest_ms"].as_i64().unwrap_or(0).max(ms));
+            d["first_at"] = serde_json::json!(d["first_at"].as_i64().map_or(s.started_at, |f| f.min(s.started_at)));
+            d["last_at"] = serde_json::json!(d["last_at"].as_i64().map_or(s.started_at, |l| l.max(s.started_at)));
+            if let Some(a) = s.audit_id {
+                d["audit_from"] = serde_json::json!(d["audit_from"].as_i64().map_or(a, |f| f.min(a)));
+                d["audit_to"] = serde_json::json!(d["audit_to"].as_i64().map_or(a, |t| t.max(a)));
+            }
+        }
+        let last = old.last().map_or(0, |s| s.seq);
+        tx.execute("DELETE FROM ai_trace_steps WHERE trace_id = ?1 AND kind <> 'summary' AND seq <= ?2", params![trace_id, last])?;
+        for (of, (id, d)) in by {
+            let first = d["first_at"].as_i64().unwrap_or(0);
+            let total = d["total_ms"].as_i64();
+            match id {
+                Some(id) => {
+                    tx.execute(
+                        "UPDATE ai_trace_steps SET started_at = ?2, duration_ms = ?3, data_json = ?4 WHERE id = ?1",
+                        params![id, first, total, d.to_string()],
+                    )?;
+                }
+                // Before every step kept (seq 0), as the oldest.
+                None => {
+                    tx.execute(
+                        "INSERT INTO ai_trace_steps (trace_id, seq, kind, started_at, duration_ms, tool, data_json) VALUES (?1, 0, 'summary', ?2, ?3, ?4, ?5)",
+                        params![trace_id, first, total, of, d.to_string()],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(fold)
+    }
+
+    /// MCP servers' traces (one per server process), newest first.
+    pub fn ai_mcp_traces(&self, limit: u32) -> Result<Vec<AiTrace>> {
+        self.ai_traces_where("t.caller = 'mcp' ORDER BY t.started_at DESC, t.id DESC LIMIT ?1", params![limit])
+    }
+
+    /// Delete MCP servers' traces last active before `cutoff` (ms): ended,
+    /// or with no step since (a server running for longer than the
+    /// retention keeps its trace while it records), and their steps.
+    pub(crate) fn prune_mcp_traces(&self, cutoff: i64) -> Result<usize> {
+        let c = self.conn.lock();
+        let ids: Vec<String> = c
+            .prepare(
+                "SELECT t.id FROM ai_traces t WHERE t.caller = 'mcp' \
+                 AND COALESCE(t.ended_at, (SELECT MAX(s.started_at + COALESCE(s.duration_ms, 0)) FROM ai_trace_steps s WHERE s.trace_id = t.id), t.started_at) < ?1",
+            )?
+            .query_map([cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            c.execute("DELETE FROM ai_trace_steps WHERE trace_id = ?1", [id])?;
+            c.execute("DELETE FROM ai_traces WHERE id = ?1", [id])?;
+        }
+        Ok(ids.len())
     }
 
     /// Delete the traces of conversation `session_id` and their steps.
@@ -381,5 +486,76 @@ mod tests {
         let many = serde_json::json!({"args": (0..10).map(|i| format!("{i}{}", "y".repeat(3000))).collect::<Vec<_>>(), "kind": "tool"});
         let s = step_data(&many);
         assert!(s.len() <= STEP_DATA_MAX && s.contains("\"cut\":true") && s.contains("\"kind\":\"tool\""), "{s}");
+    }
+
+    /// A busy trace keeps its newest steps in full; the older ones fold
+    /// into one summary per tool whose counts add up, again and again.
+    #[test]
+    fn old_steps_fold_into_summaries_that_add_up() {
+        let ws = Workspace::open_in_memory().unwrap();
+        ws.ai_trace_open(&NewAiTrace {
+            id: "mcp-1".into(),
+            caller: "mcp".into(),
+            owner: "mcp:1".into(),
+            client: Some("Claude 1.0".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let step = |i: i64| NewAiStep {
+            kind: "tool".into(),
+            started_at: 1000 + i,
+            duration_ms: Some(i % 7),
+            tool: Some(if i % 5 == 0 { "run_query" } else { "list_tables" }.into()),
+            decision: Some(if i % 10 == 0 { "blocked" } else { "allowed" }.into()),
+            audit_id: Some(i + 1),
+            data: if i % 25 == 0 {
+                serde_json::json!({"error": "Stopped after 1 s (the query time limit…)", "approval": {"by": "mcp_client"}})
+            } else {
+                serde_json::json!({})
+            },
+            ..Default::default()
+        };
+        let steps: Vec<_> = (0..2500).map(step).collect();
+        ws.ai_trace_add_steps("mcp-1", &steps).unwrap();
+        assert_eq!(ws.ai_trace_fold("mcp-1", 2000).unwrap(), 500);
+        let summaries = |ws: &Workspace| -> Vec<AiTraceStep> { ws.ai_trace_steps("mcp-1", Some(1), 200).unwrap() };
+        let s = summaries(&ws);
+        assert_eq!(s.iter().map(|x| x.tool.clone().unwrap()).collect::<Vec<_>>(), ["list_tables", "run_query"]);
+        let sum = |k: &str| s.iter().map(|x| x.data[k].as_i64().unwrap()).sum::<i64>();
+        assert_eq!(sum("calls"), 500);
+        assert_eq!(sum("refused"), 50);
+        assert_eq!((sum("errors"), sum("time_limit")), (20, 20));
+        let rq = s.iter().find(|x| x.tool.as_deref() == Some("run_query")).unwrap();
+        assert_eq!(rq.data["approved_by"]["mcp_client"], 20);
+        assert_eq!((rq.data["audit_from"].as_i64(), rq.data["audit_to"].as_i64()), (Some(1), Some(496)));
+        let all: Vec<AiTraceStep> = (0..20).flat_map(|p| ws.ai_trace_steps("mcp-1", Some(2501 - p * 100), 100).unwrap()).collect();
+        assert!(all.iter().filter(|x| x.kind == "tool").count() <= 2000);
+        assert_eq!(ws.ai_trace("mcp-1").unwrap().unwrap().steps, 2002, "2,000 kept and 2 summaries");
+        // Again: the summaries take the new counts in.
+        ws.ai_trace_add_steps("mcp-1", &(2500..2600).map(step).collect::<Vec<_>>()).unwrap();
+        assert_eq!(ws.ai_trace_fold("mcp-1", 2000).unwrap(), 100);
+        let s = summaries(&ws);
+        assert_eq!((s.len(), s.iter().map(|x| x.data["calls"].as_i64().unwrap()).sum::<i64>()), (2, 600));
+        // Nothing to fold: nothing changes.
+        assert_eq!(ws.ai_trace_fold("mcp-1", 2000).unwrap(), 0);
+        assert_eq!(ws.ai_mcp_traces(10).unwrap()[0].client.as_deref(), Some("Claude 1.0"));
+    }
+
+    /// MCP traces go past the retention by their last activity: one still
+    /// recording stays, however long ago it began.
+    #[test]
+    fn mcp_traces_are_pruned_by_their_last_activity() {
+        let ws = Workspace::open_in_memory().unwrap();
+        for id in ["old", "busy"] {
+            ws.ai_trace_open(&NewAiTrace { id: id.into(), caller: "mcp".into(), owner: "mcp:1".into(), ..Default::default() }).unwrap();
+        }
+        let now = now_ms();
+        ws.ai_trace_add_steps("old", &[NewAiStep { kind: "tool".into(), started_at: now - 10_000, ..Default::default() }]).unwrap();
+        ws.ai_trace_add_steps("busy", &[NewAiStep { kind: "tool".into(), started_at: now, ..Default::default() }]).unwrap();
+        ws.conn.lock().execute("UPDATE ai_traces SET started_at = ?1", [now - 20_000]).unwrap();
+        assert_eq!(ws.prune_mcp_traces(now - 5_000).unwrap(), 1);
+        let left: Vec<String> = ws.ai_mcp_traces(10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(left, ["busy"]);
+        assert!(ws.ai_trace_steps("old", None, 10).unwrap().is_empty());
     }
 }

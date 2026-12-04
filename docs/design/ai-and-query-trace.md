@@ -473,8 +473,8 @@ bytes; capped at 4 KB (`retries` and notices are counted past that).
   (and one for `agent_tool`): calls, refused, approved by whom, errors,
   stopped by the time limit, total and longest time, first and last time.
   An app conversation rarely reaches it (12 steps per turn at most); a
-  busy MCP client does. The fold runs when the background writer flushes
-  (§5.4), not per step.
+  busy MCP client does. The fold runs every 100 calls past the cap and
+  when the process ends (§5.4), not per step.
 - At most 50,000 steps across all traces; past that the oldest traces go
   first. Checked once per flush or trace end.
 - The safety record isn't lost by any of this: `ai_audit` keeps every tool
@@ -505,10 +505,13 @@ export can leave SQL out (§5.5).
 The MCP server (`cli/mcp.rs`), `dbr -i` and `databrain-jobs` write the
 same workspace (WAL). The query trace needs nothing more: it rides on
 `add_history`. The MCP process opens its `ai_traces` row at `initialize`
-and queues steps to one background writer (as `meta_writer.rs` does for
-the explorer cache), which writes every second or every 50 steps in one
-transaction and flushes in `cli::end_process`. A killed process loses at
-most a second of steps; the audit row, written at once by `gate`, stays.
+and writes each call's step as the app does: begun before the call runs
+(so the queries it runs name it in their history rows), finished after,
+each a small write under the workspace's write lock; the trace ends when
+the client closes the connection (`serve_on`). (A background writer was
+planned; it would leave a step's id unknown while its query runs.) A
+killed process leaves its trace open and its steps written so far; the
+audit row, written at once by `gate`, stays.
 The app reads MCP traces from the workspace and reloads an open one every
 2 s while its `ended_at` is NULL and its owner is alive (seen in
 `running_queries`' owners or within 60 s).
@@ -585,7 +588,7 @@ Budget:
   other rows in one transaction when the model step ends, through
   `blocking`; `redact_json` of its args (the same cost as the audit, which
   already does it).
-- MCP: the background writer above.
+- MCP: two small writes per call (§5.4), and a fold every 100 calls past 2,000 steps.
 
 Bench paths (crates/bench/src/paths.rs, docs/PERFORMANCE.md rows):
 

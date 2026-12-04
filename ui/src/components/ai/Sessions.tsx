@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Activity, Trash2 } from "lucide-react";
 import { api, toError } from "../../lib/api";
 import type { AiSessionRecord } from "../../lib/types";
+import type { AiTrace } from "../../lib/bindings/AiTrace";
 import { relativeTime } from "../../lib/util";
 import { useStore } from "../../store";
 import { useAi } from "../../aiStore";
@@ -18,6 +19,12 @@ export function Sessions() {
   const [items, setItems] = useState<AiSessionRecord[]>([]);
   const [q, setQ] = useState("");
   const [tracing, setTracing] = useState<string | null>(null);
+  // MCP clients: one trace per server process.
+  const [mcp, setMcp] = useState<AiTrace[]>([]);
+  const [mcpTrace, setMcpTrace] = useState<string | null>(null);
+  useEffect(() => {
+    api.aiMcpTraces().then(setMcp).catch(() => {});
+  }, [version]);
 
   const load = useCallback(
     () =>
@@ -107,6 +114,20 @@ export function Sessions() {
           );
         })}
       </div>
+      {mcp.length > 0 && (
+        <section aria-label="MCP clients" className="border-t border-line px-2 pb-2 pt-1.5">
+          <h3 className="px-2 pb-1 text-[10.5px] font-medium uppercase tracking-wide text-muted">MCP clients</h3>
+          {mcp.slice(0, 20).map((t) => (
+            <button key={t.id} type="button" className="block w-full rounded-md px-2 py-1 text-left hover:bg-hover" onClick={() => setMcpTrace(t.id)}>
+              <span className="block truncate text-[12px]">{t.client ?? "MCP client"}</span>
+              <span className="block text-[11px] text-muted">
+                {relativeTime(t.started_at)} · {t.steps} step{t.steps === 1 ? "" : "s"} · {t.ended_at != null ? "ended" : "open"}
+              </span>
+            </button>
+          ))}
+        </section>
+      )}
+      {mcpTrace && <ConversationTrace traceId={mcpTrace} onClose={() => setMcpTrace(null)} />}
       {tracing && <ConversationTrace sessionId={tracing} onClose={() => setTracing(null)} />}
     </div>
   );

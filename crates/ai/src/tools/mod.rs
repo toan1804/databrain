@@ -194,6 +194,15 @@ pub(crate) fn note_audit(id: i64) {
     let _ = RECORD.try_with(|r| r.borrow_mut().audit_ids.push(id));
 }
 
+/// Run `f` as a tool call whose step is `step`: what it records, with its result.
+/// For tools that don't go through [`ToolContext::call`] (MCP's running queries).
+pub(crate) fn with_record<T>(step: Option<i64>, f: impl FnOnce() -> T) -> (T, CallRecord) {
+    RECORD.sync_scope(std::cell::RefCell::new(CallRecord { step, ..Default::default() }), || {
+        let out = f();
+        (out, RECORD.with(|r| r.take()))
+    })
+}
+
 /// Change the current tool call's record (no-op outside one).
 pub(crate) fn note(f: impl FnOnce(&mut CallRecord)) {
     let _ = RECORD.try_with(|r| f(&mut r.borrow_mut()));

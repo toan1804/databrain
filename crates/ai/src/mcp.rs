@@ -215,6 +215,110 @@ impl ToolHost for McpHost {
 pub struct McpServer {
     pub engine: Arc<QueryEngine>,
     pub hub: Arc<EventHub>,
+    /// This server process's trace (one for all its calls), from `initialize`.
+    pub trace: McpTrace,
+}
+
+/// Steps a server's trace keeps in full; older ones fold into summaries.
+pub const MCP_TRACE_STEPS: usize = 2_000;
+/// Steps added past [`MCP_TRACE_STEPS`] before they are folded (not every call).
+const FOLD_EVERY: usize = 100;
+
+/// An MCP server process's trace: opened at `initialize` (traces on),
+/// ended when the process ends ([`McpServer::end_trace`]).
+#[derive(Default)]
+pub struct McpTrace {
+    tracer: parking_lot::Mutex<Option<Arc<crate::trace::Tracer>>>,
+    /// Who the client said it is (`initialize`): a trace opened later (traces
+    /// turned on meanwhile) is named by it too.
+    client: parking_lot::Mutex<Option<Option<String>>>,
+    /// Steps added since the last fold.
+    added: std::sync::atomic::AtomicUsize,
+}
+
+impl McpServer {
+    pub fn new(engine: Arc<QueryEngine>, hub: Arc<EventHub>) -> Self {
+        Self { engine, hub, trace: McpTrace::default() }
+    }
+
+    /// The trace a call is recorded in: none while traces are off (read
+    /// again at most once a second, so turning them off in the app stops a
+    /// running server's), opened on the first call once they're on.
+    fn tracer(&self) -> Option<Arc<crate::trace::Tracer>> {
+        if !self.engine.traced() {
+            return None;
+        }
+        if let Some(t) = self.trace.tracer.lock().clone() {
+            return Some(t);
+        }
+        let client = self.trace.client.lock().clone()?;
+        self.open_trace(client);
+        self.trace.tracer.lock().clone()
+    }
+
+    /// Open the trace when the client says who it is (traces on; once).
+    fn open_trace(&self, client: Option<String>) {
+        let ws = self.engine.workspace();
+        self.trace.client.lock().get_or_insert_with(|| client.clone());
+        let mut t = self.trace.tracer.lock();
+        if t.is_some() || !self.engine.traced() {
+            return;
+        }
+        *t = crate::trace::Tracer::open(
+            ws.clone(),
+            databrain_workspace::NewAiTrace {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: None,
+                caller: "mcp".into(),
+                owner: self.engine.owner(),
+                client,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+
+    /// A call was recorded: past the cap, its oldest steps fold (every
+    /// [`FOLD_EVERY`] calls, not each).
+    fn recorded(&self, t: &crate::trace::Tracer) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.trace.added.fetch_add(1, Relaxed) + 1 < FOLD_EVERY {
+            return;
+        }
+        self.trace.added.store(0, Relaxed);
+        if let Err(e) = self.engine.workspace().ai_trace_fold(t.id(), MCP_TRACE_STEPS) {
+            tracing::warn!("trace not folded: {e}");
+        }
+    }
+
+    /// End this process's trace (the client closed it, or the process ends).
+    pub fn end_trace(&self, status: &str) {
+        if let Some(t) = self.trace.tracer.lock().take() {
+            let _ = self.engine.workspace().ai_trace_fold(t.id(), MCP_TRACE_STEPS);
+            t.end(status, None);
+        }
+    }
+
+    /// A call that doesn't go through [`ToolContext::call`], as a step.
+    fn traced_call(&self, name: &str, args: &Value, f: impl FnOnce() -> (String, bool)) -> (String, bool) {
+        let Some(t) = self.tracer() else { return f() };
+        let begun = crate::trace::now_ms();
+        let t0 = std::time::Instant::now();
+        let step = t.add(databrain_workspace::NewAiStep {
+            kind: "tool".into(),
+            started_at: begun,
+            tool: Some(name.into()),
+            data: json!({"args": args}),
+            ..Default::default()
+        });
+        let ((content, is_err), record) = crate::tools::with_record(step, f);
+        if let Some(id) = step {
+            let shown = if is_err && !content.starts_with("ERROR") { format!("ERROR: {content}") } else { content.clone() };
+            t.finish(id, &crate::trace::tool_step(begun, t0.elapsed().as_millis() as u64, name, "", args, &record, &shown));
+        }
+        self.recorded(&t);
+        (content, is_err)
+    }
 }
 
 /// MCP tool annotations: what a tool does, so clients can auto-approve the
@@ -289,16 +393,23 @@ impl McpServer {
         cancel: tokio_util::sync::CancellationToken,
     ) -> (String, bool) {
         if name == "list_connections" {
-            let list: Vec<Value> = self
-                .connections()
-                .iter()
-                .map(|c| json!({"name": c.name, "id": c.id, "type": c.config.kind.dialect_name(), "environment": c.env, "run_query": c.ai_policy.run_query}))
-                .collect();
-            return if list.is_empty() {
-                ("No connections are shared with MCP. In DataBrain, open a connection's AI settings and enable \"Allow external agents (MCP)\".".into(), false)
-            } else {
-                (serde_json::to_string_pretty(&list).unwrap_or_default(), false)
-            };
+            return self.traced_call(name, args, || {
+                let list: Vec<Value> = self
+                    .connections()
+                    .iter()
+                    .map(
+                        |c| json!({"name": c.name, "id": c.id, "type": c.config.kind.dialect_name(), "environment": c.env, "run_query": c.ai_policy.run_query}),
+                    )
+                    .collect();
+                if list.is_empty() {
+                    (
+                        "No connections are shared with MCP. In DataBrain, open a connection's AI settings and enable \"Allow external agents (MCP)\".".into(),
+                        false,
+                    )
+                } else {
+                    (serde_json::to_string_pretty(&list).unwrap_or_default(), false)
+                }
+            });
         }
         // Every connection at once, each run checked on its own's rules.
         if RUNNING_TOOLS.contains(&name) {
@@ -311,15 +422,17 @@ impl McpServer {
                 host: Arc::new(McpHost { peer: peer.clone(), progress, cancel: cancel.clone() }),
                 cancel,
             };
-            let o = if name == "stop_query" { scope.stop(args) } else { scope.list() };
-            let is_err = o.content.starts_with("ERROR");
-            return (o.content, is_err);
+            return self.traced_call(name, args, || {
+                let o = if name == "stop_query" { scope.stop(args) } else { scope.list() };
+                let is_err = o.content.starts_with("ERROR");
+                (o.content, is_err)
+            });
         }
         let Some(conn) = args.get("connection").and_then(|c| c.as_str()) else {
-            return ("missing `connection` argument".into(), true);
+            return self.traced_call(name, args, || ("missing `connection` argument".into(), true));
         };
         let Some(profile) = self.connections().into_iter().find(|c| c.id == conn || c.name.eq_ignore_ascii_case(conn)) else {
-            return (format!("connection `{conn}` not found or not shared with MCP"), true);
+            return self.traced_call(name, args, || (format!("connection `{conn}` not found or not shared with MCP"), true));
         };
         let ctx = ToolContext {
             engine: self.engine.clone(),
@@ -331,9 +444,12 @@ impl McpServer {
             cancel,
             results: parking_lot::Mutex::new(vec![]),
             provider_id: None,
-            trace: None,
+            trace: self.tracer(),
         };
         let o = ctx.call(name, args).await;
+        if let Some(t) = &ctx.trace {
+            self.recorded(t);
+        }
         let is_err = o.content.starts_with("ERROR");
         (o.content, is_err)
     }
@@ -349,6 +465,18 @@ impl McpServer {
         let method = msg["method"].as_str().unwrap_or("");
         let result: Result<Value, (i64, String)> = match method {
             "initialize" => {
+                // Who the client is (its own name and version), for its trace.
+                let info = msg.pointer("/params/clientInfo");
+                let client = info.and_then(|i| i["name"].as_str()).map(|n| {
+                    format!(
+                        "{} {}",
+                        n.chars().take(80).collect::<String>(),
+                        info.and_then(|i| i["version"].as_str()).unwrap_or("").chars().take(40).collect::<String>()
+                    )
+                    .trim()
+                    .to_string()
+                });
+                self.open_trace(client);
                 let elicitation = msg.pointer("/params/capabilities/elicitation").is_some_and(|c| !c.is_null());
                 peer.elicitation.store(elicitation, Ordering::Relaxed);
                 Ok(json!({

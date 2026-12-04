@@ -107,6 +107,18 @@ pub(crate) async fn ai_traces(state: State<'_, AppState>, session_id: String) ->
     Ok(state.workspace.ai_traces_of_session(&session_id)?)
 }
 
+/// MCP servers' traces (one per server process), newest first.
+#[tauri::command]
+pub(crate) async fn ai_mcp_traces(state: State<'_, AppState>) -> R<Vec<databrain_workspace::AiTrace>> {
+    Ok(state.workspace.ai_mcp_traces(100)?)
+}
+
+/// One trace (an MCP server's, read again while it runs).
+#[tauri::command]
+pub(crate) async fn ai_trace(state: State<'_, AppState>, trace_id: String) -> R<Option<databrain_workspace::AiTrace>> {
+    Ok(state.workspace.ai_trace(&trace_id)?)
+}
+
 /// A page of a trace's steps (the newest 200 before `before_seq`).
 #[tauri::command]
 pub(crate) async fn ai_trace_steps(state: State<'_, AppState>, trace_id: String, before_seq: Option<u32>) -> R<Vec<databrain_workspace::AiTraceStep>> {
