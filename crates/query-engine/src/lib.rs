@@ -28,6 +28,7 @@ pub mod related;
 mod run;
 mod running;
 pub mod schema_diff;
+mod server_details;
 mod sessions;
 pub mod testdata;
 pub mod trace;
@@ -41,6 +42,7 @@ pub use metadata::DefaultNamespace;
 pub use outputs::{NewOutput, OutputInfo, OutputRegistry, OutputState, OutputTables};
 pub use run::{RowTap, TappedBatch, TimeLimit, may_change_data};
 pub use running::{PUBLISH_EVERY, STOPPED};
+pub use server_details::ServerDetailsRequest;
 pub use trace::{QueryTrace, StopBy};
 
 use databrain_auth::{

@@ -62,6 +62,17 @@ pub(crate) async fn history_trace(state: State<'_, AppState>, id: i64) -> R<Opti
     api::history_trace(&state, id)
 }
 
+/// Server details: what the server recorded about a finished run, read
+/// when the user clicks (never by the assistant or an MCP client).
+#[tauri::command]
+pub(crate) async fn server_details(
+    state: State<'_, AppState>,
+    connection_id: String,
+    request: databrain_query_engine::ServerDetailsRequest,
+) -> R<databrain_connector_core::ServerDetails> {
+    api::server_details(&state, &connection_id, request).await
+}
+
 /// The assistant's or MCP client's trace that ran History entry `id`.
 #[tauri::command]
 pub(crate) async fn history_ai_trace(state: State<'_, AppState>, id: i64) -> R<Option<databrain_workspace::AiTrace>> {

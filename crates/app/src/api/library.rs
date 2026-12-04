@@ -39,6 +39,17 @@ pub fn history_trace(state: &AppState, id: i64) -> Result<Option<databrain_query
     Ok(state.workspace.history_trace(id)?.and_then(|t| serde_json::from_str(&t).ok()))
 }
 
+/// Server details of a finished run (the trace's button): read on the
+/// connection's metadata session. The app's alone: the assistant and MCP
+/// clients have no tool for it.
+pub async fn server_details(
+    state: &AppState,
+    connection_id: &str,
+    req: databrain_query_engine::ServerDetailsRequest,
+) -> Result<databrain_connector_core::ServerDetails> {
+    state.engine.server_details(connection_id, req).await
+}
+
 /// The conversation turn or MCP client trace whose step ran History entry
 /// `id` (an assistant's or MCP client's query), while it is kept.
 pub fn history_ai_trace(state: &AppState, id: i64) -> Result<Option<databrain_workspace::AiTrace>> {

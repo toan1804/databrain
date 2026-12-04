@@ -13,6 +13,7 @@ pub mod invariants;
 pub mod language;
 pub mod mongo_text;
 pub mod quote;
+pub mod server_details;
 pub mod spill_dir;
 pub mod sql;
 pub mod stream;
@@ -32,6 +33,7 @@ pub use catalog::*;
 pub use conn_state::ConnState;
 pub use error::{ConnectorError, ErrorKind, REFUSED_FOR_AI, Result, SESSION_ENDED};
 pub use quote::*;
+pub use server_details::{DetailItem, RunRef, ServerDetails};
 pub use sql::{Checked, Statement};
 pub use sqlparser;
 pub use stream::{Collected, ExecOptions, ExecSummary, QueryStream, ServerReport, ServerRetry, StreamEvent, StreamSender, memory_size};
@@ -295,6 +297,16 @@ pub trait Session: Send + Sync {
         let stream = self.execute(Statement::internal(&format!("{prefix}{sql}")), ExecOptions::default()).await.map_err(shift)?;
         stream.collect().await.map_err(shift)?;
         Ok(true)
+    }
+
+    /// What the server recorded about a finished run (Server details,
+    /// docs/design/ai-and-query-trace.md §4.3): read on the connection's
+    /// metadata session when the user clicks, never the user's query again.
+    /// The default reads the fixed SQL of [`server_details::plan`]; HTTP
+    /// APIs and document databases override it. Answers `Unsupported`
+    /// where the database keeps nothing to read.
+    async fn server_details(&self, run: &RunRef) -> Result<ServerDetails> {
+        server_details::by_sql(self, run).await
     }
 
     /// Indexes, partitioning and clustering of a table (editor query hints).

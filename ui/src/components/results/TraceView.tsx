@@ -4,9 +4,14 @@ import type { QueryTrace } from "../../lib/bindings/QueryTrace";
 import { toError } from "../../lib/api";
 import { formatUs, slowestPhase, traceIds, traceNotes, waterfall } from "../../lib/trace";
 import { useStore } from "../../store";
+import { ServerDetails, type DetailsTarget } from "./ServerDetails";
 
-/** A statement's trace: its phases on one time axis, then what they say. */
-export function TraceView({ trace, durationMs }: { trace: QueryTrace; durationMs?: number }) {
+/**
+ * A statement's trace: its phases on one time axis, then what they say;
+ * with `details` (where it ran), the Server details button. A combined
+ * statement's join has none (its parts do: DuckDB ran the join).
+ */
+export function TraceView({ trace, durationMs, details }: { trace: QueryTrace; durationMs?: number; details?: DetailsTarget }) {
   const rows = waterfall(trace, durationMs !== undefined ? durationMs * 1000 : undefined);
   const slowest = slowestPhase(trace);
   return (
@@ -48,6 +53,7 @@ export function TraceView({ trace, durationMs }: { trace: QueryTrace; durationMs
           {n}
         </p>
       ))}
+      {details && !trace.combined && <ServerDetails target={details} trace={trace} />}
     </div>
   );
 }

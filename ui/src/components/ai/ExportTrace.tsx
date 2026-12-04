@@ -8,7 +8,8 @@ import { useStore } from "../../store";
 /** The file name an export of `of` is offered under. */
 export function traceFileName(of: TraceExportOf, now = new Date()): string {
   const day = now.toISOString().slice(0, 10);
-  const what = of.kind === "run" ? `run-${of.history_id}` : of.kind === "trace" ? `trace-${of.trace_id.slice(0, 8)}` : `conversation-${of.session_id.slice(0, 8)}`;
+  const what =
+    of.kind === "run" ? `run-${of.history_id}` : of.kind === "trace" ? `trace-${of.trace_id.slice(0, 8)}` : `conversation-${of.session_id.slice(0, 8)}`;
   return `databrain-${what}-${day}.trace.json`;
 }
 

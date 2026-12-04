@@ -483,7 +483,15 @@ export function HistoryPanel() {
       {traced && (
         <Modal title="Trace" onClose={() => setTraced(null)} width={560} footer={<ExportTrace of={{ kind: "run", history_id: traced.entry.id }} />}>
           <div className="mb-2 truncate font-mono text-[11.5px] text-muted">{sqlPreview(traced.entry.sql, 160)}</div>
-          <TraceView trace={traced.trace} durationMs={traced.entry.duration_ms} />
+          <TraceView
+            trace={traced.trace}
+            durationMs={traced.entry.duration_ms}
+            details={
+              traced.entry.connection_id && !traced.entry.group_join
+                ? { connectionId: traced.entry.connection_id, sql: traced.entry.sql, startedAt: traced.entry.started_at, durationMs: traced.entry.duration_ms }
+                : undefined
+            }
+          />
         </Modal>
       )}
       {aiTrace && <ConversationTrace {...aiTrace} onClose={() => setAiTrace(null)} />}

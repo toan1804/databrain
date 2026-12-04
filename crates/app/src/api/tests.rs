@@ -3348,3 +3348,19 @@ fn a_trace_export_leaves_text_out_unless_asked() {
     let mine = ws.add_history(NewHistory { origin: Origin::User, sql: "select 1".into(), connection_id: Some(p.id.clone()), ..Default::default() }).unwrap();
     assert_eq!(history_ai_trace(&st, mine).unwrap(), None);
 }
+
+/// Server details from the app: a database with no server says why
+/// (SQLite), without opening a session.
+#[tokio::test]
+async fn server_details_answer_for_a_database_without_a_server() {
+    let (st, _sink, dir) = state();
+    let cfg = ConnectionConfig {
+        kind: ConnectorKind::Sqlite,
+        file_path: Some(dir.path().join("t.db").to_string_lossy().into()),
+        ..ConnectionConfig::new(ConnectorKind::Sqlite, AuthMethod::None)
+    };
+    let p = save_profile(&st, "lite", cfg, None);
+    let req = databrain_query_engine::ServerDetailsRequest { sql: "select 1".into(), ..Default::default() };
+    let d = server_details(&st, &p.id, req).await.unwrap();
+    assert!(matches!(d, databrain_connector_core::ServerDetails::Unsupported { reason } if reason.contains("no server")));
+}

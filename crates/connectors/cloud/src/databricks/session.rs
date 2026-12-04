@@ -285,6 +285,27 @@ impl Session for DbxSession {
         Ok(hits)
     }
 
+    /// Server details: the Query History API for the run's statement id,
+    /// with its metrics (no warehouse needed).
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
+        use databrain_connector_core::ServerDetails;
+        let Some(id) = run.query_id.as_deref().filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else {
+            return Ok(ServerDetails::NotFound { message: "Databricks didn't give this run a statement id to look it up by.".into() });
+        };
+        let url = format!("{}/api/2.0/sql/history/queries?filter_by.statement_ids={id}&include_metrics=true&max_results=1", self.0.origin);
+        let v = match self.0.request(reqwest::Method::GET, url, None).await {
+            Ok(v) => v,
+            Err(e) if e.message.contains("(403") => {
+                return Ok(ServerDetails::Missing {
+                    message: "Your token can't read this statement in query history (its own statements need no extra permission).".into(),
+                    grant: Some("A warehouse permission that shows other users' queries: CAN MANAGE, or CAN MONITOR where the workspace has it.".into()),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(history_details(&v))
+    }
+
     /// `EXPLAIN COST`: the optimized plan with Spark's size and row
     /// estimates from table statistics. Nothing runs, but the warehouse
     /// must be up to answer (a stopped one starts).
@@ -518,6 +539,38 @@ fn explain_cost_estimate(text: &str) -> Result<CostEstimate> {
     Ok(est)
 }
 
+/// Server details from a Query History answer (`res[0]`, its `metrics`).
+fn history_details(v: &serde_json::Value) -> databrain_connector_core::ServerDetails {
+    use databrain_connector_core::{DetailItem, ServerDetails};
+    let Some(q) = v.pointer("/res/0") else {
+        return ServerDetails::NotFound { message: "Not in query history yet: Databricks may take a moment to record it. Try again.".into() };
+    };
+    let m = &q["metrics"];
+    let num = |v: &serde_json::Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).map(|n| n.to_string());
+    let mut items = Vec::new();
+    for (label, v) in [
+        ("Total (ms)", &m["total_time_ms"]),
+        ("Compile (ms)", &m["compilation_time_ms"]),
+        ("Execution (ms)", &m["execution_time_ms"]),
+        ("Bytes read", &m["read_bytes"]),
+        ("Rows read", &m["rows_read_count"]),
+        ("Rows", &m["rows_produced_count"]),
+        ("Files read", &m["read_files_count"]),
+        ("Files pruned", &m["pruned_files_count"]),
+    ] {
+        if let Some(value) = num(v) {
+            items.push(DetailItem { label: label.into(), value });
+        }
+    }
+    if let Some(c) = m["result_from_cache"].as_bool() {
+        items.push(DetailItem { label: "From the result cache".into(), value: if c { "yes" } else { "no" }.into() });
+    }
+    if let Some(s) = q["status"].as_str() {
+        items.push(DetailItem { label: "Status".into(), value: s.to_ascii_lowercase() });
+    }
+    ServerDetails::Found { source: "Query History API".into(), items, note: None }
+}
+
 #[cfg(test)]
 mod tests {
     /// Only a statement Databricks answered as failed lets the schema and
@@ -534,6 +587,38 @@ mod tests {
     }
 
     use super::*;
+
+    /// Server details from the Query History API: by statement id, with
+    /// metrics; a token that may not read it is told which permission.
+    #[tokio::test]
+    async fn server_details_read_query_history() {
+        use databrain_connector_core::{RunRef, ServerDetails};
+        let (origin, log) = crate::mock_http::serve(|m, p, _| {
+            if m == "GET" && p.starts_with("/api/2.0/sql/history/queries?filter_by.statement_ids=s-1&") {
+                (200, json!({"res": [{"status": "FINISHED", "metrics": {"total_time_ms": 900, "execution_time_ms": 700, "read_bytes": 4096, "result_from_cache": false}}]}).to_string())
+            } else if p.contains("statement_ids=s-2") {
+                (403, json!({"message": "not allowed"}).to_string())
+            } else if p.contains("statement_ids=s-3") {
+                (200, json!({}).to_string())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let s = super::super::testutil::mock::session(&origin, false);
+        let run = |id: &str| RunRef { query_id: Some(id.into()), sql: "select 1".into(), ..Default::default() };
+        let d = s.server_details(&run("s-1")).await.unwrap();
+        let ServerDetails::Found { items, .. } = &d else { panic!("{d:?}") };
+        assert_eq!(
+            items.iter().map(|i| (i.label.as_str(), i.value.as_str())).collect::<Vec<_>>()[..3],
+            [("Total (ms)", "900"), ("Execution (ms)", "700"), ("Bytes read", "4096")]
+        );
+        assert!(matches!(s.server_details(&run("s-2")).await.unwrap(), ServerDetails::Missing { grant: Some(g), .. } if g.contains("CAN MANAGE")));
+        assert!(matches!(s.server_details(&run("s-3")).await.unwrap(), ServerDetails::NotFound { .. }));
+        // An id that isn't one is never sent.
+        assert!(matches!(s.server_details(&run("s-1&x=1")).await.unwrap(), ServerDetails::NotFound { .. }));
+        assert_eq!(log.lock().unwrap().len(), 3);
+    }
 
     #[test]
     fn reads_explain_cost() {

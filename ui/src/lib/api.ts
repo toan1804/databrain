@@ -150,6 +150,8 @@ import type { QueryTrace } from "./bindings/QueryTrace";
 import type { AiTrace } from "./bindings/AiTrace";
 import type { AiTraceStep } from "./bindings/AiTraceStep";
 import type { TraceExportOf } from "./bindings/TraceExportOf";
+import type { ServerDetails } from "./bindings/ServerDetails";
+import type { ServerDetailsRequest } from "./bindings/ServerDetailsRequest";
 export type { ExportPhase, ExportProgressEvent, LoadProgressEvent, OracleAgentEvent, UpdateProgress };
 
 export const isTauri = (): boolean =>
@@ -599,6 +601,8 @@ export const api = {
   historyTrace: (id: number) => call<QueryTrace | null>("history_trace", { id }),
   /** The assistant's turn or MCP client trace that ran History entry `id` (null for the user's own). */
   historyAiTrace: (id: number) => call<AiTrace | null>("history_ai_trace", { id }),
+  /** What the server recorded about a finished run (the trace's "Server details"; the app's alone). */
+  serverDetails: (connectionId: string, request: ServerDetailsRequest) => call<ServerDetails>("server_details", { connectionId, request }),
   /** "Export trace…" to `path` (JSON); SQL and error text only with `includeText` (redacted). */
   exportTrace: (of: TraceExportOf, includeText: boolean, path: string) => call<void>("export_trace", { of, includeText, path }),
   /** Deletes the entries and the results they produced (not pinned or on-screen ones). Returns how many went. */

@@ -365,6 +365,7 @@ pub fn run() {
             commands::library::history_trace,
             commands::library::export_trace,
             commands::library::history_ai_trace,
+            commands::library::server_details,
             commands::library::delete_history_entry,
             commands::library::delete_history_group,
             commands::library::clear_history,

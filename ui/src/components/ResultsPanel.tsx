@@ -109,7 +109,7 @@ export function ResultsPanel({ tabId, connectionId, title, compact, noEditor = f
       {!showMessages && !noEditor && <TipsBar run={run} tabId={tabId} />}
       <div className="min-h-0 flex-1">
         {showMessages ? (
-          <Messages run={run} />
+          <Messages run={run} tabId={tabId} connectionId={connectionId} />
         ) : active?.result ? (
           <ResultView
             key={active.result.id}
@@ -128,7 +128,7 @@ export function ResultsPanel({ tabId, connectionId, title, compact, noEditor = f
         ) : run.running ? (
           <RunningView run={run} tabId={tabId} />
         ) : (
-          <Messages run={run} />
+          <Messages run={run} tabId={tabId} connectionId={connectionId} />
         )}
       </div>
     </div>

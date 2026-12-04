@@ -464,6 +464,14 @@ async fn mcp_server_lists_and_calls_tools() {
         }
     }
     assert!(app.call("no_such_tool", &json!({})).await.content.contains("unknown tool"));
+    // Server details is the user's alone (a click in the app): neither the
+    // assistant nor an MCP client has a tool for it, listed or called.
+    assert!(databrain_ai::tools::specs(true).iter().chain(databrain_ai::tools::specs(false).iter()).all(|t| !t.name.contains("server_details")));
+    assert!(!names.contains(&"server_details"));
+    for c in [&app, &mcp] {
+        let o = c.call("server_details", &json!({"sql": "select 1", "session_id": "1"})).await;
+        assert!(o.content.starts_with("ERROR") && o.content.contains("unknown tool"), "{}", o.content);
+    }
 }
 
 // ------------------------------------------------------------------ MCP elicitation
