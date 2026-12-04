@@ -42,36 +42,43 @@ fn shape(text: &str, sql: bool) -> Value {
     v
 }
 
-/// The first error code in `text`: `ORA-00942`, `SQLSTATE 42P01`, `Code: 60`.
+/// The error code `text` starts its message with, in the forms databases
+/// give it: `ORA-00942` (and Oracle's `PLS-`, `TNS-`, `DPI-`, `NJS-`),
+/// `SQLSTATE 42P01`, `Code: 60`, `ERROR 1146`, `Msg 208`. Only these:
+/// another `ABC-123` in an error is often a value (`Key (sku)=(ABC-12345)`).
 fn error_code(text: &str) -> Option<String> {
+    const PREFIXES: [&str; 5] = ["ORA-", "PLS-", "TNS-", "DPI-", "NJS-"];
     for w in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | ':')) {
-        let (prefix, digits) = w.split_once('-').unwrap_or(("", ""));
-        if (2..=6).contains(&prefix.len())
-            && prefix.chars().all(|c| c.is_ascii_uppercase())
-            && (3..=6).contains(&digits.len())
-            && digits.chars().all(|c| c.is_ascii_digit())
-        {
-            return Some(w.to_string());
+        if let Some(p) = PREFIXES.iter().find(|p| w.starts_with(**p)) {
+            let digits = &w[p.len()..];
+            if (4..=5).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit()) {
+                return Some(w.to_string());
+            }
         }
     }
     let lower = text.to_ascii_lowercase();
-    for key in ["sqlstate ", "code: "] {
-        if let Some(i) = lower.find(key) {
-            let code: String = text[i + key.len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-            if !code.is_empty() {
-                return Some(format!("{}{code}", &text[i..i + key.len()]));
-            }
+    for (key, alnum) in [("sqlstate ", true), ("code: ", false), ("error ", false), ("msg ", false)] {
+        let Some(i) = lower.find(key) else { continue };
+        let code: String = text[i + key.len()..].chars().take_while(|c| if alnum { c.is_ascii_alphanumeric() } else { c.is_ascii_digit() }).collect();
+        // SQLSTATE: five characters; the others: a number.
+        if (alnum && code.len() == 5) || (!alnum && (1..=6).contains(&code.len())) {
+            return Some(format!("{}{code}", &text[i..i + key.len()]));
         }
     }
     None
 }
 
-/// Every string in `v` redacted again (as History and the audit redact),
-/// keys scrubbed.
+/// `s` without passwords and keys (as History and the audit redact, and
+/// the trace's key shapes).
+fn redact_str(s: &str) -> String {
+    databrain_ai::trace::scrub_keys(&databrain_connector_core::sql::redact_text(s))
+}
+
+/// Every string in `v` redacted again.
 fn redact(v: &Value) -> Value {
     fn walk(v: &mut Value) {
         match v {
-            Value::String(s) => *s = databrain_ai::trace::scrub_keys(&databrain_connector_core::sql::redact_text(s)),
+            Value::String(s) => *s = redact_str(s),
             Value::Array(a) => a.iter_mut().for_each(walk),
             Value::Object(m) => m.values_mut().for_each(walk),
             _ => {}
@@ -82,37 +89,35 @@ fn redact(v: &Value) -> Value {
     v
 }
 
-/// A step's data, with its SQL and texts left out (their shapes kept)
-/// unless `text`.
+/// Parts of a step's data kept whole without the text: numbers, DataBrain's
+/// words and codes, the provider's report (model, request id, tokens), the
+/// shape of each result (rows, masked column names), table names the
+/// knowledge gave.
+const KEPT_TREES: [&str; 6] = ["report", "results", "decisions", "audit_ids", "connections", "knowledge"];
+/// Strings kept without the text: DataBrain's own words.
+const KEPT_WORDS: [&str; 7] = ["provider_kind", "outcome", "stop_reason", "by", "status", "mode", "kind"];
+/// Strings that are SQL: their shape says the statement's kind.
+const SQL_KEYS: [&str; 6] = ["sql", "proposed_sql", "approved_sql", "before_sql", "after_sql", "query"];
+
+/// A step's data; unless `text`, every string not known to be DataBrain's
+/// own word is replaced by its shape (SQL, errors, the question, any tool
+/// argument at any depth, what a new field may hold).
 fn step_data(mut d: Value, text: bool) -> Value {
     if text {
         return redact(&d);
     }
-    let sql_keys = ["sql", "proposed_sql", "approved_sql"];
-    fn shape_at(d: &mut Value, path: &[&str], sql: bool) {
-        let mut cur = &mut *d;
-        for p in &path[..path.len() - 1] {
-            cur = &mut cur[*p];
+    fn hide(v: &mut Value, key: &str) {
+        if KEPT_TREES.contains(&key) {
+            return;
         }
-        let last = path[path.len() - 1];
-        if let Some(s) = cur.get(last).and_then(Value::as_str).map(str::to_string) {
-            cur[last] = shape(&s, sql);
-        }
-    }
-    for k in sql_keys {
-        shape_at(&mut d, &["args", k], true);
-        shape_at(&mut d, &["approval", k], true);
-    }
-    shape_at(&mut d, &["approval", "question"], false);
-    shape_at(&mut d, &["error"], false);
-    // Kiro's own tools and any other text in the arguments: their length only.
-    if let Some(m) = d.get_mut("args").and_then(Value::as_object_mut) {
-        for v in m.values_mut() {
-            if let Some(s) = v.as_str() {
-                *v = json!({"chars": s.chars().count()});
-            }
+        match v {
+            Value::String(s) if !KEPT_WORDS.contains(&key) => *v = shape(s, SQL_KEYS.contains(&key)),
+            Value::Array(a) => a.iter_mut().for_each(|x| hide(x, key)),
+            Value::Object(m) => m.iter_mut().for_each(|(k, x)| hide(x, k)),
+            _ => {}
         }
     }
+    hide(&mut d, "");
     d
 }
 
@@ -122,7 +127,11 @@ fn step(s: &AiTraceStep, text: bool) -> Value {
         "kind": s.kind,
         "started_at": s.started_at,
         "duration_ms": s.duration_ms,
-        "tool": s.tool,
+        // Kiro's own tools are named by Kiro's title for the call ("Reading notes.txt").
+        "tool": match (&s.tool, s.kind.as_str(), text) {
+            (Some(t), "agent_tool", false) => shape(t, false),
+            (t, _, _) => json!(t),
+        },
         "connection_id": s.connection_id,
         "decision": s.decision,
         "rule": s.rule,
@@ -134,7 +143,7 @@ fn step(s: &AiTraceStep, text: bool) -> Value {
 fn query(ws: &Workspace, h: &HistoryEntry, step: Option<i64>, text: bool) -> Value {
     let trace = ws.history_trace(h.id).ok().flatten().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let (sql, error) = if text {
-        (json!(databrain_connector_core::sql::redact_text(&h.sql)), json!(h.error.as_deref().map(databrain_connector_core::sql::redact_text)))
+        (json!(redact_str(&h.sql)), json!(h.error.as_deref().map(redact_str)))
     } else {
         (shape(&h.sql, true), json!(h.error.as_deref().map(|e| shape(e, false))))
     };
@@ -152,6 +161,21 @@ fn query(ws: &Workspace, h: &HistoryEntry, step: Option<i64>, text: bool) -> Val
         "error": error,
         "trace": trace,
     })
+}
+
+/// A connection's name without where it is: a name DataBrain gave it is
+/// `database@host` (or the account, the project, the file's name).
+fn name_without_address(name: &str, c: &databrain_connector_core::ConnectionConfig) -> String {
+    let mut out = name.to_string();
+    let file = c.file_path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).and_then(|f| f.to_str());
+    let places = [c.host.as_deref(), c.options.get("account").map(String::as_str), c.options.get("project").map(String::as_str), c.file_path.as_deref(), file];
+    for p in places.into_iter().flatten().filter(|p| p.len() >= 2) {
+        // ASCII lowercasing keeps byte offsets.
+        while let Some(i) = out.to_ascii_lowercase().find(&p.to_ascii_lowercase()) {
+            out.replace_range(i..i + p.len(), "…");
+        }
+    }
+    out
 }
 
 /// Every step of trace `id`, oldest first.
@@ -185,7 +209,9 @@ pub fn trace_export(state: &AppState, of: &TraceExportOf, include_text: bool) ->
         if let Some(id) = id
             && let Some(c) = all.iter().find(|c| &c.id == id)
         {
-            connections.entry(id.clone()).or_insert_with(|| json!({"id": c.id, "name": c.name, "kind": c.config.kind}));
+            connections.entry(id.clone()).or_insert_with(
+                || json!({"id": c.id, "name": if include_text { c.name.clone() } else { name_without_address(&c.name, &c.config) }, "kind": c.config.kind}),
+            );
         }
     };
     let mut out_traces = Vec::new();
@@ -212,7 +238,7 @@ pub fn trace_export(state: &AppState, of: &TraceExportOf, include_text: bool) ->
             "started_at": t.started_at,
             "ended_at": t.ended_at,
             "status": t.status,
-            "end_reason": t.end_reason.as_deref().map(|r| if include_text { json!(databrain_ai::trace::scrub_keys(&databrain_connector_core::sql::redact_text(r))) } else { shape(r, false) }),
+            "end_reason": t.end_reason.as_deref().map(|r| if include_text { json!(redact_str(r)) } else { shape(r, false) }),
             "steps": steps.iter().map(|s| step(s, include_text)).collect::<Vec<_>>(),
         }));
     }
@@ -260,6 +286,11 @@ mod tests {
         assert_eq!(error_code("ERROR: relation \"x\" does not exist (SQLSTATE 42P01)"), Some("SQLSTATE 42P01".into()));
         assert_eq!(error_code("Code: 60. DB::Exception: Table default.x doesn't exist"), Some("Code: 60".into()));
         assert_eq!(error_code("something went wrong"), None);
+        assert_eq!(error_code("ERROR 1146 (42S02): Table 'shop.x' doesn't exist"), Some("ERROR 1146".into()));
+        assert_eq!(error_code("Msg 208, Level 16: Invalid object name 'x'"), Some("Msg 208".into()));
+        // A value that looks like a code is not one.
+        assert_eq!(error_code("duplicate key value violates unique constraint DETAIL: Key (sku)=(ABC-12345) already exists"), None);
+        assert_eq!(error_code("Violation of PRIMARY KEY. The duplicate key value is (INV-2024-0001)."), None);
         assert_eq!(shape("SELECT * FROM t", true), json!({"chars": 15, "kind": "select"}));
     }
 
@@ -276,7 +307,30 @@ mod tests {
             assert!(!out.contains(leak), "{leak} in {out}");
         }
         assert!(out.contains("\"kind\":\"select\"") && out.contains("ORA-00942") && out.contains("\"masked\":[\"email\"]"), "{out}");
+        // Nested arguments (a job's steps), a list of them, a new field: their shapes only.
+        let nested = json!({
+            "args": {"steps": [{"name": "load Ann", "sql": "insert into t select 'Ann'", "before_sql": "delete from t where n = 'Ann'"}], "list": ["Ann"]},
+            "new_field": "Ann's text",
+            "mentions": ["Ann's output"],
+            "report": {"model": "gpt-5", "request_id": "req_1"},
+            "outcome": "ok",
+        });
+        let out = step_data(nested, false);
+        assert!(!out.to_string().contains("Ann"), "{out}");
+        assert_eq!(out["args"]["steps"][0]["sql"]["kind"], "insert");
+        assert_eq!((out["report"]["model"].as_str(), out["outcome"].as_str()), (Some("gpt-5"), Some("ok")));
         let kept = step_data(json!({"args": {"sql": "alter user bob identified by 'pw-1'"}}), true).to_string();
         assert!(kept.contains("alter user bob") && !kept.contains("pw-1"), "{kept}");
+    }
+
+    #[test]
+    fn a_connection_is_named_without_its_address() {
+        let mut c = databrain_connector_core::ConnectionConfig::new(databrain_connector_core::ConnectorKind::Postgres, databrain_auth::AuthMethod::None);
+        c.host = Some("db7.Corp.example".into());
+        assert_eq!(name_without_address("shop@DB7.corp.example", &c), "shop@…");
+        assert_eq!(name_without_address("Sales prod", &c), "Sales prod");
+        let mut f = databrain_connector_core::ConnectionConfig::new(databrain_connector_core::ConnectorKind::Sqlite, databrain_auth::AuthMethod::None);
+        f.file_path = Some("/Users/ann/private/clients.db".into());
+        assert_eq!(name_without_address("clients.db", &f), "…");
     }
 }

@@ -42,6 +42,11 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
   const known = useRef<{ turns: AiTrace[]; steps: Record<string, AiTraceStep[]> }>({ turns: [], steps: {} });
   // "Include SQL and error text": one choice for the whole export and each turn's.
   const [withText, setWithText] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const exportTurn = (id: string) => {
+    setExporting(true);
+    void exportTrace({ kind: "trace", trace_id: id }, withText).finally(() => setExporting(false));
+  };
 
   const load = useCallback(async () => {
     try {
@@ -118,7 +123,7 @@ export function ConversationTrace({ sessionId, traceId, onClose }: { sessionId?:
                       : `${[t.provider_kind, t.model].filter(Boolean).join(" · ")} · ${endedText(t)} · ${formatDuration(end - t.started_at)}`}
                   </span>
                   {t.caller !== "mcp" && turns.length > 1 && (
-                    <button className="ml-auto text-[11px] font-normal text-accent hover:underline" onClick={() => void exportTrace({ kind: "trace", trace_id: t.id }, withText)}>
+                    <button className="ml-auto text-[11px] font-normal text-accent hover:underline disabled:opacity-50" disabled={exporting} onClick={() => exportTurn(t.id)}>
                       Export turn…
                     </button>
                   )}

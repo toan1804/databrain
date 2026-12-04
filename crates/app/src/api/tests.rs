@@ -3286,6 +3286,11 @@ fn a_trace_export_leaves_text_out_unless_asked() {
             &[
                 step("model", serde_json::json!({"input_tokens": 10})),
                 step("tool", serde_json::json!({"args": {"sql": "select email from users where name = 'Ann Lee'", "purpose": "Find Ann Lee"}})),
+                NewAiStep {
+                    kind: "agent_tool".into(),
+                    tool: Some("Reading /Users/ann-lee/notes.txt".into()),
+                    ..step("x", serde_json::json!({"input_chars": 30, "by": "kiro"}))
+                },
             ],
         )
         .unwrap();
@@ -3314,19 +3319,19 @@ fn a_trace_export_leaves_text_out_unless_asked() {
     let path = dir.path().join("trace.json");
     export_trace(&st, &of, false, path.to_str().unwrap()).unwrap();
     let out = std::fs::read_to_string(&path).unwrap();
-    for leak in ["Ann Lee", "select email", "users_ann_lee", "pw-123", "hunter2", "db.internal", "svc_user"] {
+    for leak in ["Ann Lee", "ann-lee", "select email", "users_ann_lee", "pw-123", "hunter2", "db.internal", "svc_user"] {
         assert!(!out.contains(leak), "{leak} in {out}");
     }
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["text_included"], false);
     assert_eq!(v["connections"], serde_json::json!([{"id": p.id, "name": "Shop", "kind": "postgres"}]));
-    assert_eq!(v["traces"][0]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(v["traces"][0]["steps"].as_array().unwrap().len(), 3);
     assert_eq!(v["queries"][0]["step_id"], ids[1]);
     assert_eq!(v["queries"][0]["sql"]["kind"], "alter");
     assert_eq!(v["queries"][0]["error"]["code"], "SQLSTATE 42P01");
 
     let with = trace_export(&st, &of, true).unwrap().to_string();
-    assert!(with.contains("select email from users") && with.contains("users_ann_lee"), "{with}");
+    assert!(with.contains("select email from users") && with.contains("users_ann_lee") && with.contains("notes.txt"), "{with}");
     for leak in ["pw-123", "hunter2", "db.internal", "svc_user"] {
         assert!(!with.contains(leak), "{leak} in {with}");
     }

@@ -235,7 +235,10 @@ export function HistoryPanel() {
       .then((t) =>
         t
           ? setAiTrace(t.session_id ? { sessionId: t.session_id } : { traceId: t.id })
-          : toast("No conversation trace for this query: it ran with traces off, or its trace was deleted", "info"),
+          : toast(
+              "No conversation trace for this query: it ran with traces off, its trace was deleted, or its call is no longer kept on its own (a busy MCP client's older calls are folded into a summary)",
+              "info",
+            ),
       )
       .catch((e) => toast(toError(e).message, "error"));
   const [loading, setLoading] = useState(false);
@@ -507,7 +510,7 @@ export function HistoryPanel() {
           <div className="px-3 py-8 text-center text-[12.5px] text-muted">
             <History size={26} className="mx-auto mb-3 opacity-50" />
             {search || filtered ? "No matches" : "Queries you run appear here."}
-            {!showAi && (
+            {!showAi && originFilter !== "ai" && originFilter !== "mcp" && (
               <div className="mt-1 text-[11px]">
                 AI queries are hidden ·{" "}
                 <button className="text-accent underline" onClick={toggleAi}>

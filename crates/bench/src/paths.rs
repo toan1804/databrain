@@ -562,6 +562,21 @@ fn workspace(s: &mut Suite) {
         let ws = ws.clone();
         move || ws.list_history(&HistoryQuery { search: Some("orders_42 revenue".into()), limit: Some(200), ..Default::default() }).expect("history").len()
     });
+    // History's trace filters: 20,000 entries, half with a trace.
+    let traced = Arc::new(Workspace::open_in_memory().expect("workspace"));
+    for i in 0..20_000 {
+        traced
+            .add_history(NewHistory { trace_json: (i % 2 == 0).then(|| trace.to_string()), duration_ms: (i % 50) as i64 * 100, ..entry(i) })
+            .expect("history");
+    }
+    s.add("history_took_longest_20k", "History filtered on the part that took longest, 20,000 entries (half traced)", 60, None, {
+        let ws = traced.clone();
+        move || {
+            let q =
+                HistoryQuery { took_longest: Some(databrain_workspace::SlowPart::Session), slower_than_ms: Some(1000), limit: Some(50), ..Default::default() };
+            ws.list_history(&q).expect("history").len()
+        }
+    });
     let objects: Vec<DbObject> = (0..5000)
         .map(|i| DbObject {
             schema: "app".into(),
