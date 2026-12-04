@@ -4,6 +4,8 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+## 0.5.5 - 2026-12-04
+
 ### Added
 
 - **Conversation traces:** the AI panel's trace button (and each past conversation's, in History) shows what the assistant did in each turn, step by step on a time axis: the question, each model request with what the provider reported (the model that answered, tokens in and out, cached and thinking tokens, the time to its first answer, its request id, OpenRouter's cost; "not reported" for the rest), each tool call with the rule that decided it in words ("a read, asked", "table hr.pay: it is on the read deny list"), who approved it (you, Auto-approve, edited), what went back to the model (rows, rows sent, masked column names, never a value), the query time limit, and a link to the query's own trace; Kiro turns show their credits and the tools Kiro ran itself. Every provider kind reports what its API gives (OpenAI, Azure OpenAI, OpenRouter, Ollama, LM Studio and other OpenAI-compatible servers, Anthropic, Gemini, Kiro). Kept with the conversation and deleted with it; off with Settings → Queries → Traces.
