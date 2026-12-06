@@ -142,6 +142,13 @@ select optgroup {
   outline-offset: 1px;
 }
 
+/* Text fields that show focus their own way (their border, or their frame's,
+   e.g. the assistant's input) get no second frame around them. (Unlayered,
+   the rule above beats the `outline-none` utility.) */
+:is(input, textarea):is(.field, .outline-none):focus-visible {
+  outline: none;
+}
+
 @utility field {
   @apply w-full rounded-md border border-line bg-panel-2 px-2.5 py-1.5 text-[13px] text-fg outline-none placeholder:text-muted focus:border-accent;
 }

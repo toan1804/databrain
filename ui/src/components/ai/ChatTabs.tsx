@@ -1,16 +1,15 @@
 import { useEffect, useRef } from "react";
-import { Loader2, MessageSquarePlus, ShieldAlert, X } from "lucide-react";
+import { Loader2, ShieldAlert, X } from "lucide-react";
 import { useStore } from "../../store";
 import { conversationTitle, useAi, type Conversation } from "../../aiStore";
 import { drafts } from "./drafts";
 
-/** Open conversations as tabs; each keeps working while another is shown. */
+/** Open conversations as tabs; each keeps working while another is shown. (New chat is in the panel's header.) */
 export function ChatTabs() {
   const chats = useAi((s) => s.chats);
   const active = useAi((s) => s.activeChatId);
   const switchChat = useAi((s) => s.switchChat);
   const closeChat = useAi((s) => s.closeChat);
-  const newChat = useAi((s) => s.newChat);
   const bar = useRef<HTMLDivElement>(null);
 
   // Keep the shown conversation in view.
@@ -99,9 +98,6 @@ export function ChatTabs() {
           </div>
         );
       })}
-      <button className="icon-btn h-6 w-6 shrink-0" title="New chat" aria-label="New chat" onClick={() => newChat()}>
-        <MessageSquarePlus size={12} />
-      </button>
     </div>
   );
 }
