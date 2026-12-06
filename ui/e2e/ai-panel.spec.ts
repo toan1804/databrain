@@ -90,4 +90,37 @@ test.describe("AI panel", () => {
     await emit(page, "ai-event", { type: "failed", session_id: SESSION, run_id: RUN, error: { kind: "provider", message: "rate limit reached for gpt-test" } });
     await expect(page.getByText(/rate limit reached for gpt-test/).first()).toBeVisible();
   });
+
+  test("at its narrowest the header keeps every button whole, with one New chat", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("db.aiw", "300"));
+    await openApp(page);
+    await ask(page, "Hello");
+    const header = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: "Knowledge" }) });
+    // The tabs are icons now; each button lies inside the header.
+    await expect(header.getByText("Knowledge", { exact: true })).toBeHidden();
+    const bar = (await header.boundingBox())!;
+    for (const name of ["Assistant", "History", "Knowledge", "Conversation trace", "New chat", "AI settings", "Close assistant"]) {
+      const b = (await header
+        .getByRole(name.startsWith("Assistant") || name === "History" || name === "Knowledge" ? "tab" : "button", { name, exact: true })
+        .boundingBox())!;
+      expect(b.x, name).toBeGreaterThanOrEqual(bar.x);
+      expect(b.x + b.width, name).toBeLessThanOrEqual(bar.x + bar.width + 0.5);
+    }
+    await expect(page.getByRole("button", { name: "New chat" })).toHaveCount(1);
+  });
+
+  test("the message box shows focus with its frame only", async ({ page }) => {
+    await openApp(page);
+    await page.getByRole("button", { name: "AI assistant" }).first().click();
+    const box = page.getByRole("textbox", { name: "Message the assistant" });
+    await box.click();
+    await expect(box).toBeFocused();
+    expect(await box.evaluate((el) => getComputedStyle(el).outlineStyle)).toBe("none");
+    // A button reached by keyboard still gets the focus ring.
+    await page.keyboard.press("Tab");
+    const ring = await page.evaluate(() =>
+      document.activeElement && document.activeElement !== document.body ? getComputedStyle(document.activeElement).outlineStyle : "none",
+    );
+    expect(ring).toBe("solid");
+  });
 });
