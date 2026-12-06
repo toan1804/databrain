@@ -126,7 +126,7 @@ export function ResultsPanel({ tabId, connectionId, title, compact, noEditor = f
         ) : active?.status === "done" ? (
           <DoneView stmt={active} />
         ) : run.running ? (
-          <RunningView run={run} tabId={tabId} />
+          <RunningView run={run} tabId={tabId} compact={compact} />
         ) : (
           <Messages run={run} connectionId={connectionId} />
         )}

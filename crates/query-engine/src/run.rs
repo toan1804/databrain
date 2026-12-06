@@ -406,6 +406,17 @@ impl QueryEngine {
         }
     }
 
+    /// How long a statement runs before its phases are said live.
+    pub(crate) fn live_after(&self) -> Duration {
+        Duration::from_millis(self.live_after_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Say statements' phases live once they have run `after` (tests: 0).
+    #[doc(hidden)]
+    pub fn set_live_phases_after(&self, after: Duration) {
+        self.live_after_ms.store(after.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn is_running(&self, job_id: &str) -> bool {
         self.jobs.lock().contains_key(job_id)
     }
@@ -461,32 +472,86 @@ impl QueryEngine {
             }
             let started_at = now_ms();
             let t0 = Instant::now();
-            let mut clock = Clock::new(traced, t0);
+            // Each phase is said as it begins, so a slow statement shows
+            // where it is: held until it has run `live_after`, then sent.
+            let live_after = self.live_after();
+            let gate = Arc::new(parking_lot::Mutex::new(LiveGate { open: live_after.is_zero(), held: Vec::new() }));
+            let mut clock = Clock::new(traced, t0).with_live({
+                let (events, gate, job_id, tab_id, index) = (self.events.clone(), gate.clone(), job_id.clone(), req.tab_id.clone(), stmt.index);
+                Box::new(move |phase, step, at_us| {
+                    let ev = JobEvent::PhaseStarted { job_id: job_id.clone(), tab_id: tab_id.clone(), index, phase, step, at_us };
+                    let mut g = gate.lock();
+                    if g.open {
+                        drop(g);
+                        events.emit(ev);
+                    } else {
+                        g.held.push(ev);
+                    }
+                })
+            });
             if pos == 0 {
                 clock.trace.plan_us = Some(pre.plan_us);
                 clock.trace.confirmed = pre.confirmed;
             }
             // The part a "Run this part" ran (or failed) on, and what it sent.
             let mut one_part: Option<(crate::PartOf, String)> = None;
-            let outcome = if stmt.combined {
-                match req.only_part.as_deref() {
-                    Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref(), &mut one_part, &mut clock).await,
-                    None => self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), &mut clock).await,
-                }
-            } else {
-                let b = Instant::now();
-                match self.begin_if_manual(&req, conn_kind, stmt, &cancel).await {
-                    Ok(began) => {
-                        if began {
-                            clock.until_now(Phase::Begin, b);
+            let run = async {
+                if stmt.combined {
+                    match req.only_part.as_deref() {
+                        Some(name) => self.run_one_part(&job_id, &req, stmt, name, cancel.child_token(), waiter.as_ref(), &mut one_part, &mut clock).await,
+                        None => self.run_combined(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), &mut clock).await,
+                    }
+                } else {
+                    let b = Instant::now();
+                    if self.may_begin(&req, conn_kind, stmt) {
+                        clock.began(Phase::Begin, b);
+                    }
+                    match self.begin_if_manual(&req, conn_kind, stmt, &cancel, &clock).await {
+                        Ok(began) => {
+                            if began {
+                                clock.until_now(Phase::Begin, b);
+                            }
+                            self.run_statement(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), None, &mut clock).await
                         }
-                        self.run_statement(&job_id, &req, stmt, limit, cancel.child_token(), waiter.as_ref(), None, &mut clock).await
-                    }
-                    Err(e) => {
-                        clock.until_now(Phase::Begin, b);
-                        Err(e)
+                        Err(e) => {
+                            clock.until_now(Phase::Begin, b);
+                            Err(e)
+                        }
                     }
                 }
+            };
+            // Past `live_after` (or once stopped) the phases so far go out,
+            // and the next as they begin; stopping is said as it is asked
+            // (the statement may take a while to end).
+            let watch = async {
+                if traced {
+                    tokio::select! {
+                        _ = tokio::time::sleep(live_after) => {}
+                        _ = cancel.cancelled() => {}
+                    }
+                    let held = {
+                        let mut g = gate.lock();
+                        g.open = true;
+                        std::mem::take(&mut g.held)
+                    };
+                    for ev in held {
+                        self.events.emit(ev);
+                    }
+                    cancel.cancelled().await;
+                    self.events.emit(JobEvent::PhaseStarted {
+                        job_id: job_id.clone(),
+                        tab_id: req.tab_id.clone(),
+                        index: stmt.index,
+                        phase: Phase::Stop,
+                        step: None,
+                        at_us: t0.elapsed().as_micros() as u64,
+                    });
+                }
+                std::future::pending::<()>().await
+            };
+            let outcome = tokio::select! {
+                o = run => o,
+                _ = watch => unreachable!("never ends"),
             };
             let duration_ms = t0.elapsed().as_millis() as u64;
             // Stopped for a reason (from History, by the assistant): that is
@@ -693,10 +758,14 @@ impl QueryEngine {
         use crate::trace::Phase;
         let got = Instant::now();
         self.run_phase(job_id, "connecting");
+        clock.began(Phase::Session, got);
         let mut how = crate::trace::SessionTrace::default();
-        let session = tokio::select! {
-            s = self.session_traced(&req.connection_id, req.session_key(), req.origin, &mut how) => s,
-            _ = cancel.cancelled() => Err(ConnectorError::cancelled().into()),
+        let session = {
+            let step = |s| clock.step(s);
+            tokio::select! {
+                s = self.session_traced(&req.connection_id, req.session_key(), req.origin, &mut how, &step) => s,
+                _ = cancel.cancelled() => Err(ConnectorError::cancelled().into()),
+            }
         };
         clock.until_now(Phase::Session, got);
         if clock.on() {
@@ -709,6 +778,7 @@ impl QueryEngine {
         self.run_phase(job_id, "on_server");
         let batch_size = limit.map(|l| l.clamp(1, 2000)).unwrap_or(2000);
         let submitted = Instant::now();
+        clock.began(Phase::Submit, submitted);
         let stream = session
             .execute(
                 stmt.checked.statement(),
@@ -798,6 +868,7 @@ impl QueryEngine {
         let t0 = Instant::now();
         let mut last_progress = Instant::now();
         let mut stamps = crate::trace::Stamps::new(t0);
+        clock.began(crate::trace::Phase::Server, t0);
 
         loop {
             let Some(ev) = stream.next().await else {
@@ -810,11 +881,17 @@ impl QueryEngine {
             }
             match ev {
                 Ok(StreamEvent::Schema(schema)) => {
+                    // The server answered: the wait for the rows begins
+                    // (unless the connector said it was done already).
+                    if stamps.no_rows_yet() && !stamps.said_downloading() {
+                        clock.began(crate::trace::Phase::FirstRow, now);
+                    }
                     result = Some(self.results.create(result_id.clone(), schema));
                 }
                 Ok(StreamEvent::Batch(mut batch)) => {
                     if stamps.batch(now) == 1 {
                         self.run_phase(job_id, "fetching");
+                        clock.began(crate::trace::Phase::Fetch, now);
                     }
                     let Some(rs) = &result else { continue };
                     if let Some(l) = limit {
@@ -956,7 +1033,9 @@ impl QueryEngine {
                 Ok(StreamEvent::Downloading(notice)) => {
                     // From when it was sent: waiting for the session isn't the server's time.
                     let ms = submitted.elapsed().as_millis() as u64;
-                    stamps.downloading(now);
+                    if stamps.downloading(now) {
+                        clock.began(crate::trace::Phase::FirstRow, now);
+                    }
                     self.run_phase(job_id, "downloading");
                     server_ms = Some(ms); // last one: a fallback re-runs the statement
                     if let Some(n) = &notice {
@@ -975,7 +1054,9 @@ impl QueryEngine {
                     });
                 }
                 Ok(StreamEvent::Done(summary)) => {
-                    stamps.done(now);
+                    if stamps.done(now) {
+                        clock.began(crate::trace::Phase::Finish, now);
+                    }
                     let (info, failed) = result.as_ref().map_or((None, None), |rs| {
                         blocking_io(|| {
                             // The last file, outside the lock.
@@ -1009,7 +1090,9 @@ impl QueryEngine {
         }
 
         // Only reached when stopped at the row cap.
-        stamps.done(Instant::now());
+        if stamps.done(Instant::now()) {
+            clock.began(crate::trace::Phase::Finish, Instant::now());
+        }
         let info = result.as_ref().map(|rs| {
             blocking_io(|| {
                 let last = rs.lock().flush_deferred();
@@ -1346,4 +1429,11 @@ mod write_tests {
         assert!(!writes_on("select count(*) from t", &rs), "built-ins only");
         assert!(!writes("select public.archive()", Postgres, true), "plain Postgres keeps it read-only");
     }
+}
+
+/// A statement's live phases, held until it has run [`crate::trace::LIVE_AFTER`].
+#[derive(Default)]
+struct LiveGate {
+    open: bool,
+    held: Vec<JobEvent>,
 }

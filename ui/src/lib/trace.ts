@@ -1,6 +1,7 @@
 // A statement's trace (QueryTrace) as the waterfall and its notes show it.
 import type { Phase } from "./bindings/Phase";
 import type { QueryTrace } from "./bindings/QueryTrace";
+import type { SessionStep } from "./bindings/SessionStep";
 import type { StopBy } from "./bindings/StopBy";
 import { formatBytes, formatCount, formatDuration } from "./util";
 
@@ -116,4 +117,79 @@ export function traceIds(t: QueryTrace): { label: string; value: string }[] {
   if (t.server?.query_id) out.push({ label: "Query id on the server", value: t.server.query_id });
   if (t.session_id) out.push({ label: "Session id on the server", value: t.session_id });
   return out;
+}
+
+// ------------------------------------------------------------ while it runs
+
+/** A running statement's phases as they began (`phase_started` events). */
+export interface LiveTrace {
+  /** Each phase and when it began (µs from the statement's start). */
+  phases: { phase: Phase; atUs: number }[];
+  /** The session's step, while the session is being got. */
+  step?: SessionStep;
+  /** The statement's start on this clock (ms since epoch), from the last event. */
+  t0: number;
+}
+
+/** What the running statement is doing now, said as a phrase. */
+const NOW_LABEL: Record<Phase, string> = {
+  session: "Getting a session",
+  begin: "Sending BEGIN",
+  submit: "Sending the statement",
+  server: "Running on the server",
+  first_row: "Waiting for the first rows",
+  fetch: "Fetching rows",
+  finish: "Finishing",
+  stop: "Stopping",
+  parts: "Reading the parts",
+  join: "Running the join",
+};
+
+const STEP_LABEL: Record<SessionStep, string> = {
+  wait: "waiting for another tab opening it",
+  prepare: "setting up the driver",
+  tunnel: "opening the SSH tunnel",
+  credentials: "reading the stored secret",
+  connect: "connecting and signing in",
+};
+
+/**
+ * `live` with phase `e` begun. A phase said again (a combined query tried
+ * again, the rows awaited again after a download began) starts over from
+ * it; a step belongs to the session being got.
+ */
+export function addLive(live: LiveTrace | undefined, e: { phase: Phase; step?: SessionStep | null; at_us: number }, now = Date.now()): LiveTrace {
+  const t0 = now - e.at_us / 1000;
+  const phases = live?.phases ?? [];
+  if (e.step) {
+    const has = phases.length > 0 && phases[phases.length - 1].phase === "session";
+    return { phases: has ? phases : [...phases, { phase: "session", atUs: e.at_us }], step: e.step, t0 };
+  }
+  // Stopping comes on top of whatever it was doing (said once).
+  if (e.phase === "stop") return { phases: phases.some((p) => p.phase === "stop") ? phases : [...phases, { phase: "stop", atUs: e.at_us }], step: live?.step, t0 };
+  const again = phases.findIndex((p) => p.phase === e.phase);
+  const stop = phases.find((p) => p.phase === "stop");
+  // Starting over keeps a stop asked meanwhile.
+  const kept = again < 0 ? phases : stop && phases.indexOf(stop) >= again ? [...phases.slice(0, again), stop] : phases.slice(0, again);
+  return { phases: [...kept, { phase: e.phase, atUs: e.at_us }], step: e.phase === "session" ? undefined : live?.step, t0 };
+}
+
+/**
+ * The running statement at `now`: its phases as a trace (each until the
+ * next began; the join holds what follows it), what it does now in words,
+ * and for how long.
+ */
+export function liveView(live: LiveTrace, now = Date.now()): { trace: QueryTrace; label: string; sinceUs: number; totalUs: number } {
+  const ps = live.phases;
+  const totalUs = Math.max(0, (now - live.t0) * 1000, ...ps.map((p) => p.atUs));
+  const phases = ps.map((p, i) => {
+    // Each until the next began; stopping and the join last to now (they go on over what follows).
+    const next = p.phase === "join" || p.phase === "stop" ? undefined : ps.slice(i + 1).find((q) => q.phase !== "stop");
+    return { phase: p.phase, start_us: p.atUs, us: Math.max(0, (next ? next.atUs : totalUs) - p.atUs) };
+  });
+  // Once asked to stop, it is stopping, whatever it says after.
+  const stop = ps.find((p) => p.phase === "stop");
+  const cur = stop ?? ps[ps.length - 1];
+  const label = !cur ? "Starting" : cur.phase === "session" && live.step ? `${NOW_LABEL.session}: ${STEP_LABEL[live.step]}` : NOW_LABEL[cur.phase];
+  return { trace: { phases }, label, sinceUs: cur ? totalUs - cur.atUs : totalUs, totalUs };
 }

@@ -302,6 +302,9 @@ pub struct QueryEngine {
     trace_on: std::sync::atomic::AtomicBool,
     /// When `trace_on` was last read from the workspace.
     trace_read: Mutex<Option<Instant>>,
+    /// A statement's phases are said live once it has run this long (ms):
+    /// a quick one sends nothing more than its trace.
+    live_after_ms: std::sync::atomic::AtomicU64,
     /// Sessions' server ids read (tests count them).
     #[cfg(test)]
     session_id_reads: std::sync::atomic::AtomicUsize,
@@ -349,6 +352,7 @@ impl QueryEngine {
             connecting: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             trace_on: std::sync::atomic::AtomicBool::new(true),
+            live_after_ms: std::sync::atomic::AtomicU64::new(crate::trace::LIVE_AFTER.as_millis() as u64),
             trace_read: Mutex::new(None),
             #[cfg(test)]
             session_id_reads: Default::default(),

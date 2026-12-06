@@ -265,6 +265,15 @@ with `Instant` stamps. Times are offsets from the statement's start.
 | `finish` | `Done` → files flushed (`flush_deferred`, `write_files`) | yes |
 | `stop` | cancel asked → the stream ended: who (Stop, History Stop from another process, the time limit, `stop_query`, MCP cancel, the job runner), reason, how long the driver took to stop | yes |
 
+While the statement runs, each phase is sent as it begins
+(`JobEvent::PhaseStarted`: the phase, a session step `wait`, `prepare`,
+`tunnel`, `credentials` or `connect`, and its offset), so a slow statement
+shows where it is before its trace comes with its finished or failed
+event. Only with traces on, and only once the statement has run 200 ms
+(the phases so far go out then, in order): a quick statement sends
+nothing more than before. A combined statement's parts say nothing of
+their own (the statement says `parts`, then `join` and the join's phases).
+
 `server_ms` becomes the `server` phase measured from `submit`, so waiting
 for a session no longer counts as server time (RunStatus's "on the
 server" line reads it).

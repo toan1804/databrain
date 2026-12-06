@@ -4,6 +4,7 @@ import { computeRunTips, slowStatements } from "../queryTips";
 import type { JobEvent, Origin, OutputInfo, ParamValue } from "../lib/types";
 import type { CombinedStatementView } from "../lib/bindings/CombinedStatementView";
 import { errorRange } from "../lib/util";
+import { addLive } from "../lib/trace";
 import { outputLabel } from "../lib/dataflow";
 import { ddlEffect } from "./explorerSlice";
 import { keptIndex, outputRun, persistAdded, persistTabs, restoredRun } from "./helpers";
@@ -777,8 +778,11 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
     if (e.tab_id.startsWith("job:")) return;
     const cur = get().runs[e.tab_id];
     if (!cur || cur.jobId !== e.job_id) {
-      // Either stale (older job) or early (response not received yet).
-      bufferEarly(e);
+      // Either stale (older job) or early (response not received yet). A
+      // live phase isn't kept: it comes after LIVE_AFTER (200 ms), the
+      // response long before, and a run the UI doesn't show (the
+      // assistant's) sends many.
+      if (e.type !== "phase_started") bufferEarly(e);
       return;
     }
     set((s) => {
@@ -812,6 +816,11 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
         case "progress":
           upd(e.index, { progressRows: e.rows });
           break;
+        case "phase_started": {
+          const cur = statements[posOf(e.index)];
+          if (cur?.status === "running") upd(e.index, { live: addLive(cur.live, e) });
+          break;
+        }
         case "downloading": {
           const cur = statements[posOf(e.index)];
           upd(e.index, { downloading: true, serverMs: e.elapsed_ms, notices: e.notice && cur ? [...cur.notices, e.notice] : (cur?.notices ?? []) });
@@ -828,6 +837,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             downloading: false,
             serverMs: e.server_ms ?? statements[posOf(e.index)]?.serverMs,
             trace: e.trace ?? undefined,
+            live: undefined,
           });
           if (e.result) next.activeIndex = e.index;
           if (run.connectionId) {
@@ -851,6 +861,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             error: e.error,
             durationMs: e.duration_ms,
             trace: e.trace ?? undefined,
+            live: undefined,
           });
           const st = statements[posOf(e.index)];
           if (!cancelled && st) next.errorRange = errorRange({ ...st.plan, sql: st.written ?? st.plan.sql }, e.error.position);
@@ -871,7 +882,7 @@ export const createRunsSlice: StateCreator<State, [], [], RunsSlice> = (set, get
             refreshOf: undefined,
             statements: statements.map((x) =>
               x.status === "pending" || x.status === "running"
-                ? { ...x, status: e.status === "cancelled" ? "cancelled" : x.status }
+                ? { ...x, status: e.status === "cancelled" ? "cancelled" : x.status, live: undefined }
                 : x,
             ),
           };
