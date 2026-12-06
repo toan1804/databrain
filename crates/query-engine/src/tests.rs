@@ -2422,6 +2422,135 @@ async fn each_statement_keeps_its_trace() {
     assert!(!t[0].confirmed, "nothing to confirm");
 }
 
+/// The live phases of statement `index` of a run's events, in order:
+/// (phase, session step, µs from the statement's start).
+fn live_phases(evs: &[JobEvent], index: usize) -> Vec<(crate::trace::Phase, Option<crate::trace::SessionStep>, u64)> {
+    evs.iter()
+        .filter_map(|e| match e {
+            JobEvent::PhaseStarted { index: i, phase, step, at_us, .. } if *i == index => Some((*phase, *step, *at_us)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each phase is said as it begins, before the statement ends: opening the
+/// session step by step, then sending, the server, the first rows, the
+/// fetch and finishing; a session found open says no steps. The phases
+/// said are those the trace then keeps.
+#[tokio::test]
+async fn a_running_statement_says_each_phase_as_it_begins() {
+    use crate::trace::{Phase, SessionStep};
+    let f = fixture(EnvTag::None);
+    // Said from the start (by default only past `LIVE_AFTER`).
+    f.engine.set_live_phases_after(Duration::ZERO);
+    let job = started(f.engine.run(req(&f, "create table t(a int); insert into t values (1), (2), (3); select a from t")).unwrap());
+    let evs = wait_job(&f, &job).await;
+    let first = live_phases(&evs, 0);
+    let phases: Vec<Phase> = first.iter().filter(|(_, s, _)| s.is_none()).map(|(p, _, _)| *p).collect();
+    assert_eq!(phases[..3], [Phase::Session, Phase::Submit, Phase::Server], "{first:?}");
+    let steps: Vec<SessionStep> = first.iter().filter_map(|(_, s, _)| *s).collect();
+    assert_eq!(steps, [SessionStep::Prepare, SessionStep::Credentials, SessionStep::Connect], "{first:?}");
+    assert!(first.iter().filter(|(_, s, _)| s.is_some()).all(|(p, _, _)| *p == Phase::Session));
+    // In order, and each before the statement's end.
+    for i in 0..3 {
+        let l = live_phases(&evs, i);
+        assert!(l.windows(2).all(|w| w[0].2 <= w[1].2), "{l:?}");
+        let ended = evs.iter().position(|e| matches!(e, JobEvent::StatementFinished { index, .. } if *index == i)).unwrap();
+        let last_said = evs.iter().rposition(|e| matches!(e, JobEvent::PhaseStarted { index, .. } if *index == i)).unwrap();
+        assert!(last_said < ended, "statement {i}");
+    }
+    let read = live_phases(&evs, 2);
+    assert!(read.iter().all(|(_, s, _)| s.is_none()), "the session was open: no steps {read:?}");
+    let said: Vec<Phase> = read.iter().map(|(p, _, _)| *p).collect();
+    assert_eq!(said, [Phase::Session, Phase::Submit, Phase::Server, Phase::FirstRow, Phase::Fetch, Phase::Finish]);
+    // The trace keeps the same phases, beginning where they were said.
+    let t = traces(&f).pop().flatten().unwrap();
+    for (p, _, at) in &read {
+        let kept = t.phase(*p).unwrap_or_else(|| panic!("{p:?} kept: {:?}", t.phases));
+        assert!(kept.start_us.abs_diff(*at) < 2_000, "{p:?}: said at {at}, kept at {}", kept.start_us);
+    }
+}
+
+/// A write on a manual-commit session that opens the session to send BEGIN
+/// says BEGIN, then the session's steps, as they begin.
+#[tokio::test]
+async fn a_manual_commit_write_says_begin_and_the_session_it_opens() {
+    use crate::trace::{Phase, SessionStep};
+    let f = fixture(EnvTag::None);
+    f.engine.set_live_phases_after(Duration::ZERO);
+    f.engine.set_manual_commit("tab1", true);
+    let job = started(f.engine.run(RunRequest { confirmed: true, ..req(&f, "create table t (a int)") }).unwrap());
+    let evs = wait_job(&f, &job).await;
+    let l = live_phases(&evs, 0);
+    assert_eq!(l.first().map(|x| x.0), Some(Phase::Begin), "{l:?}");
+    let begin_steps: Vec<SessionStep> = l.iter().take_while(|(p, s, _)| *p == Phase::Begin || s.is_some()).filter_map(|(_, s, _)| *s).collect();
+    assert_eq!(begin_steps, [SessionStep::Prepare, SessionStep::Credentials, SessionStep::Connect], "{l:?}");
+    // A read on it sends no BEGIN.
+    let job = started(f.engine.run(req(&f, "select 1")).unwrap());
+    let evs = wait_job(&f, &job).await;
+    assert!(live_phases(&evs, 0).iter().all(|(p, _, _)| *p != Phase::Begin));
+}
+
+/// A quick statement says no phase live: only its trace comes, with its
+/// result.
+#[tokio::test]
+async fn a_quick_statement_says_no_phase() {
+    let f = fixture(EnvTag::None);
+    let job = started(f.engine.run(req(&f, "select 1; select 2")).unwrap());
+    let evs = wait_job(&f, &job).await;
+    assert!(evs.iter().all(|e| !matches!(e, JobEvent::PhaseStarted { .. })), "{evs:?}");
+    assert!(evs.iter().any(|e| matches!(e, JobEvent::StatementFinished { trace: Some(_), .. })));
+}
+
+/// A slow statement, once it has run `LIVE_AFTER`, says the phases so far
+/// in order and that it is on the server while it is, and that it is
+/// stopping once asked, before it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_statement_says_where_it_is_while_it_runs() {
+    use crate::trace::Phase;
+    let f = fixture(EnvTag::None);
+    let mut r = req(&f, SLOW);
+    r.row_limit = None;
+    let job = started(f.engine.run(r).unwrap());
+    let said = |p: Phase| f.sink.0.lock().iter().any(|e| matches!(e, JobEvent::PhaseStarted { job_id, phase, .. } if *job_id == job && *phase == p));
+    for _ in 0..500 {
+        if said(Phase::Server) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(said(Phase::Server) && f.engine.is_running(&job), "on the server, said while it runs");
+    assert!(!said(Phase::Stop));
+    let so_far: Vec<Phase> = live_phases(&f.sink.0.lock().iter().filter(|e| e.job_id() == job).cloned().collect::<Vec<_>>(), 0)
+        .iter()
+        .filter(|(_, s, _)| s.is_none())
+        .map(|(p, _, _)| *p)
+        .collect();
+    assert_eq!(so_far[..3], [Phase::Session, Phase::Submit, Phase::Server], "held, then said in order");
+    assert!(f.engine.cancel(&job));
+    let evs = wait_job(&f, &job).await;
+    let stop = evs.iter().position(|e| matches!(e, JobEvent::PhaseStarted { phase: Phase::Stop, .. })).expect("stopping said");
+    let failed = evs.iter().position(|e| matches!(e, JobEvent::StatementFailed { .. })).unwrap();
+    assert!(stop < failed);
+}
+
+/// With traces off, a stopped statement says nothing live either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traces_off_say_no_phase_when_stopped() {
+    let f = fixture(EnvTag::None);
+    f.ws.set_setting(databrain_workspace::TRACE_SETTING, &serde_json::json!(false)).unwrap();
+    f.engine.set_live_phases_after(Duration::ZERO);
+    let mut r = req(&f, SLOW);
+    r.row_limit = None;
+    let job = started(f.engine.run(r).unwrap());
+    until_started(&f.sink, &job).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(f.engine.cancel(&job));
+    let evs = wait_job(&f, &job).await;
+    assert!(evs.iter().any(|e| matches!(e, JobEvent::StatementFailed { .. })));
+    assert!(evs.iter().all(|e| !matches!(e, JobEvent::PhaseStarted { .. })));
+}
+
 /// With traces off nothing is kept or sent; History is as before.
 #[tokio::test]
 async fn traces_off_keep_nothing() {
@@ -2431,6 +2560,7 @@ async fn traces_off_keep_nothing() {
     let evs = wait_job(&f, &job).await;
     assert_eq!(traces(&f), [None, None]);
     assert!(evs.iter().all(|e| !matches!(e, JobEvent::StatementFinished { trace: Some(_), .. } | JobEvent::StatementFailed { trace: Some(_), .. })));
+    assert!(evs.iter().all(|e| !matches!(e, JobEvent::PhaseStarted { .. })), "no live phases either");
     let h = f.ws.list_history(&Default::default()).unwrap();
     assert_eq!(h.len(), 2);
     assert!(h[0].error.as_deref().is_some_and(|e| e.contains("nope")), "History keeps the error as before");

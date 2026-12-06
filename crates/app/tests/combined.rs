@@ -1360,6 +1360,7 @@ async fn a_combined_statement_is_one_group_in_history() {
 async fn parts_and_the_join_keep_their_traces() {
     use databrain_query_engine::trace::Phase;
     let s = setup().await;
+    s.st.engine.set_live_phases_after(std::time::Duration::ZERO);
     let out = s.run(req(&s.sales, "t1", JOIN)).await.unwrap();
     assert!(out[0].error.is_none(), "{:?}", out[0].error);
     let ws = &s.st.workspace;
@@ -1376,6 +1377,22 @@ async fn parts_and_the_join_keep_their_traces() {
         assert!(p.combined.is_none());
     }
     assert_eq!(hist.iter().filter(|h| h.group_id == join.group_id).count(), 3);
+    // While it ran, the statement said its parts, then the join (and the
+    // join's own phases); its parts' phases aren't the statement's.
+    let said: Vec<Phase> = s
+        .events
+        .0
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            JobEvent::PhaseStarted { tab_id, phase, step: None, .. } if tab_id == "t1" => Some(*phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said.first(), Some(&Phase::Parts), "{said:?}");
+    assert_eq!(said.iter().filter(|p| **p == Phase::Parts).count(), 1, "{said:?}");
+    let join_at = said.iter().position(|p| *p == Phase::Join).expect("the join said");
+    assert!(said[join_at..].contains(&Phase::Server), "{said:?}");
 }
 
 /// A part stopped because another part failed says so in its trace (not "Stop").

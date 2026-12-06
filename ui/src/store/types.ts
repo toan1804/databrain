@@ -2,6 +2,7 @@ import type { PendingEdits } from "../lib/gridEdits";
 import type { AuthEvent, CompareSource, CompareSpec, EditTarget, EngineError, ObjectKind, OutputInfo, ParamValue, PlannedStatement, ResultInfo, RunStatus, TabState } from "../lib/types";
 import type { RunTips } from "../queryTips";
 import type { QueryTrace } from "../lib/bindings/QueryTrace";
+import type { LiveTrace } from "../lib/trace";
 import type { AppSlice } from "./appSlice";
 import type { ConnectionsSlice } from "./connectionsSlice";
 import type { ExplorerSlice } from "./explorerSlice";
@@ -121,6 +122,8 @@ export interface StatementRun {
   serverMs?: number;
   /** Where its time went (absent when traces are off). */
   trace?: QueryTrace;
+  /** While it runs (traces on): its phases so far, the one it is in last. */
+  live?: LiveTrace;
   /** Another tab's result added to this one's (+ in the result tabs): read-only, in `kept`, while its own tab keeps it. */
   added?: boolean;
   /** A part of a combined query (its rows, read on `connection`): in `parts`, read-only. */

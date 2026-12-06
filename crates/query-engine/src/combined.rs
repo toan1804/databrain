@@ -607,6 +607,9 @@ impl QueryEngine {
         let mut notices: Vec<String> = Vec::new();
         let mut earlier_claims: Vec<String> = Vec::new();
         for attempt in 0..3 {
+            // Said before pushdown, which may open the parts' sessions (the
+            // trace's phase starts after it).
+            clock.began(Phase::Parts, Instant::now());
             // The last attempt can't be checked again: nothing it would check.
             if attempt == 2 {
                 limit_with_where = false;
@@ -704,6 +707,7 @@ impl QueryEngine {
             let ran = outer.sql().to_string();
             let outer_stmt = PlannedStatement { index: stmt.index, start: stmt.start, end: stmt.end, checked: outer, combined: false };
             let joined_at = Instant::now();
+            clock.began(Phase::Join, joined_at);
             let o = self.run_statement(job_id, &on_results, &outer_stmt, limit, cancel.clone(), waiter, None, clock).await;
             clock.until_now(Phase::Join, joined_at);
             let o = match o {

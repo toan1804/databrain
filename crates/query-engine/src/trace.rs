@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+/// How long a statement runs before its phases are said live
+/// ([`Clock::with_live`]): a quick one sends only its trace.
+pub const LIVE_AFTER: Duration = Duration::from_millis(200);
+
 /// Bytes a trace may take in History; past it phases are dropped (counted).
 pub const TRACE_MAX_BYTES: usize = 4096;
 
@@ -94,6 +98,25 @@ pub enum Phase {
     Parts,
     /// A combined statement: the join (DuckDB, on Results).
     Join,
+}
+
+/// A step of getting a session, said as it begins (a running statement
+/// shows which one it waits on; the trace keeps their times in
+/// [`SessionTrace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStep {
+    /// Waiting for another caller opening the same session.
+    Wait,
+    /// The driver's setup (the Oracle thin helper's download).
+    Prepare,
+    /// The SSH tunnel.
+    Tunnel,
+    /// Reading the stored secret (the keychain may wait on a prompt).
+    Credentials,
+    /// Reaching the server and signing in (a browser sign-in included).
+    Connect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -225,16 +248,44 @@ impl QueryTrace {
     }
 }
 
+/// Where a running statement's phases are said as they begin: the phase,
+/// the session's step (in [`Phase::Session`]), and when (µs from the
+/// statement's start).
+pub(crate) type LiveSink = Box<dyn Fn(Phase, Option<SessionStep>, u64) + Send + Sync>;
+
 /// Builds a statement's trace from `Instant` stamps; does nothing when off.
+/// With a [`LiveSink`], also says each phase as it begins, so a slow
+/// statement shows where it is before it ends.
 pub(crate) struct Clock {
     on: bool,
     start: Instant,
     pub(crate) trace: QueryTrace,
+    live: Option<LiveSink>,
 }
 
 impl Clock {
     pub(crate) fn new(on: bool, start: Instant) -> Self {
-        Self { on, start, trace: QueryTrace::default() }
+        Self { on, start, trace: QueryTrace::default(), live: None }
+    }
+
+    /// Says each phase to `sink` as it begins (when on).
+    pub(crate) fn with_live(mut self, sink: LiveSink) -> Self {
+        self.live = Some(sink);
+        self
+    }
+
+    /// Phase `p` began at `at` (said live; recorded when it ends).
+    pub(crate) fn began(&self, p: Phase, at: Instant) {
+        if let (true, Some(live)) = (self.on, &self.live) {
+            live(p, None, self.us(at));
+        }
+    }
+
+    /// Step `s` of getting the session began now.
+    pub(crate) fn step(&self, s: SessionStep) {
+        if let (true, Some(live)) = (self.on, &self.live) {
+            live(Phase::Session, Some(s), self.us(Instant::now()));
+        }
     }
 
     /// A clock that records nothing (a caller that keeps no trace).
@@ -328,9 +379,21 @@ impl Stamps {
         self.first_event.get_or_insert(now);
     }
 
-    /// The connector said the server is done (the last such: a fallback runs again).
-    pub(crate) fn downloading(&mut self, now: Instant) {
+    /// The connector said the server is done (the last such: a fallback
+    /// runs again). True while no rows came yet (the wait for them begins).
+    pub(crate) fn downloading(&mut self, now: Instant) -> bool {
         self.downloading = Some(now);
+        self.first_batch.is_none()
+    }
+
+    /// The connector said the server is done.
+    pub(crate) fn said_downloading(&self) -> bool {
+        self.downloading.is_some()
+    }
+
+    /// No rows came yet.
+    pub(crate) fn no_rows_yet(&self) -> bool {
+        self.first_batch.is_none()
     }
 
     /// A batch arrived; how many have.
@@ -348,9 +411,11 @@ impl Stamps {
         self.spill_at.get_or_insert(now);
     }
 
-    /// The last rows came (`Done`, or the row cap).
-    pub(crate) fn done(&mut self, now: Instant) {
+    /// The last rows came (`Done`, or the row cap). True the first time.
+    pub(crate) fn done(&mut self, now: Instant) -> bool {
+        let first = self.done.is_none();
         self.done.get_or_insert(now);
+        first
     }
 
     /// Write the phases into `clock`, the stream having ended at `end`.

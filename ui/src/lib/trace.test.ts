@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { QueryTrace } from "./bindings/QueryTrace";
-import { formatUs, slowestPhase, traceIds, traceNotes, waterfall } from "./trace";
+import { addLive, formatUs, liveView, slowestPhase, traceIds, traceNotes, waterfall } from "./trace";
 
 const trace = (t: Partial<QueryTrace>): QueryTrace => ({ phases: [], ...t }) as QueryTrace;
 
@@ -69,5 +69,72 @@ describe("query traces", () => {
       { label: "Session id on the server", value: "4242" },
     ]);
     expect(traceIds(trace({}))).toEqual([]);
+  });
+});
+
+describe("a running statement's trace", () => {
+  it("says the phase it is in and for how long, each phase lasting until the next began", () => {
+    const t0 = 1_000_000;
+    let live = addLive(undefined, { phase: "session", at_us: 0 }, t0);
+    live = addLive(live, { phase: "submit", at_us: 2_000 }, t0 + 2);
+    live = addLive(live, { phase: "server", at_us: 3_000 }, t0 + 3);
+    const v = liveView(live, t0 + 5_003);
+    expect(v.label).toBe("Running on the server");
+    expect(v.sinceUs).toBe(5_000_000);
+    expect(v.trace.phases).toEqual([
+      { phase: "session", start_us: 0, us: 2_000 },
+      { phase: "submit", start_us: 2_000, us: 1_000 },
+      { phase: "server", start_us: 3_000, us: 5_000_000 },
+    ]);
+  });
+
+  it("names the session's step while the session is being got", () => {
+    let live = addLive(undefined, { phase: "session", at_us: 0 }, 0);
+    live = addLive(live, { phase: "session", step: "connect", at_us: 10 }, 0);
+    expect(live.phases).toHaveLength(1);
+    expect(liveView(live, 4_000).label).toBe("Getting a session: connecting and signing in");
+    // Over once the statement is sent.
+    live = addLive(live, { phase: "submit", at_us: 4_000_000 }, 4_000);
+    expect(liveView(live, 4_000).label).toBe("Sending the statement");
+    // A step said before its phase still shows under the session.
+    expect(addLive(undefined, { phase: "session", step: "tunnel", at_us: 5 }, 0).phases).toEqual([{ phase: "session", atUs: 5 }]);
+  });
+
+  it("starts over from a phase said again, and stopping comes on top", () => {
+    let live = addLive(undefined, { phase: "parts", at_us: 0 }, 0);
+    live = addLive(live, { phase: "join", at_us: 100 }, 0);
+    live = addLive(live, { phase: "server", at_us: 200 }, 0);
+    // The combined query tried again.
+    live = addLive(live, { phase: "parts", at_us: 300 }, 0);
+    expect(live.phases.map((p) => p.phase)).toEqual(["parts"]);
+    live = addLive(live, { phase: "join", at_us: 400 }, 0);
+    live = addLive(live, { phase: "server", at_us: 500 }, 0);
+    live = addLive(live, { phase: "stop", at_us: 600 }, 0);
+    expect(live.phases.map((p) => p.phase)).toEqual(["parts", "join", "server", "stop"]);
+    // Now is 0.3 ms past the last event (its statement began 0.6 ms before it).
+    const v = liveView(live, 0.3);
+    expect(v.label).toBe("Stopping");
+    // The join holds what follows it.
+    const join = v.trace.phases.find((p) => p.phase === "join")!;
+    expect([join.start_us, Math.round(join.us)]).toEqual([400, 500]);
+  });
+
+  it("stays stopping once asked, whatever it says after", () => {
+    let live = addLive(undefined, { phase: "server", at_us: 0 }, 0);
+    live = addLive(live, { phase: "stop", at_us: 1_000 }, 1);
+    live = addLive(live, { phase: "fetch", at_us: 3_000 }, 3);
+    live = addLive(live, { phase: "stop", at_us: 4_000 }, 4);
+    const v = liveView(live, 5);
+    expect(v.label).toBe("Stopping");
+    expect(v.sinceUs).toBe(4_000);
+    expect(v.trace.phases).toEqual([
+      { phase: "server", start_us: 0, us: 3_000 },
+      { phase: "stop", start_us: 1_000, us: 4_000 },
+      { phase: "fetch", start_us: 3_000, us: 2_000 },
+    ]);
+  });
+
+  it("says it is starting before any phase", () => {
+    expect(liveView({ phases: [], t0: 0 }, 0).label).toBe("Starting");
   });
 });

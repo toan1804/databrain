@@ -57,6 +57,21 @@ pub enum JobEvent {
         #[ts(as = "f64")]
         elapsed_ms: u64,
     },
+    /// A phase of statement `index` began (`at_us`: from the statement's
+    /// start), or, in [`Phase::Session`](crate::trace::Phase), one of its
+    /// steps (`step`). Sent while traces are on, so a running statement
+    /// shows where it is; its finished or failed event brings the trace.
+    PhaseStarted {
+        job_id: String,
+        tab_id: String,
+        index: usize,
+        phase: crate::trace::Phase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        step: Option<crate::trace::SessionStep>,
+        #[ts(as = "f64")]
+        at_us: u64,
+    },
     StatementFailed {
         job_id: String,
         tab_id: String,
@@ -185,6 +200,7 @@ impl JobEvent {
             | JobEvent::Progress { job_id, .. }
             | JobEvent::StatementFinished { job_id, .. }
             | JobEvent::Downloading { job_id, .. }
+            | JobEvent::PhaseStarted { job_id, .. }
             | JobEvent::StatementFailed { job_id, .. }
             | JobEvent::JobFinished { job_id, .. }
             | JobEvent::PartFinished { job_id, .. }

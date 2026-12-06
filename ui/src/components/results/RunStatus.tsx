@@ -5,7 +5,7 @@ import { editorBridge } from "../../editorBridge";
 import { formatCount, formatDuration, sqlPreview } from "../../lib/util";
 import { useStore, type StatementRun, type TabRun } from "../../store";
 import { kbd } from "../../lib/platform";
-import { TraceView } from "./TraceView";
+import { LiveTraceView, TraceView } from "./TraceView";
 
 export function StatusIcon({ s }: { s: StatementRun }) {
   if (s.status === "running" || s.status === "pending") return <Loader2 size={12} className="animate-spin text-accent" />;
@@ -39,13 +39,22 @@ export function RunSummary({ run }: { run: TabRun }) {
   );
 }
 
-export function RunningView({ run, tabId }: { run: TabRun; tabId: string }) {
+/** `compact`: a notebook cell's output, which may be short: what it does now, without its phases. */
+export function RunningView({ run, tabId, compact = false }: { run: TabRun; tabId: string; compact?: boolean }) {
   const cancel = useStore((s) => s.cancelTab);
   const cur = run.statements.find((s) => s.status === "running");
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 text-[12.5px] text-muted">
       <Loader2 size={22} className="animate-spin text-accent" />
       <div className="max-w-[70%] truncate font-mono text-[11.5px]">{cur ? sqlPreview(cur.plan.sql, 120) : "Connecting…"}</div>
+      {cur?.live &&
+        (compact ? (
+          <LiveTraceView live={cur.live} brief />
+        ) : (
+          <div className="w-[min(36rem,85%)] rounded-md border border-line bg-panel-2/40 px-3 py-2">
+            <LiveTraceView live={cur.live} />
+          </div>
+        ))}
       {cur?.downloading && cur.serverMs !== undefined && <div>Finished on the server in {formatDuration(cur.serverMs)} · downloading the result</div>}
       {cur?.progressRows ? <div>{formatCount(cur.progressRows)} rows fetched</div> : null}
       {cur?.notices.map((n, i) => (
@@ -165,6 +174,14 @@ export function Messages({ run, connectionId }: { run: TabRun; connectionId?: st
               {n}
             </div>
           ))}
+          {s.status === "running" && s.live && (
+            <details className="mt-1 pl-6" open>
+              <summary className="cursor-pointer font-sans text-[11.5px] text-muted select-none">Trace so far</summary>
+              <div className="mt-1 max-w-xl">
+                <LiveTraceView live={s.live} />
+              </div>
+            </details>
+          )}
           {s.trace && (
             // Open on its own for a slow statement.
             <details className="mt-1 pl-6" open={slowMs > 0 && (s.durationMs ?? 0) >= slowMs}>

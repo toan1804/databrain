@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **A running statement shows where it is:** its trace came only once it ended, so during a slow query you couldn't tell whether it was signing in, waiting on the server or fetching rows. The results area and Messages now show the phase it is in and for how long ("Running on the server · 12 s", "Getting a session: connecting and signing in", "Stopping"), over its phases so far; the full trace replaces it when it ends. Only with traces on (Settings → Queries → Traces).
+
 ### Fixed
 
 - **The AI panel's header cut its buttons when narrow:** at a small width the trace, New chat, settings and close buttons were cut off. The Assistant, History and Knowledge tabs now become icons (named in their tooltips) when their labels don't fit, so every button stays whole. The second New chat button, next to the conversation tabs, is gone: the one in the header stays.

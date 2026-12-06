@@ -25,18 +25,21 @@ impl QueryEngine {
 
     /// The session of `tab_id` for SQL from `origin` (see [`Self::sandboxed`]).
     pub(crate) async fn session_for(&self, connection_id: &str, tab_id: &str, origin: Origin) -> Result<Arc<dyn Session>> {
-        self.session_traced(connection_id, tab_id, origin, &mut crate::trace::SessionTrace::default()).await
+        self.session_traced(connection_id, tab_id, origin, &mut crate::trace::SessionTrace::default(), &|_| {}).await
     }
 
     /// [`Self::session_for`], saying in `trace` how the session was got
-    /// (cached, or opened and what that took).
+    /// (cached, or opened and what that took), and to `step` each step of
+    /// opening it as it begins.
     pub(crate) async fn session_traced(
         &self,
         connection_id: &str,
         tab_id: &str,
         origin: Origin,
         trace: &mut crate::trace::SessionTrace,
+        step: &(dyn Fn(crate::trace::SessionStep) + Sync),
     ) -> Result<Arc<dyn Session>> {
+        use crate::trace::SessionStep;
         let us = |from: Instant| Some(from.elapsed().as_micros() as u64);
         let sandbox = self.sandboxed(connection_id, origin)?;
         let key = (connection_id.to_string(), tab_id.to_string());
@@ -57,7 +60,13 @@ impl QueryEngine {
         }
         let gate = ConnectGate::enter(&self.connecting, &key);
         let waited = Instant::now();
-        let _g = gate.gate.lock().await;
+        let _g = match gate.gate.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                step(SessionStep::Wait);
+                gate.gate.lock().await
+            }
+        };
         trace.wait_us = us(waited).filter(|w| *w >= 1000);
         // Another caller opened it meanwhile.
         if let Some(s) = self.sessions.lock().get(&key).filter(|s| s.sandboxed || !sandbox) {
@@ -83,6 +92,7 @@ impl QueryEngine {
         let connector = self.registry.get(profile.config.kind)?;
         let creds = self.credentials(&profile)?;
         let prepared = Instant::now();
+        step(SessionStep::Prepare);
         connector.prepare(&profile.config).await?;
         self.preflight(&profile.config).await?;
         trace.prepare_us = us(prepared);
@@ -96,14 +106,19 @@ impl QueryEngine {
         let steps = parking_lot::Mutex::new(crate::trace::SessionTrace::default());
         let reach = async {
             let t = Instant::now();
+            if profile.config.ssh.is_some() {
+                step(SessionStep::Tunnel);
+            }
             let (cfg, tunnel) = self.tunnel(&profile.config, Some(&profile.id), None).await?;
             if profile.config.ssh.is_some() {
                 steps.lock().tunnel_us = us(t);
             }
             let t = Instant::now();
+            step(SessionStep::Credentials);
             self.read_stored_secret(&profile, creds.as_ref()).await?;
             steps.lock().credentials_us = us(t);
             let t = Instant::now();
+            step(SessionStep::Connect);
             let connected = match connector.connect(&cfg, creds.clone()).await {
                 Err(e) if e.kind == ErrorKind::Auth => {
                     // Expired/revoked token: refresh once and retry.
@@ -507,13 +522,9 @@ impl QueryEngine {
     /// Manual commit: open a transaction before a write when none is open.
     /// True when it got the session (manual commit, a write): the time it
     /// took is the trace's `begin` phase.
-    pub(crate) async fn begin_if_manual(
-        &self,
-        req: &RunRequest,
-        kind: databrain_connector_core::ConnectorKind,
-        stmt: &PlannedStatement,
-        cancel: &CancellationToken,
-    ) -> Result<bool> {
+    /// `stmt` is a write on a manual-commit session, where
+    /// [`Self::begin_if_manual`] may send BEGIN first.
+    pub(crate) fn may_begin(&self, req: &RunRequest, kind: databrain_connector_core::ConnectorKind, stmt: &PlannedStatement) -> bool {
         use databrain_connector_core::sql::StatementKind as K;
         let write = match stmt.classification().kind {
             K::Dml => true,
@@ -521,13 +532,27 @@ impl QueryEngine {
             K::Ddl => kind != databrain_connector_core::ConnectorKind::Mysql,
             _ => false,
         };
-        if !write || !self.is_manual_commit(req.session_key()) {
+        write && edit::apply_style(kind).is_some() && self.is_manual_commit(req.session_key())
+    }
+
+    pub(crate) async fn begin_if_manual(
+        &self,
+        req: &RunRequest,
+        kind: databrain_connector_core::ConnectorKind,
+        stmt: &PlannedStatement,
+        cancel: &CancellationToken,
+        // Says the session's steps (it may open it).
+        clock: &crate::trace::Clock,
+    ) -> Result<bool> {
+        if !self.may_begin(req, kind, stmt) {
             return Ok(false);
         }
         let Some((begin, _, _)) = edit::apply_style(kind) else { return Ok(false) };
         // Stop is honored while connecting or signing in.
+        let step = |s| clock.step(s);
+        let mut how = crate::trace::SessionTrace::default();
         let session = tokio::select! {
-            s = self.session_for(&req.connection_id, req.session_key(), req.origin) => s?,
+            s = self.session_traced(&req.connection_id, req.session_key(), req.origin, &mut how, &step) => s?,
             _ = cancel.cancelled() => return Err(databrain_connector_core::ConnectorError::cancelled().into()),
         };
         let state = session.transaction_state();
