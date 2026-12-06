@@ -7,6 +7,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 ### Fixed
 
 - **The AI panel's header cut its buttons when narrow:** at a small width the trace, New chat, settings and close buttons were cut off. The Assistant, History and Knowledge tabs now become icons (named in their tooltips) when their labels don't fit, so every button stays whole. The second New chat button, next to the conversation tabs, is gone: the one in the header stays.
+- **The result toolbar cut its buttons when the AI panel was wide:** Export, Compare and the others were cut off at the right. Like the editor's toolbar, once even the icons don't fit, Find, Value panel, Ask AI, Edit, Load into…, Compare with… and Export go into a More (…) menu.
 - **Text fields showed a second focus frame:** clicking the assistant's message box drew a square ring inside its rounded frame, and other text fields drew one around their own focus border. Text fields that show focus with their border (or their frame's) no longer get the ring; buttons and other controls reached by keyboard still do.
 
 ## 0.5.5 - 2026-12-04
