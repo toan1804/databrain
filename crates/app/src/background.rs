@@ -14,7 +14,7 @@ use std::sync::Arc;
 use databrain_auth::SwitchableStore;
 use databrain_query_engine::{EngineError, EventSink, JobEvent, Result};
 use databrain_workspace::Workspace;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::{self, AppState};
 
@@ -199,6 +199,10 @@ pub fn set_enabled(state: &AppState, dir: &Path, on: bool) -> Result<BackgroundS
             // Reload when it was loaded already (a new app path).
             let _ = run("launchctl", &["bootout", &format!("gui/{uid}/{LABEL}")]);
             run("launchctl", &["bootstrap", &format!("gui/{uid}"), &loc.to_string_lossy()])?;
+            // The runner's notifications are DataBrain's: ask for them now,
+            // while the user is here to answer.
+            #[cfg(target_os = "macos")]
+            crate::notify_mac::ask_ahead();
         } else if cfg!(windows) {
             let tr = format!("\"{}\" tick", runner.display());
             run("schtasks", &["/Create", "/F", "/SC", "MINUTE", "/MO", "1", "/TN", WINDOWS_TASK, "/TR", &tr])?;
@@ -230,14 +234,40 @@ pub fn set_enabled(state: &AppState, dir: &Path, on: bool) -> Result<BackgroundS
     status(state, dir)
 }
 
+/// A job run a notification is about: a click on it opens the run (macOS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct JobRunRef {
+    pub job_id: String,
+    #[ts(type = "number")]
+    pub run_id: i64,
+}
+
+/// How long the background runner waits for the user's answer when macOS
+/// first asks whether DataBrain may send notifications.
+pub const RUNNER_ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// A desktop notification of a failure (best effort; nothing when the OS has no way).
-pub fn notify(title: &str, body: &str) {
-    notify_as(title, body, true)
+pub fn notify(title: &str, body: &str, run: Option<&JobRunRef>) {
+    notify_as(title, body, true, run, RUNNER_ASK_WAIT)
 }
 
 /// A desktop notification; `failed` picks the icon where the OS shows one
-/// (Windows). Blocks for a while on Windows (the balloon's lifetime).
-pub fn notify_as(title: &str, body: &str, failed: bool) {
+/// (Windows). On macOS it is DataBrain's, and a click on it opens `run` in
+/// the app; the first one asks whether DataBrain may send them and waits up
+/// to `ask_wait` for the answer. Blocks for a while on Windows (the
+/// balloon's lifetime).
+pub fn notify_as(title: &str, body: &str, failed: bool, run: Option<&JobRunRef>, ask_wait: std::time::Duration) {
+    #[cfg(target_os = "macos")]
+    match crate::notify_mac::post(title, body, run, ask_wait) {
+        crate::notify_mac::Posted::Shown | crate::notify_mac::Posted::Refused => return,
+        // Not posted as DataBrain (a development build, a binary macOS
+        // doesn't take for the app, no answer to the prompt yet, an error):
+        // Script Editor's, as before.
+        crate::notify_mac::Posted::Unavailable => {}
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (run, ask_wait);
     let mut cmd = if cfg!(target_os = "macos") {
         mac_notify(title, body)
     } else if cfg!(windows) {

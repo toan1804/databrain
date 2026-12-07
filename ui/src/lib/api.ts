@@ -137,6 +137,7 @@ import type { PasswordChanged } from "./bindings/PasswordChanged";
 import type { PasswordUpdate } from "./bindings/PasswordUpdate";
 import type { DbrCommand } from "./bindings/DbrCommand";
 import type { DbrOpen } from "./bindings/DbrOpen";
+import type { JobRunRef } from "./bindings/JobRunRef";
 import type { JobListing } from "./bindings/JobListing";
 // Event payloads (crates/app/src/events.rs).
 import type { ExportPhase } from "./bindings/ExportPhase";
@@ -442,7 +443,8 @@ export const api = {
   resumeJob: (id: string) => call<JobRun>("resume_job", { id }),
   cancelJob: (id: string) => call<boolean>("cancel_job", { id }),
   /** A desktop notification that a run ended (sent while the window isn't focused). */
-  notifyJobRun: (title: string, body: string, failed: boolean) => call<void>("notify_job_run", { title, body, failed }),
+  /** `run`: the job run a click on the notification opens (macOS). */
+  notifyJobRun: (title: string, body: string, failed: boolean, run: JobRunRef) => call<void>("notify_job_run", { title, body, failed, run }),
   cancelJobStep: (id: string, nodeId: string) => call<boolean>("cancel_job_step", { id, nodeId }),
   /** Check a load step of `job` (as edited) without keeping any change. */
   dryRunJobStep: (job: Job, nodeId: string) => call<LoadDryRun>("dry_run_job_step", { job, nodeId }),
@@ -617,6 +619,8 @@ export const api = {
   setSetting: (key: string, value: unknown) => call<void>("set_setting", { key, value }),
   /** What `dbr` asked to open since the last call (each handed once). */
   takeDbrOpens: () => call<DbrOpen[]>("take_dbr_opens"),
+  /** Job runs whose notification was clicked, since the last call. */
+  takeJobRunOpens: () => call<JobRunRef[]>("take_job_run_opens"),
 };
 
 export function onJobEvent(handler: (e: JobEvent) => void): Promise<UnlistenFn> {
@@ -672,6 +676,11 @@ export function onUpdateEvent(handler: (e: UpdateProgress) => void): Promise<Unl
 
 export function onKnowledgeEvent(handler: (e: KnowledgeEvent) => void): Promise<UnlistenFn> {
   return listen<KnowledgeEvent>("knowledge-event", (e) => handler(e.payload));
+}
+
+/** A job run's notification was clicked: take it with `api.takeJobRunOpens`. */
+export function onJobRunOpen(handler: () => void): Promise<UnlistenFn> {
+  return listen("job-run-open", () => handler());
 }
 
 /** `dbr` handed something to open: take it with `api.takeDbrOpens`. */

@@ -83,12 +83,24 @@ pub(crate) async fn run_moment_preview(
 }
 
 /// A desktop notification that a job run ended (the UI sends it when the
-/// window isn't focused: the user is in another app).
+/// window isn't focused: the user is in another app). A click on it opens
+/// `run` (macOS).
 #[tauri::command]
-pub(crate) async fn notify_job_run(title: String, body: String, failed: bool) -> R<()> {
-    // Off the async runtime: it starts a process (and waits on Windows).
-    tokio::task::spawn_blocking(move || crate::background::notify_as(&title, &body, failed));
+pub(crate) async fn notify_job_run(title: String, body: String, failed: bool, run: Option<crate::background::JobRunRef>) -> R<()> {
+    // Off the async runtime: it waits for the notification center, or for
+    // the user's answer the first time (macOS), or starts a process.
+    tokio::task::spawn_blocking(move || crate::background::notify_as(&title, &body, failed, run.as_ref(), APP_ASK_WAIT));
     Ok(())
+}
+
+/// How long the app waits for the user's answer when macOS first asks
+/// whether DataBrain may send notifications (the run's notification follows).
+const APP_ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Job runs whose notification was clicked since the last call (each handed once).
+#[tauri::command]
+pub(crate) async fn take_job_run_opens() -> R<Vec<crate::background::JobRunRef>> {
+    Ok(std::mem::take(&mut *crate::JOB_RUN_OPENS.lock()))
 }
 
 #[tauri::command]

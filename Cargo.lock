@@ -1819,6 +1819,7 @@ dependencies = [
  "aes 0.8.4",
  "async-trait",
  "base64 0.23.1",
+ "block2",
  "cbc 0.1.2",
  "chrono",
  "databrain-ai",
@@ -1843,6 +1844,9 @@ dependencies = [
  "flate2",
  "futures",
  "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-user-notifications",
  "openssl",
  "parking_lot",
  "quick-xml 0.42.0",
@@ -5215,6 +5219,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
+ "bitflags 2.13.2",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]

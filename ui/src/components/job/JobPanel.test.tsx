@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../lib/api";
 import { cronProblem, timeZoneProblem } from "../../lib/jobGraph";
 import type { Job, ParamSpan } from "../../lib/types";
 import { useStore } from "../../store";
 import { JobPanel } from "./JobPanel";
+import { useJobs } from "../../jobsStore";
 
 const job = (sql: string): Job =>
   ({
@@ -46,5 +47,69 @@ describe("job parameters", () => {
     render(<JobPanel job={job("select * from sales where tenant = :tenant")} canResume={false} onResume={() => {}} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
     await waitFor(() => expect(screen.getByText(":tenant")).toBeInTheDocument(), { timeout: 2000 });
     expect(screen.queryByLabelText("Run date")).not.toBeInTheDocument();
+  });
+});
+
+describe("a run asked for by its notification", () => {
+  const runs = [
+    { id: 9, job_id: "j1", trigger: "schedule", started_at: 2_000, finished_at: 3_000, status: "success", nodes: [] },
+    { id: 7, job_id: "j1", trigger: "schedule", started_at: 1_000, finished_at: 1_500, status: "error", error: "disk full", nodes: [] },
+  ];
+  beforeEach(() => {
+    vi.spyOn(api, "jobRuns").mockResolvedValue(runs as never);
+    vi.spyOn(api, "sqlParameters").mockResolvedValue([]);
+    vi.spyOn(api, "checkJobCron").mockImplementation(async (c) => cronProblem(c));
+    vi.spyOn(api, "checkJobTimeZone").mockImplementation(async (z) => timeZoneProblem(z));
+    vi.spyOn(api, "jobTimeZones").mockResolvedValue(["UTC"]);
+    useStore.setState({ paramSets: [], loadParamSets: async () => {} } as never);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useJobs.setState({ shownRun: {} });
+  });
+
+  it("is shown in full instead of the newest, once", async () => {
+    useJobs.setState({ shownRun: { j1: 7 } });
+    render(<JobPanel job={job("select 1")} canResume={false} onResume={() => {}} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    await waitFor(() => expect(screen.getByText("disk full")).toBeInTheDocument(), { timeout: 2000 });
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+    // Taken: the request doesn't pick it again later.
+    expect(useJobs.getState().shownRun).toEqual({});
+  });
+
+  it("asked for while shown, a run the list doesn't have yet is read again", async () => {
+    // The panel loaded before the background runner's run 11 ended.
+    const jobRuns = vi.spyOn(api, "jobRuns").mockResolvedValueOnce(runs as never);
+    render(<JobPanel job={job("select 1")} canResume={false} onResume={() => {}} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    await waitFor(() => expect(screen.getByText("Succeeded")).toBeInTheDocument(), { timeout: 2000 });
+    const newer = { id: 11, job_id: "j1", trigger: "background", started_at: 4_000, finished_at: 5_000, status: "error", error: "lock timeout", nodes: [] };
+    jobRuns.mockResolvedValueOnce([newer, ...runs] as never);
+    act(() => useJobs.setState({ shownRun: { j1: 11 } }));
+    await waitFor(() => expect(screen.getByText("lock timeout")).toBeInTheDocument(), { timeout: 2000 });
+    expect(jobRuns).toHaveBeenLastCalledWith("j1", 200);
+    expect(useJobs.getState().shownRun).toEqual({});
+  });
+
+  it("older than the list, it is kept beside it; one no longer kept says so", async () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ id: 100 - i, job_id: "j1", trigger: "schedule", started_at: 100 - i, finished_at: 101 - i, status: "success", nodes: [] }));
+    const old = { id: 3, job_id: "j1", trigger: "schedule", started_at: 1, finished_at: 2, status: "error", error: "old failure", nodes: [] };
+    vi.spyOn(api, "jobRuns").mockImplementation(async (_id, limit) => (limit === 200 ? [...many, old] : many.slice(0, 30)) as never);
+    const toast = vi.fn();
+    useStore.setState({ toast } as never);
+    useJobs.setState({ shownRun: { j1: 3 } });
+    render(<JobPanel job={job("select 1")} canResume={false} onResume={() => {}} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    await waitFor(() => expect(screen.getByText("old failure")).toBeInTheDocument(), { timeout: 2000 });
+    // The list stays the newest 30, and the one asked for.
+    expect(screen.getByRole("list", { name: "Earlier runs" }).querySelectorAll("li")).toHaveLength(31);
+
+    act(() => useJobs.setState({ shownRun: { j1: 1 } }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("That run is no longer kept: the job's newest runs are shown", "info"));
+    expect(useJobs.getState().shownRun).toEqual({});
+  });
+
+  it("without one, the newest run is shown", async () => {
+    render(<JobPanel job={job("select 1")} canResume={false} onResume={() => {}} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    await waitFor(() => expect(screen.getByText("Succeeded")).toBeInTheDocument(), { timeout: 2000 });
+    expect(screen.queryByText("disk full")).not.toBeInTheDocument();
   });
 });

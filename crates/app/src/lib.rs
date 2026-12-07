@@ -12,6 +12,8 @@ pub mod handoff;
 pub mod jobs;
 pub mod logging;
 pub mod meta_writer;
+#[cfg(target_os = "macos")]
+mod notify_mac;
 pub mod paths;
 pub mod sql_files;
 pub mod sysmem;
@@ -33,6 +35,31 @@ pub const JOB_EVENT: &str = "job-event";
 
 /// Said to the UI when `dbr` has handed something to open ([`DbrOpens`]).
 pub const DBR_OPEN_EVENT: &str = "dbr-open";
+
+/// Said to the UI when a job run's notification was clicked ([`JOB_RUN_OPENS`]).
+pub const JOB_RUN_OPEN_EVENT: &str = "job-run-open";
+
+/// Job runs whose notification was clicked, kept until the UI takes them
+/// (`take_job_run_opens`): the click that started the app waits for the UI.
+pub(crate) static JOB_RUN_OPENS: parking_lot::Mutex<Vec<background::JobRunRef>> = parking_lot::Mutex::new(Vec::new());
+
+/// The app, once set up (a notification's click can come before).
+#[cfg(target_os = "macos")]
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// A click on a job run's notification: queued for the UI, the window
+/// brought to the front.
+#[cfg(target_os = "macos")]
+fn open_job_run(run: background::JobRunRef) {
+    JOB_RUN_OPENS.lock().push(run);
+    let Some(app) = APP.get() else { return };
+    let _ = app.emit(JOB_RUN_OPEN_EVENT, ());
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
 
 /// Files the system asked to open before the app had set up (a double-click
 /// that started it): moved into [`DbrOpens`] then.
@@ -158,6 +185,9 @@ pub fn run() {
             }
         }
     }
+    // Before the app finishes launching, so the click that starts it is told.
+    #[cfg(target_os = "macos")]
+    notify_mac::install_click_handler(open_job_run);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -203,6 +233,16 @@ pub fn run() {
             let (ws, engine) = (state.workspace.clone(), state.engine.clone());
             app.manage(state);
             app.manage(DbrOpens::default());
+            #[cfg(target_os = "macos")]
+            {
+                let _ = APP.set(app.handle().clone());
+                // The background runner's failures are notified while the
+                // user may be away: ask for notifications now (once) if it
+                // was turned on before DataBrain asked for them.
+                if background::enabled(&ws) {
+                    std::thread::spawn(notify_mac::ask_ahead);
+                }
+            }
             // Files asked for before this point (the double-click that started the app).
             app.state::<DbrOpens>().0.lock().append(&mut EARLY_OPENS.lock());
             // `dbr` without -i: what it opens here.
@@ -405,6 +445,7 @@ pub fn run() {
             commands::system::reveal_logs,
             commands::jobs::cancel_job,
             commands::jobs::notify_job_run,
+            commands::jobs::take_job_run_opens,
             commands::jobs::run_moment_preview,
             commands::jobs::cancel_job_step,
             commands::jobs::dry_run_job_step,

@@ -89,10 +89,18 @@ pub async fn background_tick(state: &crate::api::AppState, deadline: Duration) -
 #[derive(Debug, Default, PartialEq)]
 pub struct TickReport {
     pub lines: Vec<String>,
-    /// (title, text) per run that failed or was stopped.
-    pub notices: Vec<(String, String)>,
+    /// A notification per run that failed or was stopped.
+    pub notices: Vec<Notice>,
     /// A run failed.
     pub failed: bool,
+}
+
+/// A desktop notification of a run's end; a click on it opens the run.
+#[derive(Debug, PartialEq)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    pub run: background::JobRunRef,
 }
 
 /// [`TickReport`] of the runs a background pass started: each run (a job
@@ -109,18 +117,19 @@ pub fn tick_report(ws: &Workspace, runs: &[JobRun]) -> TickReport {
         };
         r.lines.push(format!("{what}: {}", run.status));
         let why = run.error.clone().unwrap_or_else(|| "see its runs in DataBrain".into());
-        match run.status.as_str() {
+        let title = match run.status.as_str() {
             "error" => {
                 r.failed = true;
-                let title = match after {
+                match after {
                     Some(up) => format!("DataBrain: job run after \"{up}\" failed"),
                     None => "DataBrain: scheduled job failed".into(),
-                };
-                r.notices.push((title, format!("{name}: {why}")));
+                }
             }
-            "cancelled" => r.notices.push(("DataBrain: scheduled job stopped".into(), format!("{name}: {why}"))),
-            _ => {}
-        }
+            "cancelled" => "DataBrain: scheduled job stopped".into(),
+            _ => continue,
+        };
+        let run_ref = background::JobRunRef { job_id: run.job_id.clone(), run_id: run.id };
+        r.notices.push(Notice { title, body: format!("{name}: {why}"), run: run_ref });
     }
     r
 }
@@ -364,8 +373,8 @@ async fn command(cmd: &str, args: &[String], state: &crate::api::AppState) -> Ex
             for line in &report.lines {
                 println!("{} {line}", when(databrain_workspace::now_ms()));
             }
-            for (title, body) in &report.notices {
-                background::notify(title, body);
+            for n in &report.notices {
+                background::notify(&n.title, &n.body, Some(&n.run));
             }
             if report.failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }

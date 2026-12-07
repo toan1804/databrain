@@ -28,7 +28,7 @@ function setRun(r: JobRun) {
 }
 
 beforeEach(() => {
-  useJobs.setState({ jobs: [{ id: "j", name: "Nightly sales" } as never, { id: "k", name: "Hourly" } as never], runs: {}, running: {}, elsewhere: {}, seen: {}, barDismissed: {} });
+  useJobs.setState({ jobs: [{ id: "j", name: "Nightly sales" } as never, { id: "k", name: "Hourly" } as never], runs: {}, running: {}, elsewhere: {}, seen: {}, barDismissed: {}, shownRun: {} });
   useActivity.setState({ hidden: {} });
   useExports.setState({ items: [], inDialog: null });
   useLoads.setState({ items: [], inDialog: null });
@@ -214,8 +214,8 @@ describe("the desktop notification", () => {
     notifyIfAway(jobs, run("error", [node("load", "error", { error: "disk full" })], { finished_at: 1 }), false);
     notifyIfAway(jobs, run("success", [node("load", "success")], { finished_at: 120_000 }), false);
     expect(notify.mock.calls).toEqual([
-      ['Job "Nightly sales" failed', "Failed at load: disk full", true],
-      ['Job "Nightly sales" finished', "Finished in 2m 0s · 1 step", false],
+      ['Job "Nightly sales" failed', "Failed at load: disk full", true, { job_id: "j", run_id: 1 }],
+      ['Job "Nightly sales" finished', "Finished in 2m 0s · 1 step", false, { job_id: "j", run_id: 1 }],
     ]);
     // A server's long error is cut.
     notifyIfAway(jobs, run("error", [node("load", "error", { error: "x".repeat(5_000) })], { finished_at: 1 }), false);
@@ -230,5 +230,44 @@ describe("the desktop notification", () => {
     expect(Array.from(cut)).toHaveLength(200);
     expect(cut.endsWith("🔥…")).toBe(true);
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(cut)).toBe(false);
+  });
+});
+
+describe("a click on a run's notification", () => {
+  it("opens the job's tab on that run", async () => {
+    await useJobs.getState().openRun("k", 41);
+    const tab = useStore.getState().tabs.find((t) => t.job_id === "k");
+    expect(tab?.title).toBe("Hourly");
+    expect(useStore.getState().activeTabId).toBe(tab?.id);
+    expect(useJobs.getState().shownRun).toEqual({ k: 41 });
+    // Open already: the same tab, now on another run.
+    await useJobs.getState().openRun("k", 42);
+    expect(useStore.getState().tabs.filter((t) => t.job_id === "k")).toHaveLength(1);
+    expect(useJobs.getState().shownRun).toEqual({ k: 42 });
+    useJobs.getState().runShown("k");
+    expect(useJobs.getState().shownRun).toEqual({});
+  });
+
+  it("of a deleted job says so and opens nothing", async () => {
+    const toast = vi.fn();
+    useStore.setState({ toast } as never);
+    await useJobs.getState().openRun("gone", 3);
+    expect(toast).toHaveBeenCalledWith("The job of that notification was deleted", "info");
+    expect(useStore.getState().tabs.some((t) => t.job_id === "gone")).toBe(false);
+    expect(useJobs.getState().shownRun).toEqual({});
+  });
+
+  it("when the jobs can't be read, says that, not that the job was deleted", async () => {
+    const toast = vi.fn();
+    const refresh = useJobs.getState().refresh;
+    useStore.setState({ toast } as never);
+    useJobs.setState({ refresh: async () => Promise.reject("database is locked") });
+    try {
+      await useJobs.getState().openRun("new-job", 3);
+    } finally {
+      useJobs.setState({ refresh });
+    }
+    expect(toast).toHaveBeenCalledWith("The job run couldn't be opened: database is locked", "error");
+    expect(useJobs.getState().shownRun).toEqual({});
   });
 });

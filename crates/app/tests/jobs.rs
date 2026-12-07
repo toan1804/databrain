@@ -3674,8 +3674,10 @@ async fn the_background_tick_reports_its_own_runs() {
         assert!(report.failed, "{report:?}");
         assert_eq!(report.lines, vec!["Twice: error".to_string(), "Twice: success".to_string()]);
         assert_eq!(report.notices.len(), 1, "{report:?}");
-        assert_eq!(report.notices[0].0, "DataBrain: scheduled job failed");
-        assert!(report.notices[0].1.starts_with("Twice: twice_rows:"), "{report:?}");
+        assert_eq!(report.notices[0].title, "DataBrain: scheduled job failed");
+        assert!(report.notices[0].body.starts_with("Twice: twice_rows:"), "{report:?}");
+        // A click on it opens the failed run.
+        assert_eq!(report.notices[0].run, databrain_app::background::JobRunRef { job_id: job.id.clone(), run_id: runs[0].id });
         assert!(cli.workspace.get_setting(databrain_app::background::LAST_TICK_SETTING).unwrap().is_some());
         finished(&app, &other.id).await;
         // Nothing due: nothing reported, success.
@@ -3708,7 +3710,8 @@ async fn the_background_tick_stops_at_its_deadline() {
         assert!(runs[0].error.as_deref().unwrap_or_default().contains("longest time"), "{:?}", runs[0]);
         let report = tick_report(&st.workspace, &runs);
         assert!(!report.failed);
-        assert_eq!(report.notices[0].0, "DataBrain: scheduled job stopped");
+        assert_eq!(report.notices[0].title, "DataBrain: scheduled job stopped");
+        assert_eq!(report.notices[0].run, databrain_app::background::JobRunRef { job_id: job.id.clone(), run_id: runs[0].id });
         assert!(!st.jobs.is_running(&job.id));
     })
     .await;
