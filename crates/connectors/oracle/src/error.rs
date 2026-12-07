@@ -28,6 +28,74 @@ pub(crate) fn map_err(e: oracle::Error) -> ConnectorError {
     ConnectorError::query(e.to_string())
 }
 
+/// ORA codes of errors that mean the server or the sign-in can't be reached
+/// (the connection is told as failed, not the statement).
+fn connection_code(code: usize) -> bool {
+    matches!(code, 1017 | 12154 | 12505 | 12514 | 12541 | 12545 | 12170 | 3113 | 3114 | 3135 | 28000 | 28001 | 1012 | 28 | 1092 | 2396)
+}
+
+/// The thin driver's (`oracledb`) errors, as the other drivers tell them:
+/// the ORA code and position of a database error, ORA-01013 as cancelled,
+/// a lost connection or a refused listener as a connection error.
+pub(crate) fn map_native(e: oracledb::Error) -> ConnectorError {
+    use oracledb::ErrorKind as K;
+    if let K::DbError(db) = e.kind() {
+        let code = db.code();
+        if code == 1013 {
+            return ConnectorError::cancelled();
+        }
+        let kind = if connection_code(code) { ErrorKind::Connection } else { ErrorKind::Query };
+        let mut ce = ConnectorError::new(kind, db.message().trim_end().to_string());
+        if code != 0 {
+            ce = ce.with_code(format!("ORA-{code:05}"));
+        }
+        if db.offset() > 0 {
+            ce = ce.with_position(Some(db.offset() as u32 + 1));
+        }
+        return ce;
+    }
+    // The cause, when it says more (the OS error of a refused connection).
+    let mut message = e.to_string();
+    if let Some(cause) = std::error::Error::source(&e).map(|c| c.to_string())
+        && !message.contains(&cause)
+    {
+        message = format!("{message}: {cause}");
+    }
+    let (kind, code) = match e.kind() {
+        K::InvalidServiceName(..) => (ErrorKind::Connection, Some("ORA-12514".to_string())),
+        K::InvalidSid(..) => (ErrorKind::Connection, Some("ORA-12505".to_string())),
+        K::ListenerRefusedConnection(_, _, _, n) => (ErrorKind::Connection, Some(format!("ORA-{n:05}"))),
+        K::DeadConnection
+        | K::NotConnected
+        | K::UnableToRecover
+        | K::LockPoisoned
+        | K::StreamOperation
+        | K::TlsOperation
+        | K::CallTimeoutExceeded
+        | K::InvalidRedirect(_)
+        | K::UnexpectedRefuse(_)
+        | K::ServerVersionNotSupported
+        | K::WalletUnreadable(_)
+        | K::WalletPasswordMissingOrInvalid(..)
+        | K::WalletPrivateKeyInvalid(_)
+        | K::PemFileOperation => (ErrorKind::Connection, None),
+        K::InvalidConnectString(..) | K::TnsAliasNotFound(..) | K::NoConfigDir | K::IfileCycleDetected(..) | K::InvalidDescriptorNode(..) => {
+            (ErrorKind::Config, None)
+        }
+        _ => (ErrorKind::Query, None),
+    };
+    let message = match e.kind() {
+        K::CallTimeoutExceeded => "The Oracle server didn't answer in time (no reply to the connect or sign-in)".to_string(),
+        K::ServerVersionNotSupported => format!("{message} (the thin driver needs Oracle 12.1 or later; older servers need Instant Client)"),
+        _ => message,
+    };
+    let ce = ConnectorError::new(kind, message);
+    match code {
+        Some(c) => ce.with_code(c),
+        None => ce,
+    }
+}
+
 /// Instant Client could not be loaded (`detail`: why). The code
 /// `oracle_client_missing` lets the UI offer the one-click install.
 pub(crate) fn client_missing(detail: &str) -> ConnectorError {

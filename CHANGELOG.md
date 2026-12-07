@@ -8,6 +8,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 - **A running statement shows where it is:** its trace came only once it ended, so during a slow query you couldn't tell whether it was signing in, waiting on the server or fetching rows. The results area and Messages now show the phase it is in and for how long ("Running on the server · 12 s", "Getting a session: connecting and signing in", "Stopping"), over its phases so far; the full trace replaces it when it ends. Only with traces on (Settings → Queries → Traces).
 
+### Changed
+
+- **Oracle's thin driver is built in:** it is now Oracle's own Rust driver ([oracledb](https://github.com/oracle/rust-oracledb)) inside DataBrain, so nothing is downloaded on the first Oracle connection and there is no helper process. It reads `BOOLEAN`, `JSON`, `VECTOR`, objects, collections and `XMLTYPE` as their values; Stop interrupts a running statement on the server; a connection an idle timeout or a killed session ended is opened again with the tab's `ALTER SESSION` settings; a server that accepts the connection and never answers fails within the connect time limit; and rows come about 1.5 times as fast. Servers that require native network encryption, which it doesn't speak, are connected by the go-ora helper as before, found by themselves. The helper is also used when "Driver options" holds go-ora's options, or when the connection's driver is set to the new "Thin, go-ora helper". Adds about 0.7 MB to the app.
+
 ### Fixed
 
 - **The AI panel's header cut its buttons when narrow:** at a small width the trace, New chat, settings and close buttons were cut off. The Assistant, History and Knowledge tabs now become icons (named in their tooltips) when their labels don't fit, so every button stays whole. The second New chat button, next to the conversation tabs, is gone: the one in the header stays.

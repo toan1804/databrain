@@ -38,7 +38,11 @@ pub(crate) enum Backend {
         /// Every statement runs in a READ ONLY transaction of its own.
         read_only: bool,
     },
+    /// The thin driver's go-ora helper (servers that require native
+    /// network encryption, or go-ora's options).
     Thin(Arc<agent::Agent>),
+    /// The thin driver in process (`oracledb`).
+    Native(Arc<crate::native::Native>),
 }
 
 /// [`Session::insert_array`] on Instant Client: a batch the size of the
@@ -105,8 +109,10 @@ impl OracleSession {
     }
 
     pub(crate) async fn query_named(&self, sql: &'static str, params: Vec<(&'static str, Option<String>)>) -> Result<Vec<Vec<Option<String>>>> {
-        if let Backend::Thin(a) = &self.backend {
-            return a.text(sql, &params).await;
+        match &self.backend {
+            Backend::Thin(a) => return a.text(sql, &params).await,
+            Backend::Native(n) => return n.text(sql, &params).await,
+            Backend::Thick { .. } => {}
         }
         self.with_conn(move |c| {
             let binds: Vec<(&str, &dyn ToSql)> = params.iter().map(|(k, v)| (*k, v as &dyn ToSql)).collect();
@@ -125,8 +131,10 @@ impl OracleSession {
 
     /// A catalog query built at runtime (owner lists), rows as text.
     pub(crate) async fn query_dynamic(&self, sql: String) -> Result<Vec<Vec<Option<String>>>> {
-        if let Backend::Thin(a) = &self.backend {
-            return a.text(&sql, &[]).await;
+        match &self.backend {
+            Backend::Thin(a) => return a.text(&sql, &[]).await,
+            Backend::Native(n) => return n.text(&sql, &[]).await,
+            Backend::Thick { .. } => {}
         }
         self.with_conn(move |c| {
             let mut st = c.statement(&sql).fetch_array_size(METADATA_FETCH).prefetch_rows(METADATA_FETCH).build().map_err(map_err)?;
@@ -169,6 +177,9 @@ impl Session for OracleSession {
     }
 
     async fn server_version(&self) -> Result<String> {
+        if let Backend::Native(n) = &self.backend {
+            return n.server_version().await;
+        }
         if let Backend::Thin(a) = &self.backend {
             for sql in ["select banner from v$version where rownum = 1", "select 'Oracle ' || version from product_component_version where rownum = 1"] {
                 if let Ok(rows) = a.text(sql, &[]).await
@@ -202,6 +213,9 @@ impl Session for OracleSession {
     }
 
     async fn ping(&self) -> Result<()> {
+        if let Backend::Native(n) = &self.backend {
+            return n.ping().await;
+        }
         if let Backend::Thin(a) = &self.backend {
             return a.call(serde_json::json!({"op": "ping"})).await.map(|_| ());
         }
@@ -251,6 +265,8 @@ impl Session for OracleSession {
                     Err(e) => Err(e),
                 }
             }
+            Backend::Native(n) if n.read_only() => Err(ConnectorError::query("This connection is read-only")),
+            Backend::Native(n) => n.insert_array(sql, columns, cancel).await.map(Some),
             Backend::Thick { read_only: true, .. } => Err(ConnectorError::query("This connection is read-only")),
             Backend::Thick { .. } => {
                 let sql = sql.to_string();
@@ -264,13 +280,18 @@ impl Session for OracleSession {
     }
 
     fn insert_array_possible(&self) -> bool {
-        !matches!(self.backend, Backend::Thick { read_only: true, .. })
+        match &self.backend {
+            Backend::Thick { read_only, .. } => !read_only,
+            Backend::Native(n) => !n.read_only(),
+            Backend::Thin(_) => true,
+        }
     }
 
     async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
         let sql = stmt.sql();
         let (conn, lock, read_only) = match &self.backend {
             Backend::Thin(a) => return Ok(thin_execute(a.clone(), sql, opts)),
+            Backend::Native(n) => return n.execute(sql, opts).await,
             Backend::Thick { conn, lock, read_only } => (conn.clone(), lock.clone(), *read_only),
         };
         let (tx, stream) = QueryStream::channel(4);
@@ -683,18 +704,24 @@ mod tests {
     /// a check too): one at a time, whatever `--test-threads` says.
     static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// The drivers the live tests that take either run on:
-    /// `DATABRAIN_ORACLE_DRIVER` when set, else the thin one and, with
-    /// `DATABRAIN_ORACLE_LIB_DIR`, Instant Client (loaded from there).
+    /// The drivers the live tests that take any run on:
+    /// `DATABRAIN_ORACLE_DRIVER` when set, else the thin one, its go-ora
+    /// helper and, with `DATABRAIN_ORACLE_LIB_DIR`, Instant Client (loaded
+    /// from there).
     fn live_drivers() -> Vec<String> {
         if let Ok(d) = std::env::var("DATABRAIN_ORACLE_LIB_DIR") {
             init_client(Some(&d)).unwrap();
         }
         match std::env::var("DATABRAIN_ORACLE_DRIVER") {
             Ok(d) => vec![d],
-            Err(_) if std::env::var_os("DATABRAIN_ORACLE_LIB_DIR").is_some() => vec!["thin".into(), "instant_client".into()],
-            Err(_) => vec!["thin".into()],
+            Err(_) if std::env::var_os("DATABRAIN_ORACLE_LIB_DIR").is_some() => vec!["thin".into(), "thin_helper".into(), "instant_client".into()],
+            Err(_) => vec!["thin".into(), "thin_helper".into()],
         }
+    }
+
+    /// The thin driver and its go-ora helper (or `DATABRAIN_ORACLE_DRIVER`).
+    fn thin_drivers() -> Vec<String> {
+        live_drivers().into_iter().filter(|d| d != "instant_client").collect()
     }
 
     /// Live, thin driver: an expired password (ORA-28001) is refused as
@@ -705,7 +732,9 @@ mod tests {
     #[tokio::test]
     async fn live_thin_change_expired_password() {
         let _one = LIVE.lock().await;
-        change_expired_password("thin").await;
+        for d in thin_drivers() {
+            change_expired_password(&d).await;
+        }
     }
 
     /// Live, Instant Client driver: the same (DATABRAIN_ORACLE_LIB_DIR).
@@ -750,12 +779,15 @@ mod tests {
         run(&admin, "drop user db_exp cascade").await;
     }
 
-    /// Live, thin driver (needs a built helper: `node scripts/build-oracle-agent.mjs --host`).
+    /// Live, thin driver and its go-ora helper (the helper needs a build:
+    /// `node scripts/build-oracle-agent.mjs --host`).
     #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
     #[tokio::test]
     async fn live_thin_driver() {
         let _one = LIVE.lock().await;
-        check_driver("thin").await;
+        for d in thin_drivers() {
+            check_driver(&d).await;
+        }
     }
 
     /// Live, thin driver: a table's XMLTYPE values (small, a few KB, large
@@ -768,8 +800,14 @@ mod tests {
     #[tokio::test]
     async fn live_thin_xmltype_and_stop() {
         let _one = LIVE.lock().await;
+        for d in thin_drivers() {
+            xmltype_and_stop(&d).await;
+        }
+    }
+
+    async fn xmltype_and_stop(driver: &str) {
         use std::time::Duration;
-        let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
+        let s = live_session(driver, false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
         if let Ok(q) = s.execute(databrain_connector_core::Statement::internal("drop table db_xml purge"), ExecOptions::default()).await {
             let _ = q.collect().await;
         }
@@ -820,7 +858,7 @@ mod tests {
         read("with function f return number is begin return 1; end; select f() v, xmltype('<a/>') d from dual").await.unwrap();
         read("select json('{\"b\":2}') j from dual").await.unwrap();
         // A column another session adds is there the next time (no column list kept).
-        let other = live_session("thin", false).await.unwrap();
+        let other = live_session(driver, false).await.unwrap();
         run(&other, "alter table db_xml add (c number)").await;
         let c = read("select * from db_xml order by id").await.unwrap();
         assert_eq!(c.schema.as_ref().map(|s| s.fields().len()), Some(3), "{:?}", c.schema);
@@ -914,40 +952,42 @@ mod tests {
         };
         let norm = |v: &Option<String>| v.as_deref().map(|x| x.split_whitespace().collect::<String>());
         for (t, _) in tables {
-            let (first, all, docs) = read("thin".into(), format!("select id, name, doc from {t} order by id")).await;
-            assert!(first < Duration::from_secs(30) && all < Duration::from_secs(60), "thin {t}: first page {first:?}, all {all:?}");
-            assert_eq!(docs.len(), ROWS, "thin {t}");
-            for (i, d) in docs.iter().enumerate() {
-                let id = i + 1;
-                match d {
-                    None => assert_eq!(id % 10, 0, "thin {t}: row {id} is NULL"),
-                    Some(d) if large(id) => {
-                        let items = 5 + id % 15;
-                        assert!(d.matches("<item").count() == items && d.len() > items * 900, "thin {t} row {id}: {} bytes", d.len());
+            for thin_driver in thin_drivers() {
+                let (first, all, docs) = read(thin_driver.clone(), format!("select id, name, doc from {t} order by id")).await;
+                assert!(first < Duration::from_secs(30) && all < Duration::from_secs(60), "thin {t}: first page {first:?}, all {all:?}");
+                assert_eq!(docs.len(), ROWS, "thin {t}");
+                for (i, d) in docs.iter().enumerate() {
+                    let id = i + 1;
+                    match d {
+                        None => assert_eq!(id % 10, 0, "thin {t}: row {id} is NULL"),
+                        Some(d) if large(id) => {
+                            let items = 5 + id % 15;
+                            assert!(d.matches("<item").count() == items && d.len() > items * 900, "thin {t} row {id}: {} bytes", d.len());
+                        }
+                        Some(d) => assert_eq!(norm(&Some(d.clone())), Some(format!("<rid=\"{id}\"><a>{id}</a><b>small</b></r>")), "thin {t} row {id}"),
                     }
-                    Some(d) => assert_eq!(norm(&Some(d.clone())), Some(format!("<rid=\"{id}\"><a>{id}</a><b>small</b></r>")), "thin {t} row {id}"),
                 }
+                if !drivers.iter().any(|d| d == "instant_client") {
+                    continue;
+                }
+                // The whole values as Oracle serializes them, read by Instant Client.
+                let (_, _, whole) = read(
+                    "instant_client".into(),
+                    format!("select /*+ no_merge(q) */ q.id, q.name, xmlserialize(content q.doc as clob) doc from (select * from {t} order by id) q"),
+                )
+                .await;
+                for (i, (a, b)) in docs.iter().zip(&whole).enumerate() {
+                    assert_eq!(norm(a), norm(b), "{t} row {}", i + 1);
+                }
+                // The column as Instant Client reads it, and the time each driver takes.
+                let small = format!("select id, name, doc from {t} where mod(id, 3) <> 0 or mod(id, 10) = 0 order by id");
+                let ic = read("instant_client".into(), small.clone()).await;
+                let thin = read(thin_driver.clone(), small).await;
+                assert_eq!(thin.2.iter().map(norm).collect::<Vec<_>>(), ic.2.iter().map(norm).collect::<Vec<_>>(), "{t}");
+                let slack = Duration::from_millis(500);
+                assert!(thin.0 <= ic.0 * 3 + slack, "{t}: first page {thin_driver} {:?}, Instant Client {:?}", thin.0, ic.0);
+                assert!(thin.1 <= ic.1 * 3 + slack, "{t}: all rows {thin_driver} {:?}, Instant Client {:?}", thin.1, ic.1);
             }
-            if !drivers.iter().any(|d| d == "instant_client") {
-                continue;
-            }
-            // The whole values as Oracle serializes them, read by Instant Client.
-            let (_, _, whole) = read(
-                "instant_client".into(),
-                format!("select /*+ no_merge(q) */ q.id, q.name, xmlserialize(content q.doc as clob) doc from (select * from {t} order by id) q"),
-            )
-            .await;
-            for (i, (a, b)) in docs.iter().zip(&whole).enumerate() {
-                assert_eq!(norm(a), norm(b), "{t} row {}", i + 1);
-            }
-            // The column as Instant Client reads it, and the time each driver takes.
-            let small = format!("select id, name, doc from {t} where mod(id, 3) <> 0 or mod(id, 10) = 0 order by id");
-            let ic = read("instant_client".into(), small.clone()).await;
-            let thin = read("thin".into(), small).await;
-            assert_eq!(thin.2.iter().map(norm).collect::<Vec<_>>(), ic.2.iter().map(norm).collect::<Vec<_>>(), "{t}");
-            let slack = Duration::from_millis(500);
-            assert!(thin.0 <= ic.0 * 3 + slack, "{t}: first page thin {:?}, Instant Client {:?}", thin.0, ic.0);
-            assert!(thin.1 <= ic.1 * 3 + slack, "{t}: all rows thin {:?}, Instant Client {:?}", thin.1, ic.1);
         }
         for (t, _) in tables {
             run(&s, &format!("drop table {t} purge")).await;
@@ -972,6 +1012,164 @@ mod tests {
             assert_eq!(all.get(k), Some(v), "{k}");
         }
         assert!(s.explorer_fingerprints_of(&[]).await.unwrap().unwrap().is_empty());
+    }
+
+    /// Live, the thin driver in process (`oracledb`): the types it reads
+    /// beyond the other drivers' checks, a write seen by another session
+    /// (committed), an empty statement refused, a break the server answers
+    /// late (not taken as the next statement's answer), a query that
+    /// doesn't stop (its connection shut, the next statement reconnects),
+    /// a killed session (reopened with its ALTER SESSION settings, catalog
+    /// queries run again), and all rows after another session changed the
+    /// table (upstream #106).
+    #[ignore = "live: needs DATABRAIN_ORACLE_HOST (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_native_driver() {
+        use databrain_connector_core::arrow::array::Array;
+        use databrain_connector_core::{CancellationToken, Statement};
+        use std::time::{Duration, Instant};
+        let _one = LIVE.lock().await;
+        let s = live_session("thin", false).await.expect("live test: DATABRAIN_ORACLE_HOST not set (run with --ignored)");
+        assert!(matches!(s.backend, Backend::Native(_)), "the thin driver runs in process");
+        let other = live_session("thin", false).await.unwrap();
+        let exec = |s: &'static str| Statement::internal(s);
+        let fmt = |c: &databrain_connector_core::Collected, col: usize, row: usize| {
+            let a = c.batches[0].column(col);
+            if a.is_null(row) {
+                return "NULL".to_string();
+            }
+            databrain_connector_core::arrow::util::display::ArrayFormatter::try_new(a.as_ref(), &Default::default()).unwrap().value(row).to_string()
+        };
+
+        // Types the other checks don't read.
+        let _ = run_on(&s, "drop table kb_nat purge").await;
+        let _ = run_on(&s, "drop type kb_nat_pt force").await;
+        let _ = run_on(&s, "drop type kb_nat_list force").await;
+        run_on(&s, "create or replace type kb_nat_pt as object (x number, label varchar2(20))").await.unwrap();
+        run_on(&s, "create or replace type kb_nat_list as table of number").await.unwrap();
+        let c = run_on(
+            &s,
+            "select json('{\"z\":1,\"a\":[true,null,\"q\"]}') j, to_vector('[1.5, 2, -3]', 3, float32) v, \
+             interval '12 03:04:05.5' day to second ids, interval '5-7' year to month iym, \
+             bfilename('DATA_PUMP_DIR', 'no''file.txt') bf, kb_nat_pt(1.5, 'it''s') o, kb_nat_list(1, null, 3) l, \
+             to_clob('cl😀b') c, to_nclob('nc😀') nc, to_blob(hextoraw('0aff')) b, cast(1.25 as binary_float) bf2, \
+             cast(2.5 as float) fl, timestamp '2024-03-10 12:34:56.789 Europe/Paris' tz, \
+             cast(timestamp '2024-01-02 03:04:05 +00:00' as timestamp with local time zone) ltz from dual",
+        )
+        .await
+        .unwrap();
+        let cols: Vec<(String, String, String)> = c
+            .schema
+            .as_ref()
+            .unwrap()
+            .fields()
+            .iter()
+            .map(|f| {
+                let db = f.metadata().get(databrain_connector_core::value::META_DB_TYPE).cloned().unwrap_or_default();
+                let t = match f.data_type() {
+                    databrain_connector_core::arrow::datatypes::DataType::Float64 => "Float64".to_string(),
+                    t => t.to_string(),
+                };
+                (f.name().clone(), db, t)
+            })
+            .collect();
+        let v = |i: usize| fmt(&c, i, 0);
+        assert!(v(0) == r#"{"z":1,"a":[true,null,"q"]}"# || v(0) == r#"{"a":[true,null,"q"],"z":1}"#, "{}", v(0));
+        assert_eq!(v(1), "[1.5,2,-3]");
+        assert_eq!(v(2), "+12 03:04:05.5");
+        assert_eq!(v(3), "+05-07");
+        assert_eq!(v(4), "BFILENAME('DATA_PUMP_DIR', 'no''file.txt')");
+        assert!(v(5).ends_with("KB_NAT_PT(1.5, 'it''s')"), "{}", v(5));
+        assert!(v(6).ends_with("KB_NAT_LIST(1, NULL, 3)"), "{}", v(6));
+        assert_eq!((v(7).as_str(), v(8).as_str(), v(9).as_str()), ("cl😀b", "nc😀", "0aff"));
+        assert_eq!((cols[7].1.as_str(), cols[8].1.as_str(), cols[9].1.as_str()), ("CLOB", "NCLOB", "BLOB"), "LOBs named as declared");
+        assert_eq!((v(10).as_str(), cols[10].2.as_str()), ("1.25", "Float64"));
+        assert_eq!((v(11).as_str(), cols[11].2.as_str(), cols[11].1.as_str()), ("2.5", "Float64", "FLOAT(126)"));
+        assert_eq!(v(12), "2024-03-10T11:34:56.789Z", "the instant, in UTC");
+        assert_eq!(v(13), "2024-01-02T03:04:05Z");
+
+        // A large CLOB of multibyte text, whole.
+        let c = run_on(&s, "select rpad(to_clob('x'), 1200000, to_clob('é')) c from dual").await.unwrap();
+        let big = fmt(&c, 0, 0);
+        assert!(big.chars().count() == 1_200_000 && big.ends_with("éé"), "{}", big.len());
+
+        // A write is committed: another session sees it.
+        run_on(&s, "create table kb_nat (id number primary key, doc clob)").await.unwrap();
+        let ins = run_on(&s, "insert into kb_nat select level, rpad('d', 50, 'd') from dual connect by level <= 300").await.unwrap();
+        assert_eq!(ins.summary.rows_affected, Some(300));
+        assert_eq!(first(&other, "select count(*) from kb_nat").await, "300", "committed");
+        // Another session's index on the table: every row still comes (the
+        // statement cache gave 200 of 300, or ORA-01002: upstream #106).
+        let all = "select id, doc from kb_nat order by id";
+        assert_eq!(run_on(&s, all).await.unwrap().num_rows(), 300);
+        run_on(&other, "create index kb_nat_doc on kb_nat (id, 1)").await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(run_on(&s, all).await.unwrap().num_rows(), 300);
+        }
+
+        // An empty statement is refused (it aborted the process).
+        for sql in ["", "  ", ";"] {
+            let e = s.execute(Statement::internal(sql), ExecOptions::default()).await;
+            assert!(e.is_err(), "{sql:?}");
+        }
+        assert_eq!(cell(&s, "select 1 from dual").await, "1");
+
+        // A block's break the server answers when its wait ends: the next
+        // statement gets its own answer, not ORA-01013.
+        let token = CancellationToken::new();
+        let stream = s.execute(exec("begin dbms_session.sleep(2); end;"), ExecOptions { cancel: token.clone(), ..Default::default() }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(15), stream.collect()).await.expect("the block ended");
+        for _ in 0..3 {
+            assert_eq!(cell(&s, "select 7 from dual").await, "7", "not the late break's ORA-01013");
+        }
+
+        // A query that waits and doesn't stop: its connection is shut after
+        // CANCEL_WAIT; the next statement opens a new one.
+        run_on(&s, "create or replace function kb_nat_wait return number is begin dbms_session.sleep(20); return 1; end;").await.unwrap();
+        run_on(&s, "alter session set nls_date_format = 'DD.MM.YYYY'").await.unwrap();
+        let sid0 = cell(&s, "select sys_context('USERENV','SID') from dual").await;
+        let token = CancellationToken::new();
+        let stream = s.execute(exec("select kb_nat_wait() from dual"), ExecOptions { cancel: token.clone(), ..Default::default() }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let t = Instant::now();
+        token.cancel();
+        let e = tokio::time::timeout(Duration::from_secs(10), stream.collect()).await.expect("stopped").unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_ne!(cell(&s, "select sys_context('USERENV','SID') from dual").await, sid0, "a new connection");
+        assert_eq!(cell(&s, "select to_char(date '2024-05-06') from dual").await, "06.05.2024", "its ALTER SESSION replayed");
+
+        // A killed session: the statement it was killed under fails, saying
+        // so; catalog queries run again on a new connection, which has the
+        // session's settings.
+        let sid = cell(&s, "select sys_context('USERENV','SID') from dual").await;
+        let serial = first(&other, &format!("select serial# from v$session where sid = {sid}")).await;
+        run_on(&other, &format!("alter system kill session '{sid},{serial}' immediate")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let rows = s.query_dynamic("select to_char(date '2024-05-06') from dual".into()).await.expect("run again on a new connection");
+        assert_eq!(rows[0][0].as_deref(), Some("06.05.2024"));
+        let sid = cell(&s, "select sys_context('USERENV','SID') from dual").await;
+        let serial = first(&other, &format!("select serial# from v$session where sid = {sid}")).await;
+        run_on(&other, &format!("alter system kill session '{sid},{serial}' immediate")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let e = run_on(&s, "select 1 from dual").await;
+        // Checked as idle first only after a minute: the statement meets the killed session.
+        if let Err(e) = e {
+            assert!(e.message.contains("lost"), "{e:?}");
+        }
+        assert_eq!(cell(&s, "select to_char(date '2024-05-06') from dual").await, "06.05.2024", "reopened with its settings");
+
+        run_on(&s, "drop function kb_nat_wait").await.unwrap();
+        run_on(&s, "drop table kb_nat purge").await.unwrap();
+        run_on(&s, "drop type kb_nat_pt force").await.unwrap();
+        run_on(&s, "drop type kb_nat_list force").await.unwrap();
+    }
+
+    /// `sql`'s whole result on `s`.
+    async fn run_on(s: &OracleSession, sql: &str) -> Result<databrain_connector_core::Collected> {
+        s.execute(databrain_connector_core::Statement::internal(sql), ExecOptions::default()).await?.collect().await
     }
 
     /// Live, Instant Client driver: same checks (DATABRAIN_ORACLE_LIB_DIR).
@@ -1250,7 +1448,7 @@ mod tests {
         assert_eq!((f(1).as_str(), f(4).as_str()), ("-0044-03-15T00:00:00", "-0044-03-15"), "{driver}");
         assert_eq!((f(2).as_str(), types[2].as_str()), ("2024-01-02T08:34:05Z", "Timestamp(µs, \"UTC\")"), "{driver}");
         // The thin driver's protocol level gets BOOLEAN as NUMBER from the server (docs/TODO.md).
-        let want = if driver == "thin" { ("1", "Utf8") } else { ("true", "Boolean") };
+        let want = if driver == "thin_helper" { ("1", "Utf8") } else { ("true", "Boolean") };
         assert_eq!((f(3).as_str(), types[3].as_str()), want, "{driver}");
 
         // XMLTYPE table columns (stored as CLOB or binary XML): go-ora fails
@@ -1485,7 +1683,7 @@ mod tests {
             ro.execute(databrain_connector_core::Statement::internal("insert into kb_ro values (1)"), ExecOptions::default()).await.unwrap().collect().await;
         // (The engine refuses writes on read-only connections before they reach
         // the driver; this checks the server-side guard of the thin driver.)
-        if driver == "thin" {
+        if driver != "instant_client" {
             assert!(e.is_err() || e2.is_err(), "write refused on a read-only connection");
         }
         let _ = s.execute(databrain_connector_core::Statement::internal("drop table kb_ro purge"), ExecOptions::default()).await.unwrap().collect().await;

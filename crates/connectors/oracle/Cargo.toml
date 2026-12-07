@@ -17,6 +17,8 @@ flate2 = "1.1.10"
 futures = "0.3.34"
 hex = "0.4.3"
 oracle = "0.6.3"
+# The thin driver (vendor/oracledb: Cargo.toml patches it).
+oracledb = "=26.0.0-beta.6"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
