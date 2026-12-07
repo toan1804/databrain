@@ -106,7 +106,7 @@ jobs:
 
       # The thin Oracle driver's helper (Go): its own tests (the stop
       # watchdog, the request loop), on Linux only.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: runner.os == 'Linux'
         with:
           go-version-file: crates/connectors/oracle/agent/go.mod
@@ -323,7 +323,7 @@ jobs:
       # rust-cache cleans target/ of everything but build output when the
       # cache it restores isn't a full match (another Cargo.lock), and the
       # helper went with it.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: crates/connectors/oracle/agent/go.mod
           cache-dependency-path: crates/connectors/oracle/agent/go.sum
