@@ -124,3 +124,25 @@ test.describe("AI panel", () => {
     expect(ring).toBe("solid");
   });
 });
+
+test.describe("AI panel width", () => {
+  test("a saved width too wide for the window leaves the editor its room, and comes back in a wider window", async ({ page }) => {
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await page.addInitScript(() => localStorage.setItem("db.aiw", "1000"));
+    await openApp(page);
+    await page.getByRole("button", { name: "AI assistant" }).first().click();
+    const editor = async () => {
+      const left = (await page.getByRole("separator", { name: "Resize sidebar" }).boundingBox())!;
+      const right = (await page.getByRole("separator", { name: "Resize assistant" }).boundingBox())!;
+      return { editor: right.x - left.x, ai: page.viewportSize()!.width - right.x };
+    };
+    // 1100 - 300 (sidebar) - 360 (editor) = 440 for the panel.
+    await expect.poll(async () => Math.round((await editor()).editor)).toBeGreaterThanOrEqual(360);
+    expect(Math.round((await editor()).ai)).toBe(440);
+    // The saved width is kept.
+    expect(await page.evaluate(() => localStorage.getItem("db.aiw"))).toBe("1000");
+
+    await page.setViewportSize({ width: 1800, height: 800 });
+    await expect.poll(async () => Math.round((await editor()).ai)).toBe(1000);
+  });
+});
