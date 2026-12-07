@@ -1338,4 +1338,113 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         assert_eq!(e.kind, databrain_connector_core::ErrorKind::Connection, "{e:?}");
     }
+
+    /// Reads one TNS CONNECT from `s` and returns its connect data (inline,
+    /// or in the DATA packet after it when it is long).
+    fn read_connect_data(s: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut packet = || {
+            let mut head = [0u8; 8];
+            s.read_exact(&mut head).unwrap();
+            let mut body = vec![0u8; u16::from_be_bytes([head[0], head[1]]) as usize - 8];
+            s.read_exact(&mut body).unwrap();
+            (head[4], body)
+        };
+        let (kind, body) = packet();
+        assert_eq!(kind, 1, "not a CONNECT");
+        let len = u16::from_be_bytes([body[16], body[17]]) as usize;
+        let at = u16::from_be_bytes([body[18], body[19]]) as usize - 8;
+        if body.len() >= at + len {
+            return String::from_utf8_lossy(&body[at..at + len]).into_owned();
+        }
+        let (kind, data) = packet();
+        assert_eq!(kind, 6, "not the CONNECT's DATA");
+        String::from_utf8_lossy(&data[2..2 + len]).into_owned()
+    }
+
+    /// A TNS packet of `kind` with `body` after the header.
+    fn tns_packet(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut p = ((body.len() + 8) as u16).to_be_bytes().to_vec();
+        p.extend([0, 0, kind, 0, 0, 0]);
+        p.extend(body);
+        p
+    }
+
+    /// A listener redirect is followed when the address comes bare, inside
+    /// a DESCRIPTION (some listeners send that: "invalid redirect" before),
+    /// or without the connect data after it (the first connect data is sent
+    /// again). The second listener refuses with ORA-12514, so the error says
+    /// which address was dialed.
+    #[tokio::test]
+    async fn a_listener_redirect_is_followed() {
+        use databrain_auth::InlineCredentialSource;
+        use std::io::Write;
+        for (wrap, with_connect_data) in [(false, true), (true, true), (true, false)] {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let (first_port, second_port) = (first.local_addr().unwrap().port(), second.local_addr().unwrap().port());
+            let address = format!("(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={second_port}))");
+            let mut redirect = if wrap { format!("(DESCRIPTION={address})") } else { address };
+            if with_connect_data {
+                redirect.push_str("\0(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=REDIRECTED)))");
+            }
+            std::thread::spawn(move || {
+                let (mut s, _) = first.accept().unwrap();
+                read_connect_data(&mut s);
+                s.write_all(&tns_packet(5, &(redirect.len() as u16).to_be_bytes())).unwrap();
+                let mut data = vec![0, 0];
+                data.extend(redirect.as_bytes());
+                s.write_all(&tns_packet(6, &data)).unwrap();
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut s, _) = second.accept().unwrap();
+                tx.send(read_connect_data(&mut s)).unwrap();
+                let refuse = b"(DESCRIPTION=(ERR=12514))";
+                let mut body = vec![0, 0];
+                body.extend((refuse.len() as u16).to_be_bytes());
+                body.extend(refuse);
+                s.write_all(&tns_packet(4, &body)).unwrap();
+            });
+            let cs = format!("(DESCRIPTION=(ADDRESS=(HOST=127.0.0.1)(PORT={first_port}))(CONNECT_DATA=(SERVICE_NAME=FIRST)))");
+            let c = cfg(&[("connect_string", &cs), (databrain_connector_core::CONNECT_TIMEOUT_OPTION, "3")]);
+            let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "u".into() }, Some(secrecy::SecretString::from("pw".to_string()))));
+            let r = tokio::time::timeout(Duration::from_secs(10), open(&c, "u", "pw".into(), creds)).await.expect("the connect hung");
+            let Err(e) = r else { panic!("connected") };
+            let case = format!("wrap {wrap}, connect data {with_connect_data}");
+            assert!(!e.message.contains("invalid redirect"), "{case}: {}", e.message);
+            assert_eq!(e.code.as_deref(), Some("ORA-12514"), "{case}: {e:?}");
+            assert!(e.message.contains(&second_port.to_string()), "{case}: {}", e.message);
+            let sent = rx.recv_timeout(Duration::from_secs(1)).expect("the redirect wasn't dialed");
+            let service = if with_connect_data { "SERVICE_NAME=REDIRECTED" } else { "SERVICE_NAME=FIRST" };
+            assert!(sent.contains(service), "{case}: {sent}");
+        }
+    }
+
+    /// Redirect data with no address in it (or one without a host) is still
+    /// refused, with the data in the message.
+    #[tokio::test]
+    async fn a_redirect_without_an_address_is_refused() {
+        use databrain_auth::InlineCredentialSource;
+        use std::io::Write;
+        for redirect in ["(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=S)))\0x", "(ADDRESS=(PORT=1521))\0x", "nonsense"] {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let first_port = first.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut s, _) = first.accept().unwrap();
+                read_connect_data(&mut s);
+                s.write_all(&tns_packet(5, &(redirect.len() as u16).to_be_bytes())).unwrap();
+                let mut data = vec![0, 0];
+                data.extend(redirect.as_bytes());
+                s.write_all(&tns_packet(6, &data)).unwrap();
+            });
+            let cs = format!("(DESCRIPTION=(ADDRESS=(HOST=127.0.0.1)(PORT={first_port}))(CONNECT_DATA=(SERVICE_NAME=FIRST)))");
+            let c = cfg(&[("connect_string", &cs), (databrain_connector_core::CONNECT_TIMEOUT_OPTION, "3")]);
+            let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "u".into() }, Some(secrecy::SecretString::from("pw".to_string()))));
+            let r = tokio::time::timeout(Duration::from_secs(10), open(&c, "u", "pw".into(), creds)).await.expect("the connect hung");
+            let Err(e) = r else { panic!("connected") };
+            let shown = redirect.split('\0').next().unwrap();
+            assert!(e.message.contains("invalid redirect") && e.message.contains(shown), "{redirect:?}: {}", e.message);
+        }
+    }
 }

@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- **Oracle's thin driver refused some listener redirects:** a listener that sends the client on to another address (a RAC SCAN listener, a shared server dispatcher) failed the connection with "invalid redirect: (DESCRIPTION=(ADDRESS=…))" when it put the address inside a `DESCRIPTION`, or sent no connect data with it. The driver now goes to the first address in either form, and keeps the connection's connect data when the redirect has none, as go-ora and Oracle's JDBC driver do.
+
 ## 0.5.6 - 2026-12-07
 
 ### Added

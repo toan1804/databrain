@@ -44,6 +44,15 @@ Every change is marked `DATABRAIN` in the source.
   `Lob::read_whole` reads a LOB in one call (a CLOB read in pieces could
   split a character, upstream #18); `Lob::bfile_name` reads a BFILE's
   directory and file name from its locator.
+- **Listener redirects** (`config/connect_string_parser.rs`,
+  `parse_redirect_data`; `src/client/mod.rs`, `connect_phase_one`). The
+  redirect's address may come inside a `DESCRIPTION` (or a
+  `DESCRIPTION_LIST`, or an `ADDRESS_LIST` in one), as some listeners send
+  it; the first address is used, as python-oracledb and go-ora do. Upstream
+  accepted only a bare `ADDRESS` and failed with "invalid redirect". A
+  redirect without the NUL and the connect data after it keeps the
+  connection's connect data (go-ora and JDBC do that). An address without a
+  `HOST` is refused rather than taken as localhost.
 - **JSON member order.** `JsonValue::JsonObject` holds its members in a
   `Vec` in the order the value has them; a `HashMap` gave them in another
   order on each run.
