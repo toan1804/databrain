@@ -1870,7 +1870,7 @@ dependencies = [
  "ts-rs",
  "unicode-width",
  "uuid",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
