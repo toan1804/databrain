@@ -329,7 +329,6 @@ Phase 1 done (docs/design/cross-connection-queries.md): the parser (`sql/combine
 ## UI layout and flows (review of 2026-12-02)
 
 - **Query editor and notebook toolbars with the AI panel open in a window under about 1,250 px:** with their widest content (a production connection, Manual commit and an open transaction in the editor; a notebook's name, connection and badge) even the icons need about 530 px (editor, with the rest in More) and 580 px (notebook), more than the 400–500 px the tab gets. The row scrolls sideways (no scroll bar) so every button stays reachable, but some start off-screen. Fitting them needs a further step (Commit/Rollback and Manual commit as icons, or Limit in More).
-- **A saved AI panel width wider than the window allows:** after the window is made smaller (or the app opens on a smaller screen), the AI panel keeps its saved width and the editor and results shrink to almost nothing; dragging the divider gets them back. The width could be capped to a share of the window when it is read and on resize (seen 2026-12-06, while fixing the AI panel's header and the result toolbar).
 ## Connector values and secrets (2026-12-02)
 
 - **Oracle, thin driver's go-ora helper:** a 23ai `BOOLEAN` arrives as `NUMBER` (`1`/`0`, a text column): go-ora's TTC field version (11, `CompileTimeCaps[7]`) is below the one that gets `BOOLEAN` from the server; raising it changes the wire format of other messages. The built-in thin driver and Instant Client read it as a boolean (`live_thin_driver` asserts it).

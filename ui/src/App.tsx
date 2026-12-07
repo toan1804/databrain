@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { useJobs } from "./jobsStore";
 import { useRunning } from "./runningStore";
 import { Command, Moon, Settings2, Sparkles, Sun, TriangleAlert } from "lucide-react";
@@ -33,6 +33,7 @@ import { onGlobalKey } from "./globalShortcuts";
 import { installQuitGuard } from "./quit";
 import { ActivityBar } from "./components/ActivityBar";
 import { startDbrOpens } from "./dbrOpen";
+import { AI_PANEL_MIN, MAIN_MIN, SIDEBAR_MIN, fitSidePanes } from "./lib/resize";
 
 function useGlobalShortcuts() {
   useEffect(() => {
@@ -63,6 +64,25 @@ export default function App() {
   const [aiW, setAiW] = useState(() => Number(localStorage.getItem("db.aiw")) || 400);
   const aiOpen = useAi((s) => s.open);
   const setAiOpen = useAi((s) => s.setOpen);
+  // A saved width wider than this window allows is shown narrower, so the
+  // editor keeps its room; the saved width comes back in a wider window.
+  const shown = fitSidePanes(window.innerWidth, sidebarW, aiW, aiOpen);
+  // Laid out again on a resize only when that changes the shown widths (not
+  // the whole app on every resize event).
+  const [, refit] = useReducer((n: number) => n + 1, 0);
+  const fitted = useRef({ sidebarW, aiW, aiOpen, shown });
+  useLayoutEffect(() => {
+    fitted.current = { sidebarW, aiW, aiOpen, shown };
+  });
+  useEffect(() => {
+    const onResize = () => {
+      const f = fitted.current;
+      const now = fitSidePanes(window.innerWidth, f.sidebarW, f.aiW, f.aiOpen);
+      if (now.sidebar !== f.shown.sidebar || now.ai !== f.shown.ai) refit();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     // Each part on its own: a failed one says so and doesn't keep the
@@ -106,9 +126,13 @@ export default function App() {
   useGlobalShortcuts();
 
   const save = (key: string) => (w: number) => localStorage.setItem(key, String(w));
-  // Keep the editor at least 360px wide.
-  const maxSidebar = () => Math.min(640, window.innerWidth - (aiOpen ? aiW : 0) - 360);
-  const maxAi = () => Math.min(1100, window.innerWidth - sidebarW - 360);
+  // Keep the editor at least MAIN_MIN wide. The sidebar stops at the AI
+  // panel, unless the panel is narrowed (a small window): then a wider
+  // sidebar takes room from it, down to its least width, as the fit gives a
+  // narrower sidebar's room back to it, so the divider moves both ways.
+  const aiRoom = !aiOpen ? 0 : shown.ai < aiW ? Math.min(aiW, AI_PANEL_MIN) : shown.ai;
+  const maxSidebar = () => Math.min(640, window.innerWidth - aiRoom - MAIN_MIN);
+  const maxAi = () => Math.min(1100, window.innerWidth - shown.sidebar - MAIN_MIN);
 
   if (!ready) {
     return <div className="flex h-full items-center justify-center text-muted">Loading…</div>;
@@ -160,14 +184,14 @@ export default function App() {
         </div>
       )}
       <div className="flex min-h-0 flex-1">
-        <div style={{ width: sidebarW }} className="shrink-0">
+        <div style={{ width: shown.sidebar }} className="shrink-0">
           <Sidebar />
         </div>
         <SplitHandle
           side="left"
           label="Resize sidebar"
-          width={sidebarW}
-          min={200}
+          width={shown.sidebar}
+          min={SIDEBAR_MIN}
           max={maxSidebar}
           onChange={setSidebarW}
           onCommit={save("db.sidebar")}
@@ -181,14 +205,14 @@ export default function App() {
             <SplitHandle
               side="right"
               label="Resize assistant"
-              width={aiW}
-              min={300}
+              width={shown.ai}
+              min={AI_PANEL_MIN}
               max={maxAi}
               onChange={setAiW}
               onCommit={save("db.aiw")}
               onReset={() => (setAiW(400), save("db.aiw")(400))}
             />
-            <div style={{ width: aiW }} className="shrink-0">
+            <div style={{ width: shown.ai }} className="shrink-0">
               <AiPanel />
             </div>
           </>

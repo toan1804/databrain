@@ -124,3 +124,67 @@ test.describe("AI panel", () => {
     expect(ring).toBe("solid");
   });
 });
+
+test.describe("AI panel width", () => {
+  test("a saved width too wide for the window leaves the editor its room, and comes back in a wider window", async ({ page }) => {
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await page.addInitScript(() => localStorage.setItem("db.aiw", "1000"));
+    await openApp(page);
+    await page.getByRole("button", { name: "AI assistant" }).first().click();
+    const editor = async () => {
+      const left = (await page.getByRole("separator", { name: "Resize sidebar" }).boundingBox())!;
+      const right = (await page.getByRole("separator", { name: "Resize assistant" }).boundingBox())!;
+      return { editor: right.x - left.x, ai: page.viewportSize()!.width - right.x };
+    };
+    // 1100 - 300 (sidebar) - 360 (editor) = 440 for the panel.
+    await expect.poll(async () => Math.round((await editor()).editor)).toBeGreaterThanOrEqual(360);
+    expect(Math.round((await editor()).ai)).toBe(440);
+    // The saved width is kept.
+    expect(await page.evaluate(() => localStorage.getItem("db.aiw"))).toBe("1000");
+
+    await page.setViewportSize({ width: 1800, height: 800 });
+    await expect.poll(async () => Math.round((await editor()).ai)).toBe(1000);
+  });
+
+  test("beside a narrowed panel the dividers move both ways, and a click saves nothing", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.addInitScript(() => localStorage.setItem("db.aiw", "1000"));
+    await openApp(page);
+    await page.getByRole("button", { name: "AI assistant" }).first().click();
+    const sidebar = page.getByRole("separator", { name: "Resize sidebar" });
+    const assistant = page.getByRole("separator", { name: "Resize assistant" });
+    const x = async (s: typeof sidebar) => Math.round((await s.boundingBox())!.x);
+    const drag = async (s: typeof sidebar, dx: number) => {
+      const b = (await s.boundingBox())!;
+      await page.mouse.move(b.x, b.y + b.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(b.x + dx, b.y + b.height / 2, { steps: 5 });
+      await page.mouse.up();
+    };
+    // 1200 - 300 - 360: the panel shows 540 of its saved 1000.
+    await expect.poll(() => x(assistant)).toBe(1200 - 540);
+
+    // A click on either divider keeps the saved widths.
+    for (const s of [sidebar, assistant]) {
+      const b = (await s.boundingBox())!;
+      await page.mouse.click(b.x, b.y + b.height / 2);
+    }
+    expect(await page.evaluate(() => [localStorage.getItem("db.aiw"), localStorage.getItem("db.sidebar")])).toEqual(["1000", null]);
+
+    // The sidebar narrower: the panel gets the room; wider again: it gives it back.
+    await drag(sidebar, -80);
+    await expect.poll(() => x(sidebar)).toBe(220);
+    expect(await x(assistant)).toBe(1200 - 620);
+    await drag(sidebar, 160);
+    await expect.poll(() => x(sidebar)).toBe(380);
+    expect(await x(assistant)).toBe(1200 - 460);
+    // The editor kept its 360 px throughout.
+    expect((await x(assistant)) - (await x(sidebar))).toBe(360);
+
+    // The panel's divider: narrower, then wider up to what fits.
+    await drag(assistant, 100);
+    await expect.poll(() => x(assistant)).toBe(1200 - 360);
+    await drag(assistant, -400);
+    await expect.poll(() => x(assistant)).toBe(380 + 360);
+  });
+});
