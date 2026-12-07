@@ -549,9 +549,13 @@ impl QueryEngine {
                 }
                 std::future::pending::<()>().await
             };
+            // `watch` first: a stop that ends the statement at once is said
+            // before its end (polled in random order, the end could win and
+            // "Stopping" never be said).
             let outcome = tokio::select! {
-                o = run => o,
+                biased;
                 _ = watch => unreachable!("never ends"),
+                o = run => o,
             };
             let duration_ms = t0.elapsed().as_millis() as u64;
             // Stopped for a reason (from History, by the assistant): that is
