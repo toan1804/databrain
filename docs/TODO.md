@@ -345,6 +345,7 @@ Phase 1 done (docs/design/cross-connection-queries.md): the parser (`sql/combine
   - A reconnect replays `ALTER SESSION` statements only; package state and temporary tables' rows start fresh, as on the helper. A statement that met a lost connection isn't run again (it may have run); catalog queries and pings are.
   - Fetches stop at 2,000 rows per round trip (servers before 26ai slow down past that, upstream #89), not measured on 19c.
   - Not live-tested here: TCPS, proxy sign-in, SYSDBA, a RAC SCAN redirect (upstream #88), servers before 23ai.
+  - Size: it adds 0.97 MB to the macOS arm64 binary, 0.47 MB gzipped (measured 2026-12-07, no-DuckDB release build). 0.5.5's no-DuckDB `.app.tar.gz` was 29.19 MB, so the next one is about 29.7 MB against the 30 MB limit: little room is left for the next addition.
 - **Oracle Instant Client on Linux** loads from a chosen or installed folder only when that folder is on the library search path the process started with (`LD_LIBRARY_PATH` or ldconfig): its libraries have no run path and `libnnz.so` no soname, so loading them first doesn't help. The error says what to run; DataBrain could start itself again with the folder on `LD_LIBRARY_PATH` instead.
 - **Neo4j:** a server that takes the connection and closes it waits out the connect time limit (neo4rs retries) instead of failing at once.
 - **SSH tunnel:** sign-in through the SSH agent has no test (it needs `SSH_AUTH_SOCK` pointing at a test agent).
