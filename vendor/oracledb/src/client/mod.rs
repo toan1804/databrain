@@ -77,6 +77,9 @@ use capabilities::Capabilities;
 
 const TTC_SECURITY_CONTEXT_ATTACH_FLAG: u32 = 0x01;
 const TTC_END_USER_SECURITY_CONTEXT_KEY: &str = "ORCL_XS_AUTHZ_CONTEXT";
+// DATABRAIN: listener redirects followed in one connect (a SCAN listener
+// sends one; a connection manager in front of it one more).
+const MAX_REDIRECTS: usize = 10;
 
 pub struct Client {
     // DATABRAIN: connecting (a read that times out fails the connect, no
@@ -731,9 +734,13 @@ impl Client {
         let mut connect_data = connect_data.to_string();
         let mut connect_message =
             ConnectMessage::new(&connect_data, &address, description);
+        // DATABRAIN: a listener that keeps redirecting (to itself, or two to
+        // each other) fails the connect instead of looping.
+        let mut redirects = 0;
         while !connect_message.accepted {
             self.process_message(&mut connect_message)?;
             if connect_message.redirect_data_len > 0 {
+                redirects += 1;
                 let mut response = Response::new();
                 self.receive_response(&mut connect_message, &mut response)?;
                 let redirect_data =
@@ -747,7 +754,14 @@ impl Client {
                     Some((before, after)) => (before, after),
                     None => (redirect_data.as_str(), ""),
                 };
-                address = parse_redirect_data(before)?;
+                if redirects > MAX_REDIRECTS {
+                    return Err(Error::invalid_redirect(&format!(
+                        "more than {MAX_REDIRECTS} redirects, the last to {before}"
+                    )));
+                }
+                // DATABRAIN: only the host and port change (upstream took the
+                // redirect's protocol too, so TCPS could go on as plain TCP).
+                address = address.redirected_to(&parse_redirect_data(before)?);
                 let after = after.trim_matches(['\u{0}', ' ', '\r', '\n']);
                 if !after.is_empty() {
                     connect_data = after.to_string();

@@ -1370,32 +1370,58 @@ mod tests {
         p
     }
 
+    /// Answers one CONNECT on `l` with a listener redirect to `redirect`.
+    fn redirect_once(l: &std::net::TcpListener, redirect: &str) {
+        use std::io::Write;
+        let (mut s, _) = l.accept().unwrap();
+        read_connect_data(&mut s);
+        s.write_all(&tns_packet(5, &(redirect.len() as u16).to_be_bytes())).unwrap();
+        let mut data = vec![0, 0];
+        data.extend(redirect.as_bytes());
+        s.write_all(&tns_packet(6, &data)).unwrap();
+    }
+
+    /// Signs in to the descriptor's first address with service FIRST, within
+    /// 3 s; the error.
+    async fn sign_in_error(port: u16) -> ConnectorError {
+        use databrain_auth::InlineCredentialSource;
+        let cs = format!("(DESCRIPTION=(ADDRESS=(HOST=127.0.0.1)(PORT={port}))(CONNECT_DATA=(SERVICE_NAME=FIRST)))");
+        let c = cfg(&[("connect_string", &cs), (databrain_connector_core::CONNECT_TIMEOUT_OPTION, "3")]);
+        let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "u".into() }, Some(secrecy::SecretString::from("pw".to_string()))));
+        let r = tokio::time::timeout(Duration::from_secs(10), open(&c, "u", "pw".into(), creds)).await.expect("the connect hung");
+        let Err(e) = r else { panic!("connected") };
+        e
+    }
+
     /// A listener redirect is followed when the address comes bare, inside
-    /// a DESCRIPTION (some listeners send that: "invalid redirect" before),
-    /// or without the connect data after it (the first connect data is sent
-    /// again). The second listener refuses with ORA-12514, so the error says
-    /// which address was dialed.
+    /// a DESCRIPTION (a RAC SCAN listener sends that: "invalid redirect"
+    /// before, upstream #88), a DESCRIPTION_LIST or an ADDRESS_LIST, or
+    /// without connect data after it (the first connect data is sent again),
+    /// keeping the connection's protocol.
+    /// The second listener refuses with ORA-12514, so the error says which
+    /// address was dialed.
     #[tokio::test]
     async fn a_listener_redirect_is_followed() {
-        use databrain_auth::InlineCredentialSource;
         use std::io::Write;
-        for (wrap, with_connect_data) in [(false, true), (true, true), (true, false)] {
+        const NEW: &str = "\0(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=REDIRECTED)))";
+        type Form = fn(&str) -> String;
+        let forms: [(Form, &str); 7] = [
+            (|a| format!("{a}{NEW}"), "REDIRECTED"),
+            // The protocol stays the connection's (a TCPS one stays TCPS).
+            (|a| format!("{}{NEW}", a.replace("PROTOCOL=TCP", "PROTOCOL=TCPS")), "REDIRECTED"),
+            (|a| format!("(DESCRIPTION={a}){NEW}"), "REDIRECTED"),
+            (|a| format!("(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST={a}))){NEW}"), "REDIRECTED"),
+            (|a| format!(" (DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=ON){a}(ADDRESS=(HOST=127.0.0.1)(PORT=1)))){NEW}"), "REDIRECTED"),
+            (|a| format!("(DESCRIPTION={a})"), "FIRST"),
+            (|a| format!("{a}\0"), "FIRST"),
+        ];
+        for (form, service) in forms {
             let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let (first_port, second_port) = (first.local_addr().unwrap().port(), second.local_addr().unwrap().port());
-            let address = format!("(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={second_port}))");
-            let mut redirect = if wrap { format!("(DESCRIPTION={address})") } else { address };
-            if with_connect_data {
-                redirect.push_str("\0(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=REDIRECTED)))");
-            }
-            std::thread::spawn(move || {
-                let (mut s, _) = first.accept().unwrap();
-                read_connect_data(&mut s);
-                s.write_all(&tns_packet(5, &(redirect.len() as u16).to_be_bytes())).unwrap();
-                let mut data = vec![0, 0];
-                data.extend(redirect.as_bytes());
-                s.write_all(&tns_packet(6, &data)).unwrap();
-            });
+            let redirect = form(&format!("(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={second_port}))"));
+            let shown = redirect.clone();
+            std::thread::spawn(move || redirect_once(&first, &redirect));
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let (mut s, _) = second.accept().unwrap();
@@ -1406,45 +1432,55 @@ mod tests {
                 body.extend(refuse);
                 s.write_all(&tns_packet(4, &body)).unwrap();
             });
-            let cs = format!("(DESCRIPTION=(ADDRESS=(HOST=127.0.0.1)(PORT={first_port}))(CONNECT_DATA=(SERVICE_NAME=FIRST)))");
-            let c = cfg(&[("connect_string", &cs), (databrain_connector_core::CONNECT_TIMEOUT_OPTION, "3")]);
-            let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "u".into() }, Some(secrecy::SecretString::from("pw".to_string()))));
-            let r = tokio::time::timeout(Duration::from_secs(10), open(&c, "u", "pw".into(), creds)).await.expect("the connect hung");
-            let Err(e) = r else { panic!("connected") };
-            let case = format!("wrap {wrap}, connect data {with_connect_data}");
-            assert!(!e.message.contains("invalid redirect"), "{case}: {}", e.message);
-            assert_eq!(e.code.as_deref(), Some("ORA-12514"), "{case}: {e:?}");
-            assert!(e.message.contains(&second_port.to_string()), "{case}: {}", e.message);
+            let e = sign_in_error(first_port).await;
+            assert!(!e.message.contains("invalid redirect"), "{shown:?}: {}", e.message);
+            assert_eq!(e.code.as_deref(), Some("ORA-12514"), "{shown:?}: {e:?}");
+            assert!(e.message.contains(&second_port.to_string()), "{shown:?}: {}", e.message);
             let sent = rx.recv_timeout(Duration::from_secs(1)).expect("the redirect wasn't dialed");
-            let service = if with_connect_data { "SERVICE_NAME=REDIRECTED" } else { "SERVICE_NAME=FIRST" };
-            assert!(sent.contains(service), "{case}: {sent}");
+            assert!(sent.contains(&format!("SERVICE_NAME={service}")), "{shown:?}: {sent}");
         }
     }
 
-    /// Redirect data with no address in it (or one without a host) is still
-    /// refused, with the data in the message.
+    /// Redirect data with no address in it, an address without a host or
+    /// with a bad port, is refused as an invalid redirect, with the data in
+    /// the message.
     #[tokio::test]
     async fn a_redirect_without_an_address_is_refused() {
-        use databrain_auth::InlineCredentialSource;
-        use std::io::Write;
-        for redirect in ["(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=S)))\0x", "(ADDRESS=(PORT=1521))\0x", "nonsense"] {
+        for redirect in [
+            "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=S)))\0x",
+            "(ADDRESS=(PORT=1521))\0x",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(PORT=1521)))\0x",
+            "(ADDRESS=(HOST=127.0.0.1)(PORT=99999))\0x",
+            "nonsense",
+        ] {
             let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let first_port = first.local_addr().unwrap().port();
-            std::thread::spawn(move || {
-                let (mut s, _) = first.accept().unwrap();
-                read_connect_data(&mut s);
-                s.write_all(&tns_packet(5, &(redirect.len() as u16).to_be_bytes())).unwrap();
-                let mut data = vec![0, 0];
-                data.extend(redirect.as_bytes());
-                s.write_all(&tns_packet(6, &data)).unwrap();
-            });
-            let cs = format!("(DESCRIPTION=(ADDRESS=(HOST=127.0.0.1)(PORT={first_port}))(CONNECT_DATA=(SERVICE_NAME=FIRST)))");
-            let c = cfg(&[("connect_string", &cs), (databrain_connector_core::CONNECT_TIMEOUT_OPTION, "3")]);
-            let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "u".into() }, Some(secrecy::SecretString::from("pw".to_string()))));
-            let r = tokio::time::timeout(Duration::from_secs(10), open(&c, "u", "pw".into(), creds)).await.expect("the connect hung");
-            let Err(e) = r else { panic!("connected") };
+            std::thread::spawn(move || redirect_once(&first, redirect));
+            let e = sign_in_error(first_port).await;
             let shown = redirect.split('\0').next().unwrap();
             assert!(e.message.contains("invalid redirect") && e.message.contains(shown), "{redirect:?}: {}", e.message);
         }
+    }
+
+    /// A listener that keeps redirecting to itself fails the connect after
+    /// 10 redirects instead of looping.
+    #[tokio::test]
+    async fn a_redirect_loop_ends() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let redirect = format!("(ADDRESS=(HOST=127.0.0.1)(PORT={port}))\0(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=S)))");
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        std::thread::spawn(move || {
+            loop {
+                redirect_once(&l, &redirect);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let e = sign_in_error(port).await;
+        assert!(e.message.contains("more than 10 redirects"), "{}", e.message);
+        // The 11th is counted once written, which may be after the error.
+        let n = served.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((10..=11).contains(&n), "{n} redirects");
     }
 }

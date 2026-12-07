@@ -345,8 +345,9 @@ pub(crate) fn parse_connect_string_or_lookup_alias(
 /// DESCRIPTION_LIST, or an ADDRESS_LIST in one), as some listeners send it
 /// (`(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521)))`); the first
 /// address is used, as python-oracledb and go-ora do. Upstream accepted only
-/// a bare ADDRESS. An address without a HOST is refused rather than taken
-/// as localhost.
+/// a bare ADDRESS (upstream issue #88). An address without a HOST is refused
+/// rather than taken as localhost. Only its host and port are used
+/// (`Address::redirected_to`).
 pub(crate) fn parse_redirect_data(
     redirect_data: &str,
 ) -> Result<Address, Error> {
@@ -359,6 +360,7 @@ pub(crate) fn parse_redirect_data(
     match first_address_node(&top_node) {
         Some(node) if node.child("host").is_some_and(Node::has_value) => {
             Address::new_from_node(node)
+                .map_err(|_| Error::invalid_redirect(redirect_data))
         }
         _ => Err(Error::invalid_redirect(redirect_data)),
     }

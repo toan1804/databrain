@@ -44,15 +44,21 @@ Every change is marked `DATABRAIN` in the source.
   `Lob::read_whole` reads a LOB in one call (a CLOB read in pieces could
   split a character, upstream #18); `Lob::bfile_name` reads a BFILE's
   directory and file name from its locator.
-- **Listener redirects** (`config/connect_string_parser.rs`,
-  `parse_redirect_data`; `src/client/mod.rs`, `connect_phase_one`). The
+- **Listener redirects** (upstream #88; `config/connect_string_parser.rs`,
+  `parse_redirect_data`; `config/connect_options.rs`,
+  `Address::redirected_to`; `src/client/mod.rs`, `connect_phase_one`). The
   redirect's address may come inside a `DESCRIPTION` (or a
-  `DESCRIPTION_LIST`, or an `ADDRESS_LIST` in one), as some listeners send
-  it; the first address is used, as python-oracledb and go-ora do. Upstream
-  accepted only a bare `ADDRESS` and failed with "invalid redirect". A
-  redirect without the NUL and the connect data after it keeps the
+  `DESCRIPTION_LIST`, or an `ADDRESS_LIST` in one), as a RAC SCAN listener
+  sends it; the first address is used, as python-oracledb and go-ora do.
+  Upstream accepted only a bare `ADDRESS` and failed with "invalid
+  redirect". Only its host and port are taken: the protocol stays the
+  connection's, as python-oracledb does (upstream took the redirect's, so a
+  TCPS connection redirected with `PROTOCOL=TCP`, or none, went on in plain
+  text). A redirect without the NUL and the connect data after it keeps the
   connection's connect data (go-ora and JDBC do that). An address without a
-  `HOST` is refused rather than taken as localhost.
+  `HOST`, or with a bad port, is an invalid redirect (not localhost, not a
+  descriptor error), and more than 10 redirects in one connect fail it
+  (upstream followed a listener redirecting to itself forever).
 - **JSON member order.** `JsonValue::JsonObject` holds its members in a
   `Vec` in the order the value has them; a `HashMap` gave them in another
   order on each run.
