@@ -11,9 +11,13 @@
 //!   transaction of its own, rolled back when the statement ends.
 //! - Stop: rows are fetched as they are read, so a stream stops between
 //!   fetches. A call in flight is interrupted (in-band break, plain TCP);
-//!   a query that hasn't stopped after [`CANCEL_WAIT`], or any call on TCPS
-//!   (which can't be interrupted), has its connection shut, which ends it
-//!   on the server.
+//!   a query that hasn't stopped after [`CANCEL_WAIT`], any call on TCPS
+//!   (which can't be interrupted) after as long, and a DML or block after
+//!   [`DML_STOP_WAIT`] have their connection shut: the tab gets its answer
+//!   at once, and the server ends the session when it next uses the
+//!   connection (a block may run on until then).
+//! - Autocommit: a SELECT … FOR UPDATE's locks last until the session's
+//!   next write commits (as on the go-ora helper).
 //! - A lost connection (idle timeout, killed session, network) is opened
 //!   again for the next call, with the ALTER SESSION statements run on the
 //!   old one replayed; catalog queries and pings are run again on it.
@@ -55,10 +59,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-/// How long a stopped query may take to end before its connection is shut
-/// (the next statement opens another). Not a DML or a block on plain TCP:
-/// Oracle answers their break once it has rolled them back, which takes as
-/// long as they ran, and shutting the connection would lose the session.
+/// How long a stopped query (or any call on TCPS) may take to end before
+/// its connection is shut (the next statement opens another). A DML or a
+/// block on plain TCP gets [`DML_STOP_WAIT`]: Oracle answers its break once
+/// it has rolled it back, which takes about as long as it ran.
 pub(crate) const CANCEL_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
 /// A statement after this long without a call pings first: a connection an
@@ -199,6 +203,8 @@ pub(crate) enum Failure {
     Other(ConnectorError),
     /// The driver panicked: its connection may be anywhere in a reply.
     Panic,
+    /// An error after which the connection is closed (see [`Failure::unsure`]).
+    Reset(ConnectorError),
 }
 
 impl From<oracledb::Error> for Failure {
@@ -218,11 +224,19 @@ impl Failure {
     fn lost(&self) -> bool {
         matches!(self, Failure::Panic) || matches!(self, Failure::Driver(e) if lost(e))
     }
+
+    /// The connection may be out of step with the server (the driver gave
+    /// up in the middle of a reply): it is closed, and the next call opens
+    /// another. The error is told as it is.
+    fn unsure(&self) -> bool {
+        matches!(self, Failure::Reset(_)) || matches!(self, Failure::Driver(e) if out_of_step(e))
+    }
     fn into_error(self) -> ConnectorError {
         match self {
             Failure::Driver(e) => map_native(e),
             Failure::Other(e) => e,
             Failure::Panic => ConnectorError::internal("the Oracle driver failed (it panicked)"),
+            Failure::Reset(e) => e,
         }
     }
 }
@@ -238,6 +252,35 @@ pub(crate) fn lost(e: &oracledb::Error) -> bool {
         K::DbError(d) => matches!(d.code(), 3113 | 3114 | 3135 | 1012 | 28 | 1092 | 2396),
         _ => false,
     }
+}
+
+/// The driver stopped reading a reply partway (a value it can't decode, a
+/// message it doesn't know): before 23ai the server doesn't mark where a
+/// reply ends, so the rest of it would be read as the next call's answer.
+pub(crate) fn out_of_step(e: &oracledb::Error) -> bool {
+    use oracledb::ErrorKind as K;
+    matches!(
+        e.kind(),
+        K::NotImplemented(_)
+            | K::UnsupportedDbType(_)
+            | K::UnknownTtcMessageType(..)
+            | K::UnknownServerSidePiggyback(_)
+            | K::UnexpectedResult
+            | K::UnexpectedError
+            | K::OutOfData
+            | K::InvalidEncodedString
+            | K::InvalidEncodedVector
+            | K::InvalidOsonEncodedBytes
+            | K::InvalidOracleNumber(_)
+            | K::UnsupportedOsonNodeType(_)
+            | K::UnsupportedOsonVersion(_)
+            | K::UnsupportedTdsType(_)
+            | K::UnsupportedVectorFormat(_)
+            | K::UnsupportedVectorVersion(_)
+            | K::UnsupportedObjectMetadataType(_)
+            | K::IntegerTooLarge(..)
+            | K::UnexpectedNegativeInteger
+    )
 }
 
 /// The open connection and what a new one needs.
@@ -305,7 +348,7 @@ impl Shared {
         call.end();
         self.touch();
         let aborted = call.aborted.load(Ordering::SeqCst);
-        if aborted || matches!(&r, Err(f) if f.lost()) {
+        if aborted || matches!(&r, Err(f) if f.lost() || f.unsure()) {
             slot.conn = None;
             self.lost.store(true, Ordering::SeqCst);
         }
@@ -350,27 +393,31 @@ impl Call {
         *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn handle(&self) -> Option<oracledb::CancelHandle> {
-        self.handle.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// The handle while it runs, held: [`Self::end`] waits for it, so the
+    /// next call on the connection can't start in between and be the one
+    /// stopped.
+    fn running_handle(&self) -> Option<MutexGuard<'_, Option<oracledb::CancelHandle>>> {
+        let g = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        (self.running.load(Ordering::SeqCst) && g.is_some()).then_some(g)
     }
 
     /// Stops it: interrupts the call in flight; false when that can't be
     /// done (TCPS, or nothing in flight just now).
     fn interrupt(&self) -> bool {
         self.abandoned.store(true, Ordering::SeqCst);
-        match self.handle() {
-            Some(h) if self.running.load(Ordering::SeqCst) => h.cancel().unwrap_or(false),
-            _ => false,
-        }
+        self.running_handle().and_then(|g| g.as_ref().map(|h| h.cancel().unwrap_or(false))).unwrap_or(false)
     }
 
-    fn can_interrupt(&self) -> bool {
-        self.handle().is_some_and(|h| h.supports_interrupt())
+    /// It runs on a connection whose calls can't be interrupted (TCPS).
+    fn unbreakable(&self) -> bool {
+        self.running_handle().is_some_and(|g| g.as_ref().is_some_and(|h| !h.supports_interrupt()))
     }
 
     /// Shuts its connection: the call fails at once.
     fn abort(&self) {
-        if let Some(h) = self.handle().filter(|_| self.running.load(Ordering::SeqCst)) {
+        if let Some(g) = self.running_handle()
+            && let Some(h) = g.as_ref()
+        {
             self.aborted.store(true, Ordering::SeqCst);
             h.abort();
         }
@@ -378,9 +425,10 @@ impl Call {
 }
 
 /// Stops the call when its caller stops waiting (a cancelled catalog
-/// query): interrupted, or on TCPS its connection shut.
+/// query), as Stop does a query ([`stop`]).
 struct StopOnDrop {
     call: Arc<Call>,
+    done: CancellationToken,
     armed: bool,
 }
 
@@ -390,19 +438,8 @@ impl Drop for StopOnDrop {
             return;
         }
         self.call.abandoned.store(true, Ordering::SeqCst);
-        if !self.call.running.load(Ordering::SeqCst) {
-            return;
-        }
-        // Off the async thread: the write waits for a message being sent.
-        let call = self.call.clone();
-        let stop = move || {
-            if !call.interrupt() && !call.can_interrupt() {
-                call.abort();
-            }
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => drop(h.spawn_blocking(stop)),
-            Err(_) => stop(),
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(stop(self.call.clone(), self.done.clone(), true));
         }
     }
 }
@@ -485,8 +522,17 @@ impl Native {
                 return Ok(()); // another call did
             }
             let conn = connect(&sign_in, &pw, None)?;
+            // A setting that can't be set again: the session ends rather
+            // than run statements with other settings (an unqualified name
+            // in another schema). The engine opens a new one, without them.
             for s in &slot.state.setup {
-                let _ = conn.execute(&s.sql, &[]);
+                if let Err(e) = conn.execute(&s.sql, &[]) {
+                    return Err(Failure::Other(ConnectorError::connection(format!(
+                        "the new connection couldn't take this session's setting again ({}: {}); the next statement starts a new session without the tab's ALTER SESSION settings",
+                        s.sql.trim(),
+                        map_native(e).message
+                    ))));
+                }
             }
             slot.state.plain.clear();
             slot.conn = Some(conn);
@@ -517,9 +563,14 @@ impl Native {
         f: impl FnOnce(&Connection, &mut State) -> std::result::Result<T, Failure> + Send + 'static,
     ) -> std::result::Result<T, Failure> {
         let call = Arc::new(Call::default());
-        let mut guard = StopOnDrop { call: call.clone(), armed: true };
+        let done = CancellationToken::new();
+        let mut guard = StopOnDrop { call: call.clone(), done: done.clone(), armed: true };
         let shared = self.shared.clone();
-        let r = blocking(move || shared.with(&call, f)).await;
+        let r = blocking(move || {
+            let _done = done.drop_guard();
+            shared.with(&call, f)
+        })
+        .await;
         guard.armed = false;
         r
     }
@@ -530,7 +581,7 @@ impl Native {
         self.ready().await?;
         let g = f.clone();
         match self.call(move |c, _| g(c)).await {
-            Err(e) if e.lost() || self.shared.lost.load(Ordering::SeqCst) => {
+            Err(e) if !e.unsure() && (e.lost() || self.shared.lost.load(Ordering::SeqCst)) => {
                 self.reconnect().await?;
                 self.call(move |c, _| f(c)).await.map_err(Failure::into_error)
             }
@@ -657,18 +708,28 @@ impl Native {
     }
 }
 
-/// Stops the statement `call` runs when `cancel` fires. Its call in flight
-/// is interrupted; between two calls (a fetch to come, a block's output
-/// read) there is none, so it is tried again until one is sent or the
-/// statement ends. A DML or block whose break was sent is waited for
-/// (Oracle answers it once it has rolled back); a query not ended within
-/// [`CANCEL_WAIT`], or a call that can't be interrupted (TCPS), has its
-/// connection shut.
+/// Stops the statement `call` runs when `cancel` fires ([`stop`]).
 async fn watch_stop(call: Arc<Call>, cancel: CancellationToken, done: CancellationToken, is_query: bool) {
     tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = done.cancelled() => return,
+        _ = cancel.cancelled() => stop(call, done, is_query).await,
+        _ = done.cancelled() => {}
     }
+}
+
+/// How long a stopped DML or block whose break was sent may take to end
+/// (Oracle answers once it has rolled back, which takes about as long as it
+/// ran) before its connection is shut too: Stop then gives the tab back,
+/// and the next statement opens a new session (with its settings).
+const DML_STOP_WAIT: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 60_000 });
+
+/// Stops `call` until it ends (`done`). Its call in flight is interrupted;
+/// between two calls (a fetch to come, a block's output read) there is
+/// none, so it is tried again until one is sent. A query not ended within
+/// [`CANCEL_WAIT`], a call that can't be interrupted (TCPS) after as long,
+/// and a DML or block after [`DML_STOP_WAIT`], have their connection shut:
+/// the call ends at once (the server ends the session when it next uses
+/// the connection; a block may run on until then).
+async fn stop(call: Arc<Call>, done: CancellationToken, is_query: bool) {
     let started = tokio::time::Instant::now();
     let mut sent = false;
     loop {
@@ -676,14 +737,15 @@ async fn watch_stop(call: Arc<Call>, cancel: CancellationToken, done: Cancellati
             let c = call.clone();
             sent = tokio::task::spawn_blocking(move || c.interrupt()).await.unwrap_or(false);
         }
-        let unbreakable = call.running.load(Ordering::SeqCst) && !call.can_interrupt();
-        if started.elapsed() >= CANCEL_WAIT && (is_query || unbreakable) {
+        let c = call.clone();
+        let unbreakable = tokio::task::spawn_blocking(move || c.unbreakable()).await.unwrap_or(false);
+        let waited = started.elapsed();
+        let limit = if is_query || unbreakable || !sent { CANCEL_WAIT } else { DML_STOP_WAIT };
+        // A DML or block whose break wasn't sent yet (between its calls)
+        // gets the longer wait once it is.
+        if waited >= limit && (is_query || unbreakable || sent) {
             let c = call.clone();
             let _ = tokio::task::spawn_blocking(move || c.abort()).await;
-            return;
-        }
-        if sent && !is_query {
-            done.cancelled().await;
             return;
         }
         tokio::select! {
@@ -753,11 +815,11 @@ fn whole(v: Option<oracledb::DbValue>) -> std::result::Result<Option<oracledb::D
     }
 }
 
-/// What to tell when a query's XMLTYPE columns couldn't be converted.
-fn unreadable_hint(cause: &str, why: &str) -> ConnectorError {
+/// What to tell when an XMLTYPE value couldn't be read.
+fn unreadable_hint(cause: &str) -> ConnectorError {
     ConnectorError::query(format!(
-        "{cause}\n\nThe thin Oracle driver can't read XMLTYPE values as they are, and converting them automatically failed ({why}). \
-         Convert them in the query, e.g. xmlserialize(content col as clob), or switch the connection's driver to Instant Client."
+        "{cause}\n\nThe thin Oracle driver can't read one of this result's XMLTYPE values. \
+         Convert the column in the query, e.g. xmlserialize(content col as clob), or switch the connection's driver to Instant Client."
     ))
 }
 
@@ -784,10 +846,12 @@ fn open_query(
         match xml_list(st.out_metadata()) {
             Some((list, labels)) => {
                 drop(st);
-                // Can't be wrapped (WITH FUNCTION, FOR UPDATE…): read as it is.
+                // Can't be wrapped (WITH FUNCTION, FOR UPDATE…): read as it
+                // is. Not after a stop or with the connection gone.
                 match open_wrapped(conn, sql, &list, fetch) {
                     Ok(c) => return Ok((c, labels)),
-                    Err(f) if f.lost() => return Err(f),
+                    Err(f) if f.lost() || f.unsure() => return Err(f),
+                    Err(Failure::Driver(e)) if e.db_error_code() == Some(1013) => return Err(Failure::Driver(e)),
                     Err(_) => st = conn.statement(sql)?.fetch_array_size(fetch).prefetch_rows(fetch).build()?,
                 }
             }
@@ -799,20 +863,13 @@ fn open_query(
             }
         }
     }
-    let failed = match st.query(&[]) {
-        Ok(c) => return Ok((c, HashMap::new())),
-        Err(e) if unreadable(&e) => map_native(e),
-        Err(e) => return Err(e.into()),
-    };
-    let wrapped = conn.query(&wrap("*", sql, " where 1 = 0"), &[]).map_err(Failure::from).and_then(|probe| {
-        let (list, labels) = xml_list(probe.columns()).ok_or_else(|| ConnectorError::query("its columns need different names (aliases)"))?;
-        drop(probe);
-        Ok((open_wrapped(conn, sql, &list, fetch)?, labels))
-    });
-    wrapped.map_err(|f| match f {
-        f if f.lost() => f,
-        f => Failure::Other(unreadable_hint(&failed.message, &f.into_error().message)),
-    })
+    match st.query(&[]) {
+        Ok(c) => Ok((c, HashMap::new())),
+        // An XMLTYPE value the driver can't decode (the connection is
+        // closed: it stopped partway through the reply).
+        Err(e) if unreadable(&e) => Err(Failure::Reset(unreadable_hint(&map_native(e).message))),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Reads the DBMS_OUTPUT lines the last statement wrote (in one round trip:
@@ -861,7 +918,17 @@ fn run(conn: &Connection, sql: &str, opts: &ExecOptions, tx: &StreamSender, read
     // writable; rolled back as it ends (what a block wrote after a COMMIT
     // inside it isn't kept, nor holds locks).
     if read_only {
-        conn.execute("set transaction read only", &[])?;
+        match conn.execute("set transaction read only", &[]) {
+            // A transaction left open (the rollback after a statement
+            // failed): ended, then begun as READ ONLY.
+            Err(e) if e.db_error_code() == Some(1453) => {
+                conn.rollback()?;
+                conn.execute("set transaction read only", &[])?;
+            }
+            r => {
+                r?;
+            }
+        }
     }
     let r = run_in(conn, sql, opts, tx, read_only, state);
     if read_only {
@@ -937,7 +1004,10 @@ fn exec(conn: &Connection, mut st: oracledb::Statement, sql: &str, tx: &StreamSe
     let n = r?;
     // A commit that fails (a Stop's break landing on it) is rolled back:
     // the next statement's commit would keep what was stopped.
-    if !read_only && !is_ddl && let Err(e) = conn.commit() {
+    if !read_only
+        && !is_ddl
+        && let Err(e) = conn.commit()
+    {
         let _ = conn.rollback();
         return Err(e.into());
     }

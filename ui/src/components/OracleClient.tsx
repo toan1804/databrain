@@ -205,8 +205,10 @@ export async function checkOracleClientAtStartup() {
 }
 
 /** The thin driver's go-ora helper: downloaded on first use; where the network
- *  blocks that, download the file another way and install it from disk here. */
-export function OracleAgentPanel() {
+ *  blocks that, download the file another way and install it from disk here.
+ *  `chosen`: the connection uses it; else only a server that requires native
+ *  network encryption would. */
+export function OracleAgentPanel({ chosen }: { chosen: boolean }) {
   const toast = useStore((s) => s.toast);
   const [info, setInfo] = useState<OracleAgentInfo | null>(null);
   const [busy, setBusy] = useState(false);
@@ -236,7 +238,9 @@ export function OracleAgentPanel() {
         <span className="min-w-0 flex-1">
           {info.installed
             ? `The go-ora helper ${info.release} is installed.`
-            : `The go-ora helper ${info.release} is downloaded on the first connection (about 5 MB).`}
+            : chosen
+              ? `The go-ora helper ${info.release} is downloaded on the first connection (about 5 MB).`
+              : `A server that requires native network encryption is connected by the go-ora helper ${info.release}, downloaded the first time (about 5 MB).`}
         </span>
         <button type="button" className="btn-ghost shrink-0 py-0.5 text-[11.5px]" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           {info.installed ? "Install another copy…" : "Download blocked?"}

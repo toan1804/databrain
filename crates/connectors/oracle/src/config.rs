@@ -206,6 +206,43 @@ mod tests {
     use databrain_auth::AuthMethod;
     use databrain_connector_core::ConnectorKind;
 
+    /// Which thin driver a connection gets: the built-in one, unless the
+    /// go-ora helper is chosen, given go-ora's options, or its server was
+    /// found to require native network encryption (that server only).
+    #[test]
+    fn which_thin_driver() {
+        let cfg = |host: &str, options: &[(&str, &str)]| {
+            let mut c = ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "u".into() });
+            c.host = Some(host.into());
+            for (k, v) in options {
+                c.options.insert(k.to_string(), v.to_string());
+            }
+            c
+        };
+        let plain = cfg("thin-choice.invalid", &[]);
+        assert!(uses_native(&plain) && !uses_helper(&plain));
+        assert!(uses_native(&cfg("thin-choice.invalid", &[("driver", "thin")])));
+        assert!(uses_native(&cfg("thin-choice.invalid", &[("driver_options", "  ")])), "empty options");
+        for o in [&[("driver", "thin_helper")][..], &[("driver", " thin_helper ")], &[("driver_options", "SSL=true")]] {
+            let c = cfg("thin-choice.invalid", o);
+            assert!(uses_helper(&c) && !uses_native(&c), "{o:?}");
+        }
+        // Instant Client reads neither.
+        let ic = cfg("thin-choice.invalid", &[("driver", "instant_client"), ("driver_options", "SSL=true")]);
+        assert!(!uses_helper(&ic) && !uses_native(&ic));
+
+        let encrypted = cfg("nne-server.invalid", &[("service_name", "S")]);
+        assert!(uses_native(&encrypted));
+        needs_encryption(&encrypted);
+        assert!(uses_helper(&encrypted) && !uses_native(&encrypted));
+        // The same server as another user: the helper too; another service or server: not.
+        let mut other_user = encrypted.clone();
+        other_user.auth = AuthMethod::Password { user: "v".into() };
+        assert!(uses_helper(&other_user));
+        assert!(uses_native(&cfg("nne-server.invalid", &[("service_name", "T")])));
+        assert!(uses_native(&cfg("other-server.invalid", &[("service_name", "S")])));
+    }
+
     #[test]
     fn builds_connect_string() {
         let mut c = ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "u".into() });

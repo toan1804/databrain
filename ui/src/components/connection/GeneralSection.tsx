@@ -177,7 +177,7 @@ export function GeneralSection({ f }: { f: ConnectionFormState }) {
         })}
       </div>
 
-      {kind === "oracle" && usesGoOraHelper(values.driver, values.driver_options) && <OracleAgentPanel />}
+      {kind === "oracle" && !isInstantClient(values.driver) && <OracleAgentPanel chosen={usesGoOraHelper(values.driver, values.driver_options)} />}
 
       {kind === "oracle" && isInstantClient(values.driver) && (
         <OracleClientPanel libDir={values.client_lib_dir || null} onUseDir={(d) => setValue("client_lib_dir", d)} />

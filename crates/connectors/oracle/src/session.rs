@@ -1114,16 +1114,31 @@ mod tests {
         }
         assert_eq!(cell(&s, "select 1 from dual").await, "1");
 
-        // A block's break the server answers when its wait ends: the next
-        // statement gets its own answer, not ORA-01013.
+        // A block's break the server answers when its wait ends (within
+        // DML_STOP_WAIT, 2 s in tests): the next statement gets its own
+        // answer, not ORA-01013, on the same session.
+        let sid0 = cell(&s, "select sys_context('USERENV','SID') from dual").await;
         let token = CancellationToken::new();
-        let stream = s.execute(exec("begin dbms_session.sleep(2); end;"), ExecOptions { cancel: token.clone(), ..Default::default() }).await.unwrap();
+        let stream = s.execute(exec("begin dbms_session.sleep(1); end;"), ExecOptions { cancel: token.clone(), ..Default::default() }).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         token.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(15), stream.collect()).await.expect("the block ended");
         for _ in 0..3 {
             assert_eq!(cell(&s, "select 7 from dual").await, "7", "not the late break's ORA-01013");
         }
+        assert_eq!(cell(&s, "select sys_context('USERENV','SID') from dual").await, sid0, "the same session");
+
+        // A block that doesn't end within DML_STOP_WAIT: its connection is
+        // shut, the tab gets its answer, the next statement runs.
+        let token = CancellationToken::new();
+        let stream = s.execute(exec("begin dbms_session.sleep(20); end;"), ExecOptions { cancel: token.clone(), ..Default::default() }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let t = Instant::now();
+        token.cancel();
+        let e = tokio::time::timeout(Duration::from_secs(10), stream.collect()).await.expect("stopped").unwrap_err();
+        assert!(e.is_cancelled() && e.code.as_deref() == Some(databrain_connector_core::SESSION_ENDED), "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(cell(&s, "select 8 from dual").await, "8");
 
         // A query that waits and doesn't stop: its connection is shut after
         // CANCEL_WAIT; the next statement opens a new one.
