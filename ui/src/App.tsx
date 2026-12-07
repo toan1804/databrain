@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { useJobs } from "./jobsStore";
 import { useRunning } from "./runningStore";
 import { Command, Moon, Settings2, Sparkles, Sun, TriangleAlert } from "lucide-react";
@@ -64,15 +64,25 @@ export default function App() {
   const [aiW, setAiW] = useState(() => Number(localStorage.getItem("db.aiw")) || 400);
   const aiOpen = useAi((s) => s.open);
   const setAiOpen = useAi((s) => s.setOpen);
-  const [windowW, setWindowW] = useState(() => window.innerWidth);
+  // A saved width wider than this window allows is shown narrower, so the
+  // editor keeps its room; the saved width comes back in a wider window.
+  const shown = fitSidePanes(window.innerWidth, sidebarW, aiW, aiOpen);
+  // Laid out again on a resize only when that changes the shown widths (not
+  // the whole app on every resize event).
+  const [, refit] = useReducer((n: number) => n + 1, 0);
+  const fitted = useRef({ sidebarW, aiW, aiOpen, shown });
+  useLayoutEffect(() => {
+    fitted.current = { sidebarW, aiW, aiOpen, shown };
+  });
   useEffect(() => {
-    const onResize = () => setWindowW(window.innerWidth);
+    const onResize = () => {
+      const f = fitted.current;
+      const now = fitSidePanes(window.innerWidth, f.sidebarW, f.aiW, f.aiOpen);
+      if (now.sidebar !== f.shown.sidebar || now.ai !== f.shown.ai) refit();
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
-  // A saved width wider than this window allows is shown narrower, so the
-  // editor keeps its room; the saved width comes back in a wider window.
-  const shown = fitSidePanes(windowW, sidebarW, aiW, aiOpen);
 
   useEffect(() => {
     // Each part on its own: a failed one says so and doesn't keep the
@@ -116,8 +126,12 @@ export default function App() {
   useGlobalShortcuts();
 
   const save = (key: string) => (w: number) => localStorage.setItem(key, String(w));
-  // Keep the editor at least MAIN_MIN wide.
-  const maxSidebar = () => Math.min(640, window.innerWidth - (aiOpen ? shown.ai : 0) - MAIN_MIN);
+  // Keep the editor at least MAIN_MIN wide. The sidebar stops at the AI
+  // panel, unless the panel is narrowed (a small window): then a wider
+  // sidebar takes room from it, down to its least width, as the fit gives a
+  // narrower sidebar's room back to it, so the divider moves both ways.
+  const aiRoom = !aiOpen ? 0 : shown.ai < aiW ? Math.min(aiW, AI_PANEL_MIN) : shown.ai;
+  const maxSidebar = () => Math.min(640, window.innerWidth - aiRoom - MAIN_MIN);
   const maxAi = () => Math.min(1100, window.innerWidth - shown.sidebar - MAIN_MIN);
 
   if (!ready) {
