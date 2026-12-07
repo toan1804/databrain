@@ -311,21 +311,24 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # The thin Oracle driver's go-ora helper (Go), built from this tree
-      # into target/oracle-agent, where the tests find it.
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: crates/connectors/oracle/agent/go.mod
-          cache-dependency-path: crates/connectors/oracle/agent/go.sum
-      - name: Oracle go-ora helper
-        run: node scripts/build-oracle-agent.mjs --host
-
       # The Linux test job's cache (the same debug build of these crates),
       # never saved here: one copy of it, not two.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
           save-if: false
+
+      # The thin Oracle driver's go-ora helper (Go), built from this tree
+      # into target/oracle-agent, where the tests find it. After the cache:
+      # rust-cache cleans target/ of everything but build output when the
+      # cache it restores isn't a full match (another Cargo.lock), and the
+      # helper went with it.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: crates/connectors/oracle/agent/go.mod
+          cache-dependency-path: crates/connectors/oracle/agent/go.sum
+      - name: Oracle go-ora helper
+        run: node scripts/build-oracle-agent.mjs --host
 
       # The app embeds ui/dist at compile time.
       - name: UI build
