@@ -143,6 +143,17 @@ impl Address {
     pub(crate) fn set_port(&mut self, port: Option<u16>) {
         self.port = port;
     }
+
+    /// DATABRAIN: this address with another's host and port (a listener
+    /// redirect): the protocol and the proxy stay, as python-oracledb does,
+    /// so a TCPS connection isn't redirected to plain TCP.
+    pub(crate) fn redirected_to(&self, to: &Address) -> Address {
+        Address {
+            host: to.host.clone(),
+            port: to.port,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -77,6 +77,9 @@ use capabilities::Capabilities;
 
 const TTC_SECURITY_CONTEXT_ATTACH_FLAG: u32 = 0x01;
 const TTC_END_USER_SECURITY_CONTEXT_KEY: &str = "ORCL_XS_AUTHZ_CONTEXT";
+// DATABRAIN: listener redirects followed in one connect (a SCAN listener
+// sends one; a connection manager in front of it one more).
+const MAX_REDIRECTS: usize = 10;
 
 pub struct Client {
     // DATABRAIN: connecting (a read that times out fails the connect, no
@@ -731,50 +734,67 @@ impl Client {
         let mut connect_data = connect_data.to_string();
         let mut connect_message =
             ConnectMessage::new(&connect_data, &address, description);
+        // DATABRAIN: a listener that keeps redirecting (to itself, or two to
+        // each other) fails the connect instead of looping.
+        let mut redirects = 0;
         while !connect_message.accepted {
             self.process_message(&mut connect_message)?;
             if connect_message.redirect_data_len > 0 {
+                redirects += 1;
                 let mut response = Response::new();
                 self.receive_response(&mut connect_message, &mut response)?;
                 let redirect_data =
                     connect_message.redirect_data.take().unwrap();
-                if let Some((before, after)) =
-                    redirect_data.split_once('\u{0}')
+                // DATABRAIN: redirect data without the NUL and the connect
+                // data after it is only the address to go to; the connect
+                // data stays the same, as go-ora and JDBC do (upstream
+                // refused it as an invalid redirect).
+                let (before, after) = match redirect_data.split_once('\u{0}')
                 {
-                    address = parse_redirect_data(before)?;
-                    connect_data = after.to_string();
-                    // DATABRAIN: the redirect's dial has the time limit too
-                    // (upstream issue #110).
-                    let new_stream = match self.config.transport_connect_timeout() {
-                        Some(timeout) => {
-                            let addr = std::net::ToSocketAddrs::to_socket_addrs(
-                                &(address.host(), address.port()),
-                            )?
-                            .next()
-                            .ok_or_else(|| {
-                                Error::invalid_redirect(&redirect_data)
-                            })?;
-                            TcpStream::connect_timeout(&addr, timeout)?
-                        }
-                        None => {
-                            TcpStream::connect((address.host(), address.port()))?
-                        }
-                    };
-                    self.transport.connect(
-                        new_stream,
-                        &address,
-                        &self.config,
-                    )?;
-                    connect_message = ConnectMessage::new(
-                        &connect_data,
-                        &address,
-                        description,
-                    );
-                    connect_message.packet_flags =
-                        constants::PACKET_FLAGS_REDIRECT;
-                } else {
-                    return Err(Error::invalid_redirect(&redirect_data));
+                    Some((before, after)) => (before, after),
+                    None => (redirect_data.as_str(), ""),
+                };
+                if redirects > MAX_REDIRECTS {
+                    return Err(Error::invalid_redirect(&format!(
+                        "more than {MAX_REDIRECTS} redirects, the last to {before}"
+                    )));
                 }
+                // DATABRAIN: only the host and port change (upstream took the
+                // redirect's protocol too, so TCPS could go on as plain TCP).
+                address = address.redirected_to(&parse_redirect_data(before)?);
+                let after = after.trim_matches(['\u{0}', ' ', '\r', '\n']);
+                if !after.is_empty() {
+                    connect_data = after.to_string();
+                }
+                // DATABRAIN: the redirect's dial has the time limit too
+                // (upstream issue #110).
+                let new_stream = match self.config.transport_connect_timeout() {
+                    Some(timeout) => {
+                        let addr = std::net::ToSocketAddrs::to_socket_addrs(
+                            &(address.host(), address.port()),
+                        )?
+                        .next()
+                        .ok_or_else(|| {
+                            Error::invalid_redirect(&redirect_data)
+                        })?;
+                        TcpStream::connect_timeout(&addr, timeout)?
+                    }
+                    None => {
+                        TcpStream::connect((address.host(), address.port()))?
+                    }
+                };
+                self.transport.connect(
+                    new_stream,
+                    &address,
+                    &self.config,
+                )?;
+                connect_message = ConnectMessage::new(
+                    &connect_data,
+                    &address,
+                    description,
+                );
+                connect_message.packet_flags =
+                    constants::PACKET_FLAGS_REDIRECT;
             }
             if connect_message.tls_renegotiation_needed {
                 self.transport.negotiate_tls(address.host(), &self.config)?;

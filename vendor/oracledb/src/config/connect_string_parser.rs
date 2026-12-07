@@ -340,18 +340,46 @@ pub(crate) fn parse_connect_string_or_lookup_alias(
 
 /// Parses redirect data which is assumed to contain a partial descriptor
 /// containing the address to which the client is to be redirected.
+///
+/// DATABRAIN: the address may also come inside a DESCRIPTION (or a
+/// DESCRIPTION_LIST, or an ADDRESS_LIST in one), as some listeners send it
+/// (`(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521)))`); the first
+/// address is used, as python-oracledb and go-ora do. Upstream accepted only
+/// a bare ADDRESS (upstream issue #88). An address without a HOST is refused
+/// rather than taken as localhost. Only its host and port are used
+/// (`Address::redirected_to`).
 pub(crate) fn parse_redirect_data(
     redirect_data: &str,
 ) -> Result<Address, Error> {
-    let mut parser = Parser::new(redirect_data);
+    let mut parser = Parser::new(redirect_data.trim());
     if !parser.next_char_matches('(') {
         return Err(Error::invalid_redirect(redirect_data));
     }
-    let top_node = parse_descriptor_key_value_pair(&mut parser)?;
-    if top_node.key != "address" {
-        return Err(Error::invalid_redirect(redirect_data));
+    let top_node = parse_descriptor_key_value_pair(&mut parser)
+        .map_err(|_| Error::invalid_redirect(redirect_data))?;
+    match first_address_node(&top_node) {
+        Some(node) if node.child("host").is_some_and(Node::has_value) => {
+            Address::new_from_node(node)
+                .map_err(|_| Error::invalid_redirect(redirect_data))
+        }
+        _ => Err(Error::invalid_redirect(redirect_data)),
     }
-    Address::new_from_node(&top_node)
+}
+
+/// DATABRAIN: the first ADDRESS node at or below `node`, looking only in the
+/// containers that hold addresses.
+fn first_address_node(node: &Node) -> Option<&Node> {
+    match node.key.as_str() {
+        "address" => Some(node),
+        "description_list" | "description" | "address_list" => match &node.value
+        {
+            NodeValue::Container(children) => {
+                children.iter().find_map(first_address_node)
+            }
+            NodeValue::Simple(_) => None,
+        },
+        _ => None,
+    }
 }
 
 /// Returns a string that has sanitized the input so that it fits the
@@ -406,6 +434,16 @@ impl Node {
         match &self.value {
             NodeValue::Simple(value) => !value.is_empty(),
             NodeValue::Container(value) => !value.is_empty(),
+        }
+    }
+
+    /// DATABRAIN: the first child node with this (lowercase) key.
+    fn child(&self, key: &str) -> Option<&Node> {
+        match &self.value {
+            NodeValue::Simple(_) => None,
+            NodeValue::Container(children) => {
+                children.iter().find(|n| n.key == key)
+            }
         }
     }
 
