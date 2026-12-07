@@ -575,6 +575,30 @@ impl Native {
         r
     }
 
+    /// [`Self::call`] that `cancel` stops as Stop does a DML ([`stop`]); its
+    /// answer is the call's own (a stop that came after it committed says so).
+    async fn call_stoppable<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection, &mut State) -> std::result::Result<T, Failure> + Send + 'static,
+        cancel: CancellationToken,
+    ) -> std::result::Result<T, Failure> {
+        let call = Arc::new(Call::default());
+        let done = CancellationToken::new();
+        tokio::spawn(watch_stop(call.clone(), cancel.clone(), done.clone(), false));
+        let mut guard = StopOnDrop { call: call.clone(), done: done.clone(), armed: true };
+        let shared = self.shared.clone();
+        let r = blocking(move || {
+            let _done = done.drop_guard();
+            if cancel.is_cancelled() {
+                call.abandoned.store(true, Ordering::SeqCst);
+            }
+            shared.with(&call, f)
+        })
+        .await;
+        guard.armed = false;
+        r
+    }
+
     /// [`Self::call`] that, when the connection turns out lost, is run
     /// again on a new one (reads only: catalog queries, pings).
     async fn read<T: Send + 'static>(&self, f: Read<T>) -> Result<T> {
@@ -635,30 +659,34 @@ impl Native {
     pub(crate) async fn insert_array(&self, sql: &str, columns: Vec<Vec<Option<String>>>, cancel: CancellationToken) -> Result<u64> {
         self.ready().await?;
         let sql = sql.to_string();
-        let run = self.call(move |c, _| {
-            let rows = columns.first().map_or(0, Vec::len);
-            let values: Vec<Vec<&dyn ToDbValue>> = (0..rows).map(|r| columns.iter().map(|col| &col[r] as &dyn ToDbValue).collect()).collect();
-            let params: Vec<&[&dyn ToDbValue]> = values.iter().map(Vec::as_slice).collect();
-            match c.execute_batch(&sql, &params[..]) {
-                Ok(r) => match c.commit() {
-                    Ok(()) => Ok(r.rows_affected()),
+        let stopped = cancel.clone();
+        let run = self.call_stoppable(
+            move |c, _| {
+                let rows = columns.first().map_or(0, Vec::len);
+                let values: Vec<Vec<&dyn ToDbValue>> = (0..rows).map(|r| columns.iter().map(|col| &col[r] as &dyn ToDbValue).collect()).collect();
+                let params: Vec<&[&dyn ToDbValue]> = values.iter().map(Vec::as_slice).collect();
+                match c.execute_batch(&sql, &params[..]) {
+                    Ok(r) => match c.commit() {
+                        Ok(()) => Ok(r.rows_affected()),
+                        Err(e) => {
+                            let _ = c.rollback();
+                            Err(e.into())
+                        }
+                    },
                     Err(e) => {
-                        let _ = c.rollback();
+                        if !lost(&e) {
+                            let _ = c.rollback();
+                        }
                         Err(e.into())
                     }
-                },
-                Err(e) => {
-                    if !lost(&e) {
-                        let _ = c.rollback();
-                    }
-                    Err(e.into())
                 }
-            }
-        });
-        tokio::select! {
-            // Dropping the call stops it (StopOnDrop).
-            r = run => r.map_err(Failure::into_error),
-            _ = cancel.cancelled() => Err(ConnectorError::cancelled()),
+            },
+            cancel,
+        );
+        match run.await {
+            Ok(n) => Ok(n),
+            Err(_) if stopped.is_cancelled() => Err(ConnectorError::cancelled()),
+            Err(f) => Err(f.into_error()),
         }
     }
 
