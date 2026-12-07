@@ -41,6 +41,12 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   const [loadError, setLoadError] = useState<string | null>(null);
   const [save, setSave] = useState<{ state: "saved" | "pending" | "saving" | "error"; message?: string }>({ state: "saved" });
   const [sel, setSel] = useState<Selection>(null);
+  // A run to show (its notification was clicked): the side panel shows the
+  // job's runs, so no step stays selected.
+  const runToShow = useJobs((s) => s.shownRun[jobId]);
+  useEffect(() => {
+    if (runToShow != null) setSel(null);
+  }, [runToShow]);
   const [menu, setMenu] = useState<Menu>(null);
   const [view, setView] = useState({ x: 40, y: 30, k: 1 });
   const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null);

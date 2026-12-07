@@ -90,6 +90,24 @@ windows-sys = { version = "0.59.0", features = ["Win32_System_Console", "Win32_S
 # Memory figures for the results budget (sysmem.rs); already in Cargo.lock.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.189"
+# Job run notifications posted as DataBrain, a click opening the run
+# (notify_mac.rs). Bindings only (UserNotifications is part of macOS); all
+# already in Cargo.lock through Tauri.
+block2 = "0.6.2"
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSDictionary", "NSError", "NSObject", "NSString"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "UNNotification",
+  "UNNotificationContent",
+  "UNNotificationRequest",
+  "UNNotificationResponse",
+  "UNNotificationSettings",
+  "UNNotificationSound",
+  "UNNotificationTrigger",
+  "UNUserNotificationCenter",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openssl = { version = "0.10.81", features = ["vendored"] }

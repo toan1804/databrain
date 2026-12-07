@@ -1,6 +1,6 @@
 // Jobs list, running jobs and their live runs (from "job-run" events).
 import { create } from "zustand";
-import { api, isTauri, onJobRun, onJobRunLog, toError } from "./lib/api";
+import { api, isTauri, onJobRun, onJobRunLog, onJobRunOpen, toError } from "./lib/api";
 import type { RunParams, Job, JobRun, JobSummary, RunLogEntry } from "./lib/types";
 import { useStore } from "./store";
 import { uid } from "./lib/util";
@@ -43,6 +43,12 @@ interface JobsState {
   refresh: () => Promise<void>;
   init: () => Promise<void>;
   open: (id: string, name: string) => void;
+  /** A run to show in full in its job's tab (its notification was clicked), by job id, until the tab shows it. */
+  shownRun: Record<string, number>;
+  /** Open a job's tab on one of its runs (a click on its notification). */
+  openRun: (jobId: string, runId: number) => Promise<void>;
+  /** The job's tab shows the run asked for in {@link JobsState.shownRun}. */
+  runShown: (jobId: string) => void;
   create: () => Promise<void>;
   /** A job with one step per SQL cell of a notebook, top to bottom. */
   /** `paramsKey`: the notebook's parameter boxes, whose values the job takes. */
@@ -79,7 +85,28 @@ export function notifyIfAway(jobs: JobSummary[], run: JobRun, focused: boolean) 
   // the app refuses (the notification lost without a sign).
   const chars = Array.from(line);
   const body = chars.length > NOTIFY_MAX ? `${chars.slice(0, NOTIFY_MAX - 1).join("")}…` : line;
-  void api.notifyJobRun(`Job "${name}" ${how}`, body, run.status === "error").catch(() => {});
+  void api.notifyJobRun(`Job "${name}" ${how}`, body, run.status === "error", { job_id: run.job_id, run_id: run.id }).catch(() => {});
+}
+
+let openingRuns: Promise<void> = Promise.resolve();
+
+/** Open the job runs whose notification was clicked (one batch at a time, in order). */
+function takeRunOpens() {
+  openingRuns = openingRuns.then(async () => {
+    const opens = await api.takeJobRunOpens().catch(() => null);
+    for (const o of opens ?? []) await useJobs.getState().openRun(o.job_id, o.run_id);
+  });
+  return openingRuns;
+}
+
+/**
+ * Listen for clicks on job run notifications (after the jobs are read),
+ * then open the run whose click started the app.
+ */
+export async function startJobRunOpens() {
+  if (!isTauri()) return;
+  await onJobRunOpen(() => void takeRunOpens());
+  await takeRunOpens();
 }
 
 /**
@@ -126,6 +153,7 @@ export const useJobs = create<JobsState>((set, get) => ({
   logs: {},
   seen: {},
   barDismissed: {},
+  shownRun: {},
   dismissRun: (id) => set((s) => (s.barDismissed[id] ? {} : { barDismissed: { ...s.barDismissed, [id]: true as const } })),
   refresh: async () => {
     if (!isTauri()) return;
@@ -188,6 +216,25 @@ export const useJobs = create<JobsState>((set, get) => ({
     if (existing) return st.setActiveTab(existing.id);
     st.newTab({ title: name, sql: "", connection_id: null, job_id: id });
   },
+  openRun: async (jobId, runId) => {
+    if (!get().jobs.some((j) => j.id === jobId)) {
+      try {
+        await get().refresh();
+      } catch (e) {
+        return useStore.getState().toast(`The job run couldn't be opened: ${toError(e).message}`, "error");
+      }
+    }
+    const job = get().jobs.find((j) => j.id === jobId);
+    if (!job) return useStore.getState().toast("The job of that notification was deleted", "info");
+    set((s) => ({ shownRun: { ...s.shownRun, [jobId]: runId } }));
+    get().open(jobId, job.name);
+  },
+  runShown: (jobId) =>
+    set((s) => {
+      if (!(jobId in s.shownRun)) return {};
+      const { [jobId]: _, ...rest } = s.shownRun;
+      return { shownRun: rest };
+    }),
   create: async () => {
     const st = useStore.getState();
     try {

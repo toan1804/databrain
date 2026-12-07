@@ -384,3 +384,26 @@ test.describe("the activity bar", () => {
     await expect(bar).toHaveCount(0);
   });
 });
+
+test.describe("a click on a job run's notification", () => {
+  const step = { id: "n1", name: "orders_today", kind: "query", connection_id: "conn-shop", sql: "select * from orders", x: 80, y: 80, load_mode: "insert" };
+  const job = { id: "job-orders", name: "Orders", nodes: [step], edges: [], schedule: { enabled: false, mode: "interval", minutes: 60, at: "08:00", weekdays: [] }, created_at: 1, updated_at: 1 };
+  const run = (id: number, status: string, error: string | null) => ({ id, job_id: job.id, trigger: "schedule", started_at: id * 1000, finished_at: id * 1000 + 500, status, nodes: [], error });
+  const runs = [run(9, "success", null), run(8, "error", "disk full on the server"), run(7, "error", "lock timeout")];
+
+  test("that started the app opens the job on that run; a later click on another", async ({ page }) => {
+    // The click that started the app waits for the UI to take it.
+    await openApp(page, backend({ __jobs: [job], job_runs: runs, take_job_run_opens: [{ job_id: job.id, run_id: 8 }] }));
+    await expect(page.getByRole("tab", { name: /Orders/ })).toBeVisible();
+    await expect(page.getByText("disk full on the server")).toBeVisible();
+
+    // A step selected (its settings in the side panel): the click shows the run anyway.
+    await page.getByLabel("Job steps").locator("[data-node]").first().click();
+    await expect(page.getByText("disk full on the server")).toHaveCount(0);
+    await answer(page, "take_job_run_opens", [{ job_id: job.id, run_id: 7 }]);
+    await emit(page, "job-run-open", null);
+    await expect(page.getByText("lock timeout")).toBeVisible();
+    await expect(page.getByText("disk full on the server")).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: /Orders/ })).toHaveCount(1);
+  });
+});

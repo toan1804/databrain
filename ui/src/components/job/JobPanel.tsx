@@ -1,7 +1,7 @@
 // Side panel with no step selected: the job's schedule and its runs.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Play, RotateCcw, Variable } from "lucide-react";
-import { api } from "../../lib/api";
+import { api, toError } from "../../lib/api";
 import type { ConnectorKind, Job, JobRun, ParamValue, RunParams } from "../../lib/types";
 import { useStore } from "../../store";
 import { formatDuration, relativeTime } from "../../lib/util";
@@ -195,13 +195,57 @@ export function JobPanel({
   useEffect(() => {
     if (run?.status === "running") return;
     api
-      .jobRuns(job.id, 30)
+      .jobRuns(job.id, RUNS_SHOWN)
       .then(setRuns)
       .catch(() => {});
   }, [job.id, run?.status, run?.id]);
-  const shown = run && !runs.some((r) => r.id === run.id) ? [run, ...runs] : runs.map((r) => (run && r.id === run.id ? run : r));
+  // A run asked for that is older than the list (kept beside it).
+  const [older, setOlder] = useState<JobRun | null>(null);
+  const listed = older && !runs.some((r) => r.id === older.id) ? [...runs, older] : runs;
+  const shown = run && !listed.some((r) => r.id === run.id) ? [run, ...listed] : listed.map((r) => (run && r.id === run.id ? run : r));
   // A new run takes over the details.
   useEffect(() => setPicked(null), [run?.id]);
+  // A run asked for (its notification was clicked): shown in full, scrolled
+  // to. One the list doesn't have yet (the background runner's, which sends
+  // no events; one older than the list) is read again first.
+  const asked = useJobs((s) => s.shownRun[job.id]);
+  const runsBox = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (asked == null) return;
+    let gone = false;
+    const pick = () => {
+      setPicked(asked);
+      runsBox.current?.scrollIntoView?.({ block: "start" });
+    };
+    // Taken once it is shown or known to be missing (the request ends this
+    // effect: a later one replaces it).
+    const done = () => useJobs.getState().runShown(job.id);
+    if (shown.some((r) => r.id === asked)) {
+      pick();
+      done();
+      return;
+    }
+    api
+      .jobRuns(job.id, RUNS_KEPT)
+      .then((list) => {
+        if (gone) return;
+        setRuns(list.slice(0, RUNS_SHOWN));
+        const found = list.find((r) => r.id === asked);
+        setOlder(found && list.indexOf(found) >= RUNS_SHOWN ? found : null);
+        if (found) pick();
+        else useStore.getState().toast("That run is no longer kept: the job's newest runs are shown", "info");
+        done();
+      })
+      .catch((e) => {
+        if (gone) return;
+        useStore.getState().toast(`The job's runs couldn't be read: ${toError(e).message}`, "error");
+        done();
+      });
+    return () => {
+      gone = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when a run is asked for, not on each new list
+  }, [asked, job.id]);
   const current = shown.find((r) => r.id === picked) ?? shown[0];
 
   return (
@@ -211,7 +255,7 @@ export function JobPanel({
 
       <JobLimits job={job} onChange={onChange} />
 
-      <section className="space-y-2">
+      <section ref={runsBox} className="space-y-2">
         <div className={label}>Runs</div>
         {!current ? (
           <div className="text-muted">No runs yet. Use Run job above.</div>
@@ -244,6 +288,11 @@ export function JobPanel({
     </div>
   );
 }
+
+/** Runs listed in the panel. */
+const RUNS_SHOWN = 30;
+/** Runs the app keeps per job (`RUNS_KEPT` in crates/workspace). */
+const RUNS_KEPT = 200;
 
 /** One run in full: outcome, its steps and its log. */
 function RunDetails({ job, run: r, newest, canResume, onResume, onSelect }: { job: Job; run: JobRun; newest: boolean; canResume: boolean; onResume: () => void; onSelect: (id: string) => void }) {
