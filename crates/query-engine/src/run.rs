@@ -523,6 +523,19 @@ impl QueryEngine {
             // Past `live_after` (or once stopped) the phases so far go out,
             // and the next as they begin; stopping is said as it is asked
             // (the statement may take a while to end).
+            let stop_said = std::sync::atomic::AtomicBool::new(false);
+            let say_stop = || {
+                if !stop_said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    self.events.emit(JobEvent::PhaseStarted {
+                        job_id: job_id.clone(),
+                        tab_id: req.tab_id.clone(),
+                        index: stmt.index,
+                        phase: Phase::Stop,
+                        step: None,
+                        at_us: t0.elapsed().as_micros() as u64,
+                    });
+                }
+            };
             let watch = async {
                 if traced {
                     tokio::select! {
@@ -538,14 +551,7 @@ impl QueryEngine {
                         self.events.emit(ev);
                     }
                     cancel.cancelled().await;
-                    self.events.emit(JobEvent::PhaseStarted {
-                        job_id: job_id.clone(),
-                        tab_id: req.tab_id.clone(),
-                        index: stmt.index,
-                        phase: Phase::Stop,
-                        step: None,
-                        at_us: t0.elapsed().as_micros() as u64,
-                    });
+                    say_stop();
                 }
                 std::future::pending::<()>().await
             };
@@ -557,6 +563,20 @@ impl QueryEngine {
                 _ = watch => unreachable!("never ends"),
                 o = run => o,
             };
+            // Stopped on another thread after `watch` was polled and before
+            // the statement saw it in the same poll: said here, still before
+            // its end.
+            if traced && cancel.is_cancelled() && !stop_said.load(std::sync::atomic::Ordering::Relaxed) {
+                let held = {
+                    let mut g = gate.lock();
+                    g.open = true;
+                    std::mem::take(&mut g.held)
+                };
+                for ev in held {
+                    self.events.emit(ev);
+                }
+                say_stop();
+            }
             let duration_ms = t0.elapsed().as_millis() as u64;
             // Stopped for a reason (from History, by the assistant): that is
             // its error, where a plain Stop says only "cancelled".
