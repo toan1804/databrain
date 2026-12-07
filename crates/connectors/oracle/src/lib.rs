@@ -1,7 +1,11 @@
-//! Oracle connector with two drivers:
+//! Oracle connector with three drivers:
 //!
-//! - **Thin** (default): a helper process using go-ora, downloaded on first
-//!   use (see [`agent`]). No Oracle software needed.
+//! - **Thin** (default): Oracle's `oracledb` crate, in process (see
+//!   [`native`]). No Oracle software needed.
+//! - **Thin, go-ora helper** (`driver = thin_helper`, or any `driver_options`,
+//!   or a server that requires native network encryption, which `oracledb`
+//!   doesn't speak): a helper process using go-ora, downloaded on first use
+//!   (see [`agent`]).
 //! - **Instant Client** (`driver = instant_client`): the `oracle` crate over
 //!   ODPI-C, for features go-ora lacks (e.g. OS authentication). Needs
 //!   Oracle Instant Client; its API is synchronous, so calls run on
@@ -15,6 +19,8 @@ mod config;
 mod ddl;
 mod error;
 mod exec;
+mod native;
+mod native_types;
 mod schema;
 mod session;
 mod types;
@@ -33,6 +39,7 @@ use databrain_connector_core::Result;
 use databrain_connector_core::Session;
 use std::sync::Arc;
 
+pub use config::uses_helper;
 pub use config::uses_instant_client;
 pub use session::OracleSession;
 
@@ -61,20 +68,23 @@ impl Connector for OracleConnector {
                 FieldSpec::new("port", "Port").placeholder("1521"),
                 FieldSpec::new("service_name", "Service name").required().placeholder("FREEPDB1 / ORCLPDB1"),
                 FieldSpec::new("connect_string", "Connect string").placeholder("(optional) TNS alias or full descriptor").help("Overrides host/port/service"),
-                FieldSpec::new("driver", "Driver").help("Thin needs no Oracle software; Instant Client is for OS authentication and other thick-only features"),
+                FieldSpec::new("driver", "Driver").help(
+                    "Thin needs no Oracle software; servers that require native network encryption use its go-ora helper by themselves. Instant Client is for OS authentication and other thick-only features",
+                ),
                 FieldSpec::new("driver_options", "Driver options")
                     .placeholder("SSL=true; WALLET=/path/to/wallet; ENCRYPTION=REQUIRED")
-                    .help("Thin driver: go-ora options separated by ';'"),
+                    .help("go-ora options separated by ';' (setting any uses the thin driver's go-ora helper)"),
                 FieldSpec::new("client_lib_dir", "Instant Client directory").placeholder("/opt/oracle/instantclient_23_3"),
             ],
-            note: Some("The thin driver (default) needs no Oracle software; it is downloaded on first use (5 MB)."),
+            note: Some("The thin driver (default) needs no Oracle software."),
         }
     }
 
-    /// The thin driver's helper is downloaded on first use (5 MB): not part
-    /// of the connect time limit.
+    /// The thin driver's go-ora helper is downloaded on first use (5 MB):
+    /// not part of the connect time limit. (A server found to require
+    /// native network encryption on connect downloads it then.)
     async fn prepare(&self, cfg: &ConnectionConfig) -> Result<()> {
-        if !uses_instant_client(cfg) {
+        if uses_helper(cfg) {
             agent::ensure().await?;
         }
         Ok(())

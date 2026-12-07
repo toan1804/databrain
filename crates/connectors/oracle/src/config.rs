@@ -5,6 +5,7 @@ use crate::client;
 use crate::error::client_missing;
 use crate::error::map_err;
 use crate::exec::blocking;
+use crate::native;
 use crate::session::Backend;
 use crate::session::OracleSession;
 use databrain_auth::Credential;
@@ -62,6 +63,14 @@ pub(crate) async fn open(cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource
             Credential::Password { user, password } => (user, password.expose_secret().to_string()),
             _ => return Err(ConnectorError::config("Oracle requires user/password authentication")),
         };
+        if uses_native(cfg) {
+            match native::open(cfg, &user, password.clone(), creds.clone()).await? {
+                native::Opened::Native(n) => return Ok(OracleSession { backend: Backend::Native(Arc::new(n)) }),
+                // The go-ora helper speaks native network encryption: it
+                // connects this server from now on.
+                native::Opened::NeedsEncryption => needs_encryption(cfg),
+            }
+        }
         if !uses_instant_client(cfg) {
             let path = agent::ensure().await?;
             let a = agent::Agent::spawn(&path).await?;
@@ -111,13 +120,20 @@ fn thin_sign_in(cfg: &ConnectionConfig, op: &str, user: &str, password: &str) ->
 /// Sign in with the expired password in `creds`, setting `new` as it
 /// signs in (an expired password allows that, and nothing else), then sign
 /// out: OCI's password change at logon with Instant Client; the thin
-/// helper's `change_password` (AUTH_NEWPASSWORD, helper 0.1.10).
+/// driver's new password at sign-in; the go-ora helper's `change_password`
+/// (AUTH_NEWPASSWORD, helper 0.1.10).
 pub(crate) async fn change_expired_password(cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource>, new: &str) -> Result<()> {
     refuse_sign_in_in_connect_string(cfg)?;
     let (user, password) = match creds.get().await? {
         Credential::Password { user, password } => (user, password.expose_secret().to_string()),
         _ => return Err(ConnectorError::config("Oracle requires user/password authentication")),
     };
+    if uses_native(cfg) {
+        if native::change_expired_password(cfg, &user, &password, new).await? {
+            return Ok(());
+        }
+        needs_encryption(cfg);
+    }
     if !uses_instant_client(cfg) {
         let a = agent::Agent::spawn(&agent::ensure().await?).await?;
         let mut req = thin_sign_in(cfg, "change_password", &user, &password);
@@ -142,6 +158,37 @@ pub fn uses_instant_client(cfg: &ConnectionConfig) -> bool {
     matches!(cfg.opt("driver").map(str::trim), Some("instant_client" | "thick"))
 }
 
+/// The thin driver's go-ora helper for this connection: chosen
+/// (`thin_helper`), given go-ora's options (`driver_options`), or the server
+/// was found to require native network encryption, which only the helper
+/// speaks. Else the in-process thin driver ([`native`]).
+pub fn uses_helper(cfg: &ConnectionConfig) -> bool {
+    if uses_instant_client(cfg) {
+        return false;
+    }
+    matches!(cfg.opt("driver").map(str::trim), Some("thin_helper"))
+        || cfg.opt("driver_options").is_some_and(|o| !o.trim().is_empty())
+        || ENCRYPTED.lock().unwrap_or_else(|e| e.into_inner()).contains(&encryption_key(cfg))
+}
+
+/// The in-process thin driver for this connection?
+fn uses_native(cfg: &ConnectionConfig) -> bool {
+    !uses_instant_client(cfg) && !uses_helper(cfg)
+}
+
+/// Servers found to require native network encryption (this run of the app).
+static ENCRYPTED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn encryption_key(cfg: &ConnectionConfig) -> String {
+    native::SignIn::new(cfg, "").key()
+}
+
+/// `cfg`'s server requires native network encryption: the helper connects it.
+fn needs_encryption(cfg: &ConnectionConfig) {
+    tracing::info!("the Oracle server requires native network encryption; the thin driver's go-ora helper connects it");
+    ENCRYPTED.lock().unwrap_or_else(|e| e.into_inner()).insert(encryption_key(cfg));
+}
+
 /// `KEY=value; KEY=value` (also newlines) → pairs.
 pub(crate) fn parse_driver_options(s: &str) -> Vec<(String, String)> {
     s.split([';', '\n'])
@@ -158,6 +205,43 @@ mod tests {
     use super::*;
     use databrain_auth::AuthMethod;
     use databrain_connector_core::ConnectorKind;
+
+    /// Which thin driver a connection gets: the built-in one, unless the
+    /// go-ora helper is chosen, given go-ora's options, or its server was
+    /// found to require native network encryption (that server only).
+    #[test]
+    fn which_thin_driver() {
+        let cfg = |host: &str, options: &[(&str, &str)]| {
+            let mut c = ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "u".into() });
+            c.host = Some(host.into());
+            for (k, v) in options {
+                c.options.insert(k.to_string(), v.to_string());
+            }
+            c
+        };
+        let plain = cfg("thin-choice.invalid", &[]);
+        assert!(uses_native(&plain) && !uses_helper(&plain));
+        assert!(uses_native(&cfg("thin-choice.invalid", &[("driver", "thin")])));
+        assert!(uses_native(&cfg("thin-choice.invalid", &[("driver_options", "  ")])), "empty options");
+        for o in [&[("driver", "thin_helper")][..], &[("driver", " thin_helper ")], &[("driver_options", "SSL=true")]] {
+            let c = cfg("thin-choice.invalid", o);
+            assert!(uses_helper(&c) && !uses_native(&c), "{o:?}");
+        }
+        // Instant Client reads neither.
+        let ic = cfg("thin-choice.invalid", &[("driver", "instant_client"), ("driver_options", "SSL=true")]);
+        assert!(!uses_helper(&ic) && !uses_native(&ic));
+
+        let encrypted = cfg("nne-server.invalid", &[("service_name", "S")]);
+        assert!(uses_native(&encrypted));
+        needs_encryption(&encrypted);
+        assert!(uses_helper(&encrypted) && !uses_native(&encrypted));
+        // The same server as another user: the helper too; another service or server: not.
+        let mut other_user = encrypted.clone();
+        other_user.auth = AuthMethod::Password { user: "v".into() };
+        assert!(uses_helper(&other_user));
+        assert!(uses_native(&cfg("nne-server.invalid", &[("service_name", "T")])));
+        assert!(uses_native(&cfg("other-server.invalid", &[("service_name", "S")])));
+    }
 
     #[test]
     fn builds_connect_string() {

@@ -204,9 +204,11 @@ export async function checkOracleClientAtStartup() {
   }
 }
 
-/** Thin driver: downloaded on first use; where the network blocks that,
- *  download the file another way and install it from disk here. */
-export function OracleAgentPanel() {
+/** The thin driver's go-ora helper: downloaded on first use; where the network
+ *  blocks that, download the file another way and install it from disk here.
+ *  `chosen`: the connection uses it; else only a server that requires native
+ *  network encryption would. */
+export function OracleAgentPanel({ chosen }: { chosen: boolean }) {
   const toast = useStore((s) => s.toast);
   const [info, setInfo] = useState<OracleAgentInfo | null>(null);
   const [busy, setBusy] = useState(false);
@@ -221,7 +223,7 @@ export function OracleAgentPanel() {
     setBusy(true);
     try {
       setInfo(await api.oracleAgentInstallFile(picked));
-      toast("Oracle thin driver installed", "success");
+      toast("Oracle go-ora helper installed", "success");
     } catch (e) {
       toast(toError(e).message, "error");
     } finally {
@@ -234,7 +236,11 @@ export function OracleAgentPanel() {
       <div className="flex items-center gap-2">
         {info.installed ? <CheckCircle2 size={14} className="shrink-0 text-success" /> : <Download size={14} className="shrink-0 text-muted" />}
         <span className="min-w-0 flex-1">
-          {info.installed ? `Thin driver ${info.release} is installed.` : `Thin driver ${info.release} is downloaded on the first connection (about 5 MB).`}
+          {info.installed
+            ? `The go-ora helper ${info.release} is installed.`
+            : chosen
+              ? `The go-ora helper ${info.release} is downloaded on the first connection (about 5 MB).`
+              : `A server that requires native network encryption is connected by the go-ora helper ${info.release}, downloaded the first time (about 5 MB).`}
         </span>
         <button type="button" className="btn-ghost shrink-0 py-0.5 text-[11.5px]" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           {info.installed ? "Install another copy…" : "Download blocked?"}

@@ -110,15 +110,15 @@ export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) 
       window.addEventListener("db:ssh-host-key", (e) => set({ sshHostKey: (e as CustomEvent<SshHostKeyPrompt>).detail }));
       // One dialog at a time: the explorer and a run failing together don't stack two.
       window.addEventListener("db:password-expired", (e) => get().askExpiredPassword((e as CustomEvent<PasswordExpired>).detail));
-      // Thin Oracle driver: downloaded once, on the first Oracle connection.
+      // The thin Oracle driver's go-ora helper: downloaded once, on the first connection that uses it.
       let agentToast = false;
       void onOracleAgent((e) => {
         if (e.type === "progress" && !agentToast) {
           agentToast = true;
-          get().toast("Downloading the Oracle driver (about 5 MB, once)…", "info");
+          get().toast("Downloading the Oracle go-ora helper (about 5 MB, once)…", "info");
         } else if (e.type === "finished" && agentToast) {
           agentToast = false;
-          if (e.ok) get().toast("Oracle driver ready", "success"); // failures surface as the connection error
+          if (e.ok) get().toast("Oracle go-ora helper ready", "success"); // failures surface as the connection error
         }
       }).catch(() => {});
       void import("../components/OracleClient").then((m) => m.checkOracleClientAtStartup());

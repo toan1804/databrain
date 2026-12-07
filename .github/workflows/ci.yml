@@ -311,13 +311,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # The thin Oracle driver (a Go helper), built from this tree into
-      # target/oracle-agent, where the tests find it.
+      # The thin Oracle driver's go-ora helper (Go), built from this tree
+      # into target/oracle-agent, where the tests find it.
       - uses: actions/setup-go@v6
         with:
           go-version-file: crates/connectors/oracle/agent/go.mod
           cache-dependency-path: crates/connectors/oracle/agent/go.sum
-      - name: Oracle thin driver
+      - name: Oracle go-ora helper
         run: node scripts/build-oracle-agent.mjs --host
 
       # The Linux test job's cache (the same debug build of these crates),
@@ -339,7 +339,8 @@ jobs:
       # that need a cloud account, an SSH server or Kiro, and the 2 GiB one,
       # are skipped by name. Instant Client is installed first, as the app
       # installs it (the install's own live test), so the Oracle tests run
-      # on both drivers; they take turns themselves. Linux finds Instant
+      # on every driver (thin, its go-ora helper, Instant Client); they take
+      # turns themselves. Linux finds Instant
       # Client's libraries only on the search path the process starts with:
       # its folder (named after the version the app downloads) is made
       # empty first and put there.

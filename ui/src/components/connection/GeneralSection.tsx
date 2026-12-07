@@ -5,7 +5,7 @@ import type { EnvTag, SslMode } from "../../lib/types";
 import { OracleAgentPanel, OracleClientPanel } from "../OracleClient";
 import { COLORS, Check, ENVS, Label, REDSHIFT_KEYS, isRedshift } from "./parts";
 import { ConnectionFormState } from "./useConnectionForm";
-import { isInstantClient } from "../../lib/oracle";
+import { isInstantClient, usesGoOraHelper } from "../../lib/oracle";
 
 
 export function GeneralSection({ f }: { f: ConnectionFormState }) {
@@ -106,8 +106,14 @@ export function GeneralSection({ f }: { f: ConnectionFormState }) {
             return (
               <div key={f.key} className="col-span-2">
                 <Label htmlFor={id}>{f.label}</Label>
-                <select id={id} className="field" value={isInstantClient(values.driver) ? "instant_client" : ""} onChange={(e) => setValue("driver", e.target.value)}>
-                  <option value="">Thin (no Oracle software; downloaded on first use, 5 MB)</option>
+                <select
+                  id={id}
+                  className="field"
+                  value={isInstantClient(values.driver) ? "instant_client" : values.driver?.trim() === "thin_helper" ? "thin_helper" : ""}
+                  onChange={(e) => setValue("driver", e.target.value)}
+                >
+                  <option value="">Thin (built in, no Oracle software)</option>
+                  <option value="thin_helper">Thin, go-ora helper (downloaded on first use, 5 MB)</option>
                   <option value="instant_client">Oracle Instant Client</option>
                 </select>
                 {f.help && <p className="mt-1 text-[11px] text-muted">{f.help}</p>}
@@ -171,7 +177,7 @@ export function GeneralSection({ f }: { f: ConnectionFormState }) {
         })}
       </div>
 
-      {kind === "oracle" && !isInstantClient(values.driver) && <OracleAgentPanel />}
+      {kind === "oracle" && !isInstantClient(values.driver) && <OracleAgentPanel chosen={usesGoOraHelper(values.driver, values.driver_options)} />}
 
       {kind === "oracle" && isInstantClient(values.driver) && (
         <OracleClientPanel libDir={values.client_lib_dir || null} onUseDir={(d) => setValue("client_lib_dir", d)} />
