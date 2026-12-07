@@ -18,6 +18,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 - **The result toolbar cut its buttons when the AI panel was wide:** Export, Compare and the others were cut off at the right. Like the editor's toolbar, once even the icons don't fit, Find, Value panel, Ask AI, Edit, Load into…, Compare with… and Export go into a More (…) menu.
 - **Text fields showed a second focus frame:** clicking the assistant's message box drew a square ring inside its rounded frame, and other text fields drew one around their own focus border. Text fields that show focus with their border (or their frame's) no longer get the ring; buttons and other controls reached by keyboard still do.
 
+### Security
+
+- serde_json updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650): with its `raw_value` feature, which Tauri turns on, a crafted JSON text could make a `RawValue` hold more than one value or overflow the stack past the nesting limit. JSON from databases, AI providers and imported files goes through it.
+
 ## 0.5.5 - 2026-12-04
 
 ### Added
