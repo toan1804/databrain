@@ -6,6 +6,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Security
 
+- **ClickHouse `s3(url, key, secret, session_token, …)` kept the session token** in query history, job run logs and the AI audit log (the secret key was hidden). The token is now hidden too, in `s3`, `s3Cluster`, `gcs` and the Iceberg, Delta Lake and Hudi functions; a format name in that place (`'CSV'`, `'auto'`) stays as written, as ClickHouse reads it as one.
 - p521 updated to 0.14.1 and ecdsa to 0.17.1 (RUSTSEC-2026-0662): the old versions could reveal a P-521 private key signed with on a long prehash. DataBrain's SSH tunnel signs with SHA-512 (64 bytes), which isn't affected, so P-521 SSH keys used with it don't need replacing. serde moves from 1.0.229, which was yanked, to 1.0.230.
 
 ## 0.5.7 - 2026-12-08
