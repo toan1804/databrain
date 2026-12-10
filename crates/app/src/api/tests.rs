@@ -1816,6 +1816,15 @@ fn uri_passwords_go_to_the_secret_store() {
     assert_eq!(kept.config.auth, AuthMethod::Password { user: "ann".into() });
     assert!(kept.has_secret);
     assert_eq!(stored(&saved.id).as_deref(), Some("p@ss"));
+    // A password with `/`, `?` or `#` not percent-encoded: moved whole, not kept as `***`.
+    for (n, (uri, pw)) in [("mongodb://ann:pa/ss@h/db", "pa/ss"), ("mongodb://ann:pa?s#s@h/db?w=1", "pa?s#s")].into_iter().enumerate() {
+        let saved = save_connection(&st, args(profile(&format!("d{n}"), uri), None)).unwrap();
+        let kept = st.workspace.get_connection(&saved.id).unwrap();
+        let left = &kept.config.options[crate::conn_io::URI_OPTION];
+        assert!(!left.contains("***") && !left.contains(pw), "{uri}: {left}");
+        assert_eq!(stored(&saved.id).as_deref(), Some(pw), "{uri}");
+        assert_eq!(kept.config.auth, AuthMethod::Password { user: "ann".into() });
+    }
     // A password typed in its field wins over the one in the string, and so does one already stored.
     let typed = save_connection(&st, args(profile("t", "mongodb://ann:in-uri@h/db"), Some("typed"))).unwrap();
     assert_eq!(stored(&typed.id).as_deref(), Some("typed"));
