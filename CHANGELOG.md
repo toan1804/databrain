@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- **Text with many `$name$` words took seconds to save** to history, a job's log or the AI audit log (10,000 took over a second): the redaction searched the rest of the text for each one's closing tag even where `$` doesn't quote. It now does so only where it does (PostgreSQL's reading).
+
 ### Security
 
 - p521 updated to 0.14.1 and ecdsa to 0.17.1 (RUSTSEC-2026-0662): the old versions could reveal a P-521 private key signed with on a long prehash. DataBrain's SSH tunnel signs with SHA-512 (64 bytes), which isn't affected, so P-521 SSH keys used with it don't need replacing. serde moves from 1.0.229, which was yanked, to 1.0.230.
