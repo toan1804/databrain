@@ -36,8 +36,10 @@ define_class!(
 
     impl QuitHandler {
         /// The quit Apple Event: the window is asked to close instead of the
-        /// process ending here. No error goes back, so logging out waits
-        /// for the app to quit rather than being cancelled by it.
+        /// process ending here. No error goes back: with nothing to ask the
+        /// app quits after saving and a logout goes on; when the UI asks,
+        /// macOS gives up waiting after a while and cancels the logout
+        /// ("DataBrain failed to quit"), and answering doesn't resume it.
         #[unsafe(method(handleQuit:withReplyEvent:))]
         fn handle_quit(&self, _event: &AnyObject, _reply: &AnyObject) {
             if let Some(f) = ON_QUIT.get() {

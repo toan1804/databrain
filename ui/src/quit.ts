@@ -4,7 +4,7 @@
 // transactions, unsaved files and grid changes, exports and loads, a save
 // that failed) is asked about, as closing a tab asks.
 import { flushDrafts } from "./drafts";
-import { isTauri, toError } from "./lib/api";
+import { api, isTauri, toError } from "./lib/api";
 import { gridChanges, useStore } from "./store";
 import { flushPersist } from "./store/helpers";
 import { runningWork } from "./tabUsers";
@@ -99,15 +99,10 @@ export async function installQuitGuard(): Promise<() => void> {
   };
   const ask = (title: string, reasons: string[], onConfirm: () => void) => {
     // Quit from the Dock or by logging out may find the window hidden (⌘H) or minimized: shown to be answered.
-    void (async () => {
-      try {
-        await win.unminimize();
-        await win.show();
-        await win.setFocus();
-      } catch {
-        // The question is asked anyway.
-      }
-    })();
+    // Each on its own: one refused doesn't keep the others from running; the question is asked anyway.
+    void win.unminimize().catch(() => {});
+    void win.show().catch(() => {});
+    void win.setFocus().catch(() => {});
     useStore.getState().askConfirm({ title, reasons, confirmLabel: "Quit anyway", onConfirm });
   };
   const close = async () => {
@@ -130,6 +125,8 @@ export async function installQuitGuard(): Promise<() => void> {
   const unlisten = await win.onCloseRequested(async (event) => {
     // The window closes here, once saved (or asked), not when this returns.
     event.preventDefault();
+    // Heard: a quit from the menu or the Dock waits for this guard instead of ending the app.
+    void api.quitHeard().catch(() => {});
     if (closing) return;
     let reasons: string[] = [];
     try {

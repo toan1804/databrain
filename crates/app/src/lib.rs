@@ -131,20 +131,40 @@ fn bundle_in_downloads() -> Option<std::path::PathBuf> {
     bundle.starts_with(&downloads).then_some(bundle)
 }
 
+/// Quit requests the UI hasn't yet said it heard ([`ask_to_quit`],
+/// `quit_heard`): a count of each.
+#[cfg(target_os = "macos")]
+pub(crate) static QUIT_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+pub(crate) static QUIT_HEARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long the UI has to say it heard a quit before the app quits anyway
+/// (a hung page or a dead web content process would otherwise keep it open).
+#[cfg(target_os = "macos")]
+const QUIT_HEARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Quit as closing the window does: the UI saves and asks first (`quit.ts`).
-/// The window's close request reaches the UI; without a window the app ends.
+/// The window's close request reaches the UI; without a window, or when the
+/// UI doesn't answer it within [`QUIT_HEARD_LIMIT`], the app ends (its
+/// `RunEvent::Exit` still keeps the results and removes the spill folders).
 #[cfg(target_os = "macos")]
 fn ask_to_quit(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
     tracing::info!("quit asked: the window is asked to close");
-    match app.get_webview_window("main") {
-        Some(w) => {
-            if let Err(e) = w.close() {
-                tracing::warn!(error = %e, "quit: the window didn't take the close request");
-                app.exit(0);
-            }
-        }
-        None => app.exit(0),
+    let Some(w) = app.get_webview_window("main") else { return app.exit(0) };
+    let asked = QUIT_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Err(e) = w.close() {
+        tracing::warn!(error = %e, "quit: the window didn't take the close request");
+        return app.exit(0);
     }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_HEARD_LIMIT);
+        if QUIT_HEARD.load(Ordering::SeqCst) < asked {
+            tracing::warn!("quit: the window didn't answer the close request; quitting");
+            app.exit(0);
+        }
+    });
 }
 
 /// macOS menu bar. The default Tauri menu binds ⌘W to "Close Window"; the
@@ -513,6 +533,7 @@ pub fn run() {
             commands::ai::ai_provider_usage,
             commands::system::open_link,
             commands::system::take_dbr_opens,
+            commands::system::quit_heard,
             commands::system::app_in_downloads,
             commands::system::check_for_update,
             commands::system::install_update,

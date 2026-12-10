@@ -39,6 +39,15 @@ pub(crate) async fn take_dbr_opens(opens: State<'_, crate::DbrOpens>) -> R<Vec<c
     Ok(std::mem::take(&mut *opens.0.lock()))
 }
 
+/// The UI heard the window's close request (it saves, then asks or closes):
+/// a quit from the menu or the Dock waits for it instead of ending the app.
+#[tauri::command]
+pub(crate) fn quit_heard() {
+    // Every request made so far was heard (fetch_max: never back).
+    #[cfg(target_os = "macos")]
+    crate::QUIT_HEARD.fetch_max(crate::QUIT_ASKED.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Where the `dbr` command stands (Settings → Terminal).
 #[tauri::command]
 pub(crate) async fn dbr_command_status() -> R<crate::dbr_install::DbrCommand> {
@@ -240,4 +249,20 @@ pub(crate) async fn reveal_export_file(app: AppHandle, state: State<'_, AppState
         return Err(EngineError::new("not_found", format!("{} no longer exists", file.display())));
     }
     app.opener().reveal_item_in_dir(&file).map_err(|e| EngineError::new("internal", e.to_string()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod quit_tests {
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn heard_covers_every_quit_asked_so_far_and_never_goes_back() {
+        crate::QUIT_ASKED.store(3, Ordering::SeqCst);
+        super::quit_heard();
+        assert_eq!(crate::QUIT_HEARD.load(Ordering::SeqCst), 3);
+        // An older count (a late answer) doesn't lower it.
+        crate::QUIT_ASKED.store(2, Ordering::SeqCst);
+        super::quit_heard();
+        assert_eq!(crate::QUIT_HEARD.load(Ordering::SeqCst), 3);
+    }
 }

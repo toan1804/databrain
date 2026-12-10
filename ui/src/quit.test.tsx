@@ -76,6 +76,7 @@ beforeEach(async () => {
   savedTabs = [];
   vi.spyOn(api, "saveTabs").mockImplementation(async (tabs) => void savedTabs.push(tabs));
   vi.spyOn(api, "setSetting").mockResolvedValue();
+  vi.spyOn(api, "quitHeard").mockResolvedValue();
   useStore.setState({
     tabs: [{ id: "t1", title: "Query 1", sql: "select 1", connection_id: "c1" }],
     activeTabId: "t1",
@@ -170,6 +171,26 @@ describe("closing the window", () => {
     await requestClose();
     await vi.waitFor(() => expect(win.shown).toBe(1));
     expect(useStore.getState().confirm).not.toBeNull();
+  });
+
+  it("tells the app it heard the close request, so a quit from the menu or the Dock waits for it", async () => {
+    gridChanged();
+    await requestClose();
+    expect(api.quitHeard).toHaveBeenCalledTimes(1);
+    // A second request while the question is open is heard too.
+    await requestClose();
+    expect(api.quitHeard).toHaveBeenCalledTimes(2);
+  });
+
+  it("the main window may make every window call the quit guard makes", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    // vitest runs in ui/.
+    const { permissions } = JSON.parse(readFileSync(join(process.cwd(), "../crates/app/capabilities/main.json"), "utf8")) as { permissions: string[] };
+    const source = readFileSync(join(process.cwd(), "src/quit.ts"), "utf8");
+    const calls = [...new Set([...source.matchAll(/\bwin\.(\w+)\(/g)].map((m) => m[1]))].filter((c) => c !== "onCloseRequested");
+    expect(calls.sort()).toEqual(["destroy", "setFocus", "show", "unminimize"]);
+    for (const c of calls) expect(permissions).toContain(`core:window:allow-${c.replace(/[A-Z]/g, (l) => `-${l.toLowerCase()}`)}`);
   });
 
   it("grid changes of a result no longer shown don't ask", async () => {
