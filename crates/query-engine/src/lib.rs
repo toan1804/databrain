@@ -222,7 +222,7 @@ pub struct TestResult {
 /// Every runtime DataBrain runs on is multi-thread (the app's, Tauri's;
 /// the MCP server's and the jobs runner's, `cli::runtime` in the app
 /// crate); a current-thread one is only a test's (`#[tokio::test]`).
-pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
         _ => f(),
