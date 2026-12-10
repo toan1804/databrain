@@ -601,7 +601,8 @@ fn secrets_never_reach_the_workspace_files() {
     let rec = st.workspace.get_connection(&pg.id).unwrap();
     assert_eq!(rec.config.options.get("application_name").map(String::as_str), Some("kept"));
     assert_eq!(rec.config.options.get("proxy_url").map(String::as_str), Some("http://px@proxy:3128"));
-    assert_eq!(rec.config.options.get("mirror_url").map(String::as_str), Some("http://px:***@mirror/x"));
+    // A password with `/` in it goes as other URL passwords do (it kept `***` before).
+    assert_eq!(rec.config.options.get("mirror_url").map(String::as_str), Some("http://px@mirror/x"));
     let m = st.workspace.get_connection(&mongo.id).unwrap();
     assert_eq!(m.config.options.get("uri").map(String::as_str), Some("mongodb://mongo.internal/db"));
     assert_eq!(m.config.auth, AuthMethod::Password { user: "ann".into() });
