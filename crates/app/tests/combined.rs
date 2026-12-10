@@ -579,6 +579,9 @@ async fn parts_share_the_statements_memory() {
     let large = s.run(off.clone()).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     databrain_app::api::set_results_spill(&s.st.engine, dir.path());
+    // The parts spill a few MB: not refused because this machine's disk is
+    // below the app's free-space floor (1 to 4 GB), which other tests check.
+    s.st.engine.outputs().set_free_disk_probe(None, 0);
     s.st.engine.outputs().set_budget(0); // the 16 MB floor: 8 MB a statement
     let small = s.run(off).await.unwrap();
     // One part alone fits in the statement's memory.

@@ -277,7 +277,9 @@ impl<'a> Lexer<'a> {
                 Some(end) => tok(Kind::Quoted { quote: b'[', open: i }, end),
                 None => tok(Kind::Other, i + 1),
             },
-            b'$' => match dollar_literal(self.sql, i).filter(|_| self.reading.dollar) {
+            // Read for a closing tag only where `$` quotes: elsewhere every
+            // `$` would search the rest of the text (`$t1$ $t2$ …` quadratic).
+            b'$' => match self.reading.dollar.then(|| dollar_literal(self.sql, i)).flatten() {
                 Some((body, body_end, end)) => tok(Kind::Dollar { body, body_end }, end),
                 None => tok(Kind::Other, i + 1),
             },
@@ -1639,20 +1641,33 @@ mod review_tests {
     }
 
     /// Text built to make a rule read on to the end each time stays quick.
+    /// Timed as a ratio, not against the clock: four times the text may
+    /// take about four times as long (quadratic work takes sixteen), so a
+    /// machine slowed by other tests running at once doesn't fail it.
     #[test]
     fn long_repeats_stay_linear() {
-        let t = std::time::Instant::now();
-        for (piece, n) in [("password for x ", 20_000), ("s3(", 60_000), ("'set ", 50_000), ("exec sp_password ", 20_000), ("q'[ [a ", 30_000)] {
-            let _ = redact_secrets(&piece.repeat(n));
+        let time = |text: &str| {
+            let t = std::time::Instant::now();
+            let _ = redact_secrets(text);
+            t.elapsed()
+        };
+        let tags = |n: usize| (0..n).map(|i| format!("$t{i}$ ")).collect::<String>();
+        let cases: Vec<(String, String, &str)> =
+            [("password for x ", 20_000), ("s3(", 60_000), ("'set ", 50_000), ("exec sp_password ", 20_000), ("q'[ [a ", 30_000)]
+                .into_iter()
+                .map(|(piece, n)| (piece.repeat(n / 4), piece.repeat(n), piece))
+                // Procedure names over and over on one line: each opens a call
+                // (2.9 s at 40k in a release build when each looked through the others).
+                .chain([("sp_password ".repeat(10_000), "sp_password ".repeat(40_000), "sp_password ")])
+                .chain([(tags(1_250), tags(5_000), "$t$")])
+                .collect();
+        for (quarter, whole, what) in &cases {
+            // Each one's best (of three short runs, two long ones): a pause in one run doesn't decide it.
+            let small = (0..3).map(|_| time(quarter)).min().unwrap();
+            let large = (0..2).map(|_| time(whole)).min().unwrap();
+            let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+            assert!(ratio < 10.0, "{what:?}: 4x the text took {ratio:.1}x as long ({small:?} → {large:?})");
         }
-        let tags: String = (0..5_000).map(|i| format!("$t{i}$ ")).collect();
-        let _ = redact_secrets(&tags);
-        assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
-        // Procedure names over and over on one line: each opens a call
-        // (2.9 s at 40k in a release build when each looked through the others).
-        let t = std::time::Instant::now();
-        let _ = redact_secrets(&"sp_password ".repeat(40_000));
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
     }
 }
 
