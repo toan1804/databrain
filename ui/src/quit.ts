@@ -1,4 +1,5 @@
-// Closing the window: what waits for a typing pause (editor text, the tab
+// Closing the window (also ⌘Q, the Dock's Quit and logging out on macOS,
+// which the app turns into a close request: quit_mac.rs): what waits for a typing pause (editor text, the tab
 // list, notebooks, jobs) is saved first, and work that closing loses (open
 // transactions, unsaved files and grid changes, exports and loads, a save
 // that failed) is asked about, as closing a tab asks.
@@ -96,8 +97,19 @@ export async function installQuitGuard(): Promise<() => void> {
       useStore.getState().toast("Your work is saved: close the window again to quit", "info");
     }
   };
-  const ask = (title: string, reasons: string[], onConfirm: () => void) =>
+  const ask = (title: string, reasons: string[], onConfirm: () => void) => {
+    // Quit from the Dock or by logging out may find the window hidden (⌘H) or minimized: shown to be answered.
+    void (async () => {
+      try {
+        await win.unminimize();
+        await win.show();
+        await win.setFocus();
+      } catch {
+        // The question is asked anyway.
+      }
+    })();
     useStore.getState().askConfirm({ title, reasons, confirmLabel: "Quit anyway", onConfirm });
+  };
   const close = async () => {
     closing = true;
     try {

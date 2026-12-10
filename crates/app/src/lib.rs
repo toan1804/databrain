@@ -15,6 +15,8 @@ pub mod meta_writer;
 #[cfg(target_os = "macos")]
 mod notify_mac;
 pub mod paths;
+#[cfg(target_os = "macos")]
+mod quit_mac;
 pub mod sql_files;
 pub mod sysmem;
 pub mod updates;
@@ -129,12 +131,30 @@ fn bundle_in_downloads() -> Option<std::path::PathBuf> {
     bundle.starts_with(&downloads).then_some(bundle)
 }
 
+/// Quit as closing the window does: the UI saves and asks first (`quit.ts`).
+/// The window's close request reaches the UI; without a window the app ends.
+#[cfg(target_os = "macos")]
+fn ask_to_quit(app: &AppHandle) {
+    tracing::info!("quit asked: the window is asked to close");
+    match app.get_webview_window("main") {
+        Some(w) => {
+            if let Err(e) = w.close() {
+                tracing::warn!(error = %e, "quit: the window didn't take the close request");
+                app.exit(0);
+            }
+        }
+        None => app.exit(0),
+    }
+}
+
 /// macOS menu bar. The default Tauri menu binds ⌘W to "Close Window"; the
 /// app uses ⌘W to close editor tabs, so the window item is left out. The Edit
-/// menu is required for copy/paste shortcuts in text inputs on macOS.
+/// menu is required for copy/paste shortcuts in text inputs on macOS. Quit
+/// is DataBrain's own item: the predefined one ends the app without the
+/// window being asked ([`quit_mac`]).
 #[cfg(target_os = "macos")]
 fn macos_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as P, Submenu};
     let app_menu = Submenu::with_items(
         app,
         "DataBrain",
@@ -146,7 +166,7 @@ fn macos_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
             &P::hide_others(app, None)?,
             &P::show_all(app, None)?,
             &P::separator(app)?,
-            &P::quit(app, None)?,
+            &MenuItem::with_id(app, quit_mac::QUIT_MENU_ID, "Quit DataBrain", true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -305,7 +325,17 @@ pub fn run() {
                 tauri::async_runtime::spawn(crate::ai_api::learn_loop(ws, ui));
             }
             #[cfg(target_os = "macos")]
-            app.set_menu(macos_menu(app.handle())?)?;
+            {
+                app.set_menu(macos_menu(app.handle())?)?;
+                app.on_menu_event(|app, e| {
+                    if e.id() == quit_mac::QUIT_MENU_ID {
+                        ask_to_quit(app);
+                    }
+                });
+                // The Dock's Quit and logging out: asked as ⌘Q is.
+                let h = app.handle().clone();
+                quit_mac::install(move || ask_to_quit(&h));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

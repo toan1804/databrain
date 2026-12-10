@@ -3,7 +3,7 @@ import type { EditTarget, TabState } from "./lib/types";
 
 // The window: its close-requested listener, and whether it was destroyed.
 type CloseHandler = (e: { preventDefault: () => void }) => Promise<void>;
-const win = vi.hoisted(() => ({ handler: null as CloseHandler | null, destroyed: 0, destroyFails: false }));
+const win = vi.hoisted(() => ({ handler: null as CloseHandler | null, destroyed: 0, destroyFails: false, shown: 0 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     onCloseRequested: async (h: CloseHandler) => {
@@ -14,6 +14,9 @@ vi.mock("@tauri-apps/api/window", () => ({
       if (win.destroyFails) throw new Error("not allowed");
       win.destroyed++;
     },
+    unminimize: async () => {},
+    show: async () => void win.shown++,
+    setFocus: async () => {},
   }),
 }));
 
@@ -64,6 +67,7 @@ let undoSavers: (() => void)[];
 beforeEach(async () => {
   win.destroyed = 0;
   win.destroyFails = false;
+  win.shown = 0;
   broken.on = false;
   toasts = [];
   undoSavers = [];
@@ -156,6 +160,16 @@ describe("closing the window", () => {
     expect(useStore.getState().confirm?.reasons).toEqual(["1 change in the result grid not saved to the database."]);
     useStore.getState().confirm!.onConfirm();
     await vi.waitFor(() => expect(win.destroyed).toBe(1));
+  });
+
+  it("a quit that asks brings the window forward (hidden or minimized when quit from the Dock); one that doesn't ask leaves it", async () => {
+    await requestClose();
+    expect(win.destroyed).toBe(1);
+    expect(win.shown).toBe(0);
+    gridChanged();
+    await requestClose();
+    await vi.waitFor(() => expect(win.shown).toBe(1));
+    expect(useStore.getState().confirm).not.toBeNull();
   });
 
   it("grid changes of a result no longer shown don't ask", async () => {
