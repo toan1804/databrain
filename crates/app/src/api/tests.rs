@@ -1618,6 +1618,34 @@ fn job_saves_follow_the_version_and_copies_keep_the_ai_mark() {
     assert!(!saved.nodes.iter().find(|n| n.id == "a_copy").unwrap().ai_sql);
 }
 
+/// An editor's save of a job deleted since it was opened (by the assistant,
+/// another window or process) is refused, not created again; a new job
+/// (no id) is created.
+#[test]
+fn a_deleted_jobs_save_doesnt_bring_it_back() {
+    let (st, _sink, _dir) = state();
+    let job: databrain_workspace::Job = serde_json::from_value(serde_json::json!({
+        "name": "Gone",
+        "nodes": [{"id": "s", "name": "gone_step", "kind": "query", "sql": "select 1 as x"}]
+    }))
+    .unwrap();
+    let opened = save_job(&st, job.clone()).unwrap();
+    assert!(!opened.id.is_empty(), "a job without an id is created");
+
+    // Deleted while its tab still had a save to make.
+    delete_job(&st, &opened.id).unwrap();
+    let mut edit = opened.clone();
+    edit.nodes[0].x = 120.0;
+    let e = save_job(&st, edit).unwrap_err();
+    assert_eq!(e.kind, "not_found", "{e:?}");
+    assert!(e.message.contains("deleted"), "{e:?}");
+    assert!(st.workspace.get_job(&opened.id).is_err(), "not created again");
+    assert!(st.workspace.list_jobs().unwrap().iter().all(|j| j.name != "Gone"));
+    // The step's output name is free again.
+    let again = save_job(&st, job).unwrap();
+    assert_ne!(again.id, opened.id);
+}
+
 /// Tests that set the Oracle driver's process-wide folder and manifest.
 #[cfg(feature = "oracle")]
 static ORACLE_GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

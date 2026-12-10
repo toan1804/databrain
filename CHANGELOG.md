@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- **A job deleted while its tab was open came back** when that tab saved its last edits (the assistant, another window or the MCP server deleted it): the save created it again, without its runs. That save is now refused with "was deleted since it was opened: nothing was saved".
+
 ### Security
 
 - p521 updated to 0.14.1 and ecdsa to 0.17.1 (RUSTSEC-2026-0662): the old versions could reveal a P-521 private key signed with on a long prehash. DataBrain's SSH tunnel signs with SHA-512 (64 bytes), which isn't affected, so P-521 SSH keys used with it don't need replacing. serde moves from 1.0.229, which was yanked, to 1.0.230.
