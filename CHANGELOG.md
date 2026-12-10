@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- **A MongoDB or Neo4j connection string whose password has `/`, `?` or `#` not percent-encoded** (`mongodb://ann:pa/ss@h/db`) kept `***` in place of the password on save, so the connection failed to sign in until the password was typed in its field. The password now goes to the keychain whole, as other connection-string passwords do.
+
 ### Security
 
 - p521 updated to 0.14.1 and ecdsa to 0.17.1 (RUSTSEC-2026-0662): the old versions could reveal a P-521 private key signed with on a long prehash. DataBrain's SSH tunnel signs with SHA-512 (64 bytes), which isn't affected, so P-521 SSH keys used with it don't need replacing. serde moves from 1.0.229, which was yanked, to 1.0.230.

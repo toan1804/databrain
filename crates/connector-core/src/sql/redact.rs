@@ -760,8 +760,23 @@ fn dollar_literal(sql: &str, i: usize) -> Option<(usize, usize, usize)> {
 /// (`u:1234?a=b@h/db`), a port and query otherwise (`h:5432?mail=a@b.com`).
 /// When in doubt the text is hidden: `https://h:8443/a@b` loses `8443/a`.
 pub fn redact_url_passwords(text: &str) -> String {
-    let stop = |c: char| matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')');
     let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (start, end) in url_password_spans(text) {
+        out.push_str(&text[from..start]);
+        out.push_str("***");
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// Where [`redact_url_passwords`] finds the passwords of `text`'s URLs: the
+/// byte range from after the user's colon to the `@` that ends the
+/// password, in order.
+pub fn url_password_spans(text: &str) -> Vec<(usize, usize)> {
+    let stop = |c: char| matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')');
+    let mut out = Vec::new();
     let mut rest = text;
     // The next `@`, `://` and line end from a point on, remembered: the
     // point only moves on, so the text is searched once (searching from each
@@ -769,15 +784,16 @@ pub fn redact_url_passwords(text: &str) -> String {
     let (mut next_at, mut next_scheme, mut next_line) = (Next::default(), Next::default(), Next::default());
     while let Some(i) = rest.find("://") {
         let start = i + 3;
-        out.push_str(&rest[..start]);
         rest = &rest[start..];
+        // Where `rest` starts in `text`.
+        let base = text.len() - rest.len();
         // The URL as written in the text: up to a space, a quote or a bracket.
         let token = rest.find(|c: char| stop(c) || c.is_whitespace()).unwrap_or(rest.len());
         let Some(colon) = userinfo_colon(&rest[..token]) else { continue };
         let after = &rest[colon + 1..token];
         // JDBC URLs (`jdbc:sqlserver://host:1433;user=me@corp`) put `;key=value`
         // parameters after the port.
-        let scheme = out[..out.len() - 3].rsplit(|c: char| c.is_whitespace() || stop(c)).next().unwrap_or("");
+        let scheme = text[..base - 3].rsplit(|c: char| c.is_whitespace() || stop(c)).next().unwrap_or("");
         let jdbc = scheme.to_ascii_lowercase().starts_with("jdbc:");
         // `host:5432`, `host:5432/db`, `host:5432?x`, JDBC `host:1433;db=x`,
         // or a port ending a sentence (`localhost:8080, or …`) when the next
@@ -825,7 +841,6 @@ pub fn redact_url_passwords(text: &str) -> String {
             // `u:pa ss@h`: a password with a space in it, up to the next `@`
             // on the line (the last `@` of that word), not into another URL.
             None if !port => {
-                let base = text.len() - rest.len();
                 let from = base + token;
                 let line = next_line.find(text, from, |s| s.find(|c: char| stop(c) || matches!(c, '\n' | '\r'))).unwrap_or(text.len()) - base;
                 let more = &rest[token..line];
@@ -848,12 +863,10 @@ pub fn redact_url_passwords(text: &str) -> String {
             None => None,
         };
         if let Some(at) = at {
-            out.push_str(&rest[..colon + 1]);
-            out.push_str("***");
+            out.push((base + colon + 1, base + at));
             rest = &rest[at..];
         }
     }
-    out.push_str(rest);
     out
 }
 

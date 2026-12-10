@@ -31,7 +31,7 @@ pub use params::{
 pub use parsed::{ParsedStatement, parse_script, syntax_error};
 pub(crate) use read_only::pg_parsable_operators;
 pub use read_only::{read_only_allows, unknown_functions};
-pub use redact::{redact_key_values, redact_secrets, redact_text, redact_url_passwords};
+pub use redact::{redact_key_values, redact_secrets, redact_text, redact_url_passwords, url_password_spans};
 pub use splitter::{StatementSpan, code_text, leading_keyword, split_statements, split_statements_with_parts, split_with, statement_at};
 pub(crate) use splitter::{code_text_values, code_tokens, skip_token, words};
 pub use statement::{Checked, Statement};
