@@ -296,6 +296,16 @@ jobs:
           --health-cmd "wget -qO- http://localhost:7474"
           --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
+      # The nine database images and every test target of the workspace
+      # filled the runner's disk (0 MB left while linking) whenever the
+      # cache didn't fully match. The runner's Android SDK, .NET, GHC and
+      # CodeQL aren't used here: about 20 GB.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - uses: actions/checkout@v7
 
       - name: Linux system packages (Tauri, and libaio for Instant Client)
