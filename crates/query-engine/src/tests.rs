@@ -2936,3 +2936,21 @@ async fn server_details_ask_the_metadata_session() {
     assert!(matches!(d, databrain_connector_core::ServerDetails::Unsupported { reason } if reason.contains("SQLite")));
     assert!(f.engine.sessions.lock().is_empty());
 }
+
+/// [`crate::blocking`] hands the worker over: with one worker thread, a
+/// task waiting in blocking work for another task still sees it run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn blocking_work_leaves_the_worker_to_other_tasks() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // On the one worker: without the hand-over, the task below never runs.
+    let waiting = tokio::spawn(async move { crate::blocking(|| rx.recv_timeout(std::time::Duration::from_secs(10))) });
+    tokio::task::yield_now().await;
+    tokio::spawn(async move { tx.send(()).unwrap() });
+    assert!(waiting.await.unwrap().is_ok(), "the other task didn't run while the blocking work waited");
+}
+
+/// On a single-thread runtime (a test's) the work just runs.
+#[tokio::test]
+async fn blocking_work_runs_on_a_single_thread_runtime() {
+    assert_eq!(crate::blocking(|| 7), 7);
+}

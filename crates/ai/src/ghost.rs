@@ -122,7 +122,7 @@ pub async fn complete(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &Ghost
     // A few relevant tables (names and columns only as the policy allows);
     // none when a table rule would hide one of them.
     let question = format!("{} {}", tail(prefix, 1_500), head(suffix, 300));
-    let schema = match knowledge::retrieve(ws, &profile.id, &question, 5, 4_000) {
+    let schema = match databrain_query_engine::blocking(|| knowledge::retrieve(ws, &profile.id, &question, 5, 4_000)) {
         Ok(r) if !r.tables.iter().any(|t| access::check_read_table(&profile, t).is_err()) => r.text,
         _ => String::new(),
     };
