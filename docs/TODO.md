@@ -125,7 +125,7 @@ Left from the review of the fixes:
 
 ## Work kept on tab switches, saves and quitting (2026-12-02)
 
-- **Quitting from the app menu** (⌘Q on macOS, or the OS ending the app) doesn't save what waits for a pause or ask: only the window's close request reaches the UI (`quit.ts`, `onCloseRequested`). Needs the Rust side to hold `RunEvent::ExitRequested` (`prevent_exit`) and ask the window to close.
+- **The OS ending the app on Windows and Linux** (shutting down, logging out) isn't known to go through the window's close request, so what waits for a pause may not be saved and nothing is asked. macOS's ⌘Q, Dock Quit and logout do (`quit_mac.rs`); not checked on the other two. The update's restart (`install_update`) and "Move to Applications" end the app without the quit guard too.
 - **Grid changes have no Save in the prompt** that asks before running again or closing the tab (Cancel, then Save on the editing bar): saving (production confirmation, preview, refresh) lives in `ResultView`. Unsaved grid changes are not kept across a restart (quitting asks).
 - **A saved-query tab's unsaved mark** (`Tab.dirty`) isn't saved with the tabs: after a restart its text is back but the tab looks saved (file tabs compare with the file again).
 - **A dialog replaced by the quit prompt is answered Cancel** (`askConfirm`): runs and grid saves waiting on it go on, but a job's "changed elsewhere" dialog shows the other version, so that job's unsaved edits are lost if the user then quits.
