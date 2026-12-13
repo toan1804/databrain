@@ -531,8 +531,13 @@ fn e2e_mocks_answer_registered_commands() {
         }
     }
     assert!(mocked.iter().any(|(k, _)| k == "list_connections"), "the e2e reader found no mocked command");
-    let unknown: Vec<_> = mocked.iter().filter(|(k, _)| !handlers.contains_key(k)).map(|(k, at)| format!("{at}: `{k}`")).collect();
+    // A Tauri plugin's command (`plugin:dialog|open`) counts when the app adds the plugin.
+    let lib = std::fs::read_to_string(root().join("crates/app/src/lib.rs")).unwrap();
+    let plugin =
+        |k: &str| k.strip_prefix("plugin:").and_then(|r| r.split_once('|')).is_some_and(|(name, _)| lib.contains(&format!(".plugin(tauri_plugin_{name}::")));
+    let unknown: Vec<_> = mocked.iter().filter(|(k, _)| !handlers.contains_key(k) && !plugin(k)).map(|(k, at)| format!("{at}: `{k}`")).collect();
     assert!(unknown.is_empty(), "e2e mocks answer commands the app doesn't register:\n  {}", unknown.join("\n  "));
+    assert!(!plugin("plugin:nope|open") && plugin("plugin:dialog|open"), "plugins are read from lib.rs");
 }
 
 /// Every `*_EVENT` name the backend emits on has a `listen` in api.ts, and
