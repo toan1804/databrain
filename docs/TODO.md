@@ -268,3 +268,7 @@ Phases 1 and 2 (docs/design/cross-connection-queries.md), left at the edges: an 
 - **Oracle Instant Client on Linux** loads from a chosen or installed folder only when that folder is on the library search path the process started with (`LD_LIBRARY_PATH` or ldconfig): its libraries have no run path and `libnnz.so` no soname, so loading them first doesn't help. The error says what to run; DataBrain could start itself again with the folder on `LD_LIBRARY_PATH` instead.
 - **Neo4j:** a server that takes the connection and closes it waits out the connect time limit (neo4rs retries) instead of failing at once.
 - **SSH tunnel:** sign-in through the SSH agent has no test (it needs `SSH_AUTH_SOCK` pointing at a test agent).
+
+## Session bot
+
+- Toasts appear in the bottom-right corner over the session bot; while one is shown, the bot can't be clicked or dragged there.

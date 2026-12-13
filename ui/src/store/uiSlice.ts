@@ -10,6 +10,7 @@ import type { ConfirmState, SidebarPanel, State, Theme, Toast } from "./types";
 import type { CompareSource, OutputInfo } from "../lib/types";
 import type { InlineAiProvider } from "../lib/inlineAi";
 import { DEFAULT_TEST_DATA_AI, type TestDataAiSettings } from "../lib/testDataAi";
+import { DEFAULT_BOT_LOOK, type BotLook } from "../lib/botMotion";
 
 let appearanceSave: ReturnType<typeof setTimeout> | undefined;
 
@@ -30,8 +31,11 @@ export interface UiSlice {
   vimKeys: boolean;
   /** The session bot in the corner of the editor area (setting `session_bot`, off until turned on). */
   sessionBot: boolean;
+  /** Its character, click effect and tips (setting `session_bot_look`). */
+  sessionBotLook: BotLook;
   setVimKeys: (on: boolean) => void;
   setSessionBot: (on: boolean) => void;
+  setSessionBotLook: (patch: Partial<BotLook>) => void;
   /** Provider (and model) for inline completion; null = the AI panel's. */
   inlineAiProvider: InlineAiProvider | null;
   setInlineAiProvider: (p: InlineAiProvider | null) => void;
@@ -104,6 +108,7 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   inlineAiCompletion: false,
   vimKeys: false,
   sessionBot: false,
+  sessionBotLook: DEFAULT_BOT_LOOK,
   inlineAiProvider: null,
   testDataAi: DEFAULT_TEST_DATA_AI,
   testDataPatterns: {},
@@ -162,6 +167,11 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   setSessionBot: (sessionBot) => {
     set({ sessionBot });
     if (isTauri()) api.setSetting("session_bot", sessionBot).catch(() => {});
+  },
+  setSessionBotLook: (patch) => {
+    const sessionBotLook = { ...get().sessionBotLook, ...patch };
+    set({ sessionBotLook });
+    if (isTauri()) api.setSetting("session_bot_look", sessionBotLook).catch(() => {});
   },
   setInlineAiProvider: (inlineAiProvider) => {
     set({ inlineAiProvider });
