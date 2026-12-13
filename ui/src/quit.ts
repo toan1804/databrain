@@ -1,9 +1,10 @@
-// Closing the window: what waits for a typing pause (editor text, the tab
+// Closing the window (also ⌘Q, the Dock's Quit and logging out on macOS,
+// which the app turns into a close request: quit_mac.rs): what waits for a typing pause (editor text, the tab
 // list, notebooks, jobs) is saved first, and work that closing loses (open
 // transactions, unsaved files and grid changes, exports and loads, a save
 // that failed) is asked about, as closing a tab asks.
 import { flushDrafts } from "./drafts";
-import { isTauri, toError } from "./lib/api";
+import { api, isTauri, toError } from "./lib/api";
 import { gridChanges, useStore } from "./store";
 import { flushPersist } from "./store/helpers";
 import { runningWork } from "./tabUsers";
@@ -96,8 +97,14 @@ export async function installQuitGuard(): Promise<() => void> {
       useStore.getState().toast("Your work is saved: close the window again to quit", "info");
     }
   };
-  const ask = (title: string, reasons: string[], onConfirm: () => void) =>
+  const ask = (title: string, reasons: string[], onConfirm: () => void) => {
+    // Quit from the Dock or by logging out may find the window hidden (⌘H) or minimized: shown to be answered.
+    // Each on its own: one refused doesn't keep the others from running; the question is asked anyway.
+    void win.unminimize().catch(() => {});
+    void win.show().catch(() => {});
+    void win.setFocus().catch(() => {});
     useStore.getState().askConfirm({ title, reasons, confirmLabel: "Quit anyway", onConfirm });
+  };
   const close = async () => {
     closing = true;
     try {
@@ -118,6 +125,8 @@ export async function installQuitGuard(): Promise<() => void> {
   const unlisten = await win.onCloseRequested(async (event) => {
     // The window closes here, once saved (or asked), not when this returns.
     event.preventDefault();
+    // Heard: a quit from the menu or the Dock waits for this guard instead of ending the app.
+    void api.quitHeard().catch(() => {});
     if (closing) return;
     let reasons: string[] = [];
     try {

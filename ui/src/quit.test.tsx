@@ -3,7 +3,7 @@ import type { EditTarget, TabState } from "./lib/types";
 
 // The window: its close-requested listener, and whether it was destroyed.
 type CloseHandler = (e: { preventDefault: () => void }) => Promise<void>;
-const win = vi.hoisted(() => ({ handler: null as CloseHandler | null, destroyed: 0, destroyFails: false }));
+const win = vi.hoisted(() => ({ handler: null as CloseHandler | null, destroyed: 0, destroyFails: false, shown: 0 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     onCloseRequested: async (h: CloseHandler) => {
@@ -14,6 +14,9 @@ vi.mock("@tauri-apps/api/window", () => ({
       if (win.destroyFails) throw new Error("not allowed");
       win.destroyed++;
     },
+    unminimize: async () => {},
+    show: async () => void win.shown++,
+    setFocus: async () => {},
   }),
 }));
 
@@ -64,6 +67,7 @@ let undoSavers: (() => void)[];
 beforeEach(async () => {
   win.destroyed = 0;
   win.destroyFails = false;
+  win.shown = 0;
   broken.on = false;
   toasts = [];
   undoSavers = [];
@@ -72,6 +76,7 @@ beforeEach(async () => {
   savedTabs = [];
   vi.spyOn(api, "saveTabs").mockImplementation(async (tabs) => void savedTabs.push(tabs));
   vi.spyOn(api, "setSetting").mockResolvedValue();
+  vi.spyOn(api, "quitHeard").mockResolvedValue();
   useStore.setState({
     tabs: [{ id: "t1", title: "Query 1", sql: "select 1", connection_id: "c1" }],
     activeTabId: "t1",
@@ -156,6 +161,36 @@ describe("closing the window", () => {
     expect(useStore.getState().confirm?.reasons).toEqual(["1 change in the result grid not saved to the database."]);
     useStore.getState().confirm!.onConfirm();
     await vi.waitFor(() => expect(win.destroyed).toBe(1));
+  });
+
+  it("a quit that asks brings the window forward (hidden or minimized when quit from the Dock); one that doesn't ask leaves it", async () => {
+    await requestClose();
+    expect(win.destroyed).toBe(1);
+    expect(win.shown).toBe(0);
+    gridChanged();
+    await requestClose();
+    await vi.waitFor(() => expect(win.shown).toBe(1));
+    expect(useStore.getState().confirm).not.toBeNull();
+  });
+
+  it("tells the app it heard the close request, so a quit from the menu or the Dock waits for it", async () => {
+    gridChanged();
+    await requestClose();
+    expect(api.quitHeard).toHaveBeenCalledTimes(1);
+    // A second request while the question is open is heard too.
+    await requestClose();
+    expect(api.quitHeard).toHaveBeenCalledTimes(2);
+  });
+
+  it("the main window may make every window call the quit guard makes", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    // vitest runs in ui/.
+    const { permissions } = JSON.parse(readFileSync(join(process.cwd(), "../crates/app/capabilities/main.json"), "utf8")) as { permissions: string[] };
+    const source = readFileSync(join(process.cwd(), "src/quit.ts"), "utf8");
+    const calls = [...new Set([...source.matchAll(/\bwin\.(\w+)\(/g)].map((m) => m[1]))].filter((c) => c !== "onCloseRequested");
+    expect(calls.sort()).toEqual(["destroy", "setFocus", "show", "unminimize"]);
+    for (const c of calls) expect(permissions).toContain(`core:window:allow-${c.replace(/[A-Z]/g, (l) => `-${l.toLowerCase()}`)}`);
   });
 
   it("grid changes of a result no longer shown don't ask", async () => {
