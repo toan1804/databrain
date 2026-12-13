@@ -297,43 +297,34 @@ function Parachute() {
   );
 }
 
-/** Rocket flames under Bolt while it flies down. */
+/**
+ * Jets under the bot, like Iron Man's boots: sparks when they start, then
+ * flames (and smoke) pushing it along. Bolt also comes down on them.
+ */
 function Jets() {
   return (
-    <svg className="bot-jets" viewBox="0 0 100 40" aria-hidden="true">
-      {[38, 62].map((x) => (
-        <g key={x} className="bot-flame">
-          <path d={`M${x - 5} 2q5 34 5 34q0 0 5-34Z`} fill="#fb923c" />
-          <path d={`M${x - 2.5} 2q2.5 20 2.5 20q0 0 2.5-20Z`} fill="#fde68a" />
-        </g>
-      ))}
-    </svg>
-  );
-}
-
-/** A missile the bot rides home on (pointing right; flipped by CSS to fly left), with its smoke trail. */
-function Missile() {
-  return (
-    <>
-      <span className="bot-smoke" aria-hidden="true">
+    <span className="bot-jets" aria-hidden="true">
+      <span className="bot-jet-sparks">
+        {Array.from({ length: 8 }, (_, i) => (
+          <i key={i} />
+        ))}
+      </span>
+      <span className="bot-jet-smoke">
         <i />
         <i />
         <i />
       </span>
-      <svg className="bot-missile" viewBox="0 0 120 44" aria-hidden="true">
-        <g className="bot-missile-flame">
-          <path d="M24 15L1 22L24 29Z" fill="#fb923c" />
-          <path d="M24 18L9 22L24 26Z" fill="#fde68a" />
-        </g>
-        <path d="M32 14L22 3L44 14Z" fill="#ef4444" />
-        <path d="M32 30L22 41L44 30Z" fill="#ef4444" />
-        <rect x="24" y="14" width="70" height="16" rx="8" fill="#e2e8f0" stroke="#94a3b8" strokeWidth="1.2" />
-        <rect x="46" y="14" width="6" height="16" fill="#ef4444" />
-        <rect x="28" y="16" width="62" height="3" rx="1.5" fill="#fff" opacity=".7" />
-        <circle cx="76" cy="22" r="3.6" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
-        <path d="M92 14Q112 14 118 22Q112 30 92 30Z" fill="#ef4444" />
+      <svg viewBox="0 0 100 60">
+        {[40, 60].map((x) => (
+          <g key={x} className="bot-flame">
+            <circle cx={x} cy="1" r="5" fill="#fde68a" opacity=".7" />
+            <path d={`M${x - 6} 0Q${x} 50 ${x} 56Q${x} 50 ${x + 6} 0Z`} fill="#f97316" />
+            <path d={`M${x - 4} 0Q${x} 34 ${x} 38Q${x} 34 ${x + 4} 0Z`} fill="#fbbf24" />
+            <path d={`M${x - 2} 0Q${x} 18 ${x} 20Q${x} 18 ${x + 2} 0Z`} fill="#fff7ed" />
+          </g>
+        ))}
       </svg>
-    </>
+    </span>
   );
 }
 
@@ -377,7 +368,6 @@ export const BotFigure = forwardRef<HTMLDivElement, { kind: BotKind; mood: BotMo
       </div>
       {!mini && (
         <>
-          <Missile />
           <Dust />
           <span className="bot-badge" aria-hidden="true">
             !

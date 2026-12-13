@@ -429,7 +429,7 @@ textarea,
    blink, follow the pointer with their eyes and change face with their mood
    (`.is-think`, `.is-alert`, `.is-happy`, `.is-sleep`, `.is-drag`). Dragged
    away, they come back to their corner: `data-move` on `.bot-dock` says how
-   (chute, jet, ignite, missile, fall, land, run, hop, roll). The button
+   (chute, jet, ignite, fly, fall, land, run, hop, roll). The button
    stays still while idle (a stable click target); only what is inside it
    moves. */
 .bot-figure {
@@ -876,28 +876,19 @@ textarea,
 }
 
 /* On the way home */
-.bot-chute,
-.bot-jets {
+.bot-chute {
   position: absolute;
   left: -15%;
   width: 130%;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 0.2s;
   color: var(--text);
-}
-.bot-chute {
   bottom: 72%;
   transform: scale(0.4);
   transform-origin: 50% 100%;
   transition:
     opacity 0.2s,
     transform 0.35s cubic-bezier(0.3, 1.6, 0.5, 1);
-}
-.bot-jets {
-  top: 88%;
-  left: 15%;
-  width: 70%;
 }
 .bot-dock[data-move="chute"] .bot-chute {
   opacity: 1;
@@ -906,14 +897,6 @@ textarea,
 .bot-dock[data-move="chute"] .bot-figure {
   transform-origin: 50% -60%;
   animation: bot-sway 1.6s ease-in-out infinite;
-}
-.bot-dock[data-move="jet"] .bot-jets {
-  opacity: 1;
-}
-.bot-flame {
-  transform-box: fill-box;
-  transform-origin: 50% 0;
-  animation: bot-flame 0.12s ease-in-out infinite alternate;
 }
 .bot-dock[data-move="fall"] .bot-rig {
   transform: scale(0.92, 1.1);
@@ -972,100 +955,206 @@ textarea,
   height: 5px;
 }
 
-/* The missile home (far along the floor): it appears under the bot, roars, and flies. */
-.bot-missile {
+/* Jets under the bot, like Iron Man's boots. Bolt comes down on them
+   (`jet`); far along the floor every bot crouches while sparks light them
+   (`ignite`), then flies home on them leaning into the flight (`fly`). */
+.bot-jets {
   position: absolute;
-  top: 56%;
-  left: -45%;
-  width: 190%;
-  opacity: 0;
-  transform: scale(0.3);
-  transition:
-    opacity 0.2s,
-    transform 0.3s cubic-bezier(0.3, 1.6, 0.5, 1);
+  top: var(--bot-jet-top, 86%);
+  left: 0;
+  width: 100%;
+  aspect-ratio: 100 / 60;
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s;
 }
-.bot-dock[data-dir="left"] {
-  --bot-flip: -1;
+.bot-jets svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 0 4px #fb923c);
 }
-.bot-dock[data-move="ignite"] .bot-missile,
-.bot-dock[data-move="missile"] .bot-missile {
+.bot-figure[data-kind="brainy"] {
+  --bot-jet-top: 85%;
+}
+.bot-figure[data-kind="nova"] {
+  --bot-jet-top: 80%;
+}
+.bot-figure[data-kind="mochi"] {
+  --bot-jet-top: 84%;
+}
+.bot-figure[data-kind="bolt"] {
+  --bot-jet-top: 92%;
+}
+.bot-figure[data-kind="dibi"] {
+  --bot-jet-top: 89%;
+}
+.bot-dock[data-move="jet"] .bot-jets,
+.bot-dock[data-move="ignite"] .bot-jets,
+.bot-dock[data-move="fly"] .bot-jets {
   opacity: 1;
-  transform: scaleX(var(--bot-flip, 1));
 }
-.bot-missile-flame {
+.bot-flame {
   transform-box: fill-box;
-  transform-origin: 100% 50%;
-  animation: bot-thrust 0.08s ease-in-out infinite alternate;
+  transform-origin: 50% 0;
+  scale: 1 0;
+  transition: scale 0.25s ease-out;
+  animation: bot-flame 0.1s ease-in-out infinite alternate;
 }
-.bot-dock[data-move="ignite"] .bot-missile-flame {
-  scale: 0.45 1;
+.bot-dock[data-move="jet"] .bot-flame {
+  scale: 1 1;
 }
-.bot-dock[data-move="missile"] .bot-missile-flame {
-  scale: 1.6 1.1;
+.bot-dock[data-move="ignite"] .bot-flame {
+  scale: 0.7 0.4;
+  transition-delay: 0.3s;
 }
-.bot-dock[data-move="missile"] .bot-figure {
+.bot-dock[data-move="fly"] .bot-flame {
+  scale: 1.15 1.6;
+}
+.bot-jet-sparks {
+  position: absolute;
+  top: 4%;
+  left: 50%;
+  opacity: 0;
+}
+.bot-dock[data-move="ignite"] .bot-jet-sparks,
+.bot-dock[data-move="fly"] .bot-jet-sparks {
+  opacity: 1;
+}
+.bot-jet-sparks i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  margin: -2px;
+  border-radius: 9999px;
+  background: #fde047;
+  box-shadow: 0 0 6px 1px #fb923c;
+  animation: bot-sparkle 0.36s ease-out infinite;
+}
+.bot-jet-sparks i:nth-child(1) {
+  --sx: -24px;
+  --sy: 15px;
+}
+.bot-jet-sparks i:nth-child(2) {
+  --sx: 21px;
+  --sy: 18px;
+  animation-delay: 0.05s;
+}
+.bot-jet-sparks i:nth-child(3) {
+  --sx: -12px;
+  --sy: 27px;
+  animation-delay: 0.1s;
+  background: #fff;
+}
+.bot-jet-sparks i:nth-child(4) {
+  --sx: 9px;
+  --sy: 30px;
+  animation-delay: 0.14s;
+}
+.bot-jet-sparks i:nth-child(5) {
+  --sx: -30px;
+  --sy: 6px;
+  animation-delay: 0.19s;
+  background: #fb923c;
+}
+.bot-jet-sparks i:nth-child(6) {
+  --sx: 30px;
+  --sy: 9px;
+  animation-delay: 0.23s;
+}
+.bot-jet-sparks i:nth-child(7) {
+  --sx: -4px;
+  --sy: 33px;
+  animation-delay: 0.27s;
+  background: #fff;
+}
+.bot-jet-sparks i:nth-child(8) {
+  --sx: 16px;
+  --sy: 24px;
+  animation-delay: 0.31s;
+  background: #fb923c;
+}
+.bot-jet-smoke {
+  position: absolute;
+  top: 70%;
+  left: 35%;
+  width: 30%;
+  height: 40%;
+  opacity: 0;
+}
+.bot-dock[data-move="jet"] .bot-jet-smoke,
+.bot-dock[data-move="fly"] .bot-jet-smoke {
+  opacity: 1;
+}
+.bot-jet-smoke i {
+  position: absolute;
+  top: 0;
+  left: 30%;
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  animation: bot-exhaust 0.5s ease-out infinite;
+}
+.bot-jet-smoke i:nth-child(2) {
+  --ex: 8px;
+  animation-delay: 0.17s;
+}
+.bot-jet-smoke i:nth-child(3) {
+  --ex: -4px;
+  animation-delay: 0.34s;
+}
+.bot-dock[data-move="ignite"] .bot-hopper {
+  animation: bot-crouch 0.75s ease-in-out forwards;
+}
+.bot-dock[data-move="ignite"] .bot-dust {
+  opacity: 1;
+}
+.bot-dock[data-move="fly"] .bot-figure {
   rotate: var(--bot-tilt, 0deg);
 }
-.bot-dock[data-move="missile"] .eyes-open {
+.bot-dock[data-move="fly"] .eyes-open {
   opacity: 0;
 }
-.bot-dock[data-move="missile"] .eyes-happy,
+.bot-dock[data-move="fly"] .eyes-happy,
 .bot-dock[data-move="ignite"] .m-o {
   opacity: 1;
 }
 .bot-dock[data-move="ignite"] .m-smile {
   opacity: 0;
 }
-.bot-smoke {
-  position: absolute;
-  top: 60%;
-  left: -50%;
-  width: 20%;
-  height: 30%;
-  opacity: 0;
-  pointer-events: none;
-}
-.bot-dock[data-dir="left"] .bot-smoke {
-  left: auto;
-  right: -50%;
-  transform: scaleX(-1);
-}
-.bot-dock[data-move="ignite"] .bot-smoke,
-.bot-dock[data-move="missile"] .bot-smoke {
-  opacity: 1;
-}
-.bot-smoke i {
-  position: absolute;
-  top: 20%;
-  right: 0;
-  width: 11px;
-  height: 11px;
-  border-radius: 9999px;
-  background: color-mix(in srgb, var(--muted) 55%, transparent);
-  animation: bot-smoke 0.5s ease-out infinite;
-}
-.bot-smoke i:nth-child(2) {
-  animation-delay: 0.17s;
-}
-.bot-smoke i:nth-child(3) {
-  animation-delay: 0.34s;
-}
-@keyframes bot-thrust {
-  from {
-    transform: scaleX(0.8);
-  }
-  to {
-    transform: scaleX(1.15);
-  }
-}
-@keyframes bot-smoke {
+@keyframes bot-crouch {
   0% {
-    transform: translate(0, 0) scale(0.4);
-    opacity: 0.9;
+    transform: scale(1, 1);
+  }
+  40% {
+    transform: scale(1.1, 0.86);
+  }
+  80% {
+    transform: scale(1.08, 0.9);
   }
   100% {
-    transform: translate(-34px, 4px) scale(1.9);
+    transform: translateY(-4%) scale(0.95, 1.08);
+  }
+}
+@keyframes bot-sparkle {
+  0% {
+    transform: translate(0, 0) scale(1.2);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--sx), var(--sy)) scale(0.2);
+    opacity: 0;
+  }
+}
+@keyframes bot-exhaust {
+  0% {
+    transform: translate(0, 0) scale(0.5);
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate(var(--ex, -8px), 26px) scale(2);
     opacity: 0;
   }
 }

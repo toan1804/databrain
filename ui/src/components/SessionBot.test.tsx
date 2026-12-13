@@ -249,7 +249,7 @@ describe("SessionBot", () => {
     expect(figure().className).toContain("is-happy");
   });
 
-  it("rides a missile home from far along the floor", () => {
+  it("lights the jets under it with sparks and flies home from far along the floor", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
     const tick = playFrames();
     render(<SessionBot />);
@@ -261,13 +261,14 @@ describe("SessionBot", () => {
     tick(100);
     expect(dock().dataset.move).toBe("ignite");
     expect(dock().dataset.dir).toBe("right");
-    expect(figure().querySelector(".bot-missile")).toBeTruthy();
-    tick(700);
-    expect(dock().dataset.move).toBe("missile");
+    expect(figure().querySelectorAll(".bot-jets .bot-flame")).toHaveLength(2);
+    expect(figure().querySelectorAll(".bot-jet-sparks i").length).toBeGreaterThan(0);
+    tick(900); // 750 ms to light them
+    expect(dock().dataset.move).toBe("fly");
     const [, , y] = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(dock().style.transform)!.map(Number);
     expect(y).toBeLessThan(-10); // up in its arc
-    expect(dock().style.getPropertyValue("--bot-tilt")).toMatch(/deg$/);
-    tick(1500); // 450 ms to start, 923 ms to fly 600 px
+    expect(parseFloat(dock().style.getPropertyValue("--bot-tilt"))).toBeGreaterThan(0); // leaning into the flight to the right
+    tick(1800); // then 923 ms to fly 600 px
     expect(dock().dataset.move).toBe("land");
     expect(dock().style.transform).toBe("");
     tick(10_000);

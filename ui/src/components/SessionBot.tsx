@@ -135,7 +135,7 @@ function TableList({ title, tables, i }: { title: string; tables: BriefTable[]; 
  * one, and dozes off when left alone. Clicking it plays an effect and opens
  * a card with that brief (local data only) and questions it hands to the
  * assistant. Dragged away, it finds its way back to the corner (by
- * parachute, rockets or missile, or along the floor).
+ * parachute, or flying on jets under it, or along the floor).
  */
 export function SessionBot() {
   const enabled = useStore((s) => s.sessionBot);
@@ -341,7 +341,7 @@ export function SessionBot() {
     }
   };
 
-  /** Back to the corner from where the user let go: by parachute or rockets from high up, by missile from far along the floor, else a drop and a run, hop or roll. */
+  /** Back to the corner from where the user let go: by parachute (Bolt on its jets) from high up, flying on its jets from far along the floor, else a drop and a run, hop or roll. */
   const goHome = (from: Pt) => {
     settle();
     const legs = reducedMotion() ? [] : returnPath(from, kind);

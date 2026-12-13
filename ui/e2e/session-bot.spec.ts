@@ -103,15 +103,15 @@ test("the session bot can be dragged away and parachutes straight back into its 
   await expect(page.getByRole("dialog", { name: "Session bot" })).toContainText("This editor reads orders.");
 });
 
-test("the session bot rides a missile back from far along the floor", async ({ page }) => {
+test("the session bot flies back on the jets under it from far along the floor", async ({ page }) => {
   const { bot, dock, home } = await openWithBot(page, "mochi");
   await dragBy(page, home, -600, -20);
   await page.mouse.up();
   await expect(dock).toHaveAttribute("data-move", "ignite");
-  await expect(bot.locator(".bot-missile")).toBeVisible();
-  await expect(dock).toHaveAttribute("data-move", "missile");
+  await expect(bot.locator(".bot-jets")).toBeVisible();
+  await expect(dock).toHaveAttribute("data-move", "fly");
   await page.waitForTimeout(300);
-  await page.screenshot({ path: "test-results/session-bot-missile.png" });
+  await page.screenshot({ path: "test-results/session-bot-fly.png" });
   await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 5000 });
   const back = (await bot.boundingBox())!;
   expect(Math.abs(back.x - home.x)).toBeLessThan(1);

@@ -65,29 +65,30 @@ export interface Pt {
 
 /**
  * One part of the way home. `chute` glides down to the corner under a
- * parachute and `jet` flies there on rockets (Bolt). Near the floor, `fall`
+ * parachute and `jet` flies there on its jets (Bolt). Near the floor, `fall`
  * drops, then `run`, `hop` (Mochi) or `roll` (Nova) cross the floor; far
- * from the corner, `ignite` starts a missile and `missile` rides it home.
+ * from the corner, `ignite` lights jets under the bot (sparks first) and
+ * `fly` lets them push it home, like Iron Man's boots.
  * `land` squashes in place.
  */
 export interface Leg {
-  mode: "fall" | "chute" | "jet" | "land" | "run" | "hop" | "roll" | "ignite" | "missile";
+  mode: "fall" | "chute" | "jet" | "land" | "run" | "hop" | "roll" | "ignite" | "fly";
   from: Pt;
   to: Pt;
   ms: number;
 }
 
-/** Higher than this above the floor, the bot comes down by parachute (or rockets) instead of dropping. */
+/** Higher than this above the floor, the bot comes down by parachute (or jets) instead of dropping. */
 export const CHUTE_ABOVE = 90;
-/** Farther than this from the corner along the floor, the bot takes a missile instead of running. */
-export const MISSILE_AFTER = 260;
+/** Farther than this from the corner along the floor, the bot flies home on its jets instead of running. */
+export const FLY_AFTER = 260;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const HOME: Pt = { x: 0, y: 0 };
 
 /**
  * The way back to the corner from where the user let go: from high up
- * straight to the corner by parachute (rockets for Bolt); near the floor and
- * far away by missile; otherwise down to the floor and along it.
+ * straight to the corner by parachute (jets for Bolt); near the floor and
+ * far away on the jets under it; otherwise down to the floor and along it.
  */
 export function returnPath(from: Pt, kind: BotKind): Leg[] {
   const up = -from.y;
@@ -101,10 +102,10 @@ export function returnPath(from: Pt, kind: BotKind): Leg[] {
       { mode: "land", from: HOME, to: HOME, ms: 320 },
     ];
   }
-  if (across > MISSILE_AFTER) {
+  if (across > FLY_AFTER) {
     return [
-      { mode: "ignite", from, to: from, ms: 450 },
-      { mode: "missile", from, to: HOME, ms: Math.round(clamp((dist / 650) * 1000, 600, 1600)) },
+      { mode: "ignite", from, to: from, ms: 750 },
+      { mode: "fly", from, to: HOME, ms: Math.round(clamp((dist / 650) * 1000, 600, 1600)) },
       { mode: "land", from: HOME, to: HOME, ms: 320 },
     ];
   }
@@ -122,16 +123,17 @@ export function returnPath(from: Pt, kind: BotKind): Leg[] {
   return legs;
 }
 
-/** The arc a missile flies: up first, then down into the corner (a quadratic curve through this control point). */
-export function missileArc(leg: Pick<Leg, "from" | "to">): Pt {
+/** The arc the bot flies: up first, then down into the corner (a quadratic curve through this control point). */
+export function flyArc(leg: Pick<Leg, "from" | "to">): Pt {
   const lift = clamp(Math.hypot(leg.to.x - leg.from.x, leg.to.y - leg.from.y) * 0.25, 40, 140);
   return { x: (leg.from.x + leg.to.x) / 2, y: Math.min(leg.from.y, leg.to.y) - lift };
 }
 
 /**
  * The pose `t` (0..1) through a leg: where the bot is, for a roll how far it
- * has turned, and for a missile how far its nose points up (degrees; for the
- * direction it flies, so a flipped missile tilts the right way too).
+ * has turned, and in flight how far it leans into the way it flies (degrees,
+ * clockwise: positive flying right). It leans less while climbing and more
+ * while diving, and stands upright to take off and to land.
  */
 export function legAt(leg: Leg, t: number): Pt & { spin: number; tilt: number } {
   const k = clamp(t, 0, 1);
@@ -155,16 +157,18 @@ export function legAt(leg: Leg, t: number): Pt & { spin: number; tilt: number } 
     case "ignite":
       // Shakes as the engine starts (still at both ends).
       return at(leg.from.x + Math.sin(k * 70) * 2 * Math.sin(k * Math.PI), leg.from.y);
-    case "missile": {
-      const c = missileArc(leg);
+    case "fly": {
+      const c = flyArc(leg);
       const e = inOut;
       const u = 1 - e;
       const x = u * u * leg.from.x + 2 * u * e * c.x + e * e * leg.to.x;
       const y = u * u * leg.from.y + 2 * u * e * c.y + e * e * leg.to.y;
       const dx = 2 * u * (c.x - leg.from.x) + 2 * e * (leg.to.x - c.x);
       const dy = 2 * u * (c.y - leg.from.y) + 2 * e * (leg.to.y - c.y);
-      const tilt = clamp((Math.atan2(dy, Math.abs(dx)) * 180) / Math.PI, -35, 35) * (dx >= 0 ? 1 : -1);
-      return at(x, y, 0, tilt);
+      const climb = (Math.atan2(dy, Math.abs(dx)) * 180) / Math.PI; // < 0 going up
+      const upright = Math.min(1, k * 5, (1 - k) * 5);
+      const lean = clamp(22 + climb * 0.5, 8, 40) * upright * (dx >= 0 ? 1 : -1);
+      return at(x, y, 0, lean);
     }
     case "run": {
       const e = k < 0.15 ? (k / 0.15) * 0.1 : 0.1 + ((k - 0.15) / 0.85) * 0.9; // a short start, then a steady run
