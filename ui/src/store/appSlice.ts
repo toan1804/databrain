@@ -8,7 +8,7 @@ import type { Dashboard } from "../lib/charts";
 import { parseSnippets } from "../lib/snippets";
 import { parseInlineAiProvider } from "../lib/inlineAi";
 import { parseBotLook } from "../lib/botMotion";
-import { parseStoredPacks } from "../lib/botPack";
+import { readStoredPacks } from "../lib/botPack";
 import { parseTestDataAi } from "../lib/testDataAi";
 import { parseStoredPatterns } from "../lib/testDataPatterns";
 import { parseQuickFilters, parseViews } from "../lib/gridViews";
@@ -90,7 +90,7 @@ export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) 
         vimKeys: settings.vim_keys === true,
         sessionBot: settings.session_bot === true,
         sessionBotLook: parseBotLook(settings.session_bot_look),
-        botPacks: parseStoredPacks(settings.session_bot_packs),
+        ...(({ packs, leftovers }) => ({ botPacks: packs, botPackLeftovers: leftovers }))(readStoredPacks(settings.session_bot_packs)),
         inlineAiProvider: parseInlineAiProvider(settings.inline_ai_provider),
         testDataAi: parseTestDataAi(settings.test_data_ai),
         testDataPatterns: parseStoredPatterns(settings.test_data_patterns),

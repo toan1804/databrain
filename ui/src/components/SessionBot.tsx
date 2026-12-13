@@ -8,7 +8,7 @@ import { editorBridge } from "../editorBridge";
 import { useAi } from "../aiStore";
 import { useStore } from "../store";
 import { botGreeting, botQuestions, botTarget, shortName, tableFacts, type BotQuestion } from "../lib/sessionBot";
-import { botKind, botMood, clampDrag, isKind, legAt, returnPath, type BotEffect, type Pt } from "../lib/botMotion";
+import { botKind, botMood, clampDrag, isKind, legAt, returnPath, type BotEffect, type BotId, type Pt } from "../lib/botMotion";
 import { packKind } from "../lib/botPack";
 import { BotFigure } from "./BotCharacter";
 
@@ -23,6 +23,8 @@ const TIP_MS = 6000;
 
 /** "Random" picks once per app start, so the character stays the same while the app runs. */
 const LAUNCH_PICK = Math.random();
+/** That pick, kept while it exists: adding or deleting a pack doesn't change the bot in front of the user. */
+let randomPick: BotId | null = null;
 /** Failures before the app started get no tip; each later one gets one. */
 const STARTED = Date.now();
 const tipped = new Set<number>();
@@ -172,11 +174,12 @@ export function SessionBot() {
   const asleepNow = useRef(false);
   const lastInput = useRef(Date.now());
 
-  const kind = botKind(
-    look.character,
-    LAUNCH_PICK,
-    packs.map((p) => packKind(p.id)),
-  );
+  const customs = packs.map((p) => packKind(p.id));
+  let kind = botKind(look.character, LAUNCH_PICK, customs);
+  if (look.character === "random" || kind !== look.character) {
+    if (!randomPick || (!isKind(randomPick) && !customs.includes(randomPick))) randomPick = kind;
+    kind = randomPick;
+  }
   const pack = isKind(kind) ? undefined : packs.find((p) => packKind(p.id) === kind);
   const connectionId = target?.connectionId ?? null;
   const sql = target?.sql ?? "";

@@ -334,7 +334,7 @@ describe("SessionBot", () => {
     expect(art.querySelector("circle.head")).toBeTruthy();
     expect(art.innerHTML).not.toMatch(/steal|script|onclick/);
     const style = document.head.querySelector('style[data-bot-pack="cat"]')!;
-    expect(style.textContent).toBe('.bot-figure[data-kind="custom:cat"] .head { fill: #fb923c; animation: bp-cat-purr 1s infinite }\n@keyframes bp-cat-purr { to { scale: 1.05 } }');
+    expect(style.textContent).toBe('.bot-figure[data-kind="custom:cat"] .bot-custom > svg .head { fill: #fb923c; animation: bp-cat_purr 1s infinite }\n@keyframes bp-cat_purr { to { scale: 1.05 } }');
     unmount();
     expect(document.head.querySelector('style[data-bot-pack="cat"]')).toBeNull();
   });
@@ -369,6 +369,35 @@ describe("SessionBot", () => {
     expect(useStore.getState().botPacks).toEqual([]);
     expect(useStore.getState().sessionBotLook.character).toBe("random");
     expect(BOT_KINDS).toContain(figure().dataset.kind);
+  });
+
+  it("saving a pack writes the leftovers back too, and refuses one past the limit", () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const saved = vi.spyOn(api, "setSetting").mockResolvedValue(undefined as never);
+    try {
+      const future = { format: "databrain-bot", version: 2, id: "fut" };
+      useStore.setState({ botPacks: [], botPackLeftovers: [future] });
+      useStore.getState().saveBotPack(PACK);
+      expect(saved).toHaveBeenLastCalledWith("session_bot_packs", [PACK, future]);
+      useStore.getState().saveBotPack({ ...PACK, name: "Tom" }); // the same id: replaced
+      expect(useStore.getState().botPacks.map((p) => p.name)).toEqual(["Tom"]);
+      useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...PACK, id: `c${i}` })) });
+      expect(() => useStore.getState().saveBotPack({ ...PACK, id: "one-more" })).toThrow("20 bots already");
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
+  });
+
+  it("keeps the random pick when a pack is added or removed", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "random" } });
+    const { rerender } = render(<SessionBot />);
+    const first = figure().dataset.kind;
+    for (let i = 0; i < 6; i++) {
+      act(() => useStore.setState({ botPacks: Array.from({ length: i }, (_, k) => ({ ...PACK, id: `c${k}` })) }));
+      rerender(<SessionBot />);
+      expect(figure().dataset.kind).toBe(first);
+    }
   });
 
   it("Settings → Editor lists added packs with the built-in characters", async () => {

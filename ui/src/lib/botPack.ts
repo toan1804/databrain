@@ -15,16 +15,18 @@
 //   rules, @keyframes and @media (prefers-reduced-motion | prefers-color-scheme),
 //   with properties from an allowlist (what animates an SVG). Values can't
 //   hold quotes, backslashes or a `url(…)` other than `url(#id)`, so nothing
-//   is fetched. Every selector is scoped to the pack's own figure, and its
-//   keyframes are renamed with the pack's prefix.
+//   is fetched. Every selector is made to pick elements inside the pack's
+//   <svg> only (not its box, the figure or the app), and its keyframes are
+//   renamed with the pack's prefix.
 // - The drawing is painted inside a box with `contain: paint`, so it can't
 //   draw over the rest of the app.
 //
 // The moods work the way they do for the built-in characters, through the
 // class names in BotCharacter.tsx (`eyes-open`, `eyes-happy`, `eyes-closed`,
 // `m-smile`, `m-o`, `m-worry`, `bot-tint`, `bot-look`, `bot-blink`,
-// `bot-floaty`, `bot-shadow`). A pack's CSS reaches the figure itself with
-// `:scope`: `:scope.is-think .tail`, `:scope[data-move="run"] .leg`.
+// `bot-floaty`, `bot-shadow`). A pack's CSS styles what is inside its own
+// <svg> only; `:scope` in front of a selector says when, by the figure's
+// mood or move: `:scope.is-think .tail`, `:scope[data-move="run"] .leg`.
 
 import DOMPurify from "dompurify";
 import type { BotMoves } from "./botMotion";
@@ -65,8 +67,12 @@ export interface CheckedPack {
 /** The figure's kind for a pack: `custom:<id>`. */
 export const packKind = (id: string) => `custom:${id}` as const;
 const ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
-/** The prefix of a pack's ids, keyframes and classes in the page. */
-export const packPrefix = (id: string) => `bp-${id}-`;
+/**
+ * The prefix of a pack's ids and keyframes in the page. The underscore ends
+ * the pack id (which has none), so two packs' names can't meet: pack `a`'s
+ * `b-c` is `bp-a_b-c`, pack `a-b`'s `c` is `bp-a-b_c`.
+ */
+export const packPrefix = (id: string) => `bp-${id}_`;
 /** The selector of a pack's figure (what `:scope` stands for). */
 export const packScope = (id: string) => `.bot-figure[data-kind="custom:${id}"]`;
 
@@ -104,6 +110,12 @@ function purify() {
     const name = data.attrName.toLowerCase();
     const value = data.attrValue;
     const where = `${data.attrName} on <${node.nodeName.toLowerCase()}>`;
+    // A backslash is a CSS escape in presentation attributes (`u\72l(…)` is `url(…)`): none.
+    if (value.includes("\\")) {
+      data.keepAttr = false;
+      notes.push(`a backslash in ${where}`);
+      return;
+    }
     if (name === "href" || name === "xlink:href") {
       if (!LOCAL_REF.test(value)) {
         data.keepAttr = false;
@@ -233,7 +245,6 @@ const PROPS = new Set([
 ]);
 /** Values: no quotes, backslashes, braces, semicolons, angle brackets or at-signs. */
 const VALUE = /^[\w\s#%().,+\-*/!]*$/;
-const SELECTOR = /^[\w\s.#:\-[\]="'>+~*(),|^$]+$/;
 const KEYFRAME_STOP = /^(from|to|\d{1,3}(\.\d+)?%)(\s*,\s*(from|to|\d{1,3}(\.\d+)?%))*$/;
 const MEDIA = /^\(\s*prefers-(reduced-motion\s*:\s*(reduce|no-preference)|color-scheme\s*:\s*(dark|light))\s*\)$/;
 
@@ -286,14 +297,18 @@ function blocks(src: string): Block[] {
   return out;
 }
 
-/** Splits at commas outside parentheses and brackets. */
+/** Splits at commas outside parentheses, brackets and quotes. */
 function splitTop(s: string): string[] {
   const out: string[] = [];
   let depth = 0;
+  let quote = "";
   let start = 0;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-    if (c === "(" || c === "[") depth++;
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "[") depth++;
     else if (c === ")" || c === "]") depth = Math.max(0, depth - 1);
     else if (c === "," && depth === 0) {
       out.push(s.slice(start, i));
@@ -303,6 +318,11 @@ function splitTop(s: string): string[] {
   out.push(s.slice(start));
   return out.map((x) => x.trim()).filter(Boolean);
 }
+
+/** What `:scope` may say about the figure: its mood and its move (`:scope.is-think`, `:scope[data-move="run"]`). */
+const SCOPE_STATE = /^:scope((?:\.is-[a-z]+|\[data-move(?:=(?:"[a-z]+"|[a-z]+))?\])*)\s+(\S[\s\S]*)$/;
+/** The rest of a selector: no quotes, no `:scope`. */
+const SELECTOR_REST = /^[\w\s.#:\-[\]=>+~*(),|^$]+$/;
 
 /**
  * A pack's CSS as it may go into the page: scoped to the pack's figure
@@ -360,12 +380,25 @@ export function scopeCss(css: string, scope: string, prefix: string): { css: str
     return out.join("; ");
   };
 
+  // Every rule styles what is inside the pack's drawing, never the drawing's
+  // box, the figure or anything around them: the subject of each selector is
+  // a descendant of the pack's <svg> (in the box with `contain: paint`).
+  // `:scope` only adds the figure's mood or move in front.
+  const inside = `${scope}`;
   const selector = (head: string): string | null => {
-    if (!SELECTOR.test(head)) return null;
-    const parts = splitTop(head).map((s) => {
-      const withIds = s.replace(/#([\w-]+)/g, (_, id) => `#${prefix}${id}`);
-      return withIds.includes(":scope") ? withIds.replace(/:scope/g, scope) : `${scope} ${withIds}`;
-    });
+    const parts: string[] = [];
+    for (const part of splitTop(head)) {
+      let state = "";
+      let rest = part;
+      if (part.startsWith(":scope")) {
+        const m = SCOPE_STATE.exec(part);
+        if (!m) return null;
+        state = m[1];
+        rest = m[2];
+      }
+      if (!SELECTOR_REST.test(rest) || rest.includes(":scope")) return null;
+      parts.push(`${inside}${state} .bot-custom > svg ${rest.replace(/#([\w-]+)/g, (_, id) => `#${prefix}${id}`)}`);
+    }
     return parts.length ? parts.join(", ") : null;
   };
 
@@ -468,22 +501,35 @@ export function checkPack(input: string | unknown, taken: Iterable<string> = [])
   return { pack, removed: [...art.removed, ...style.removed.map((r) => `CSS: ${r}`)] };
 }
 
-/** The packs in the settings: each checked again, broken ones and duplicates left out, at most MAX_PACKS. */
-export function parseStoredPacks(v: unknown): BotPack[] {
-  if (!Array.isArray(v)) return [];
-  const out: BotPack[] = [];
+/**
+ * The packs in the settings: each checked again; broken ones, repeated ids
+ * and any past MAX_PACKS are not shown but kept in `leftovers`, written back
+ * with the others (a later version may read them, and nothing the user
+ * added is lost by a save).
+ */
+export function readStoredPacks(v: unknown): { packs: BotPack[]; leftovers: unknown[] } {
+  if (!Array.isArray(v)) return { packs: [], leftovers: [] };
+  const packs: BotPack[] = [];
+  const leftovers: unknown[] = [];
   for (const raw of v) {
-    if (out.length >= MAX_PACKS) break;
-    try {
-      const { pack } = checkPack(raw, out.map((p) => p.id));
-      const wanted = raw && typeof raw === "object" ? (raw as Record<string, unknown>).id : null;
-      if (pack.id === wanted) out.push(pack);
-    } catch {
-      /* not a pack any more: left out */
+    let pack: BotPack | null = null;
+    if (packs.length < MAX_PACKS) {
+      try {
+        const checked = checkPack(raw, packs.map((p) => p.id)).pack;
+        const wanted = raw && typeof raw === "object" ? (raw as Record<string, unknown>).id : null;
+        if (checked.id === wanted) pack = checked;
+      } catch {
+        /* not a pack this version can show */
+      }
     }
+    if (pack) packs.push(pack);
+    else leftovers.push(raw);
   }
-  return out;
+  return { packs, leftovers };
 }
+
+/** The packs in the settings that can be shown (see readStoredPacks). */
+export const parseStoredPacks = (v: unknown): BotPack[] => readStoredPacks(v).packs;
 
 /** A pack as a file to share (the same JSON it was read from). */
 export function packFile(pack: BotPack): string {

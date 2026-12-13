@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useId, type ComponentType, type CSSProperties, type ReactNode } from "react";
+import { forwardRef, useId, useLayoutEffect, type ComponentType, type CSSProperties, type ReactNode } from "react";
 import { isKind, type BotId, type BotKind, type BotMood } from "../lib/botMotion";
 import { drawPack, type BotPack } from "../lib/botPack";
 
@@ -343,7 +343,8 @@ function Dust() {
 /** Each pack's scoped CSS is one <style> in the page while any figure of it is shown. */
 const packStyles = new Map<string, { el: HTMLStyleElement; users: number }>();
 function usePackStyle(id: string, css: string) {
-  useEffect(() => {
+  // Before the first paint: the drawing never shows without its CSS.
+  useLayoutEffect(() => {
     let s = packStyles.get(id);
     if (!s) {
       const el = document.createElement("style");

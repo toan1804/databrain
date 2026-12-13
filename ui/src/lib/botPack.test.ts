@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { MAX_ELEMENTS, MAX_PACKS, MAX_PACK_BYTES, checkPack, cleanSvg, drawPack, packFile, packId, packScope, parseStoredPacks, scopeCss } from "./botPack";
+import { MAX_ELEMENTS, MAX_PACKS, MAX_PACK_BYTES, checkPack, cleanSvg, drawPack, packFile, packId, packScope, parseStoredPacks, readStoredPacks, scopeCss } from "./botPack";
 
-const P = "bp-cat-";
+const P = "bp-cat_";
 const SCOPE = packScope("cat");
+/** What every pack rule styles: elements inside the pack's own <svg>. */
+const IN = `${SCOPE} .bot-custom > svg`;
 
 const CAT = {
   format: "databrain-bot",
@@ -70,6 +72,12 @@ describe("cleanSvg: what a drawing can't have", () => {
     expect(body).toContain("<circle");
   });
 
+  it("removes CSS escapes in attributes (u\\72l( is url()", () => {
+    const { body, removed } = clean(`<rect fill="u\\72l(https://evil.example/x.svg#g)" width="1" height="1"/><rect fill="r\\65d" width="1" height="1"/>`);
+    expect(body).not.toMatch(/evil|\\/);
+    expect(removed.join(" ")).toMatch(/backslash/);
+  });
+
   it("removes links and url()s out of the drawing, and style attributes", () => {
     const { body, removed } = clean(
       `<linearGradient id="g1" href="https://evil.example/sprite.svg#a"/><radialGradient id="g2" xlink:href="data:image/svg+xml,x"/><use href="#g1"/>` +
@@ -97,57 +105,87 @@ describe("cleanSvg: what a drawing can't have", () => {
 describe("scopeCss: what a stylesheet keeps", () => {
   const { css, removed } = scopeCss(CAT.css, SCOPE, P);
 
-  it("scopes every selector to the pack's figure, with :scope for the figure itself", () => {
+  it("scopes every selector to inside the pack's drawing, with :scope for the figure's mood or move", () => {
     expect(removed).toEqual([]);
-    expect(css).toContain(`${SCOPE} .tail { transform-origin: 80px 60px; animation: ${P}wag 1s ease-in-out infinite }`);
-    expect(css).toContain(`${SCOPE}.is-think .tail { animation-duration: .3s }`);
-    expect(css).toContain(`${SCOPE}[data-move="run"] #${P}face { fill: url(#${P}fur) }`);
+    expect(css).toContain(`${IN} .tail { transform-origin: 80px 60px; animation: ${P}wag 1s ease-in-out infinite }`);
+    expect(css).toContain(`${SCOPE}.is-think .bot-custom > svg .tail { animation-duration: .3s }`);
+    expect(css).toContain(`${SCOPE}[data-move="run"] .bot-custom > svg #${P}face { fill: url(#${P}fur) }`);
   });
 
   it("renames its keyframes, and leaves the app's own ones alone", () => {
     expect(css).toContain(`@keyframes ${P}wag { from { rotate: -10deg } to { rotate: 10deg } }`);
-    expect(css).toContain(`${SCOPE} .bot-floaty { animation: bot-float 3s infinite }`);
+    expect(css).toContain(`${IN} .bot-floaty { animation: bot-float 3s infinite }`);
   });
 
   it("keeps reduced-motion and color-scheme media, custom properties and !important", () => {
-    expect(css).toContain(`@media (prefers-reduced-motion: reduce) { ${SCOPE} .tail { animation: none } }`);
+    expect(css).toContain(`@media (prefers-reduced-motion: reduce) { ${IN} .tail { animation: none } }`);
     const more = scopeCss(`@media (prefers-color-scheme: dark) { .a { --glow: #fff; opacity: 1 !important } }`, SCOPE, P);
     expect(more.removed).toEqual([]);
-    expect(more.css).toBe(`@media (prefers-color-scheme: dark) { ${SCOPE} .a { --glow: #fff; opacity: 1 !important } }`);
+    expect(more.css).toBe(`@media (prefers-color-scheme: dark) { ${IN} .a { --glow: #fff; opacity: 1 !important } }`);
   });
 
   it("scopes each part of a selector list, and selectors that name the page (they match nothing inside)", () => {
     const { css } = scopeCss("html, body .x, :is(.a, .b) > .c { opacity: 0 }", SCOPE, P);
-    expect(css).toBe(`${SCOPE} html, ${SCOPE} body .x, ${SCOPE} :is(.a, .b) > .c { opacity: 0 }`);
+    expect(css).toBe(`${IN} html, ${IN} body .x, ${IN} :is(.a, .b) > .c { opacity: 0 }`);
   });
 });
 
 describe("scopeCss: what a stylesheet can't have", () => {
+  it("can't style the drawing's box, the figure or the app: every rule picks inside the pack's <svg>", () => {
+    // Each of these covered the window or hid the app before (review of #287).
+    for (const attack of [
+      `*:not(:scope) { visibility: hidden }`,
+      `:scope { filter: drop-shadow(0 0 2000px red) }`,
+      `:scope.is-idle { display: contents }`,
+      `:scope:not(.x) .y, :root * { opacity: 0 }`,
+      `.a[x="["], body * { opacity: .1 }`,
+    ]) {
+      const { css } = scopeCss(attack, SCOPE, P);
+      expect(css, attack).toBe("");
+    }
+    // What is left always ends inside the drawing, whatever the pack names.
+    // (`~ *` and `+ *` are siblings of the <svg>, which has none in its box.)
+    expect(scopeCss(`.a, :scope ~ * { opacity: 0 }`, SCOPE, P).css).toBe(`${IN} .a, ${IN} ~ * { opacity: 0 }`);
+    expect(scopeCss(`:scope > .bot-hopper { scale: 60 }`, SCOPE, P).css).toBe(`${IN} > .bot-hopper { scale: 60 }`);
+    for (const sel of [".bot-custom", ".bot-rig", ".bot-hopper", "svg", "~ *", "+ *", "> *"]) {
+      const { css } = scopeCss(`${sel} { width: 9999px; scale: 60; filter: url(#flood) }`, SCOPE, P);
+      expect(css, sel).toBe(`${IN} ${sel} { width: 9999px; scale: 60; filter: url(#${P}flood) }`);
+    }
+  });
+
+  it("takes :scope only in front, with the figure's mood or move", () => {
+    expect(scopeCss(`:scope.is-think.is-hop .a { opacity: 0 }`, SCOPE, P).css).toBe(`${SCOPE}.is-think.is-hop .bot-custom > svg .a { opacity: 0 }`);
+    expect(scopeCss(`:scope[data-move] .a { opacity: 0 }`, SCOPE, P).css).toBe(`${SCOPE}[data-move] .bot-custom > svg .a { opacity: 0 }`);
+    for (const bad of [`:scope .a :scope { opacity: 0 }`, `:scope[data-move="x" i] .a { opacity: 0 }`, `:scope:hover .a { opacity: 0 }`, `:scope { opacity: 0 }`, `.a :scope .b { opacity: 0 }`]) {
+      expect(scopeCss(bad, SCOPE, P).css, bad).toBe("");
+    }
+  });
+
   it("drops @import, @font-face, other media and anything at-rule it doesn't know", () => {
     const { css, removed } = scopeCss(
       `@import url(https://evil.example/x.css); @font-face { font-family: x; src: url(https://evil.example/f) } @media screen { .a { opacity: 0 } } @supports (x: y) { .a { opacity: 0 } } .ok { opacity: 1 }`,
       SCOPE,
       P,
     );
-    expect(css).toBe(`${SCOPE} .ok { opacity: 1 }`);
+    expect(css).toBe(`${IN} .ok { opacity: 1 }`);
     expect(removed.join(" | ")).toMatch(/@import.*@font-face.*@media.*@supports/);
   });
 
   it("drops properties outside the list: layout, backgrounds, content, pointer tricks", () => {
     const { css, removed } = scopeCss(`.a { position: fixed; inset: 0; background: red; z-index: 99; pointer-events: auto; cursor: pointer; opacity: .5 }`, SCOPE, P);
-    expect(css).toBe(`${SCOPE} .a { opacity: .5 }`);
+    expect(css).toBe(`${IN} .a { opacity: .5 }`);
     expect(removed).toHaveLength(6);
   });
 
   it("drops a url() out of the drawing, quotes and odd characters in values", () => {
     // A backslash anywhere: nothing is kept (see below).
     expect(scopeCss(`.a { font-size: 1px\\9; color: red }`, SCOPE, P).css).toBe("");
-    expect(scopeCss(`.a { stroke: url( "#x" ); color: red }`, SCOPE, P).css).toBe(`${SCOPE} .a { color: red }`);
+    expect(scopeCss(`.a { stroke: url( "#x" ); color: red }`, SCOPE, P).css).toBe(`${IN} .a { color: red }`);
     const ok = scopeCss(`.a { fill: url(https://evil.example/x.svg#g); stroke: url(#x); filter: drop-shadow(0 0 2px #000) }`, SCOPE, P);
-    expect(ok.css).toBe(`${SCOPE} .a { stroke: url(#${P}x); filter: drop-shadow(0 0 2px #000) }`);
+    expect(ok.css).toBe(`${IN} .a { stroke: url(#${P}x); filter: drop-shadow(0 0 2px #000) }`);
     expect(ok.removed.join(" ")).toMatch(/url\(\) out of the drawing/);
     const quoted = scopeCss(`.a { font-family: "x"; opacity: 1 }`, SCOPE, P);
-    expect(quoted.css).toBe(`${SCOPE} .a { opacity: 1 }`);
+    expect(quoted.css).toBe(`${IN} .a { opacity: 1 }`);
   });
 
   it("drops the whole stylesheet when it has a backslash or a < (escapes, </style>)", () => {
@@ -168,10 +206,10 @@ describe("scopeCss: what a stylesheet can't have", () => {
   });
 
   it("isn't fooled by braces in strings or comments", () => {
-    expect(scopeCss(`/* } .evil { position: fixed } */ .a[title="x"] { opacity: 1 }`, SCOPE, P).css).toBe(`${SCOPE} .a[title="x"] { opacity: 1 }`);
+    expect(scopeCss(`/* } .evil { position: fixed } */ .a[title=x] { opacity: 1 }`, SCOPE, P).css).toBe(`${IN} .a[title=x] { opacity: 1 }`);
     // A brace in a string ends no block: that rule's selector is refused, the next rule is read as written.
     const { css, removed } = scopeCss(`.a[title="}{ .evil"] { opacity: 1 } .b { opacity: 0 }`, SCOPE, P);
-    expect(css).toBe(`${SCOPE} .b { opacity: 0 }`);
+    expect(css).toBe(`${IN} .b { opacity: 0 }`);
     expect(removed.join(" ")).toMatch(/selector/);
   });
 });
@@ -204,6 +242,12 @@ describe("checkPack", () => {
     expect(packId("cat", ["cat", "cat-2"])).toBe("cat-3");
   });
 
+  it("gives two packs names that can't meet in the page", () => {
+    // Pack `a` with id `b-c` and pack `a-b` with id `c` were both `bp-a-b-c`.
+    expect(cleanSvg(`<svg><circle id="b-c" r="1"/></svg>`, "bp-a_").body).toContain('id="bp-a_b-c"');
+    expect(cleanSvg(`<svg><circle id="c" r="1"/></svg>`, "bp-a-b_").body).toContain('id="bp-a-b_c"');
+  });
+
   it("refuses what isn't a bot, with a message for the user", () => {
     expect(() => checkPack("{nope")).toThrow("isn't JSON");
     expect(() => checkPack({ ...CAT, format: "other" })).toThrow('"format" must be "databrain-bot"');
@@ -229,6 +273,15 @@ describe("parseStoredPacks", () => {
     const many = Array.from({ length: MAX_PACKS + 5 }, (_, i) => ({ ...CAT, id: `c${i}` }));
     expect(parseStoredPacks(many)).toHaveLength(MAX_PACKS);
   });
+
+  it("keeps what it can't show as leftovers, to write back unchanged", () => {
+    const future = { ...CAT, id: "fut", version: 2 };
+    const { packs, leftovers } = readStoredPacks([CAT, future, { ...CAT, name: "Copy" }]);
+    expect(packs.map((p) => p.id)).toEqual(["cat"]);
+    expect(leftovers).toEqual([future, { ...CAT, name: "Copy" }]);
+    const many = Array.from({ length: MAX_PACKS + 2 }, (_, i) => ({ ...CAT, id: `c${i}` }));
+    expect(readStoredPacks(many).leftovers).toHaveLength(2);
+  });
 });
 
 describe("drawPack", () => {
@@ -236,9 +289,9 @@ describe("drawPack", () => {
     const evil = { ...checkPack(CAT).pack, svg: `<svg><circle r="1" onmouseover="steal()"/><script>steal()</script></svg>`, css: `.a { position: fixed } .b { opacity: 1 }` };
     const d = drawPack(evil);
     expect(d.body).not.toMatch(/steal|script|onmouseover/);
-    expect(d.css).toBe(`${SCOPE} .b { opacity: 1 }`);
+    expect(d.css).toBe(`${IN} .b { opacity: 1 }`);
     // Memoized per content: the same pack gives the same text.
     expect(drawPack(evil)).toEqual(d);
-    expect(drawPack({ ...evil, css: ".c { opacity: 0 }" }).css).toBe(`${SCOPE} .c { opacity: 0 }`);
+    expect(drawPack({ ...evil, css: ".c { opacity: 0 }" }).css).toBe(`${IN} .c { opacity: 0 }`);
   });
 });
