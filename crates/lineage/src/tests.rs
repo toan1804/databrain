@@ -677,10 +677,22 @@ fn use_and_search_path_choose_the_schema_of_bare_names() {
     // SQL Server's USE names a database: no schema chosen.
     let g = analyze("use sales; select * from orders", K::Mssql, &two_schemas);
     assert_eq!(tables(&g), ["hr.orders"]);
-    // A view's definition reads its own schema's tables.
-    let g = analyze("select amount from sales.v", K::Postgres, &two_schemas);
+    // Several schemas chosen, the table cached in none: the bare name is
+    // the catalog's, not the first schema's (PII masking matches a bare
+    // name to a rule on it in any schema).
+    let g = analyze("set search_path to analytics, sales; select * from lines", K::Postgres, &two_schemas);
+    assert_eq!(tables(&g), ["lines"]);
+    let g = analyze("set search_path to analytics; select * from lines", K::Postgres, &two_schemas);
+    assert_eq!(tables(&g), ["analytics.lines"], "one schema chosen: its table");
+    // A view's definition reads its own schema's tables (MySQL: the view's database).
+    let g = analyze("select amount from sales.v", K::Mysql, &two_schemas);
     assert!(tables(&g).contains(&"sales.orders".to_string()), "{:?}", tables(&g));
     assert!(!tables(&g).contains(&"hr.orders".to_string()), "{:?}", tables(&g));
+    // Postgres keeps a view's definition with bare names for the tables on
+    // the search path it was read with: the catalog's.
+    let g = analyze("select amount from sales.v", K::Postgres, &two_schemas);
+    assert!(tables(&g).contains(&"hr.orders".to_string()), "{:?}", tables(&g));
+    assert!(!tables(&g).contains(&"sales.orders".to_string()), "{:?}", tables(&g));
 }
 
 #[test]

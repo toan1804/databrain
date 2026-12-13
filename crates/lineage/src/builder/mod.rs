@@ -202,9 +202,26 @@ impl<'a> Builder<'a> {
     /// in the view's schema (inside a view's definition) or the schemas
     /// `USE` / `SET search_path` chose first. With the qualified name it
     /// was found by.
+    ///
+    /// Not found there, a statement that chose exactly one schema reads
+    /// that schema's table (`USE sales`: `lines` is `sales.lines`, cached or
+    /// not). Otherwise the bare name is the catalog's (its default schema):
+    /// with several schemas chosen, which one has it can't be told, and in
+    /// a view the engine may look further (SQL Server goes on to `dbo`).
+    /// PII masking matches a bare name to a rule on that table in any
+    /// schema, so a guess at a schema would let a table elsewhere through.
+    ///
+    /// Postgres (Redshift too) keeps a view's definition (`pg_get_viewdef`)
+    /// with bare names for the tables on the search path it was read with,
+    /// not for its own schema's: there, a bare name in a view is the
+    /// catalog's.
     fn lookup(&self, parts: &[String]) -> (Option<CatalogTable>, Vec<String>) {
         if parts.len() == 1 {
-            let chosen: &[Vec<String>] = if self.in_view > 0 { self.view_schema.last().map(std::slice::from_ref).unwrap_or_default() } else { &self.search };
+            let chosen: &[Vec<String>] = if self.in_view > 0 {
+                if self.kind == ConnectorKind::Postgres { &[] } else { self.view_schema.last().map(std::slice::from_ref).unwrap_or_default() }
+            } else {
+                &self.search
+            };
             let prefixes: Vec<&Vec<String>> = chosen.iter().filter(|p| !p.is_empty()).collect();
             for prefix in &prefixes {
                 let full: Vec<String> = prefix.iter().chain(parts).cloned().collect();
@@ -212,9 +229,7 @@ impl<'a> Builder<'a> {
                     return (Some(t), full);
                 }
             }
-            // Not cached there: still the chosen schema's table, not one of
-            // the same name elsewhere.
-            if let Some(prefix) = prefixes.first() {
+            if let ([prefix], 0) = (&prefixes[..], self.in_view) {
                 return (None, prefix.iter().chain(parts).cloned().collect());
             }
         }

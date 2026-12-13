@@ -186,6 +186,10 @@ impl<'a> Builder<'a> {
                 }
                 if std::mem::take(&mut self.missed) {
                     self.untraced_nodes.insert(m);
+                    // Columns named by the alias's list (`AS p (id, a, b)`) are made already.
+                    for c in &mut self.g.nodes[m].columns {
+                        c.untraced = true;
+                    }
                 }
                 sources.push(Source { alias: alias_of(alias).unwrap_or_default(), node: m });
             }

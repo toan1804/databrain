@@ -406,6 +406,10 @@ impl<'a> Builder<'a> {
         if self.open_columns(s.node) {
             let name = self.g.nodes[s.node].name.clone();
             let out = self.add_out(n, format!("{}.*", s.alias), self.range(item.span()), None);
+            // Every column it stands for is untraced when its node is.
+            if self.untraced_nodes.contains(&s.node) {
+                self.set_untraced(n, &out);
+            }
             self.edge(s.node, None, n, Some(out), EdgeKind::Direct, None);
             let span = self.range(item.span());
             self.warn(format!("Columns of {name} are not cached: open it in the explorer (or connect) to expand *"), span);

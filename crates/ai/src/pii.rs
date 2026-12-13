@@ -254,7 +254,12 @@ fn sources(g: &Lineage, id: &str, column: &str) -> (Vec<(String, String)>, bool)
             continue;
         }
         if let Some(n) = nodes.get(node.as_str()) {
-            untraced |= n.columns.iter().any(|c| c.untraced && c.name.eq_ignore_ascii_case(&col));
+            // A column the node doesn't name comes through one of its `x.*`
+            // (columns that aren't known): untraced when that one is.
+            untraced |= match n.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&col)) {
+                Some(c) => c.untraced,
+                None => n.columns.iter().any(|c| c.untraced && c.name.ends_with('*')),
+            };
         }
         for e in &g.edges {
             if e.to != node || matches!(e.kind, EdgeKind::Filter | EdgeKind::Join) {
@@ -393,6 +398,17 @@ mod tests {
         assert_eq!(masked(Snowflake, users, sql, &["value"]), [true]);
         let sql = "select f.value from users u, lateral flatten(input => u.tags) f";
         assert_eq!(masked(Snowflake, users, sql, &["value"]), [false]);
+        // `*` over a table function read in part (`email` can't be placed:
+        // two tables could have it): its columns are masked, the others not.
+        let sql = "select * from orders o join users u on u.id = o.user_id, lateral flatten(input => o.tags || email) f";
+        assert_eq!(masked(Snowflake, users, sql, &["VALUE"]), [true]);
+        let sql = "select * from orders o join users u on u.id = o.user_id, lateral flatten(input => o.tags) f";
+        assert_eq!(masked(Snowflake, users, sql, &["VALUE"]), [false]);
+        // A PIVOT read in part, its columns named by the alias.
+        let sql = "select a from (select * from orders o join users u on u.id = o.user_id) s pivot (max(email) for kind in ('a', 'b')) as p (id, a, b)";
+        assert_eq!(masked(Snowflake, users, sql, &["a"]), [true]);
+        let sql = "select p.a from orders o join users u on u.id = o.user_id pivot (max(o.amount) for o.kind in ('a', 'b')) as p (id, a, b)";
+        assert_eq!(masked(Snowflake, users, sql, &["a"]), [false]);
         let sql = "select g.v from users u, lateral string_to_table(u.email, '@') as g(v)";
         assert_eq!(pg(users, sql, &["v"]), [true]);
         let sql = "select g.v from users u, lateral string_to_table(u.city, '@') as g(v)";
@@ -580,14 +596,23 @@ mod tests {
     fn rules_follow_tables_through_views() {
         let defs = |parts: &[String]| -> Option<databrain_lineage::CatalogTable> {
             let name = parts.last()?.as_str();
-            let (cols, sql) = match name {
-                "v_users" => (vec!["id", "contact"], Some("CREATE VIEW public.v_users AS SELECT id, email AS contact FROM public.users")),
-                "v_top" => (vec!["who"], Some("select contact as who from public.v_users")),
-                "v_secret" => (vec!["id", "contact"], None),
+            let (schema, cols, sql) = match name {
+                "v_users" => ("public", vec!["id", "contact"], Some("CREATE VIEW public.v_users AS SELECT id, email AS contact FROM public.users")),
+                "v_top" => ("public", vec!["who"], Some("select contact as who from public.v_users")),
+                "v_secret" => ("public", vec!["id", "contact"], None),
+                // Views of another schema whose definitions name tables and
+                // views on the search path bare (as pg_get_viewdef writes them).
+                "r_contact" => ("reporting", vec!["contact"], Some("SELECT users.email AS contact FROM users")),
+                "r_name" => ("reporting", vec!["who"], Some("SELECT users.name AS who FROM users")),
+                "r_users" => ("reporting", vec!["c"], Some("SELECT v_users.contact AS c FROM v_users")),
+                "r_secret" => ("reporting", vec!["c"], Some("SELECT v_secret.contact AS c FROM v_secret")),
                 _ => return None,
             };
+            if parts.len() > 1 && !parts[parts.len() - 2].eq_ignore_ascii_case(schema) {
+                return None;
+            }
             Some(databrain_lineage::CatalogTable {
-                name: format!("public.{name}"),
+                name: format!("{schema}.{name}"),
                 columns: cols.into_iter().map(String::from).collect(),
                 view_sql: sql.map(String::from),
             })
@@ -605,6 +630,16 @@ mod tests {
         assert_eq!(check("select upper(who) as w from v_top", &["w"]), [true]);
         // A view it can't see into: all of it.
         assert_eq!(check("select id, contact from v_secret", &["id", "contact"]), [true, true]);
+        // A view of another schema: its bare names are on the search path,
+        // not its schema's (Postgres), so the rule on public.users applies.
+        assert_eq!(check("select contact from reporting.r_contact", &["contact"]), [true]);
+        assert_eq!(check("select c from reporting.r_users", &["c"]), [true]);
+        assert_eq!(check("select c from reporting.r_secret", &["c"]), [true]);
+        assert_eq!(check("select who from reporting.r_name", &["who"]), [false]);
+        // Several schemas on the search path: a bare table may be any of
+        // theirs, so the rule on public.users applies.
+        assert_eq!(check("set search_path to analytics, public; select email from users", &["email"]), [true]);
+        assert_eq!(check("set search_path to analytics, public; select name from users", &["name"]), [false]);
         // Allowed: what doesn't come from the ruled column, and other tables.
         assert_eq!(check("select id from v_users", &["id"]), [false]);
         assert_eq!(check("select id, name from public.orders", &["id", "name"]), [false, false]);
