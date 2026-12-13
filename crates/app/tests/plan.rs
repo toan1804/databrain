@@ -56,6 +56,12 @@ async fn run(st: &AppState, conn: &str, sql: &str) {
                 output_name: None,
                 params: Default::default(),
                 output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+                ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -82,7 +88,7 @@ async fn sqlite_and_duckdb_plans() {
         "tab",
         "select * from a join b on b.a_id = a.id where a.v = :v",
         false,
-        &[("v".to_string(), databrain_connector_core::sql::ParamValue { value: "x".into(), raw: false })].into(),
+        &[("v".to_string(), databrain_connector_core::sql::ParamValue { value: "x".into(), raw: false, typed: None })].into(),
     )
     .await
     .unwrap();

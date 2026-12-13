@@ -5,9 +5,10 @@ use crate::SESSION_TIMEOUT;
 use crate::error::ended_early;
 use crate::error::net_err;
 use crate::error::server_error;
-use crate::types::cell;
+use crate::types::cell_bytes;
 use crate::types::col_type;
 use crate::types::split_tsv;
+use crate::types::split_tsv_bytes;
 use databrain_connector_core::BatchBuilder;
 use databrain_connector_core::ColType;
 use databrain_connector_core::Column;
@@ -51,15 +52,25 @@ impl Inner {
     }
 
     pub(crate) async fn send(&self, sql: &str, query_id: &str, in_session: bool) -> Result<reqwest::Response> {
+        self.send_counted(sql, query_id, in_session).await.map(|(r, _)| r)
+    }
+
+    /// [`Self::send`], with how many times it was sent again (the session
+    /// busy) and how long that took, for the trace.
+    pub(crate) async fn send_counted(&self, sql: &str, query_id: &str, in_session: bool) -> Result<(reqwest::Response, Option<(u32, u64)>)> {
         // A cancelled query can hold the session for a moment after KILL.
         let mut tries = 0;
+        let started = std::time::Instant::now();
+        // Until the last refused try and its wait: the query's own time isn't a retry's.
+        let mut waited = Duration::ZERO;
         loop {
             match self.send_once(sql, query_id, in_session).await {
                 Err(e) if in_session && tries < 40 && e.code.as_deref().is_some_and(|c| c.starts_with("373 ")) => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    waited = started.elapsed();
                 }
-                r => return r,
+                r => return r.map(|resp| (resp, (tries > 0).then_some((tries, waited.as_millis() as u64)))),
             }
         }
     }
@@ -73,6 +84,32 @@ impl Inner {
         let code = resp.headers().get("X-ClickHouse-Exception-Code").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u32>().ok());
         let text = resp.text().await.unwrap_or_default();
         Err(server_error(code, status.as_u16(), &text))
+    }
+
+    /// An INSERT whose rows are `data` (`INSERT … FORMAT TabSeparated` in the
+    /// URL, the rows as the body), in the session; Stop kills it.
+    pub(crate) async fn insert_data(&self, sql: &str, data: Vec<u8>, cancel: &databrain_connector_core::CancellationToken) -> Result<()> {
+        let _guard = self.lock.clone().lock_owned().await;
+        let query_id = uuid::Uuid::new_v4().to_string();
+        let req = self.request("", &query_id, true).query(&[("query", sql)]).body(data);
+        let send = async {
+            let resp = req.send().await.map_err(net_err)?;
+            if resp.status().is_success() {
+                let _ = resp.bytes().await;
+                return Ok(());
+            }
+            let status = resp.status();
+            let code = resp.headers().get("X-ClickHouse-Exception-Code").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u32>().ok());
+            let text = resp.text().await.unwrap_or_default();
+            Err(server_error(code, status.as_u16(), &text))
+        };
+        tokio::select! {
+            r = send => r,
+            _ = cancel.cancelled() => {
+                self.kill(&query_id).await;
+                Err(ConnectorError::cancelled())
+            }
+        }
     }
 
     /// Ask the server to stop a query (from outside its session, which is busy).
@@ -106,27 +143,33 @@ impl Inner {
     pub(crate) async fn stream(&self, sql: &str, opts: &ExecOptions, tx: &StreamSender) -> Result<()> {
         let _guard = self.lock.clone().lock_owned().await;
         let query_id = uuid::Uuid::new_v4().to_string();
-        let mut resp = tokio::select! {
-            r = self.send(sql, &query_id, true) => r?,
+        let (mut resp, retried) = tokio::select! {
+            r = self.send_counted(sql, &query_id, true) => r?,
             _ = opts.cancel.cancelled() => {
                 self.kill(&query_id).await;
                 return Err(ConnectorError::cancelled());
             }
         };
-        let written = resp
-            .headers()
-            .get("X-ClickHouse-Summary")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .and_then(|v| v["written_rows"].as_str().and_then(|n| n.parse::<u64>().ok()))
-            .filter(|n| *n > 0);
+        let summary = resp.headers().get("X-ClickHouse-Summary").and_then(|v| v.to_str().ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let num = |k: &str| summary.as_ref().and_then(|v| v[k].as_str()).and_then(|n| n.parse::<u64>().ok());
+        let written = num("written_rows").filter(|n| *n > 0);
+        // For the trace: its id (system.query_log finds it) and waits for the
+        // session. Not the summary's rows and bytes read: they are what the
+        // server had read when it began answering, not the total.
+        let retries = retried.map(|(n, ms)| vec![databrain_connector_core::ServerRetry { what: format!("session_busy x{n}"), ms }]).unwrap_or_default();
+        let report = databrain_connector_core::ServerReport { query_id: Some(query_id.clone()), retries, ..Default::default() };
+        tx.send(StreamEvent::Server(report)).await;
 
         let mut buf: Vec<u8> = Vec::new();
         let mut header: Vec<Vec<Option<String>>> = Vec::new();
         let mut sink: Option<(BatchBuilder, Vec<ColType>)> = None;
         let mut exception: Option<String> = None;
+        // A line that reads like an exception, until the next one shows whether it was a row.
+        let mut held: Option<Vec<u8>> = None;
         let max = opts.max_rows.unwrap_or(usize::MAX);
         let mut rows = 0usize;
+        // Stopped at the row limit: the rest isn't read.
+        let mut limited = false;
         'read: loop {
             let chunk = tokio::select! {
                 c = resp.chunk() => c.map_err(|e| ended_early(e, &query_id, rows))?,
@@ -179,6 +222,9 @@ impl Inner {
                             .collect();
                         let b = BatchBuilder::new(&cols, opts.batch_size.max(1));
                         if !tx.send(StreamEvent::Schema(b.schema())).await {
+                            // Nobody reads it any more: stopped on the server too.
+                            drop(resp);
+                            self.kill(&query_id).await;
                             return Ok(());
                         }
                         sink = Some((b, cols.iter().map(|c| c.col_type).collect()));
@@ -186,20 +232,48 @@ impl Inner {
                     continue;
                 }
                 let Some((b, types)) = sink.as_mut() else { continue };
-                let cells = split_tsv(line);
-                b.push_row(types.iter().enumerate().map(|(i, t)| cell(*t, cells.get(i).cloned().flatten())));
-                rows += 1;
-                if b.is_full() && !tx.send(StreamEvent::Batch(b.finish()?)).await {
-                    return Ok(());
+                // An exception after the result started has as many fields
+                // as a row when the result has one column (no tab in it):
+                // a line that reads like one is held, and is the error when
+                // the result ends right after it (a row when another follows).
+                let mut ready: Vec<Vec<u8>> = held.take().into_iter().collect();
+                if is_exception_line(line) {
+                    held = Some(line.to_vec());
+                } else {
+                    ready.push(line.to_vec());
                 }
-                if rows >= max {
-                    // Dropping the response stops a read-only query on the server.
-                    break 'read;
+                for line in ready {
+                    let cells = split_tsv_bytes(&line);
+                    b.push_row(types.iter().enumerate().map(|(i, t)| cell_bytes(*t, cells.get(i).cloned().flatten())));
+                    rows += 1;
+                    if b.is_full() && !tx.send(StreamEvent::Batch(b.finish()?)).await {
+                        drop(resp);
+                        self.kill(&query_id).await;
+                        return Ok(());
+                    }
+                    if rows >= max {
+                        held = None;
+                        limited = true;
+                        break 'read;
+                    }
                 }
             }
             if done {
                 break;
             }
+        }
+        // At the row limit the query goes on on the server until it notices
+        // the closed response (or never, while it is busy before writing
+        // more): stopped there, unless the result had ended anyway.
+        if limited {
+            let ended = matches!(tokio::time::timeout(Duration::from_millis(50), resp.chunk()).await, Ok(Ok(None)));
+            drop(resp);
+            if !ended {
+                self.kill(&query_id).await;
+            }
+        }
+        if let Some(h) = held {
+            exception = Some(String::from_utf8_lossy(&h).into_owned());
         }
         if let Some(e) = exception {
             return Err(server_error(None, 500, e.trim()));
@@ -220,6 +294,14 @@ impl Inner {
         tx.send(StreamEvent::Done(ExecSummary { rows_affected: written })).await;
         Ok(())
     }
+}
+
+/// A line as ClickHouse writes an exception into a result it already
+/// started: `Code: 241. DB::Exception: …`.
+pub(crate) fn is_exception_line(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"Code: ") else { return false };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && rest[digits..].starts_with(b". DB::Exception:")
 }
 
 /// The database a `USE db` statement switches to.

@@ -11,6 +11,19 @@ import { api, isTauri } from "../lib/api";
 import { statementTarget } from "../lib/statementNav";
 import { kbd } from "../lib/platform";
 import { setError, sqlEditorExtensions, useDialect, useParamSpans } from "./sqlEditorSetup";
+import { partAt, useCombinedParts } from "./combinedExt";
+
+/** Run the part of a combined query at the cursor of `view` alone (⌥⌘↵, context menu). */
+function runPartIn(tabId: string, view: EditorView) {
+  const sel = view.state.selection.main;
+  void useStore.getState().runPart(tabId, { doc: view.state.doc.toString(), selFrom: sel.from, selTo: sel.to, cursor: sel.head });
+}
+
+/** Run the combined query at the cursor of `view` again, reusing the parts this tab read ("Run the join only"). */
+function runJoinIn(tabId: string, view: EditorView) {
+  const sel = view.state.selection.main;
+  void useStore.getState().runJoin(tabId, { doc: view.state.doc.toString(), selFrom: sel.from, selTo: sel.to, cursor: sel.head });
+}
 
 export interface EditorHandle {
   run: (mode: "statement" | "all") => void;
@@ -25,7 +38,8 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
   // What is typed (the tab's text follows after a pause).
   const draft = useDrafts((s) => s.text[tabId]);
   const conn = useStore((s) => s.connections.find((c) => c.id === tab?.connection_id));
-  const errorRange = useStore((s) => s.runs[tabId]?.errorRange);
+  // A refusal before the run wins over the last run's mark.
+  const errorRange = useStore((s) => s.preRunErrors[tabId] ?? s.runs[tabId]?.errorRange);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 
   // Create the view once per tab.
@@ -39,6 +53,13 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
         selTo: sel.to,
         cursor: sel.head,
       });
+      return true;
+    };
+    // ⌥⌘↵: the part of a combined query at the cursor alone, on its
+    // connection. Asked of the backend (the marks may not be there yet), which
+    // says why when the cursor isn't in a part.
+    const runPart = (view: EditorView) => {
+      runPartIn(tabId, view);
       return true;
     };
     const kindNow = () => {
@@ -71,9 +92,11 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
           placeholder: kbd("Write SQL…  ⌘↵ run statement · ⇧⌘↵ run all"),
           ariaLabel: "SQL editor",
           gutters: true,
+          runJoin: (v) => runJoinIn(tabId, v),
           keys: [
             { key: "Mod-Enter", run: run("statement"), preventDefault: true },
             { key: "Shift-Mod-Enter", run: run("all"), preventDefault: true },
+            { key: "Mod-Alt-Enter", run: runPart, preventDefault: true },
             { key: "Mod-Alt-ArrowDown", run: gotoStatement(1), preventDefault: true },
             { key: "Mod-Alt-ArrowUp", run: gotoStatement(-1), preventDefault: true },
             {
@@ -135,6 +158,8 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
 
   // `:name` parameters: highlight them and list them in the parameter bar (debounced).
   useParamSpans(viewRef, draft ?? tab?.sql ?? "", conn?.config.kind, (spans) => useStore.getState().setParamNames(tabId, paramNames(spans), textualNames(spans)));
+  // A combined query's parts, marked in their connections' colours.
+  useCombinedParts(viewRef, draft ?? tab?.sql ?? "", conn?.config.kind);
 
   useEffect(() => {
     viewRef.current?.dispatch({ effects: setError.of(errorRange ?? null) });
@@ -155,7 +180,17 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
   return (
     <>
       <div ref={host} className="h-full" style={{ display: visible ? "block" : "none" }} />
-      {menu && viewRef.current && <SqlContextMenu view={viewRef.current} kind={conn?.config.kind} at={menu} onClose={() => setMenu(null)} onLineage={() => openLineage(tabId)} />}
+      {menu && viewRef.current && (
+        <SqlContextMenu
+          view={viewRef.current}
+          kind={conn?.config.kind}
+          at={menu}
+          onClose={() => setMenu(null)}
+          onLineage={() => openLineage(tabId)}
+          onRunPart={partAt(viewRef.current.state, viewRef.current.state.selection.main.head)?.part ? () => viewRef.current && runPartIn(tabId, viewRef.current) : undefined}
+          onRunJoin={partAt(viewRef.current.state, viewRef.current.state.selection.main.head) ? () => viewRef.current && runJoinIn(tabId, viewRef.current) : undefined}
+        />
+      )}
     </>
   );
 });

@@ -37,22 +37,195 @@ const POSITIONAL_SECRETS: &[(&str, &[usize], usize)] = &[
     ("oss", &[2], 3),
     ("cosn", &[2], 3),
     ("s3cluster", &[3], 4),
+    // Data lakes on S3: (url, key id, secret, …); clusters (cluster, url, key id, secret, …).
+    ("iceberg", &[2], 3),
+    ("icebergs3", &[2], 3),
+    ("deltalake", &[2], 3),
+    ("deltalakes3", &[2], 3),
+    ("hudi", &[2], 3),
+    ("icebergcluster", &[3], 4),
+    ("icebergs3cluster", &[3], 4),
+    ("deltalakecluster", &[3], 4),
+    ("deltalakes3cluster", &[3], 4),
+    ("hudicluster", &[3], 4),
     // (connection string, container, blob, account name, account key, …).
     ("azureblobstorage", &[4], 5),
     ("azureblobstoragecluster", &[5], 6),
+    ("icebergazure", &[4], 5),
+    ("deltalakeazure", &[4], 5),
+    ("icebergazurecluster", &[5], 6),
+    ("deltalakeazurecluster", &[5], 6),
+    // (location, dataset, user, password).
+    ("arrowflight", &[3], 4),
     // (host, db, table, user, password, …).
     ("mysql", &[4], 5),
     ("postgresql", &[4], 5),
     ("mongodb", &[4], 5),
+    // (host:port, key, structure, db index, password, …).
+    ("redis", &[4], 5),
+    // (proxy url, path, OAuth token, …).
+    ("ytsaurus", &[2], 3),
     // (addresses, db.table, user, password) or (addresses, db, table, user,
     // password): both places hidden when there are five.
     ("remote", &[3, 4], 4),
     ("remotesecure", &[3, 4], 4),
+    // Postgres pgcrypto and MySQL: (data, key/password, …).
+    ("pgp_sym_encrypt", &[1], 2),
+    ("pgp_sym_encrypt_bytea", &[1], 2),
+    ("pgp_sym_decrypt", &[1], 2),
+    ("pgp_sym_decrypt_bytea", &[1], 2),
+    ("aes_encrypt", &[1], 2),
+    ("aes_decrypt", &[1], 2),
     // SQL Server procedures.
     ("sp_addlinkedsrvlogin", &[4], 5),
     ("sp_addlogin", &[1], 2),
     ("sp_password", &[0, 1], 2),
     ("sp_setapprole", &[1], 2),
+];
+
+/// ClickHouse functions on object storage whose argument after the secret
+/// key is a session token, unless it names a format:
+/// `s3(url, key, secret, token, format)` but `s3(url, key, secret, 'CSV')`.
+/// ClickHouse tells the two apart the same way (`FormatFactory::exists`).
+const SESSION_TOKEN_AFTER_SECRET: &[&str] = &[
+    "s3",
+    "gcs",
+    "oss",
+    "cosn",
+    "s3cluster",
+    "iceberg",
+    "icebergs3",
+    "deltalake",
+    "deltalakes3",
+    "hudi",
+    "icebergcluster",
+    "icebergs3cluster",
+    "deltalakecluster",
+    "deltalakes3cluster",
+    "hudicluster",
+];
+
+/// ClickHouse's format names (lower case; ClickHouse matches them without
+/// case), from its format list and `FormatFactory` registrations
+/// (2026-12), and `auto`. A format missing here is hidden as a session
+/// token would be: history shows `'***'` in its place, nothing leaks.
+const CLICKHOUSE_FORMATS: &[&str] = &[
+    "auto",
+    "arrow",
+    "arrowstream",
+    "avro",
+    "avroconfluent",
+    "bsoneachrow",
+    "buffers",
+    "capnproto",
+    "csv",
+    "csvwithnames",
+    "csvwithnamesandtypes",
+    "customseparated",
+    "customseparatedignorespaces",
+    "customseparatedignorespaceswithnames",
+    "customseparatedignorespaceswithnamesandtypes",
+    "customseparatedwithnames",
+    "customseparatedwithnamesandtypes",
+    "dwarf",
+    "form",
+    "geojson",
+    "hash",
+    "hivetext",
+    "json",
+    "jsonasobject",
+    "jsonasstring",
+    "jsoncolumns",
+    "jsoncolumnswithmetadata",
+    "jsoncompact",
+    "jsoncompactcolumns",
+    "jsoncompacteachrow",
+    "jsoncompacteachrowwithnames",
+    "jsoncompacteachrowwithnamesandtypes",
+    "jsoncompacteachrowwithprogress",
+    "jsoncompactstrings",
+    "jsoncompactstringseachrow",
+    "jsoncompactstringseachrowwithnames",
+    "jsoncompactstringseachrowwithnamesandtypes",
+    "jsoncompactstringseachrowwithprogress",
+    "jsoneachrow",
+    "jsoneachrowwithprogress",
+    "jsonl",
+    "jsonlines",
+    "jsonobjecteachrow",
+    "jsonstrings",
+    "jsonstringseachrow",
+    "jsonstringseachrowwithprogress",
+    "latex",
+    "lineasstring",
+    "lineasstringwithnames",
+    "lineasstringwithnamesandtypes",
+    "markdown",
+    "msgpack",
+    "mysqldump",
+    "mysqlwire",
+    "native",
+    "ndjson",
+    "npy",
+    "null",
+    "odbcdriver2",
+    "one",
+    "orc",
+    "parquet",
+    "parquetmetadata",
+    "png",
+    "postgresqlwire",
+    "pretty",
+    "prettycompact",
+    "prettycompactmonoblock",
+    "prettycompactnoescapes",
+    "prettycompactnoescapesmonoblock",
+    "prettyjsoneachrow",
+    "prettymonoblock",
+    "prettynoescapes",
+    "prettynoescapesmonoblock",
+    "prettyspace",
+    "prettyspacemonoblock",
+    "prettyspacenoescapes",
+    "prettyspacenoescapesmonoblock",
+    "prometheus",
+    "protobuf",
+    "protobuflist",
+    "protobufsingle",
+    "puffin",
+    "puffinmetadata",
+    "raw",
+    "rawblob",
+    "rawwithnames",
+    "rawwithnamesandtypes",
+    "regexp",
+    "rowbinary",
+    "rowbinarywithdefaults",
+    "rowbinarywithnames",
+    "rowbinarywithnamesandtypes",
+    "rowbinarywithnamesandtypesanddefaults",
+    "sqlinsert",
+    "sqlite",
+    "tabseparated",
+    "tabseparatedraw",
+    "tabseparatedrawwithnames",
+    "tabseparatedrawwithnamesandtypes",
+    "tabseparatedwithnames",
+    "tabseparatedwithnamesandtypes",
+    "template",
+    "templateignorespaces",
+    "tskv",
+    "tsv",
+    "tsvraw",
+    "tsvrawwithnames",
+    "tsvrawwithnamesandtypes",
+    "tsvwithnames",
+    "tsvwithnamesandtypes",
+    "values",
+    "vertical",
+    "vortex",
+    "xlsx",
+    "xml",
 ];
 
 /// `sql` with passwords and keys replaced by `***`, for what DataBrain keeps
@@ -63,17 +236,20 @@ const POSITIONAL_SECRETS: &[(&str, &[usize], usize)] = &[
 /// Only string literals (and the bare word after `IDENTIFIED BY`) change.
 pub fn redact_secrets(sql: &str) -> String {
     // A string ending in a backslash (`'C:\'`) ends there on most servers
-    // but runs on where `\'` escapes (MySQL): a secret after it is found
-    // by one reading only. Both are read, and what either finds is hidden.
-    let mut cut = secret_spans(sql, true);
-    cut.extend(secret_spans(sql, false));
+    // but runs on where `\'` escapes (MySQL); `$$it's$$` is one string on
+    // Postgres but a quote on others. A secret after one is found by one
+    // reading only: all are read, and what any finds is hidden.
+    let mut cut = Vec::new();
+    for reading in Reading::ALL {
+        cut.extend(secret_spans(sql, reading, 0));
+    }
     if cut.is_empty() {
         return sql.to_string();
     }
     // Overlapping spans (found twice, or by the two readings with
     // different ends) become one that covers both.
     cut.sort_by_key(|c| (c.0, std::cmp::Reverse(c.1)));
-    let mut merged: Vec<(usize, usize, Option<u8>)> = Vec::with_capacity(cut.len());
+    let mut merged: Vec<Span> = Vec::with_capacity(cut.len());
     for (s, e, q) in cut {
         match merged.last_mut() {
             Some(m) if s < m.1 => m.1 = m.1.max(e),
@@ -98,42 +274,232 @@ pub fn redact_secrets(sql: &str) -> String {
     out
 }
 
-/// Spans (start, end, quote) of the secrets in `sql`, reading `\'` inside
-/// `'…'` as an escaped quote or not (`backslash`).
-fn secret_spans(sql: &str, backslash: bool) -> Vec<(usize, usize, Option<u8>)> {
-    let b = sql.as_bytes();
-    let n = b.len();
-    let word_at = |i: usize| -> Option<(usize, usize)> {
-        if i >= n || !(b[i].is_ascii_alphabetic() || b[i] == b'_') || (i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-            return None;
-        }
-        let mut j = i;
-        while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-            j += 1;
-        }
-        Some((i, j))
-    };
-    // Whitespace and comments (`identified by -- c\n 'pw'`).
-    let skip_ws = |mut i: usize| {
-        loop {
-            while i < n && b[i].is_ascii_whitespace() {
-                i += 1;
+/// A secret to hide: its start and end, and its quote (`'***'`) or none
+/// (`***`, a bare word or the text of a dollar-quoted string).
+type Span = (usize, usize, Option<u8>);
+
+/// How quoted text is read: `\'` in `'…'` as an escaped quote or not
+/// (`backslash`: MySQL, Postgres `E'…'`, DuckDB), `\"` in `"…"` too or not
+/// (`backslash_double`: MySQL; Postgres and DuckDB names don't escape), and
+/// `$$…$$` / `$tag$…$tag$` as quoted text or not (`dollar`: Postgres,
+/// DuckDB, Snowflake).
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    backslash: bool,
+    backslash_double: bool,
+    dollar: bool,
+    /// `[name]` as a quoted name (SQL Server, SQLite) and `q'[…]'` as
+    /// quoted text (Oracle): `[it's]` and `q'[it's]'` open no string.
+    brackets: bool,
+    /// `#` starts a comment to the end of the line (MySQL, ClickHouse):
+    /// `# don't` opens no string. MySQL's other comments go with it: `--`
+    /// is one only before a space (`5--1` is arithmetic), and `/*!…*/` is
+    /// code the server runs (only its `/*!80000` opener is a comment).
+    hash: bool,
+    /// `/* … */` comments nest (Postgres): `/* a /* b */ ' */` is one comment.
+    nested: bool,
+}
+
+impl Reading {
+    /// `backslash`: none, in `'…'` only, or in `'…'` and `"…"`.
+    const fn new(backslash: (bool, bool), dollar: bool) -> Self {
+        Self { backslash: backslash.0, backslash_double: backslash.1, dollar, brackets: false, hash: false, nested: false }
+    }
+
+    /// Every reading. The last two are for the servers their syntax
+    /// belongs to (neither reads dollar quotes; SQL Server and Oracle no
+    /// backslash escapes, MySQL and ClickHouse do); they are extra
+    /// readings, so `a[1]`, `#temp` and `a # b` are still read as on the
+    /// other servers by the first six. Backslashes escape in `'…'` only
+    /// (Postgres `E'…'`, DuckDB) or in both quotes (MySQL): `E'\''` then
+    /// `"c\"` ends the name on the first and not on the second.
+    const ALL: [Self; 9] = [
+        Self::new((false, false), true),
+        Self::new((true, false), true),
+        Self::new((true, true), true),
+        Self::new((false, false), false),
+        Self::new((true, false), false),
+        Self::new((true, true), false),
+        Self { brackets: true, ..Self::new((false, false), false) },
+        Self { hash: true, ..Self::new((true, true), false) },
+        Self { nested: true, ..Self::new((false, false), true) },
+    ];
+}
+
+/// What a token is, as redaction reads SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Spaces; `newline` when one of them ends a line.
+    Space {
+        newline: bool,
+    },
+    Comment,
+    /// A name or keyword: ASCII letters, digits and `_`, not led by a digit.
+    Word,
+    /// Quoted text, `'…'`, `"…"` or `` `…` ``, with `E`/`N` before `'…'`.
+    /// `open` is its opening quote (after the prefix).
+    Quoted {
+        quote: u8,
+        open: usize,
+    },
+    /// `$$…$$` / `$tag$…$tag$`: where its text starts and ends.
+    Dollar {
+        body: usize,
+        body_end: usize,
+    },
+    /// Anything else: one character, or a run of digits.
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Token {
+    kind: Kind,
+    start: usize,
+    end: usize,
+}
+
+/// The tokens every secret rule reads, in one [`Reading`]: where comments
+/// and quoted text start and end, and what is a word. Tokens are read on
+/// demand from any token boundary, so a rule that skips a bare value
+/// (`pw#1$x`) goes on from where it ends.
+struct Lexer<'a> {
+    sql: &'a str,
+    b: &'a [u8],
+    reading: Reading,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(sql: &'a str, reading: Reading) -> Self {
+        Self { sql, b: sql.as_bytes(), reading }
+    }
+
+    fn len(&self) -> usize {
+        self.b.len()
+    }
+
+    /// The token starting at byte `i` (`i` < the length).
+    fn at(&self, i: usize) -> Token {
+        let (b, n) = (self.b, self.b.len());
+        let c = b[i];
+        let tok = |kind, end| Token { kind, start: i, end };
+        if c.is_ascii_whitespace() {
+            let mut j = i;
+            let mut newline = false;
+            while j < n && b[j].is_ascii_whitespace() {
+                newline |= b[j] == b'\n';
+                j += 1;
             }
-            if i + 1 < n && b[i] == b'-' && b[i + 1] == b'-' {
-                i = sql[i..].find('\n').map_or(n, |k| i + k + 1);
-            } else if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
-                i = sql[i + 2..].find("*/").map_or(n, |k| i + 2 + k + 2);
+            return tok(Kind::Space { newline }, j);
+        }
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        match c {
+            // MySQL: `--` is a comment only before a space or the end (`5--1` is 5 - -1).
+            b'-' if b.get(i + 1) == Some(&b'-') && !(self.reading.hash && b.get(i + 2).is_some_and(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())) => {
+                tok(Kind::Comment, self.sql[i..].find('\n').map_or(n, |k| i + k))
+            }
+            // MySQL runs `/*!80000 … */`: only the opener is a comment, the
+            // rest is read as SQL (its `*/` as two characters).
+            b'/' if self.reading.hash && b.get(i + 1) == Some(&b'*') && b.get(i + 2) == Some(&b'!') => {
+                let mut j = i + 3;
+                while j < n && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                tok(Kind::Comment, j)
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => tok(Kind::Comment, self.comment_end(i)),
+            b'\'' | b'"' | b'`' => {
+                let escapes = match c {
+                    b'\'' => self.reading.backslash,
+                    b'"' => self.reading.backslash_double,
+                    _ => false,
+                };
+                tok(Kind::Quoted { quote: c, open: i }, self.quoted_end(i, escapes))
+            }
+            b'#' if self.reading.hash => tok(Kind::Comment, self.sql[i..].find('\n').map_or(n, |k| i + k)),
+            // `[name]` on one line, `]]` an escaped bracket; an array
+            // subscript or a `[` that never closes is one character.
+            b'[' if self.reading.brackets => match self.bracket_end(i) {
+                Some(end) => tok(Kind::Quoted { quote: b'[', open: i }, end),
+                None => tok(Kind::Other, i + 1),
+            },
+            // Read for a closing tag only where `$` quotes: elsewhere every
+            // `$` would search the rest of the text (`$t1$ $t2$ …` quadratic).
+            b'$' => match self.reading.dollar.then(|| dollar_literal(self.sql, i)).flatten() {
+                Some((body, body_end, end)) => tok(Kind::Dollar { body, body_end }, end),
+                None => tok(Kind::Other, i + 1),
+            },
+            c if ident(c) => {
+                let mut j = i;
+                while j < n && ident(b[j]) {
+                    j += 1;
+                }
+                if c.is_ascii_digit() {
+                    return tok(Kind::Other, j);
+                }
+                // E'…' (Postgres, backslashes escape), N'…' (SQL Server).
+                if j == i + 1 && matches!(c, b'E' | b'e' | b'N' | b'n') && b.get(j) == Some(&b'\'') {
+                    return tok(Kind::Quoted { quote: b'\'', open: j }, self.quoted_end(j, self.reading.backslash));
+                }
+                // A prefix written against its quote: raw strings r'…' (Databricks,
+                // BigQuery: backslashes don't escape), bytes b'…' / rb'…', hex
+                // x'…', and MySQL's character set introducer `_utf8mb4'…'`.
+                if let Some(&q @ (b'\'' | b'"')) = b.get(j) {
+                    let prefix = self.sql[i..j].to_ascii_lowercase();
+                    let raw = matches!(prefix.as_str(), "r" | "rb" | "br");
+                    if raw || prefix == "b" || prefix == "x" || (c == b'_' && j > i + 1) {
+                        let escapes = !raw && if q == b'\'' { self.reading.backslash } else { self.reading.backslash_double };
+                        return tok(Kind::Quoted { quote: q, open: j }, self.quoted_end(j, escapes));
+                    }
+                }
+                // Oracle q'[…]', q'{…}', q'!…!' (and nq'…'): its text is read
+                // like a dollar-quoted one.
+                if self.reading.brackets
+                    && b.get(j) == Some(&b'\'')
+                    && matches!(self.sql[i..j].to_ascii_lowercase().as_str(), "q" | "nq")
+                    && let Some((body, body_end, end)) = self.q_quote(j)
+                {
+                    return tok(Kind::Dollar { body, body_end }, end);
+                }
+                tok(Kind::Word, j)
+            }
+            // One character (a whole UTF-8 one, so slices stay on boundaries).
+            _ => tok(Kind::Other, i + self.sql[i..].chars().next().map_or(1, char::len_utf8)),
+        }
+    }
+
+    /// The end of the `/* … */` comment at `i`, after its `*/` (nested ones
+    /// counted when the reading nests them); unterminated: the end.
+    fn comment_end(&self, i: usize) -> usize {
+        let (b, n) = (self.b, self.b.len());
+        if !self.reading.nested {
+            return self.sql[i + 2..].find("*/").map_or(n, |k| i + 4 + k);
+        }
+        let (mut depth, mut j) = (0usize, i);
+        while j + 1 < n {
+            if b[j] == b'/' && b[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if b[j] == b'*' && b[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    return j;
+                }
             } else {
-                return i;
+                j += 1;
             }
         }
-    };
-    // End of the quoted literal starting at `i` (doubled quotes escape).
-    let literal_end = |i: usize| -> usize {
+        n
+    }
+
+    /// The end of the quoted text at `i`, after its closing quote (doubled
+    /// quotes escape; `\` too when `escapes`); unterminated: the end.
+    fn quoted_end(&self, i: usize, escapes: bool) -> usize {
+        let (b, n) = (self.b, self.b.len());
         let q = b[i];
         let mut j = i + 1;
         while j < n {
-            if backslash && b[j] == b'\\' && q == b'\'' && j + 1 < n {
+            if escapes && b[j] == b'\\' && j + 1 < n {
                 j += 2;
                 continue;
             }
@@ -147,163 +513,193 @@ fn secret_spans(sql: &str, backslash: bool) -> Vec<(usize, usize, Option<u8>)> {
             j += 1;
         }
         n
-    };
-    let lower = |s: usize, e: usize| sql[s..e].to_ascii_lowercase();
-    let bare_end = |mut j: usize| {
-        while j < n && !b[j].is_ascii_whitespace() && !matches!(b[j], b';' | b',' | b')' | b'\'' | b'"') {
+    }
+
+    /// The end of the bracketed name at `i` (`[`), after its `]`: on one
+    /// line and at most 130 bytes (a name is at most 128 characters long).
+    fn bracket_end(&self, i: usize) -> Option<usize> {
+        let b = self.b;
+        let mut j = i + 1;
+        while j < b.len() && j < i + 130 && b[j] != b'\n' {
+            if b[j] == b']' {
+                if b.get(j + 1) == Some(&b']') {
+                    j += 2;
+                    continue;
+                }
+                return (j > i + 1).then_some(j + 1);
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// Oracle's `q'<d>…<d>'` whose `'` is at `i`: the start and end of its
+    /// text and the end of the literal (unterminated: the end of the SQL).
+    fn q_quote(&self, i: usize) -> Option<(usize, usize, usize)> {
+        let open = self.sql[i + 1..].chars().next().filter(|c| !c.is_whitespace() && *c != '\'')?;
+        let close = match open {
+            '[' => ']',
+            '{' => '}',
+            '(' => ')',
+            '<' => '>',
+            c => c,
+        };
+        let body = i + 1 + open.len_utf8();
+        let n = self.len();
+        Some(match self.sql[body..].find(&format!("{close}'")) {
+            Some(k) => (body, body + k, body + k + close.len_utf8() + 1),
+            None => (body, n, n),
+        })
+    }
+
+    /// The next token from `i` that isn't space or a comment.
+    fn next(&self, mut i: usize) -> Option<Token> {
+        while i < self.len() {
+            let t = self.at(i);
+            match t.kind {
+                Kind::Space { .. } | Kind::Comment => i = t.end,
+                _ => return Some(t),
+            }
+        }
+        None
+    }
+
+    /// The word `t` in lower case; empty for other tokens.
+    fn word(&self, t: Token) -> String {
+        if t.kind == Kind::Word { self.sql[t.start..t.end].to_ascii_lowercase() } else { String::new() }
+    }
+
+    /// Is `t` the one-character token `c`?
+    fn is(&self, t: Token, c: u8) -> bool {
+        t.kind == Kind::Other && t.end == t.start + 1 && self.b[t.start] == c
+    }
+
+    /// The end of a bare value at `i`: up to a space, `;`, `,`, `)` or a quote.
+    fn bare_end(&self, mut j: usize) -> usize {
+        let b = self.b;
+        while j < b.len() && !b[j].is_ascii_whitespace() && !matches!(b[j], b';' | b',' | b')' | b'\'' | b'"') {
             j += 1;
         }
         j
-    };
-    // Spans (start, end, quote) to replace.
-    let mut cut: Vec<(usize, usize, Option<u8>)> = positional_secrets(sql);
+    }
+}
+
+/// How deep SQL inside quoted text is read (a body in a string in a body…).
+const MAX_DEPTH: usize = 8;
+
+/// Spans of the secrets in `sql`, in one reading of its quotes. `depth`:
+/// how many quoted texts this SQL is inside.
+fn secret_spans(sql: &str, reading: Reading, depth: usize) -> Vec<Span> {
+    let lx = Lexer::new(sql, reading);
+    let mut cut = positional_secrets(&lx);
     let mut i = 0;
-    while i < n {
-        match b[i] {
+    while i < lx.len() {
+        let t = lx.at(i);
+        i = t.end;
+        match t.kind {
             // A string can hold SQL that runs (`EXECUTE 'alter role r
             // password ''pw'''`, `EXECUTE IMMEDIATE '…'`): read inside it too.
-            b'\'' => {
-                let end = literal_end(i);
-                cut.extend(nested_spans(sql, i, end, backslash));
-                i = end;
-                continue;
-            }
-            b'"' | b'`' => {
-                i = literal_end(i);
-                continue;
-            }
-            b'-' if i + 1 < n && b[i + 1] == b'-' => {
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if i + 1 < n && b[i + 1] == b'*' => {
-                i = sql[i + 2..].find("*/").map(|k| i + 4 + k).unwrap_or(n);
-                continue;
-            }
+            Kind::Quoted { quote: b'\'', open } if depth < MAX_DEPTH => cut.extend(nested_spans(sql, open, t.end, reading, depth + 1)),
             // `$$Bob's table$$`: one literal, its quote is text. Its body is
             // read on its own (a function or `DO` body holds statements).
-            b'$' if dollar_literal(sql, i).is_some() => {
-                let (tag_end, body_end, end) = dollar_literal(sql, i).unwrap_or((n, n, n));
-                cut.extend(secret_spans(&sql[tag_end..body_end], backslash).into_iter().map(|(s, e, q)| (s + tag_end, e + tag_end, q)));
-                i = end;
-                continue;
+            Kind::Dollar { body, body_end } if depth < MAX_DEPTH => {
+                cut.extend(secret_spans(&sql[body..body_end], reading, depth + 1).into_iter().map(|(s, e, q)| (s + body, e + body, q)));
+            }
+            Kind::Word => {
+                if let Some(end) = secret_after(&lx, t, &mut cut) {
+                    i = end;
+                }
             }
             _ => {}
         }
-        let Some((s, e)) = word_at(i) else {
-            i += 1;
-            continue;
-        };
-        let w = lower(s, e);
-        let mut value_at = None;
-        let mut bare_ok = false;
-        if w == "identified" {
-            // IDENTIFIED BY x | IDENTIFIED WITH plugin (BY|AS) x
-            let mut j = skip_ws(e);
-            if let Some((s2, e2)) = word_at(j) {
-                match lower(s2, e2).as_str() {
-                    "by" => {
-                        value_at = Some(skip_ws(e2));
-                        bare_ok = true;
-                    }
-                    "with" => {
-                        j = skip_ws(e2);
-                        if let Some((_, e3)) = word_at(j).or_else(|| (j < n && matches!(b[j], b'\'' | b'"' | b'`')).then(|| (j, literal_end(j)))) {
-                            j = skip_ws(e3);
-                            if let Some((s4, e4)) = word_at(j)
-                                && matches!(lower(s4, e4).as_str(), "by" | "as")
-                            {
-                                value_at = Some(skip_ws(e4));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if SECRET_WORDS.contains(&w.as_str()) {
-            let mut j = skip_ws(e);
-            // SET PASSWORD FOR 'bob'@'%' = 'x': the account, then `=`.
-            if let Some((s2, e2)) = word_at(j)
-                && lower(s2, e2) == "for"
-            {
-                let mut k = e2;
-                while k < n && !matches!(b[k], b'=' | b';' | b'\n') {
-                    k = if matches!(b[k], b'\'' | b'"' | b'`') { literal_end(k) } else { k + 1 };
-                }
-                j = k;
-            }
-            if j < n && b[j] == b'=' {
-                j = skip_ws(j + 1);
-            }
-            // SET PASSWORD = PASSWORD('x')
-            if let Some((s2, e2)) = word_at(j).filter(|(s2, e2)| lower(*s2, *e2) == "password") {
-                let _ = s2;
-                j = skip_ws(e2);
-            }
-            if j < n && b[j] == b'(' {
-                j = skip_ws(j + 1);
-            }
-            value_at = Some(j);
-        }
-        // Oracle `IDENTIFIED BY VALUES 'hash'`: the hash, not the word.
-        if bare_ok
-            && let Some(v) = value_at
-            && let Some((s2, e2)) = word_at(v)
-            && lower(s2, e2) == "values"
-        {
-            value_at = Some(skip_ws(e2));
-            bare_ok = false;
-        }
-        if let Some(mut v) = value_at.filter(|v| *v < n) {
-            // E'…' (Postgres, backslash escapes), N'…' (SQL Server): the
-            // literal after the prefix ([`literal_end`] skips `\'` and `''`).
-            if v + 1 < n && matches!(b[v], b'E' | b'e' | b'N' | b'n') && b[v + 1] == b'\'' {
-                v += 1;
-            }
-            // Oracle `IDENTIFIED BY new REPLACE old`: the old password too.
-            let replaced = |end: usize, cut: &mut Vec<(usize, usize, Option<u8>)>| -> usize {
-                let j = skip_ws(end);
-                let Some((_, e2)) = word_at(j).filter(|(s2, e2)| w == "identified" && lower(*s2, *e2) == "replace") else { return end };
-                let v = skip_ws(e2);
-                if v < n && matches!(b[v], b'\'' | b'"') {
-                    let e = literal_end(v);
-                    cut.push((v, e, Some(b[v])));
-                    return e;
-                }
-                let e = bare_end(v);
-                if e > v {
-                    cut.push((v, e, None));
-                    return e;
-                }
-                end
-            };
-            if matches!(b[v], b'\'' | b'"') {
-                let end = literal_end(v);
-                cut.push((v, end, Some(b[v])));
-                i = replaced(end, &mut cut);
-                continue;
-            }
-            // `$$secret$$` / `$tag$secret$tag$` (Postgres dollar quotes): the
-            // text between the tags; unterminated: to the end.
-            if let Some((tag_end, body_end, end)) = dollar_literal(sql, v) {
-                cut.push((tag_end, body_end, None));
-                i = end;
-                continue;
-            }
-            // A bare password runs to whitespace or the end of the statement
-            // (Oracle allows `#` and `$` in one: `pw#1$x`).
-            if bare_ok && (word_at(v).is_some() || b[v] >= 0x80) {
-                let e2 = bare_end(v);
-                cut.push((v, e2, None));
-                i = replaced(e2, &mut cut);
-                continue;
-            }
-        }
-        i = e;
     }
     cut
+}
+
+/// The rules for a secret after a word: `IDENTIFIED BY x`, `IDENTIFIED WITH
+/// plugin BY|AS x`, `IDENTIFIED BY VALUES 'hash'`, `… REPLACE old`, and a
+/// [`SECRET_WORDS`] word then `[FOR account =] [=] [PASSWORD] [(]` and the
+/// value. The secret's span goes to `cut`; returns where reading goes on.
+fn secret_after(lx: &Lexer, word: Token, cut: &mut Vec<Span>) -> Option<usize> {
+    let w = lx.word(word);
+    let identified = w == "identified";
+    // The value's token, and whether it may be a bare word.
+    let (value, bare) = if identified {
+        let next = lx.next(word.end)?;
+        match lx.word(next).as_str() {
+            "by" => {
+                let v = lx.next(next.end)?;
+                // Oracle `IDENTIFIED BY VALUES 'hash'`: the hash, not the word.
+                if lx.word(v) == "values" { (lx.next(v.end)?, false) } else { (v, true) }
+            }
+            "with" => {
+                let plugin = lx.next(next.end).filter(|t| matches!(t.kind, Kind::Word | Kind::Quoted { .. }))?;
+                let by = lx.next(plugin.end).filter(|t| matches!(lx.word(*t).as_str(), "by" | "as"))?;
+                (lx.next(by.end)?, false)
+            }
+            _ => return None,
+        }
+    } else if SECRET_WORDS.contains(&w.as_str()) {
+        let mut j = lx.next(word.end)?;
+        // SET PASSWORD FOR 'bob'@'%' = 'x': the account, then `=` on the same line.
+        if lx.word(j) == "for" {
+            let mut k = j.end;
+            // An account is a few tokens (`'bob'@'%'`): no further.
+            let mut left = 32;
+            j = loop {
+                left -= 1;
+                let t = (left > 0 && k < lx.len()).then(|| lx.at(k))?;
+                if lx.is(t, b';') || t.kind == (Kind::Space { newline: true }) {
+                    return None;
+                }
+                if lx.is(t, b'=') {
+                    break t;
+                }
+                k = t.end;
+            };
+        }
+        if lx.is(j, b'=') {
+            j = lx.next(j.end)?;
+        }
+        // SET PASSWORD = PASSWORD('x')
+        if lx.word(j) == "password" {
+            j = lx.next(j.end)?;
+        }
+        if lx.is(j, b'(') {
+            j = lx.next(j.end)?;
+        }
+        (j, false)
+    } else {
+        return None;
+    };
+    let end = take_value(lx, value, bare, cut)?;
+    // Oracle `IDENTIFIED BY new REPLACE old`: the old password too.
+    if identified
+        && let Some(r) = lx.next(end).filter(|t| lx.word(*t) == "replace")
+        && let Some(old) = lx.next(r.end)
+        && let Some(end) = take_value(lx, old, true, cut)
+    {
+        return Some(end);
+    }
+    Some(end)
+}
+
+/// Hides the value at `v`: a quoted string (an unterminated one to the
+/// end), the text of a dollar-quoted one, or (when `bare`) a bare word up
+/// to a space or the end of the statement (Oracle allows `#` and `$` in
+/// one: `pw#1$x`). Returns its end; `None` when `v` is none of these.
+fn take_value(lx: &Lexer, v: Token, bare: bool, cut: &mut Vec<Span>) -> Option<usize> {
+    match v.kind {
+        Kind::Quoted { quote: quote @ (b'\'' | b'"'), open } => cut.push((open, v.end, Some(quote))),
+        Kind::Dollar { body, body_end } => cut.push((body, body_end, None)),
+        Kind::Word | Kind::Other if bare && (v.kind == Kind::Word || lx.b[v.start] >= 0x80 || lx.b[v.start].is_ascii_digit()) => {
+            let end = lx.bare_end(v.start);
+            cut.push((v.start, end, None));
+            return Some(end);
+        }
+        _ => return None,
+    }
+    Some(v.end)
 }
 
 /// Secrets in the SQL a `'…'` literal holds (`sql[start..end]`, quotes
@@ -311,7 +707,8 @@ fn secret_spans(sql: &str, backslash: bool) -> Vec<(usize, usize, Option<u8>)> {
 /// quote, scanned like any SQL, and the spans mapped back to `sql`. A
 /// secret that was a quoted literal inside becomes `''***''` in place, so
 /// the outer string still ends where it did.
-fn nested_spans(sql: &str, start: usize, end: usize, backslash: bool) -> Vec<(usize, usize, Option<u8>)> {
+fn nested_spans(sql: &str, start: usize, end: usize, reading: Reading, depth: usize) -> Vec<Span> {
+    let backslash = reading.backslash;
     let b = sql.as_bytes();
     let body_end = if end > start + 1 && end <= b.len() && b[end - 1] == b'\'' { end - 1 } else { end.min(b.len()) };
     // Only a string that reads as a statement: data that merely mentions a
@@ -337,7 +734,7 @@ fn nested_spans(sql: &str, start: usize, end: usize, backslash: bool) -> Vec<(us
     at.push(body_end);
     let Ok(inner) = String::from_utf8(inner) else { return Vec::new() };
     let ib = inner.as_bytes();
-    secret_spans(&inner, backslash)
+    secret_spans(&inner, reading, depth)
         .into_iter()
         .filter_map(|(s, e, q)| {
             // A quoted secret: its text between the quotes, unquoted (an
@@ -351,119 +748,137 @@ fn nested_spans(sql: &str, start: usize, end: usize, backslash: bool) -> Vec<(us
 
 /// Quoted arguments of calls in [`POSITIONAL_SECRETS`] that hold a secret:
 /// `s3(url, key, 'secret')`, `exec sp_addlinkedsrvlogin 'S', 'false', NULL,
-/// 'u', 'pw'`. Spans as in [`redact_secrets`] (inside the quotes).
-fn positional_secrets(sql: &str) -> Vec<(usize, usize, Option<u8>)> {
-    let b = sql.as_bytes();
-    let n = b.len();
-    let quoted_end = |i: usize| -> usize {
-        let q = b[i];
-        let mut j = i + 1;
-        while j < n {
-            if b[j] == q {
-                if j + 1 < n && b[j + 1] == q {
-                    j += 2;
-                    continue;
-                }
-                return j + 1;
-            }
-            j += 1;
-        }
-        n
-    };
+/// 'u', 'pw'`. A function's arguments are in parentheses; a procedure's
+/// follow a space and run to the end of the line or statement (they may
+/// start on the next line). Dollar-quoted bodies are read by
+/// [`secret_spans`] on their own.
+fn positional_secrets(lx: &Lexer) -> Vec<Span> {
+    /// A call being read: its secret arguments, how many it needs, and
+    /// the arguments so far.
+    struct Call {
+        secret: &'static [usize],
+        min: usize,
+        /// A session token's place, unless a format is there ([`SESSION_TOKEN_AFTER_SECRET`]).
+        token: Option<usize>,
+        parens: bool,
+        args: Vec<(usize, usize)>,
+        start: usize,
+        depth: i32,
+        named: bool,
+    }
+    let n = lx.len();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < n {
-        match b[i] {
-            b'\'' | b'"' | b'`' => {
-                i = quoted_end(i);
-                continue;
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                i = sql[i..].find('\n').map_or(n, |k| i + k);
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = sql[i + 2..].find("*/").map_or(n, |k| i + 4 + k);
-                continue;
-            }
-            c if (c.is_ascii_alphabetic() || c == b'_') && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) => {}
-            _ => {
-                i += 1;
-                continue;
-            }
+    let mut close = |mut c: Call, end: usize| {
+        c.args.push((c.start, end));
+        // A call with a named argument (`@rmtpassword = …`) is left to [`redact_key_values`].
+        if c.named || c.args.len() < c.min {
+            return;
         }
-        let mut e = i;
-        while e < n && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
-            e += 1;
-        }
-        let name = sql[i..e].to_ascii_lowercase();
-        let Some((_, secret, min)) = POSITIONAL_SECRETS.iter().find(|(f, ..)| *f == name) else {
-            i = e;
-            continue;
+        // The quoted argument `k`: its span and its text.
+        let quoted = |k: usize| {
+            let &(s, e) = c.args.get(k)?;
+            let mut a = s;
+            // Past spaces and comments (`NULL, /* user */ 'u', -- pw\n 'pw'`).
+            while a < e && matches!(lx.at(a).kind, Kind::Space { .. } | Kind::Comment) {
+                a = lx.at(a).end;
+            }
+            if a >= e {
+                return None;
+            }
+            let t = lx.at(a);
+            let Kind::Quoted { quote: quote @ (b'\'' | b'"'), open } = t.kind else { return None };
+            let close = if t.end > open + 1 && lx.b[t.end - 1] == quote { t.end - 1 } else { t.end };
+            Some(((open, t.end, Some(quote)), &lx.b[open + 1..close]))
         };
-        let mut j = e;
-        while j < n && b[j].is_ascii_whitespace() {
-            j += 1;
+        for &k in c.secret {
+            out.extend(quoted(k).map(|(span, _)| span));
         }
-        // A function's arguments are in parentheses; a procedure's run to
-        // the end of the line or statement (they may start on the next line).
-        let parens = b.get(j) == Some(&b'(');
-        if !parens && (j == e || !name.starts_with("sp_")) {
-            i = e;
-            continue;
+        if let Some((span, text)) = c.token.and_then(quoted)
+            && !CLICKHOUSE_FORMATS.iter().any(|f| f.as_bytes().eq_ignore_ascii_case(text))
+        {
+            out.push(span);
         }
-        if parens {
-            j += 1;
+    };
+    // The calls open at this point, the innermost last: a call in an
+    // argument of another (`s3(url, id, aes_decrypt(c, 'key'))`) is read too.
+    let mut open: Vec<Call> = Vec::new();
+    // How many of them are function calls (in parentheses): kept as a
+    // count, as a procedure name checks it each time (`sp_password` over
+    // and over on one line opens a call each).
+    let mut paren_calls = 0usize;
+    let mut i = 0;
+    // The last token that wasn't space or a comment was a `,`.
+    let mut after_comma = false;
+    while i < n {
+        let t = lx.at(i);
+        i = t.end;
+        if !matches!(t.kind, Kind::Space { .. } | Kind::Comment) {
+            after_comma = lx.is(t, b',');
         }
-        // Arguments: (start, end) of each, top-level commas between.
-        let mut args: Vec<(usize, usize)> = Vec::new();
-        let (mut start, mut depth, mut named) = (j, 0i32, false);
-        while j < n {
-            match b[j] {
-                b'\'' | b'"' | b'`' => {
-                    j = quoted_end(j);
+        match t.kind {
+            Kind::Word => {
+                let name = lx.word(t);
+                let Some(&(_, secret, min)) = POSITIONAL_SECRETS.iter().find(|(f, ..)| *f == name) else { continue };
+                let mut j = t.end;
+                let spaced = j < n && matches!(lx.at(j).kind, Kind::Space { .. });
+                if spaced {
+                    j = lx.at(j).end;
+                }
+                let parens = j < n && lx.is(lx.at(j), b'(');
+                if !parens && (!spaced || !name.starts_with("sp_")) {
                     continue;
                 }
-                // Comments aren't arguments (`… 'pw' -- x=1` names nothing).
-                b'-' if b.get(j + 1) == Some(&b'-') => {
-                    j = sql[j..].find('\n').map_or(n, |k| j + k);
+                // A procedure is a statement of its own, never an argument.
+                if !parens && paren_calls > 0 {
                     continue;
                 }
-                b'/' if b.get(j + 1) == Some(&b'*') => {
-                    j = sql[j + 2..].find("*/").map_or(n, |k| j + 4 + k);
-                    continue;
+                if parens {
+                    j += 1;
+                    paren_calls += 1;
                 }
-                b'(' => depth += 1,
-                b')' if depth > 0 => depth -= 1,
-                b')' if parens => break,
-                b'\n' | b';' if !parens => break,
-                b',' if depth == 0 => {
-                    args.push((start, j));
-                    start = j + 1;
-                }
-                b'=' | b'@' if depth == 0 => named = true,
-                _ => {}
+                let token = SESSION_TOKEN_AFTER_SECRET.contains(&name.as_ref()).then(|| secret[0] + 1);
+                open.push(Call { secret, min, token, parens, args: Vec::new(), start: j, depth: 0, named: false });
+                i = j;
             }
-            j += 1;
-        }
-        args.push((start, j.min(n)));
-        if !named && args.len() >= *min {
-            for &k in secret.iter() {
-                let Some(&(s, e)) = args.get(k) else { continue };
-                let mut s = s;
-                while s < e && b[s].is_ascii_whitespace() {
-                    s += 1;
-                }
-                if s + 1 < e && matches!(b[s], b'N' | b'n' | b'E' | b'e') && b[s + 1] == b'\'' {
-                    s += 1;
-                }
-                if s < e && matches!(b[s], b'\'' | b'"') {
-                    let end = quoted_end(s);
-                    out.push((s, end, Some(b[s])));
+            // A procedure's arguments end with the line, and what is open
+            // in them with it (only procedures are below a procedure), unless
+            // they go on: a comma ends the line (before a comment, too) or
+            // starts the next one.
+            Kind::Space { newline: true } if open.first().is_some_and(|c| !c.parens) && !after_comma && !lx.next(t.end).is_some_and(|x| lx.is(x, b',')) => {
+                while let Some(c) = open.pop() {
+                    paren_calls -= usize::from(c.parens);
+                    close(c, t.start);
                 }
             }
+            Kind::Other if lx.b[t.start] == b';' && open.first().is_some_and(|c| !c.parens) => {
+                while let Some(c) = open.pop() {
+                    paren_calls -= usize::from(c.parens);
+                    close(c, t.start);
+                }
+            }
+            Kind::Other => {
+                let Some(c) = open.last_mut() else { continue };
+                match lx.b[t.start] {
+                    b'(' => c.depth += 1,
+                    b')' if c.depth > 0 => c.depth -= 1,
+                    b')' if c.parens => {
+                        paren_calls -= 1;
+                        close(open.pop().expect("checked"), t.start);
+                    }
+                    b',' if c.depth == 0 => {
+                        c.args.push((c.start, t.start));
+                        c.start = t.end;
+                    }
+                    b'=' | b'@' if c.depth == 0 => c.named = true,
+                    _ => {}
+                }
+            }
+            _ => {}
         }
-        i = j;
+    }
+    // Calls that never close run to the end.
+    while let Some(c) = open.pop() {
+        close(c, n);
     }
     out
 }
@@ -506,20 +921,40 @@ fn dollar_literal(sql: &str, i: usize) -> Option<(usize, usize, usize)> {
 /// (`u:1234?a=b@h/db`), a port and query otherwise (`h:5432?mail=a@b.com`).
 /// When in doubt the text is hidden: `https://h:8443/a@b` loses `8443/a`.
 pub fn redact_url_passwords(text: &str) -> String {
-    let stop = |c: char| matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')');
     let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (start, end) in url_password_spans(text) {
+        out.push_str(&text[from..start]);
+        out.push_str("***");
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// Where [`redact_url_passwords`] finds the passwords of `text`'s URLs: the
+/// byte range from after the user's colon to the `@` that ends the
+/// password, in order.
+pub fn url_password_spans(text: &str) -> Vec<(usize, usize)> {
+    let stop = |c: char| matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')');
+    let mut out = Vec::new();
     let mut rest = text;
+    // The next `@`, `://` and line end from a point on, remembered: the
+    // point only moves on, so the text is searched once (searching from each
+    // URL to the end was quadratic: `"a://b:c ".repeat(n)`).
+    let (mut next_at, mut next_scheme, mut next_line) = (Next::default(), Next::default(), Next::default());
     while let Some(i) = rest.find("://") {
         let start = i + 3;
-        out.push_str(&rest[..start]);
         rest = &rest[start..];
+        // Where `rest` starts in `text`.
+        let base = text.len() - rest.len();
         // The URL as written in the text: up to a space, a quote or a bracket.
         let token = rest.find(|c: char| stop(c) || c.is_whitespace()).unwrap_or(rest.len());
         let Some(colon) = userinfo_colon(&rest[..token]) else { continue };
         let after = &rest[colon + 1..token];
         // JDBC URLs (`jdbc:sqlserver://host:1433;user=me@corp`) put `;key=value`
         // parameters after the port.
-        let scheme = out[..out.len() - 3].rsplit(|c: char| c.is_whitespace() || stop(c)).next().unwrap_or("");
+        let scheme = text[..base - 3].rsplit(|c: char| c.is_whitespace() || stop(c)).next().unwrap_or("");
         let jdbc = scheme.to_ascii_lowercase().starts_with("jdbc:");
         // `host:5432`, `host:5432/db`, `host:5432?x`, JDBC `host:1433;db=x`,
         // or a port ending a sentence (`localhost:8080, or …`) when the next
@@ -567,9 +1002,12 @@ pub fn redact_url_passwords(text: &str) -> String {
             // `u:pa ss@h`: a password with a space in it, up to the next `@`
             // on the line (the last `@` of that word), not into another URL.
             None if !port => {
-                let line = rest.find(|c: char| stop(c) || matches!(c, '\n' | '\r')).unwrap_or(rest.len());
+                let from = base + token;
+                let line = next_line.find(text, from, |s| s.find(|c: char| stop(c) || matches!(c, '\n' | '\r'))).unwrap_or(text.len()) - base;
                 let more = &rest[token..line];
-                more.find('@').filter(|a| !more[..*a].contains("://")).and_then(|a| {
+                let a = next_at.find(text, from, |s| s.find('@')).map(|a| a - from).filter(|&a| a < more.len());
+                let scheme = next_scheme.find(text, from, |s| s.find("://")).map(|k| k - from);
+                a.filter(|&a| scheme.is_none_or(|k| k >= a)).and_then(|a| {
                     let word = more[a..].find(char::is_whitespace).map_or(more.len(), |w| a + w);
                     more[..word].rfind('@').map(|a| token + a)
                 })
@@ -586,13 +1024,29 @@ pub fn redact_url_passwords(text: &str) -> String {
             None => None,
         };
         if let Some(at) = at {
-            out.push_str(&rest[..colon + 1]);
-            out.push_str("***");
+            out.push((base + colon + 1, base + at));
             rest = &rest[at..];
         }
     }
-    out.push_str(rest);
     out
+}
+
+/// Where something next occurs in a text at or after a point that only
+/// moves on: found once, kept until the point passes it.
+#[derive(Default)]
+struct Next(Option<Option<usize>>);
+
+impl Next {
+    fn find(&mut self, text: &str, from: usize, search: impl Fn(&str) -> Option<usize>) -> Option<usize> {
+        match self.0 {
+            Some(None) => return None,
+            Some(Some(p)) if p >= from => return Some(p),
+            _ => {}
+        }
+        let found = search(&text[from..]).map(|k| from + k);
+        self.0 = Some(found);
+        found
+    }
 }
 
 /// Text up to the next whitespace.
@@ -832,7 +1286,20 @@ pub fn redact_key_values(text: &str) -> String {
             i = end;
             continue;
         }
-        if in_string.is_none() {
+        // Outside strings a bare value is kept (`where password = hash`),
+        // except where the text is a connection string, an environment
+        // variable or a URL, not SQL: the pair right after `;`
+        // (`Server=h;Password=pw;`), an upper-case prefixed name with no
+        // spaces (`PGPASSWORD=pw`, `MYSQL_PWD=pw`), a query parameter
+        // (`?access_token=t`). Always `name=value`, no space around `=`.
+        let tight = e < n && b[e] == b'=' && j > e && j < n && !b[j].is_ascii_whitespace();
+        let prev = text[..i].trim_end_matches([' ', '\t']).bytes().last();
+        let bare_here = tight
+            && (matches!(prev, Some(b';'))
+                || (i > 0 && matches!(b[i - 1], b'?' | b'&'))
+                || (text[i..e].bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                    && !matches!(name.as_str(), "password" | "passwd" | "pwd" | "secret" | "token")));
+        if in_string.is_none() && !bare_here {
             i = e;
             continue;
         }
@@ -894,6 +1361,51 @@ mod redaction_tests {
         ] {
             let out = redact_text(text);
             assert!(!out.contains(secret), "{text}\n→ {out}");
+        }
+        // Found by the 2026-11-13 review: settings and connection strings
+        // outside quotes (AI text), URL tokens, `\"` in a double-quoted
+        // password, and positional keys of encryption functions.
+        for (text, secret) in [
+            ("Use Server=db1;Database=app;User Id=sa;Password=pw10;", "pw10"),
+            ("conn: Host=h; Port=5432; Pwd=pw11", "pw11"),
+            ("run it with PGPASSWORD=pw12 psql -h db", "pw12"),
+            ("export MYSQL_PWD=pw13 && mysql", "pw13"),
+            ("AWS_SECRET_ACCESS_KEY=sk14 aws s3 ls", "sk14"),
+            ("GET https://api.x/v1/data?access_token=tok15&page=2", "tok15"),
+            ("see /cb?code=1&refresh_token=tok16", "tok16"),
+            ("create user u identified by \"p\\\"w17\"", "w17"),
+            ("select pgp_sym_encrypt(card, 'key18') from t", "key18"),
+            ("select pgp_sym_decrypt(col::bytea, 'key19')", "key19"),
+            ("insert into t values (aes_encrypt('data', 'key20'))", "key20"),
+        ] {
+            let out = redact_text(text);
+            assert!(!out.contains(secret), "{text}\n→ {out}");
+        }
+        // Found by reading every secret rule from one tokenizer: positional
+        // keys after a string the old per-rule scanners read differently
+        // (`$$…'…$$`, `E'\''`, `"\""`, a doubled quote), and the MySQL
+        // reading, where `$$` is not a quote.
+        for (text, secret) in [
+            ("comment on t is $$Bob's$$; select aes_encrypt('d', 'key21')", "key21"),
+            ("select E'a\\'b', s3('u', 'k', 'sk22')", "sk22"),
+            ("create user u identified by \"p\\\"w\"; select s3('u', 'k', 'sk23')", "sk23"),
+            ("select 'it''s', mysql('h', 'd', 't', 'u', 'pw24')", "pw24"),
+            ("select $$Bob's$$'; select s3('u', 'k', 'sk25')", "sk25"),
+        ] {
+            let out = redact_text(text);
+            assert!(!out.contains(secret), "{text}\n→ {out}");
+        }
+        // `REPLACE(` after a password is a function call, not the old password.
+        assert_eq!(redact_secrets("alter user u identified by pw replace(x, 'a', 'b')"), "alter user u identified by *** replace(x, 'a', 'b')");
+        // SQL comparing a column stays readable, outside quotes.
+        for sql in [
+            "select * from users where password = hash",
+            "select * from users where password=hash",
+            "update u set PASSWORD=crypt(x) where id = 1",
+            "select token, secret from t",
+            "select aes_encrypt(x) from t",
+        ] {
+            assert_eq!(redact_text(sql), sql);
         }
         // Text that only looks like it stays.
         assert_eq!(redact_text("select 'C:\\' as p, 1"), "select 'C:\\' as p, 1");
@@ -969,6 +1481,106 @@ mod redaction_tests {
             "select * from mysql_table where password_changed_at > now()",
             "select replace(name, 'a', 'b') from t",
             "exec sp_addlinkedsrvlogin @rmtsrvname = 'S', @useself = 'true'",
+        ] {
+            assert_eq!(redact_text(keep), keep);
+        }
+    }
+
+    /// ClickHouse `s3(url, key, secret, session_token, …)`: the token is
+    /// told from a format in that place by ClickHouse's format names.
+    #[test]
+    fn redacts_an_s3_session_token_but_not_a_format() {
+        for (sql, want) in [
+            ("select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'tok1', 'CSV')", "select * from s3('https://b.s3/k.csv', 'AKIA', '***', '***', 'CSV')"),
+            ("select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'tok1')", "select * from s3('https://b.s3/k.csv', 'AKIA', '***', '***')"),
+            (
+                "select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'tok1', 'CSV', 'a Int32', 'gzip')",
+                "select * from s3('https://b.s3/k.csv', 'AKIA', '***', '***', 'CSV', 'a Int32', 'gzip')",
+            ),
+            (
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', 'sk', 'tok1', 'Parquet')",
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', '***', '***', 'Parquet')",
+            ),
+            ("select * from icebergS3('https://b.s3/t/', 'AKIA', 'sk', \"tok1\")", "select * from icebergS3('https://b.s3/t/', 'AKIA', '***', \"***\")"),
+            (
+                "select * from gcs('https://storage.googleapis.com/b/k', 'hk', 'hs', /* t */ 'tok1')",
+                "select * from gcs('https://storage.googleapis.com/b/k', 'hk', '***', /* t */ '***')",
+            ),
+            // A format ClickHouse added after the list: hidden, never shown in place of a token.
+            ("select * from s3('https://b.s3/k', 'AKIA', 'sk', 'FutureFormat')", "select * from s3('https://b.s3/k', 'AKIA', '***', '***')"),
+            // A token that is a format's name and more.
+            ("select * from s3('https://b.s3/k', 'AKIA', 'sk', 'CSVx')", "select * from s3('https://b.s3/k', 'AKIA', '***', '***')"),
+        ] {
+            assert_eq!(redact_text(sql), want, "{sql}");
+        }
+        // Kept: a format (any case) or `auto` after the secret, and what follows it.
+        for (sql, want) in [
+            ("select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'CSV')", "select * from s3('https://b.s3/k.csv', 'AKIA', '***', 'CSV')"),
+            (
+                "select * from s3('https://b.s3/k', 'AKIA', 'sk', 'parquet', 'a Int32')",
+                "select * from s3('https://b.s3/k', 'AKIA', '***', 'parquet', 'a Int32')",
+            ),
+            (
+                "select * from s3('https://b.s3/k', 'AKIA', 'sk', 'auto', 'auto', 'zstd')",
+                "select * from s3('https://b.s3/k', 'AKIA', '***', 'auto', 'auto', 'zstd')",
+            ),
+            (
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', 'sk', 'JSONEachRow')",
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', '***', 'JSONEachRow')",
+            ),
+            ("select * from s3('https://b.s3/k', 'AKIA', 'sk', TSV)", "select * from s3('https://b.s3/k', 'AKIA', '***', TSV)"),
+            // Other functions' argument after the secret isn't a token.
+            ("SELECT * FROM mysql('h:3306', 'db', 't', 'u', 'pw', 'x')", "SELECT * FROM mysql('h:3306', 'db', 't', 'u', '***', 'x')"),
+        ] {
+            assert_eq!(redact_text(sql), want, "{sql}");
+        }
+        assert!(CLICKHOUSE_FORMATS.iter().all(|f| f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())), "the formats are matched as lower case");
+    }
+
+    /// ClickHouse table functions that take credentials, by position or
+    /// inside a connection string or URL.
+    #[test]
+    fn redacts_clickhouse_table_function_credentials() {
+        for (sql, want) in [
+            ("select * from redis('h:6379','k','k String',0,'pw')", "select * from redis('h:6379','k','k String',0,'***')"),
+            ("select * from redis('h:6379', 'k', 'k String, v String', 3, 'pw', 10)", "select * from redis('h:6379', 'k', 'k String, v String', 3, '***', 10)"),
+            ("select * from ytsaurus('http://p:80', '//tmp/t', 'tok1', 'a UInt32')", "select * from ytsaurus('http://p:80', '//tmp/t', '***', 'a UInt32')"),
+            ("select * from mongodb('h:27017', 'db', 'c', 'u', 'pw', 'x String')", "select * from mongodb('h:27017', 'db', 'c', 'u', '***', 'x String')"),
+            ("select * from mongodb('mongodb://u:pw@h:27017/db', 'c', 'x String')", "select * from mongodb('mongodb://u:***@h:27017/db', 'c', 'x String')"),
+            (
+                "select * from gcs('https://storage.googleapis.com/b/k.csv', 'hk', 'hs', 'CSV')",
+                "select * from gcs('https://storage.googleapis.com/b/k.csv', 'hk', '***', 'CSV')",
+            ),
+            ("select * from s3Cluster('c', 'https://b.s3/k.csv', 'AKIA', 'sk')", "select * from s3Cluster('c', 'https://b.s3/k.csv', 'AKIA', '***')"),
+            // Five arguments: (addresses, db, table, user, password) or (addresses, db.table, user, password, key): both hidden.
+            ("select * from remoteSecure('h', 'db', 't', 'u', 'pw')", "select * from remoteSecure('h', 'db', 't', '***', '***')"),
+            ("select * from postgresql('h:5432', 'db', 't', 'u', 'pw')", "select * from postgresql('h:5432', 'db', 't', 'u', '***')"),
+            ("select * from icebergS3('https://b.s3/t/', 'AKIA', 'sk')", "select * from icebergS3('https://b.s3/t/', 'AKIA', '***')"),
+            ("select * from deltaLakeCluster('c', 'https://b.s3/t/', 'AKIA', 'sk')", "select * from deltaLakeCluster('c', 'https://b.s3/t/', 'AKIA', '***')"),
+            ("select * from hudi('https://b.s3/t/', 'AKIA', 'sk')", "select * from hudi('https://b.s3/t/', 'AKIA', '***')"),
+            (
+                "select * from azureBlobStorageCluster('c', 'https://a.blob.core.windows.net', 'ct', 'b.csv', 'acct', 'key1')",
+                "select * from azureBlobStorageCluster('c', 'https://a.blob.core.windows.net', 'ct', 'b.csv', 'acct', '***')",
+            ),
+            (
+                "select * from jdbc('jdbc:mysql://h:3306/?user=root&password=pw', 'db', 't')",
+                "select * from jdbc('jdbc:mysql://h:3306/?user=root&password=***', 'db', 't')",
+            ),
+            (
+                "select * from url('http://x/y.csv', CSV, headers('Authorization'='Bearer tok2'))",
+                "select * from url('http://x/y.csv', CSV, headers('Authorization'='***'))",
+            ),
+        ] {
+            assert_eq!(redact_text(sql), want, "{sql}");
+        }
+        // Kept: the same functions without a credential in that place.
+        for keep in [
+            "select * from redis('h:6379', 'k', 'k String')",
+            "select * from redis('h:6379', 'k', 'k String', 0)",
+            "select * from ytsaurus('http://p:80', '//tmp/t')",
+            "select * from hdfs('hdfs://h:9000/f', 'CSV', 'a String')",
+            "select * from cluster('c', db.t)",
+            "select * from sqlite('/x.db', 't')",
         ] {
             assert_eq!(redact_text(keep), keep);
         }
@@ -1196,5 +1808,148 @@ mod redaction_tests {
         assert_eq!(redact_text("alter role r password \"pw\""), "alter role r password \"***\"");
         let plain = "column \"a\" of \"t\" says \"hello\"";
         assert_eq!(redact_text(plain), plain);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// A call in another's argument, text after a `#` comment, a bracketed
+    /// name or an Oracle `q'[…]'` holding a quote, and a password led by a
+    /// digit: hidden; the same syntax without a secret: kept.
+    #[test]
+    fn secrets_after_other_servers_syntax() {
+        for (sql, want) in [
+            ("select * from s3('u', 'id', aes_decrypt(c, 'k1'))", "select * from s3('u', 'id', aes_decrypt(c, '***'))"),
+            ("select pgp_sym_decrypt(pgp_sym_encrypt('x','k1'),'k2')", "select pgp_sym_decrypt(pgp_sym_encrypt('x','***'),'***')"),
+            (
+                "select mysql('h', 'd', 't', 'u', aes_decrypt(p, 'k1'), s3('a', 'b', 'k2'))",
+                "select mysql('h', 'd', 't', 'u', aes_decrypt(p, '***'), s3('a', 'b', '***'))",
+            ),
+            ("exec sp_addlogin 'u', 'pw1'\nselect aes_encrypt(a, 'k1')", "exec sp_addlogin 'u', '***'\nselect aes_encrypt(a, '***')"),
+            ("# don't\nCREATE USER u IDENTIFIED BY 'pw'", "# don't\nCREATE USER u IDENTIFIED BY '***'"),
+            ("# don't\nselect aes_encrypt(a, 'k1')", "# don't\nselect aes_encrypt(a, '***')"),
+            ("select q'[it's]', aes_encrypt(a,'k1') from dual", "select q'[it's]', aes_encrypt(a,'***') from dual"),
+            ("select q'!it's!', aes_encrypt(a,'k1') from dual", "select q'!it's!', aes_encrypt(a,'***') from dual"),
+            // (The readings where it is a plain string take `]` for part of the bare password.)
+            ("execute immediate q'[alter user u identified by pw1]'", "execute immediate q'[alter user u identified by ***'"),
+            ("execute immediate q'[alter user u identified by \"pw1\"]'", "execute immediate q'[alter user u identified by \"***\"]'"),
+            ("select [it's], aes_encrypt(a,'k1')", "select [it's], aes_encrypt(a,'***')"),
+            ("create user u identified by 1234abc", "create user u identified by ***"),
+            ("select * from iceberg('https://b.s3.amazonaws.com/t/', 'k', 's1')", "select * from iceberg('https://b.s3.amazonaws.com/t/', 'k', '***')"),
+            ("select * from deltaLakeCluster('c', 'https://b/t/', 'k', 's1')", "select * from deltaLakeCluster('c', 'https://b/t/', 'k', '***')"),
+            (
+                "select * from icebergAzure('DefaultEndpointsProtocol=https', 'c', 'p', 'acct', 'key1')",
+                "select * from icebergAzure('DefaultEndpointsProtocol=https', 'c', 'p', 'acct', '***')",
+            ),
+            ("select * from arrowFlight('h:8815', 'ds', 'u', 'pw1')", "select * from arrowFlight('h:8815', 'ds', 'u', '***')"),
+            // Backslashes escape in `'…'` only (Postgres E'…', DuckDB): the name `"c\"` ends at its quote.
+            (r#"select e'\'' as "c\"; alter role r password 'pw1' -- ""#, r#"select e'\'' as "c\"; alter role r password '***' -- ""#),
+            (r#"select E'\'' as "c\", aes_encrypt(a, 'k1')"#, r#"select E'\'' as "c\", aes_encrypt(a, '***')"#),
+            // And in both (MySQL): the name `"c\""` runs on.
+            (r#"select 'a\'' as "c\"", aes_encrypt(a, 'k1')"#, r#"select 'a\'' as "c\"", aes_encrypt(a, '***')"#),
+        ] {
+            assert_eq!(redact_secrets(sql), want, "{sql}");
+        }
+        for keep in [
+            "select a[1], b['k'] from t where c # d = 1",
+            "select * from #temp where name = [it's] and q = 'x'",
+            "select s3('u'), aes_encrypt(a, k), mysql('h', 'd', 't')",
+            "# password for bob\nselect 1",
+            "set password for bob, alice, carol, dave, erin, frank, grace, heidi, ivan = 1",
+        ] {
+            assert_eq!(redact_secrets(keep), keep);
+        }
+    }
+
+    /// Text built to make a rule read on to the end each time stays quick.
+    /// Timed as a ratio, not against the clock: four times the text may
+    /// take about four times as long (quadratic work takes sixteen), so a
+    /// machine slowed by other tests running at once doesn't fail it.
+    #[test]
+    fn long_repeats_stay_linear() {
+        let time = |text: &str| {
+            let t = std::time::Instant::now();
+            let _ = redact_secrets(text);
+            t.elapsed()
+        };
+        let tags = |n: usize| (0..n).map(|i| format!("$t{i}$ ")).collect::<String>();
+        let cases: Vec<(String, String, &str)> =
+            [("password for x ", 20_000), ("s3(", 60_000), ("'set ", 50_000), ("exec sp_password ", 20_000), ("q'[ [a ", 30_000)]
+                .into_iter()
+                .map(|(piece, n)| (piece.repeat(n / 4), piece.repeat(n), piece))
+                // Procedure names over and over on one line: each opens a call
+                // (2.9 s at 40k in a release build when each looked through the others).
+                .chain([("sp_password ".repeat(10_000), "sp_password ".repeat(40_000), "sp_password ")])
+                .chain([(tags(1_250), tags(5_000), "$t$")])
+                .collect();
+        for (quarter, whole, what) in &cases {
+            // Each one's best (of three short runs, two long ones): a pause in one run doesn't decide it.
+            let small = (0..3).map(|_| time(quarter)).min().unwrap();
+            let large = (0..2).map(|_| time(whole)).min().unwrap();
+            let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+            assert!(ratio < 10.0, "{what:?}: 4x the text took {ratio:.1}x as long ({small:?} → {large:?})");
+        }
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    /// Secrets the review of 2026-11-15 found kept: each is hidden now.
+    #[test]
+    fn secrets_in_prefixed_strings_mysql_code_comments_and_continued_arguments() {
+        for (sql, secret) in [
+            // Databricks raw strings, BigQuery raw and bytes.
+            ("create connection c type mysql options (host 'h', user 'u', password r'PW1')", "PW1"),
+            ("create connection c type mysql options (password R\"PW1b\")", "PW1b"),
+            ("alter user u identified by rb'PW1c'", "PW1c"),
+            // MySQL runs /*!…*/; `5--1` is no comment.
+            ("/*!80000 create user u identified by 'PW2' */", "PW2"),
+            ("select 5--1; create user u identified by 'PW4'", "PW4"),
+            // A Postgres nested comment hiding a quote.
+            ("/* a /* b */ ' */ alter role r password 'PW3'", "PW3"),
+            // A character set introducer.
+            ("create user u identified by _utf8mb4'PW5'", "PW5"),
+            ("set password for u = _latin1'PW5b'", "PW5b"),
+            // Procedure arguments after a comment or a line break.
+            ("exec sp_addlinkedsrvlogin 'S', 'false', NULL,\n 'u', 'PW7'", "PW7"),
+            ("exec sp_addlinkedsrvlogin 'S', 'false', NULL, 'u', -- c\n 'PW8'", "PW8"),
+            ("exec sp_addlinkedsrvlogin 'S', 'false', NULL, 'u'\n, 'PW9'", "PW9"),
+            ("exec sp_addlinkedsrvlogin 'S', 'false', NULL, /* who */ 'u', /* pw */ 'PW10'", "PW10"),
+        ] {
+            let r = redact_secrets(sql);
+            assert!(!r.contains(secret), "{sql:?} -> {r:?}");
+        }
+    }
+
+    /// What isn't a secret stays as written.
+    #[test]
+    fn ordinary_sql_with_these_forms_is_kept() {
+        for sql in [
+            "select 5--1, 'x' from t",
+            "select _utf8mb4'hello', x'0A', b'1', r'a\\b' from t",
+            "/*!40101 SET NAMES utf8mb4 */",
+            "/* a /* b */ c */ select 'kept'",
+            "exec sp_addlinkedsrvlogin 'S'\nselect 'kept' as c",
+            "select a--b\nfrom t",
+        ] {
+            assert_eq!(redact_secrets(sql), sql);
+        }
+    }
+
+    /// Linear: `"a://b:c ".repeat(n)` took 9 s at 80 KB.
+    #[test]
+    fn url_passwords_in_long_text_are_linear() {
+        let text = "a://b:c ".repeat(10_000);
+        let t = std::time::Instant::now();
+        assert_eq!(redact_url_passwords(&text), text);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        // Still found far apart: a password with a space runs to the next `@` on the line.
+        let far = format!("x://u:pa ss{}@h/db", " w".repeat(5_000));
+        assert!(!redact_url_passwords(&far).contains("pa ss"));
+        assert_eq!(redact_url_passwords("p://u:pw@h/db then q://v:pw2@h2"), "p://u:***@h/db then q://v:***@h2");
     }
 }

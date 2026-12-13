@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
-import { useJobs } from "./jobsStore";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { startJobRunOpens, useJobs } from "./jobsStore";
+import { useRunning } from "./runningStore";
 import { Command, Moon, Settings2, Sparkles, Sun, TriangleAlert } from "lucide-react";
 import { useStore } from "./store";
-import { editorBridge } from "./editorBridge";
+import { toError } from "./lib/api";
 import { Sidebar } from "./components/Sidebar";
 import { EditorPane } from "./components/EditorPane";
 import { ConnectionDialog } from "./components/ConnectionDialog";
@@ -20,81 +21,28 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { SignInDialog } from "./components/SignInDialog";
 import { IndexScopeDialog } from "./components/IndexScopeDialog";
 import { OracleClientDialog } from "./components/OracleClient";
+import { ExpiredPasswordDialog } from "./components/connection/ChangePasswordDialog";
 import { SshHostKeyDialog } from "./components/SshHostKeyDialog";
 import { InlineAi } from "./components/InlineAi";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { MoveToApplications } from "./components/MoveToApplications";
 import { DuckdbEngineBanner } from "./components/DuckdbEngine";
 import { useAi } from "./aiStore";
-import { isMac, kbd, modalOpen } from "./lib/platform";
-import { globalRunApplies } from "./lib/shortcuts";
+import { isMac, kbd } from "./lib/platform";
+import { onGlobalKey } from "./globalShortcuts";
+import { installQuitGuard } from "./quit";
+import { ActivityBar } from "./components/ActivityBar";
+import { startDbrOpens } from "./dbrOpen";
+import { AI_PANEL_MIN, MAIN_MIN, SIDEBAR_MIN, fitSidePanes } from "./lib/resize";
 
 function useGlobalShortcuts() {
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const st = useStore.getState();
-      const key = e.key.toLowerCase();
-      // Not behind a dialog (⌘W would close the tab under it, ⌘↵ run a
-      // query): the palette only closes again with ⌘K.
-      if (modalOpen() || (st.paletteOpen && key !== "k")) return;
-      if (key === "l" && !e.shiftKey) {
-        e.preventDefault();
-        const ai = useAi.getState();
-        ai.setOpen(!ai.open, "chat");
-      } else if (key === "," ) {
-        e.preventDefault();
-        st.setSettingsOpen(true);
-      } else if (key === "k") {
-        e.preventDefault();
-        st.setPaletteOpen(!st.paletteOpen);
-      } else if (key === "o" && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        void st.openSqlFile();
-      } else if (key === "p" && !e.shiftKey) {
-        // Find a table in the explorer.
-        e.preventDefault();
-        st.openCatalogSearch();
-      } else if (key === "t" && e.shiftKey) {
-        e.preventDefault();
-        if (!st.reopenClosedTab()) st.toast("No closed tab to reopen", "info");
-      } else if (key === "t") {
-        e.preventDefault();
-        st.newTab();
-      } else if (key === "w") {
-        e.preventDefault();
-        // Asks first when the tab has unsaved edits, as its close button does.
-        if (st.activeTabId) st.requestCloseTab(st.activeTabId);
-      } else if (key === ".") {
-        e.preventDefault();
-        if (st.activeTabId) void st.cancelTab(st.activeTabId);
-      } else if (key === "enter" && st.activeTabId && globalRunApplies(e)) {
-        // Run from outside the editor (e.g. while the grid has focus), not from a text field.
-        const v = editorBridge.get(st.activeTabId);
-        if (!v) return;
-        e.preventDefault();
-        const sel = v.state.selection.main;
-        void st.runTab(st.activeTabId, e.shiftKey ? "all" : "statement", {
-          doc: v.state.doc.toString(),
-          selFrom: sel.from,
-          selTo: sel.to,
-          cursor: sel.head,
-        });
-      } else if (/^[1-9]$/.test(key) && !e.shiftKey && !e.altKey) {
-        const t = st.tabs[Number(key) - 1];
-        if (t) {
-          e.preventDefault();
-          st.setActiveTab(t.id);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onGlobalKey);
     // Files changed by other programs while DataBrain was in the background.
     const onFocus = () => void useStore.getState().checkFiles();
     window.addEventListener("focus", onFocus);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onGlobalKey);
       window.removeEventListener("focus", onFocus);
     };
   }, []);
@@ -116,14 +64,61 @@ export default function App() {
   const [aiW, setAiW] = useState(() => Number(localStorage.getItem("db.aiw")) || 400);
   const aiOpen = useAi((s) => s.open);
   const setAiOpen = useAi((s) => s.setOpen);
+  // A saved width wider than this window allows is shown narrower, so the
+  // editor keeps its room; the saved width comes back in a wider window.
+  const shown = fitSidePanes(window.innerWidth, sidebarW, aiW, aiOpen);
+  // Laid out again on a resize only when that changes the shown widths (not
+  // the whole app on every resize event).
+  const [, refit] = useReducer((n: number) => n + 1, 0);
+  const fitted = useRef({ sidebarW, aiW, aiOpen, shown });
+  useLayoutEffect(() => {
+    fitted.current = { sidebarW, aiW, aiOpen, shown };
+  });
+  useEffect(() => {
+    const onResize = () => {
+      const f = fitted.current;
+      const now = fitSidePanes(window.innerWidth, f.sidebarW, f.aiW, f.aiOpen);
+      if (now.sidebar !== f.shown.sidebar || now.ai !== f.shown.ai) refit();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
+    // Each part on its own: a failed one says so and doesn't keep the
+    // others from starting (a failed AI start left jobs without their
+    // run events, silently).
+    const toast = (what: string) => (e: unknown) => useStore.getState().toast(`${what} did not start: ${toError(e).message}`, "error");
     void useStore
       .getState()
       .init()
-      .then(() => useAi.getState().init())
-      .then(() => useJobs.getState().init())
-      .catch(() => {});
+      .catch(toast("DataBrain"))
+      .then(() =>
+        Promise.allSettled([
+          useAi.getState().init().catch(toast("The assistant")),
+          useJobs.getState().init().catch(toast("Jobs")),
+          // Clicks on job run notifications (and the one that started the app).
+          startJobRunOpens().catch(toast("Opening job runs from notifications")),
+          // Queries running anywhere in DataBrain (History → Running now).
+          useRunning.getState().init().catch(toast("Running queries")),
+          // What `dbr` hands the app (and sent while it was starting).
+          startDbrOpens().catch(toast("Opening from dbr")),
+        ]),
+      );
+  }, []);
+
+  // Closing the window saves what waits for a pause first, and asks before work is lost.
+  useEffect(() => {
+    let undo: (() => void) | undefined;
+    let gone = false;
+    void installQuitGuard().then(
+      (u) => (gone ? u() : (undo = u)),
+      (e) => useStore.getState().toast(`Saving before quitting did not start: ${toError(e).message}`, "error"),
+    );
+    return () => {
+      gone = true;
+      undo?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -133,9 +128,13 @@ export default function App() {
   useGlobalShortcuts();
 
   const save = (key: string) => (w: number) => localStorage.setItem(key, String(w));
-  // Keep the editor at least 360px wide.
-  const maxSidebar = () => Math.min(640, window.innerWidth - (aiOpen ? aiW : 0) - 360);
-  const maxAi = () => Math.min(1100, window.innerWidth - sidebarW - 360);
+  // Keep the editor at least MAIN_MIN wide. The sidebar stops at the AI
+  // panel, unless the panel is narrowed (a small window): then a wider
+  // sidebar takes room from it, down to its least width, as the fit gives a
+  // narrower sidebar's room back to it, so the divider moves both ways.
+  const aiRoom = !aiOpen ? 0 : shown.ai < aiW ? Math.min(aiW, AI_PANEL_MIN) : shown.ai;
+  const maxSidebar = () => Math.min(640, window.innerWidth - aiRoom - MAIN_MIN);
+  const maxAi = () => Math.min(1100, window.innerWidth - shown.sidebar - MAIN_MIN);
 
   if (!ready) {
     return <div className="flex h-full items-center justify-center text-muted">Loading…</div>;
@@ -187,14 +186,14 @@ export default function App() {
         </div>
       )}
       <div className="flex min-h-0 flex-1">
-        <div style={{ width: sidebarW }} className="shrink-0">
+        <div style={{ width: shown.sidebar }} className="shrink-0">
           <Sidebar />
         </div>
         <SplitHandle
           side="left"
           label="Resize sidebar"
-          width={sidebarW}
-          min={200}
+          width={shown.sidebar}
+          min={SIDEBAR_MIN}
           max={maxSidebar}
           onChange={setSidebarW}
           onCommit={save("db.sidebar")}
@@ -208,19 +207,20 @@ export default function App() {
             <SplitHandle
               side="right"
               label="Resize assistant"
-              width={aiW}
-              min={300}
+              width={shown.ai}
+              min={AI_PANEL_MIN}
               max={maxAi}
               onChange={setAiW}
               onCommit={save("db.aiw")}
               onReset={() => (setAiW(400), save("db.aiw")(400))}
             />
-            <div style={{ width: aiW }} className="shrink-0">
+            <div style={{ width: shown.ai }} className="shrink-0">
               <AiPanel />
             </div>
           </>
         )}
       </div>
+      <ActivityBar />
       <ConnectionDialog />
       <SaveQueryDialog />
       <ImportConnections />
@@ -230,6 +230,7 @@ export default function App() {
       <IndexScopeDialog />
       <OracleClientDialog />
       <SshHostKeyDialog />
+      <ExpiredPasswordDialog />
       <InlineAi />
       <ConfirmDialog />
       <CompareDialogHost />

@@ -1,19 +1,18 @@
 // Side panel with no step selected: the job's schedule and its runs.
-import { useEffect, useState } from "react";
-import { Info, CalendarClock, Play, RotateCcw, Variable } from "lucide-react";
-import { api } from "../../lib/api";
-import type { ConnectorKind, Job, JobRun, JobSchedule, ParamValue, RunParams } from "../../lib/types";
+import { useEffect, useRef, useState } from "react";
+import { Play, RotateCcw, Variable } from "lucide-react";
+import { api, toError } from "../../lib/api";
+import type { ConnectorKind, Job, JobRun, ParamValue, RunParams } from "../../lib/types";
 import { useStore } from "../../store";
 import { formatDuration, relativeTime } from "../../lib/util";
 import { useJobs } from "../../jobsStore";
 import { RunLog } from "./RunLog";
-import { ProgressBar, StatusIcon, field, label, statusText } from "./shared";
-
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const ORDER = [1, 2, 3, 4, 5, 6, 0];
-
-
-const TRIGGER: Record<JobRun["trigger"], string> = { manual: "manual", schedule: "scheduled", ai: "by AI", resume: "resumed", background: "background", cli: "command line" };
+import { JobLimits } from "./LimitFields";
+import { ScheduleSection } from "./ScheduleSection";
+import { triggerText } from "../../lib/jobGraph";
+import { WATERMARK, isIncremental } from "./IncrementalFields";
+import { RUN_DATE, RUN_TIME, isRunMoment, today } from "./runDate";
+import { ProgressBar, StatusIcon, field, label, statusText, type Patch } from "./shared";
 
 /** "2 succeeded · 1 failed" for a run's steps. */
 function runCounts(r: JobRun): string {
@@ -24,6 +23,7 @@ function runCounts(r: JobRun): string {
     [n("skipped"), "skipped"],
     [n("cancelled"), "stopped"],
     [n("running"), "running"],
+    [n("waiting"), "waiting"],
   ]
     .filter(([c]) => c)
     .map(([c, w]) => `${c} ${w}`)
@@ -37,14 +37,17 @@ function useJobParamNames(job: Job): string[] {
   useEffect(() => {
     let alive = true;
     const kindOf = (id: string | null | undefined): ConnectorKind => (connections.find((c) => c.id === id)?.config.kind ?? "duckdb") as ConnectorKind;
-    const texts: [ConnectorKind, string][] = [];
+    // [kind, sql, incremental]: an incremental step's `:watermark` is its mark, not a job parameter.
+    const texts: [ConnectorKind, string, boolean][] = [];
     for (const n of job.nodes) {
-      texts.push([n.kind === "query" ? kindOf(n.connection_id) : "duckdb", n.sql]);
-      for (const extra of [n.load_before_sql, n.load_after_sql]) if (extra) texts.push([kindOf(n.target_connection_id), extra]);
+      const incremental = isIncremental(n);
+      texts.push([n.kind === "query" ? kindOf(n.connection_id) : "duckdb", n.sql, incremental]);
+      for (const extra of [n.load_before_sql, n.load_after_sql]) if (extra) texts.push([kindOf(n.target_connection_id), extra, incremental]);
     }
     const t = setTimeout(() => {
-      Promise.all(texts.filter(([, sql]) => sql.includes(":") || sql.includes("&")).map(([k, sql]) => api.sqlParameters(k, sql).catch(() => [])))
-        .then((all) => alive && setNames([...new Set(all.flat().map((p) => p.name))]))
+      const withParams = texts.filter(([, sql]) => sql.includes(":") || sql.includes("&"));
+      Promise.all(withParams.map(([k, sql]) => api.sqlParameters(k, sql).catch(() => [])))
+        .then((all) => alive && setNames([...new Set(all.flatMap((ps, i) => ps.map((p) => p.name).filter((n) => !(withParams[i][2] && n.toLowerCase() === WATERMARK))))]))
         .catch(() => {});
     }, 300);
     return () => {
@@ -57,7 +60,11 @@ function useJobParamNames(job: Job): string[] {
 
 /** The job's `:name` values: a saved set, values of its own over it, and "Run with" another set. */
 function JobParams({ job, onChange, onRunWith }: { job: Job; onChange: (patch: Partial<Job>) => void; onRunWith: (p: RunParams) => void }) {
-  const names = useJobParamNames(job);
+  const used = useJobParamNames(job);
+  // `:run_date` / `:run_time` are filled by the runner, not typed here.
+  const names = used.filter((n) => !isRunMoment(n));
+  const usesRunDate = used.length > names.length;
+  const [forDate, setForDate] = useState(() => today());
   const sets = useStore((s) => s.paramSets);
   useEffect(() => {
     void useStore.getState().loadParamSets();
@@ -71,7 +78,7 @@ function JobParams({ job, onChange, onRunWith }: { job: Job; onChange: (patch: P
     else delete next[n];
     onChange({ params: next });
   };
-  if (!names.length && !Object.keys(own).length && !job.param_set) return null;
+  if (!names.length && !usesRunDate && !Object.keys(own).length && !job.param_set) return null;
   return (
     <section className="space-y-2">
       <div className={`${label} flex items-center gap-1`}>
@@ -127,9 +134,36 @@ function JobParams({ job, onChange, onRunWith }: { job: Job; onChange: (patch: P
           </div>
         );
       })}
+      {usesRunDate && (
+        <div className="space-y-1 rounded-md border border-line p-2 text-[11.5px]" aria-label="Run date">
+          <div>
+            <code className="text-accent">:{RUN_DATE}</code> / <code className="text-accent">:{RUN_TIME}</code>: the date (and time) the run is for, in the job's time zone. A scheduled
+            run gets its scheduled time however late it starts (each missed run its own), a Resume the run's it resumes, a run after another job that
+            job's; a run started by hand, today.
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="date"
+              className={`${field} w-auto font-mono`}
+              aria-label="Date to run the job for"
+              value={forDate}
+              max="9999-12-31"
+              onChange={(e) => setForDate(e.target.value)}
+            />
+            <button
+              className="btn-ghost border border-line py-1 text-[12px]"
+              disabled={!/^\d{4}-\d{2}-\d{2}$/.test(forDate)}
+              title="Run now as the run for this date (to make up a day or run one again)"
+              onClick={() => onRunWith({ values: { [RUN_DATE]: { value: forDate } } })}
+            >
+              <Play size={11} /> Run for this date
+            </button>
+          </div>
+        </div>
+      )}
       <div className="flex items-start gap-1 text-[11.5px] text-muted">
         <Play size={11} className="mt-0.5 shrink-0" />
-        Every run fills the steps' :name with these values (a value here wins over the set's), on the schedule too. From a terminal: databrain-jobs run "{job.name}" --set NAME --param name=value.
+        Every run fills the steps' :name with these values (a value here wins over the set's), on the schedule too. From a terminal: databrain-jobs run "{job.name}" --set NAME --param name=value{usesRunDate ? ` (for a date: --param ${RUN_DATE}=2026-11-16)` : ""}.
       </div>
     </section>
   );
@@ -151,94 +185,77 @@ export function JobPanel({
   onResume: () => void;
   /** Run now with other parameter values. */
   onRunWith: (params: RunParams) => void;
-  onChange: (patch: Partial<Job>) => void;
+  onChange: (patch: Patch<Job>) => void;
   onSelect: (id: string) => void;
 }) {
   const summary = useJobs((s) => s.jobs.find((j) => j.id === job.id));
   const [runs, setRuns] = useState<JobRun[]>([]);
   // The run shown in full; the newest one unless another was picked.
   const [picked, setPicked] = useState<number | null>(null);
-  const s = job.schedule;
-  const set = (patch: Partial<JobSchedule>) => onChange({ schedule: { ...s, ...patch } });
   useEffect(() => {
     if (run?.status === "running") return;
     api
-      .jobRuns(job.id, 30)
+      .jobRuns(job.id, RUNS_SHOWN)
       .then(setRuns)
       .catch(() => {});
   }, [job.id, run?.status, run?.id]);
-  const shown = run && !runs.some((r) => r.id === run.id) ? [run, ...runs] : runs.map((r) => (run && r.id === run.id ? run : r));
+  // A run asked for that is older than the list (kept beside it).
+  const [older, setOlder] = useState<JobRun | null>(null);
+  const listed = older && !runs.some((r) => r.id === older.id) ? [...runs, older] : runs;
+  const shown = run && !listed.some((r) => r.id === run.id) ? [run, ...listed] : listed.map((r) => (run && r.id === run.id ? run : r));
   // A new run takes over the details.
   useEffect(() => setPicked(null), [run?.id]);
+  // A run asked for (its notification was clicked): shown in full, scrolled
+  // to. One the list doesn't have yet (the background runner's, which sends
+  // no events; one older than the list) is read again first.
+  const asked = useJobs((s) => s.shownRun[job.id]);
+  const runsBox = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (asked == null) return;
+    let gone = false;
+    const pick = () => {
+      setPicked(asked);
+      runsBox.current?.scrollIntoView?.({ block: "start" });
+    };
+    // Taken once it is shown or known to be missing (the request ends this
+    // effect: a later one replaces it).
+    const done = () => useJobs.getState().runShown(job.id);
+    if (shown.some((r) => r.id === asked)) {
+      pick();
+      done();
+      return;
+    }
+    api
+      .jobRuns(job.id, RUNS_KEPT)
+      .then((list) => {
+        if (gone) return;
+        setRuns(list.slice(0, RUNS_SHOWN));
+        const found = list.find((r) => r.id === asked);
+        setOlder(found && list.indexOf(found) >= RUNS_SHOWN ? found : null);
+        if (found) pick();
+        else useStore.getState().toast("That run is no longer kept: the job's newest runs are shown", "info");
+        done();
+      })
+      .catch((e) => {
+        if (gone) return;
+        useStore.getState().toast(`The job's runs couldn't be read: ${toError(e).message}`, "error");
+        done();
+      });
+    return () => {
+      gone = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when a run is asked for, not on each new list
+  }, [asked, job.id]);
   const current = shown.find((r) => r.id === picked) ?? shown[0];
 
   return (
     <div className="space-y-4 p-3">
       <JobParams job={job} onChange={onChange} onRunWith={onRunWith} />
-      <section className="space-y-2">
-        <div className="flex items-center justify-between">
-          <div className={label}>Schedule</div>
-          <label className="flex items-center gap-1.5 text-[12px]">
-            <input type="checkbox" checked={s.enabled} onChange={(e) => set({ enabled: e.target.checked })} /> Run on a schedule
-          </label>
-        </div>
-        {s.enabled && (
-          <div className="space-y-2">
-            <div className="flex rounded-md border border-line p-0.5" role="group" aria-label="Schedule kind">
-              {(["interval", "daily"] as const).map((m) => (
-                <button key={m} className={`flex-1 rounded px-2 py-1 text-[11.5px] ${s.mode === m ? "bg-accent/15 font-medium text-accent" : "text-muted hover:text-fg"}`} onClick={() => set({ mode: m })}>
-                  {m === "interval" ? "Every…" : "At a time of day"}
-                </button>
-              ))}
-            </div>
-            {s.mode === "interval" ? (
-              <div className="flex items-center gap-2">
-                <span>Every</span>
-                <input type="number" min={1} className={`${field} w-20`} value={s.minutes} onChange={(e) => set({ minutes: Math.max(1, Number(e.target.value) || 1) })} aria-label="Minutes" />
-                <span>min</span>
-                <select className={`${field} w-auto`} value="" onChange={(e) => e.target.value && set({ minutes: Number(e.target.value) })} aria-label="Common intervals">
-                  <option value="">Presets…</option>
-                  <option value="15">15 min</option>
-                  <option value="60">1 hour</option>
-                  <option value="360">6 hours</option>
-                  <option value="1440">1 day</option>
-                </select>
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                <span>At</span>
-                <input type="time" className={`${field} w-28`} value={s.at} onChange={(e) => set({ at: e.target.value || "08:00" })} aria-label="Time" />
-                <div className="flex min-w-[220px] flex-1 gap-1" role="group" aria-label="Days">
-                  {ORDER.map((d) => {
-                    const on = s.weekdays.length === 0 || s.weekdays.includes(d);
-                    return (
-                      <button
-                        key={d}
-                        aria-pressed={on}
-                        className={`flex-1 rounded border px-1 py-0.5 text-[11px] ${on ? "border-accent/50 bg-accent/10 text-accent" : "border-line text-muted"}`}
-                        onClick={() => {
-                          const cur = s.weekdays.length === 0 ? ORDER : s.weekdays;
-                          const next = on ? cur.filter((x) => x !== d) : [...cur, d];
-                          set({ weekdays: next.length === 7 ? [] : next });
-                        }}
-                      >
-                        {WEEKDAYS[d]}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-            <div className="flex items-center gap-1 text-[11.5px] text-muted" title="Runs while DataBrain is open (or by the background runner). A run missed while it was closed runs once at the next start.">
-              <CalendarClock size={12} />
-              {summary?.next_run_at ? `Next run ${new Date(summary.next_run_at).toLocaleString()}` : "Saving…"}
-              <Info size={11} className="shrink-0" />
-            </div>
-          </div>
-        )}
-      </section>
+      <ScheduleSection job={job} nextRunAt={summary?.next_run_at ?? null} onChange={onChange} />
 
-      <section className="space-y-2">
+      <JobLimits job={job} onChange={onChange} />
+
+      <section ref={runsBox} className="space-y-2">
         <div className={label}>Runs</div>
         {!current ? (
           <div className="text-muted">No runs yet. Use Run job above.</div>
@@ -259,7 +276,7 @@ export function JobPanel({
                     {relativeTime(r.started_at)}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[11px] text-muted">
-                    {TRIGGER[r.trigger] ?? r.trigger} · {runCounts(r) || "no steps"}
+                    {triggerText(r.trigger)} · {runCounts(r) || "no steps"}
                   </span>
                   <span className="shrink-0 text-[11px] text-muted">{r.finished_at ? formatDuration(r.finished_at - r.started_at) : "running"}</span>
                 </button>
@@ -272,6 +289,11 @@ export function JobPanel({
   );
 }
 
+/** Runs listed in the panel. */
+const RUNS_SHOWN = 30;
+/** Runs the app keeps per job (`RUNS_KEPT` in crates/workspace). */
+const RUNS_KEPT = 200;
+
 /** One run in full: outcome, its steps and its log. */
 function RunDetails({ job, run: r, newest, canResume, onResume, onSelect }: { job: Job; run: JobRun; newest: boolean; canResume: boolean; onResume: () => void; onSelect: (id: string) => void }) {
   const tone = r.status === "error" ? "border-danger/50 bg-danger/5" : r.status === "success" ? "border-success/40" : r.status === "running" ? "border-accent/50" : "border-line";
@@ -282,7 +304,7 @@ function RunDetails({ job, run: r, newest, canResume, onResume, onSelect }: { jo
         <StatusIcon status={r.status} />
         <span className="font-medium">{title}</span>
         <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={new Date(r.started_at).toLocaleString()}>
-          {relativeTime(r.started_at)} · {TRIGGER[r.trigger] ?? r.trigger}
+          {relativeTime(r.started_at)} · {triggerText(r.trigger)}
           {r.finished_at ? ` · ${formatDuration(r.finished_at - r.started_at)}` : ""}
         </span>
         {newest && canResume && (

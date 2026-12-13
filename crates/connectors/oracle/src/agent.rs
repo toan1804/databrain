@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use databrain_connector_core::{ConnectorError, ErrorKind, Result, Value};
 use serde_json::{Value as Json, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Wire protocol version (`Version` in main.go).
@@ -22,7 +22,24 @@ pub const PROTOCOL: &str = "1";
 /// 0.1.1: reconnects after a lost connection ("sql: connection is already closed").
 /// 0.1.2: columns go-ora can't decode (SDO_GEOMETRY, XMLTYPE, objects: "TTC
 ///        error") are converted to text on the server and the first page retried.
-pub const RELEASE: &str = "0.1.2";
+/// 0.1.3: a read-only connection's READ ONLY transaction is begun per
+///        statement on a context of its own (it was rolled back after each
+///        request, so every statement reconnected), and DBMS_OUTPUT is read
+///        after a block or CALL (`output` in the exec reply).
+/// 0.1.5: `execmany`, one INSERT with every row's values bound as arrays
+///        (array DML) for loads.
+/// 0.1.6: queries fetch 1,000 rows a round trip (PREFETCH_ROWS), not
+///        go-ora's guess from the declared column widths (a few rows for
+///        tables of VARCHAR2(4000) columns: about 1,000 rows/s over a network).
+/// 0.1.7: an XMLTYPE table column (go-ora: "invalid size for GetInt64")
+///        is read as text, as other object types are.
+/// 0.1.10: `change_password`, signing in with an expired password and
+///        setting a new one (AUTH_NEWPASSWORD, a small addition to a vendored
+///        go-ora: `agent/go-ora/DATABRAIN.md`).
+/// 0.1.11: a converted query keeps the statement a view of its own
+///        (NO_MERGE): with an ORDER BY, Oracle converted every XMLTYPE value
+///        before the sort (minutes, or ORA-04036) instead of as rows are fetched.
+pub const RELEASE: &str = "0.1.11";
 /// Where releases are published: `{base}/v{RELEASE}/{file}.gz`.
 pub const DEFAULT_BASE_URL: &str = "https://github.com/toan1804/databrain/releases/download/oracle-agent";
 /// `sha256  file` lines of the uncompressed binaries of [`RELEASE`].
@@ -44,6 +61,12 @@ static PROGRESS: RwLock<Option<ProgressHook>> = RwLock::new(None);
 pub fn set_dir(dir: Option<PathBuf>) {
     *DIR.write().unwrap() = dir;
 }
+
+/// The largest frame the helper sends (`maxFrame` in agent/main.go): it
+/// refuses a row larger than this rather than wrap the 32-bit length.
+const MAX_FRAME: usize = 1 << 30;
+/// Largest request the helper reads (`maxRequest` in main.go).
+pub const MAX_REQUEST: usize = 64 << 20;
 
 /// Override the download location (setting / `DATABRAIN_ORACLE_AGENT_URL`).
 pub fn set_base_url(url: Option<String>) {
@@ -103,17 +126,47 @@ pub fn built_from_source() -> Option<PathBuf> {
 /// An installed helper, if any: `DATABRAIN_ORACLE_AGENT`, the one built
 /// from this source tree, then the download folder.
 pub fn installed() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DATABRAIN_ORACLE_AGENT") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
+    let d = DIR.read().unwrap().clone();
+    if let Some(p) = std::env::var_os("DATABRAIN_ORACLE_AGENT").and_then(|p| trusted_override(Path::new(&p), cfg!(debug_assertions), d.as_deref())) {
+        return Some(p);
     }
     if let Some(p) = built_from_source() {
         return Some(p);
     }
-    let d = DIR.read().unwrap().clone()?;
-    installed_in(&d)
+    installed_in(&d?)
+}
+
+/// A helper named by `DATABRAIN_ORACLE_AGENT`: any file in a development
+/// build (`dev`); in a release, only the published helper of this release
+/// (its SHA-256 in SHA256SUMS), so the variable can't make DataBrain start
+/// another program and hand it the connection's password.
+///
+/// In a release the file is read once, its bytes checked, and a copy of
+/// those bytes put in DataBrain's own download folder (`root`), which is
+/// what starts (checked again there, as a download is): the named file
+/// could be changed between the check and the start. A link is refused.
+fn trusted_override(p: &Path, dev: bool, root: Option<&Path>) -> Option<PathBuf> {
+    if dev {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    if !std::fs::symlink_metadata(p).ok()?.is_file() {
+        tracing::warn!(path = %p.display(), "DATABRAIN_ORACLE_AGENT is not a plain file; not starting it");
+        return None;
+    }
+    let file = file_name();
+    let want = expected_sha256(&file)?;
+    let bin = std::fs::read(p).ok()?;
+    if sha256_hex(&bin) != want {
+        tracing::warn!(path = %p.display(), "DATABRAIN_ORACLE_AGENT is not this release's Oracle driver (SHA-256); not starting it");
+        return None;
+    }
+    // It is the published helper: the copy of the bytes just checked starts.
+    let root = root?;
+    if let Some(installed) = installed_in(root) {
+        return Some(installed);
+    }
+    write_helper(&root.join(RELEASE), &file, &bin).ok()?;
+    installed_in(root)
 }
 
 /// The helper in the download folder `root`, checked against SHA256SUMS
@@ -320,9 +373,79 @@ impl Frame {
 pub struct Agent {
     stdin: tokio::sync::Mutex<ChildStdin>,
     /// Held for the whole of a request (one request at a time).
-    stdout: tokio::sync::Mutex<BufReader<ChildStdout>>,
+    stdout: tokio::sync::Mutex<Reader>,
     next: AtomicU64,
-    _child: std::sync::Mutex<Child>,
+    child: std::sync::Mutex<Child>,
+}
+
+/// The helper's output, read a frame at a time.
+pub type Reader = FrameReader<BufReader<ChildStdout>>;
+
+/// Reads frames, keeping a frame read in part in itself, not in the
+/// future reading it: a read dropped midway (Stop during a fetch, a
+/// caller's timeout) loses no bytes, and the next read goes on where it
+/// stopped. Reading the stream in a future that can be dropped
+/// (`read_exact`) left the rest of a frame to be read as the next frame's
+/// header, and the session dead or hung.
+pub struct FrameReader<R> {
+    r: R,
+    /// The header read so far (5 bytes: u32 length, kind).
+    head: Vec<u8>,
+    /// The body read so far, once the header is complete.
+    body: Vec<u8>,
+}
+
+impl<R: AsyncBufRead + Unpin> FrameReader<R> {
+    pub fn new(r: R) -> Self {
+        FrameReader { r, head: Vec::with_capacity(5), body: Vec::new() }
+    }
+
+    /// Up to `want` more bytes into the header or the body. Cancel-safe:
+    /// `fill_buf` keeps what it read in the buffer, and bytes leave it
+    /// (`consume`) only once stored here, with no await in between.
+    async fn fill(&mut self, body: bool, want: usize) -> Result<()> {
+        let buf = self.r.fill_buf().await.map_err(dead)?;
+        if buf.is_empty() {
+            return Err(dead("end of output"));
+        }
+        let n = buf.len().min(want);
+        let into = if body { &mut self.body } else { &mut self.head };
+        into.extend_from_slice(&buf[..n]);
+        self.r.consume(n);
+        Ok(())
+    }
+
+    /// The next frame. Cancel-safe (see [`FrameReader`]).
+    pub async fn read(&mut self) -> Result<Frame> {
+        while self.head.len() < 5 {
+            self.fill(false, 5 - self.head.len()).await?;
+        }
+        let n = u32::from_be_bytes([self.head[0], self.head[1], self.head[2], self.head[3]]) as usize;
+        // The helper refuses a larger row; a larger length is a broken stream.
+        if n > MAX_FRAME {
+            return Err(dead(format!("a reply of {n} bytes is larger than a frame holds")));
+        }
+        if self.body.capacity() < n {
+            self.body.reserve_exact(n - self.body.len());
+        }
+        while self.body.len() < n {
+            self.fill(true, n - self.body.len()).await?;
+        }
+        let kind = self.head[4];
+        self.head.clear();
+        let mut b = std::mem::take(&mut self.body);
+        match kind {
+            b'J' => Ok(Frame::Json(serde_json::from_slice(&b).map_err(|e| dead(format!("bad reply: {e}")))?)),
+            b'B' if b.len() >= 16 => {
+                let id = u64::from_be_bytes(b[0..8].try_into().unwrap());
+                let ncols = u32::from_be_bytes(b[8..12].try_into().unwrap()) as usize;
+                let nrows = u32::from_be_bytes(b[12..16].try_into().unwrap()) as usize;
+                b.drain(..16);
+                Ok(Frame::Batch { id, ncols, nrows, data: b })
+            }
+            k => Err(dead(format!("unknown frame kind {k}"))),
+        }
+    }
 }
 
 fn dead(e: impl std::fmt::Display) -> ConnectorError {
@@ -364,9 +487,9 @@ impl Agent {
         let stdout = child.stdout.take().ok_or_else(|| dead("no stdout"))?;
         let a = Arc::new(Agent {
             stdin: tokio::sync::Mutex::new(stdin),
-            stdout: tokio::sync::Mutex::new(BufReader::with_capacity(1 << 20, stdout)),
+            stdout: tokio::sync::Mutex::new(FrameReader::new(BufReader::with_capacity(1 << 20, stdout))),
             next: AtomicU64::new(1),
-            _child: std::sync::Mutex::new(child),
+            child: std::sync::Mutex::new(child),
         });
         let hello = a.call(json!({"op": "hello"})).await?;
         if hello["version"].as_str() != Some(PROTOCOL) {
@@ -387,28 +510,28 @@ impl Agent {
         w.flush().await.map_err(dead)
     }
 
-    async fn read(r: &mut BufReader<ChildStdout>) -> Result<Frame> {
-        let mut h = [0u8; 5];
-        r.read_exact(&mut h).await.map_err(dead)?;
-        let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
-        let mut b = vec![0u8; n];
-        r.read_exact(&mut b).await.map_err(dead)?;
-        match h[4] {
-            b'J' => Ok(Frame::Json(serde_json::from_slice(&b).map_err(|e| dead(format!("bad reply: {e}")))?)),
-            b'B' if b.len() >= 16 => {
-                let id = u64::from_be_bytes(b[0..8].try_into().unwrap());
-                let ncols = u32::from_be_bytes(b[8..12].try_into().unwrap()) as usize;
-                let nrows = u32::from_be_bytes(b[12..16].try_into().unwrap()) as usize;
-                b.drain(..16);
-                Ok(Frame::Batch { id, ncols, nrows, data: b })
-            }
-            k => Err(dead(format!("unknown frame kind {k}"))),
-        }
+    /// Start a request; returns its id and the reader (held until done).
+    pub async fn start(&self, req: Json) -> Result<(u64, tokio::sync::MutexGuard<'_, Reader>)> {
+        let guard = self.stdout.lock().await;
+        self.start_with(guard, req).await
     }
 
-    /// Start a request; returns its id and the reader (held until done).
-    pub async fn start(&self, mut req: Json) -> Result<(u64, tokio::sync::MutexGuard<'_, BufReader<ChildStdout>>)> {
-        let guard = self.stdout.lock().await;
+    /// [`Self::start`], unless `cancel` fires while it waits for the helper
+    /// (another request holds it): then nothing is sent and the statement
+    /// doesn't run.
+    pub async fn start_unless(&self, req: Json, cancel: &databrain_connector_core::CancellationToken) -> Result<(u64, tokio::sync::MutexGuard<'_, Reader>)> {
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ConnectorError::cancelled()),
+            g = self.stdout.lock() => g,
+        };
+        if cancel.is_cancelled() {
+            return Err(ConnectorError::cancelled());
+        }
+        self.start_with(guard, req).await
+    }
+
+    async fn start_with<'a>(&self, guard: tokio::sync::MutexGuard<'a, Reader>, mut req: Json) -> Result<(u64, tokio::sync::MutexGuard<'a, Reader>)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         req["id"] = json!(id);
         self.send(&req).await?;
@@ -416,13 +539,8 @@ impl Agent {
     }
 
     /// Next frame of request `id` (frames of abandoned earlier requests are skipped).
-    pub async fn next(r: &mut BufReader<ChildStdout>, id: u64) -> Result<Frame> {
-        loop {
-            let f = Self::read(r).await?;
-            if f.id() == id {
-                return Ok(f);
-            }
-        }
+    pub async fn next(r: &mut Reader, id: u64) -> Result<Frame> {
+        next_of(r, id).await
     }
 
     /// A request with a single reply (`ok`, `rows`, `done`); errors mapped.
@@ -447,6 +565,32 @@ impl Agent {
         let _ = self.send(&json!({"id": 0, "op": "cancel", "target": id})).await;
     }
 
+    /// A helper of a process already started (tests: a stand-in).
+    #[cfg(test)]
+    pub(crate) fn from_child(mut child: Child) -> Arc<Agent> {
+        Arc::new(Agent {
+            stdin: tokio::sync::Mutex::new(child.stdin.take().expect("stdin")),
+            stdout: tokio::sync::Mutex::new(FrameReader::new(BufReader::new(child.stdout.take().expect("stdout")))),
+            next: AtomicU64::new(1),
+            child: std::sync::Mutex::new(child),
+        })
+    }
+
+    /// Whether the helper process has ended (tests).
+    #[cfg(test)]
+    pub(crate) fn exited(&self) -> bool {
+        self.child.lock().is_ok_and(|mut c| c.try_wait().is_ok_and(|s| s.is_some()))
+    }
+
+    /// End the helper process: its connection to Oracle closes, which ends
+    /// the session on the server. Every later call fails as a lost
+    /// connection, so the session is opened again (a new helper).
+    pub fn kill(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.start_kill();
+        }
+    }
+
     /// Catalog query: every cell as text.
     pub async fn text(self: &Arc<Self>, sql: &str, binds: &[(&str, Option<String>)]) -> Result<Vec<Vec<Option<String>>>> {
         let b: serde_json::Map<String, Json> = binds.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
@@ -455,6 +599,16 @@ impl Agent {
             .as_array()
             .map(|rows| rows.iter().map(|r| r.as_array().map(|c| c.iter().map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()).collect())
             .unwrap_or_default())
+    }
+}
+
+/// Next frame of request `id` from `r` (see [`Agent::next`]).
+async fn next_of<R: AsyncBufRead + Unpin>(r: &mut FrameReader<R>, id: u64) -> Result<Frame> {
+    loop {
+        let f = r.read().await?;
+        if f.id() == id {
+            return Ok(f);
+        }
     }
 }
 
@@ -511,6 +665,118 @@ pub fn decode_rows(data: &[u8], ncols: usize, nrows: usize, mut row: impl FnMut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `DATABRAIN_ORACLE_AGENT` in a release starts only this release's
+    /// published helper; any file in a development build.
+    #[test]
+    fn the_agent_override_is_checked_in_a_release() {
+        let dir = std::env::temp_dir().join(format!("dbtest-agent-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("not-the-helper");
+        std::fs::write(&other, b"#!/bin/sh\necho hi\n").unwrap();
+        let root = dir.join("downloads");
+        assert_eq!(trusted_override(&other, true, Some(&root)).as_deref(), Some(other.as_path()), "development: used");
+        assert_eq!(trusted_override(&other, false, Some(&root)), None, "release: not the published helper");
+        assert_eq!(trusted_override(&dir.join("missing"), true, Some(&root)), None);
+        #[cfg(unix)]
+        {
+            // A link is refused in a release, whatever it points at.
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            assert_eq!(trusted_override(&link, false, Some(&root)), None);
+        }
+        assert!(!root.exists(), "nothing copied for a file that isn't the helper");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    use tokio::io::AsyncReadExt;
+
+    fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut f = (body.len() as u32).to_be_bytes().to_vec();
+        f.push(kind);
+        f.extend_from_slice(body);
+        f
+    }
+
+    /// A read dropped midway (Stop during a fetch: the read loses the
+    /// `select!` to the cancel) keeps what it read: the next read finishes
+    /// that frame, and the frames after it are read whole. Before, the
+    /// rest of the frame was read as the next header.
+    #[tokio::test]
+    async fn a_read_dropped_midway_loses_nothing() {
+        // A hang fails the test instead of blocking the run.
+        tokio::time::timeout(std::time::Duration::from_secs(10), a_read_dropped_midway_loses_nothing_body()).await.expect("hangs");
+    }
+
+    async fn a_read_dropped_midway_loses_nothing_body() {
+        let (mut w, r) = tokio::io::duplex(1 << 16);
+        let mut rd = FrameReader::new(BufReader::new(r));
+        let mut batch = 9u64.to_be_bytes().to_vec();
+        batch.extend_from_slice(&1u32.to_be_bytes());
+        batch.extend_from_slice(&1u32.to_be_bytes());
+        batch.extend_from_slice(&[0u8; 300]);
+        let mut bytes = frame(b'B', &batch);
+        bytes.extend(frame(b'J', br#"{"id":9,"type":"done"}"#));
+        let wait = std::time::Duration::from_millis(50);
+        // Part of the header, then part of the body: each read is dropped.
+        for cut in [3usize, 120] {
+            let at = if cut == 3 { 0 } else { 3 };
+            w.write_all(&bytes[at..cut]).await.unwrap();
+            assert!(tokio::time::timeout(wait, rd.read()).await.is_err(), "waits for the rest");
+        }
+        w.write_all(&bytes[120..]).await.unwrap();
+        match tokio::time::timeout(wait, rd.read()).await.unwrap().unwrap() {
+            Frame::Batch { id, ncols, nrows, data } => assert_eq!((id, ncols, nrows, data.len()), (9, 1, 1, 300)),
+            Frame::Json(j) => panic!("batch expected, got {j}"),
+        }
+        match tokio::time::timeout(wait, rd.read()).await.unwrap().unwrap() {
+            Frame::Json(j) => assert_eq!(j["type"], "done"),
+            Frame::Batch { .. } => panic!("the reply after it"),
+        }
+    }
+
+    /// A request stopped while another holds the helper is never sent.
+    /// `cat` stands in for the helper: it sends each request back, so what
+    /// it sends shows what was sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_stopped_while_waiting_is_not_sent() {
+        // A hang fails the test instead of blocking the run.
+        tokio::time::timeout(std::time::Duration::from_secs(10), a_request_stopped_while_waiting_is_not_sent_body()).await.expect("hangs");
+    }
+
+    #[cfg(unix)]
+    async fn a_request_stopped_while_waiting_is_not_sent_body() {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let a = Arc::new(Agent {
+            stdin: tokio::sync::Mutex::new(child.stdin.take().unwrap()),
+            stdout: tokio::sync::Mutex::new(FrameReader::new(BufReader::new(child.stdout.take().unwrap()))),
+            next: AtomicU64::new(1),
+            child: std::sync::Mutex::new(child),
+        });
+        // Another request holds the helper; this one is stopped meanwhile.
+        let held = a.stdout.lock().await;
+        let cancel = databrain_connector_core::CancellationToken::new();
+        let (a2, c2) = (a.clone(), cancel.clone());
+        let waiting = tokio::spawn(async move { a2.start_unless(json!({"op": "exec", "sql": "delete from t"}), &c2).await.map(|(id, _)| id) });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        cancel.cancel();
+        let r = waiting.await.unwrap();
+        assert!(r.is_err_and(|e| e.kind == ErrorKind::Cancelled));
+        drop(held);
+        // The next request's echo is the first thing out: the stopped one never went.
+        let (id, mut r) = a.start(json!({"op": "ping"})).await.unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(5), r.read()).await.unwrap().unwrap() {
+            Frame::Json(j) => assert_eq!((j["op"].as_str(), j["id"].as_u64()), (Some("ping"), Some(id))),
+            Frame::Batch { .. } => panic!("echo expected"),
+        }
+        drop(r); // the request is done: the helper is free
+        // Not stopped: sent as before.
+        let (id, mut r) = a.start_unless(json!({"op": "exec"}), &databrain_connector_core::CancellationToken::new()).await.unwrap();
+        match r.read().await.unwrap() {
+            Frame::Json(j) => assert_eq!(j["id"].as_u64(), Some(id)),
+            Frame::Batch { .. } => panic!("echo expected"),
+        }
+    }
 
     /// Download + checksum, from a local server serving `target/oracle-agent/dist`.
     #[tokio::test]

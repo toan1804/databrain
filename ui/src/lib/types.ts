@@ -2,15 +2,22 @@
 //
 // Generated from the Rust types (ts-rs, `cargo test` writes ./bindings):
 // change those, not these. The rest of this file is still written by hand.
+import type { TableNotes } from "./bindings/TableNotes";
+import type { TableNote } from "./bindings/TableNote";
 import type { JobNodeKind } from "./bindings/JobNodeKind";
 import type { FileFormat } from "./bindings/FileFormat";
 import type { LoadMode } from "./bindings/LoadMode";
 import type { NodeRunSummary } from "./bindings/NodeRunSummary";
 import type { StepProgress } from "./bindings/StepProgress";
 import type { RunLogEntry } from "./bindings/RunLogEntry";
+import type { Watermark } from "./bindings/Watermark";
 import type { JobNode } from "./bindings/JobNode";
 import type { JobEdge } from "./bindings/JobEdge";
 import type { JobSchedule } from "./bindings/JobSchedule";
+import type { RunLimits } from "./bindings/RunLimits";
+import type { StepLimits } from "./bindings/StepLimits";
+import type { MissedRuns } from "./bindings/MissedRuns";
+import type { ScheduleMode } from "./bindings/ScheduleMode";
 import type { Job } from "./bindings/Job";
 import type { JobSummary } from "./bindings/JobSummary";
 import type { NodeRunRecord } from "./bindings/NodeRunRecord";
@@ -35,6 +42,7 @@ import type { FieldSpec } from "./bindings/FieldSpec";
 import type { IndexInfo } from "./bindings/IndexInfo";
 import type { ObjectDetail } from "./bindings/ObjectDetail";
 import type { TableColumns } from "./bindings/TableColumns";
+import type { SchemaTables } from "./bindings/SchemaTables";
 import type { ObjectKind } from "./bindings/ObjectKind";
 import type { SchemaInfo } from "./bindings/SchemaInfo";
 import type { TableLayout } from "./bindings/TableLayout";
@@ -58,6 +66,9 @@ import type { RunRequest } from "./bindings/RunRequest";
 import type { RunResponse } from "./bindings/RunResponse";
 import type { PlannedStatement } from "./bindings/PlannedStatement";
 import type { EngineError } from "./bindings/EngineError";
+import type { ExploreRows } from "./bindings/ExploreRows";
+import type { TableJobStep } from "./bindings/TableJobStep";
+import type { TableUsageView } from "./bindings/TableUsageView";
 import type { JobEvent } from "./bindings/JobEvent";
 import type { TestResult } from "./bindings/TestResult";
 import type { OutputInfo } from "./bindings/OutputInfo";
@@ -78,6 +89,9 @@ import type { ApplyReport } from "./bindings/ApplyReport";
 import type { ResultLink } from "./bindings/ResultLink";
 import type { LoadCheck } from "./bindings/LoadCheck";
 import type { LoadDryRun } from "./bindings/LoadDryRun";
+import type { RunMomentPreview } from "./bindings/RunMomentPreview";
+import type { RunMomentPart } from "./bindings/RunMomentPart";
+import type { RunDateExample } from "./bindings/RunDateExample";
 import type { LoadReport } from "./bindings/LoadReport";
 import type { ParamSet } from "./bindings/ParamSet";
 import type { RunParams } from "./bindings/RunParams";
@@ -93,6 +107,10 @@ import type { ExportOptions } from "./bindings/ExportOptions";
 import type { BatchLimits } from "./bindings/BatchLimits";
 import type { SavedQuery } from "./bindings/SavedQuery";
 import type { HistoryEntry } from "./bindings/HistoryEntry";
+import type { RunningQuery } from "./bindings/RunningQuery";
+import type { RunPlace } from "./bindings/RunPlace";
+import type { StopOutcome } from "./bindings/StopOutcome";
+import type { Origin } from "./bindings/Origin";
 import type { HistoryQuery } from "./bindings/HistoryQuery";
 import type { HistoryClear } from "./bindings/HistoryClear";
 import type { TabState } from "./bindings/TabState";
@@ -152,6 +170,7 @@ import type { CachedExplorer } from "./bindings/CachedExplorer";
 import type { ConnectionView } from "./bindings/ConnectionView";
 import type { CredentialStoreView } from "./bindings/CredentialStoreView";
 import type { ExcelSheet } from "./bindings/ExcelSheet";
+import type { ResultsMemory } from "./bindings/ResultsMemory";
 import type { ExplorerRevalidation } from "./bindings/ExplorerRevalidation";
 import type { SchemaRefresh } from "./bindings/SchemaRefresh";
 import type { LineageCheck } from "./bindings/LineageCheck";
@@ -190,9 +209,14 @@ export type {
   NodeRunSummary,
   StepProgress,
   RunLogEntry,
+  Watermark,
   JobNode,
   JobEdge,
   JobSchedule,
+  RunLimits,
+  StepLimits,
+  MissedRuns,
+  ScheduleMode,
   Job,
   JobSummary,
   NodeRunRecord,
@@ -217,6 +241,7 @@ export type {
   IndexInfo,
   ObjectDetail,
   TableColumns,
+  SchemaTables,
   ObjectKind,
   SchemaInfo,
   TableLayout,
@@ -240,6 +265,9 @@ export type {
   RunResponse,
   PlannedStatement,
   EngineError,
+  ExploreRows,
+  TableJobStep,
+  TableUsageView,
   JobEvent,
   TestResult,
   OutputInfo,
@@ -260,6 +288,9 @@ export type {
   ResultLink,
   LoadCheck,
   LoadDryRun,
+  RunMomentPreview,
+  RunMomentPart,
+  RunDateExample,
   LoadReport,
   ParamSet,
   RunParams,
@@ -275,6 +306,10 @@ export type {
   BatchLimits,
   SavedQuery,
   HistoryEntry,
+  RunningQuery,
+  RunPlace,
+  StopOutcome,
+  Origin,
   HistoryQuery,
   HistoryClear,
   TabState,
@@ -290,6 +325,8 @@ export type {
   CachedColumns,
   KnObject,
   KnNote,
+  TableNotes,
+  TableNote,
   NoteEntry,
   ImportItem,
   ImportAction,
@@ -333,6 +370,7 @@ export type {
   ConnectionView,
   CredentialStoreView,
   ExcelSheet,
+  ResultsMemory,
   ExplorerRevalidation,
   SchemaRefresh,
   LineageCheck,
@@ -498,15 +536,9 @@ export type AiUiRequest =
 
 
 
-export type AuthEvent =
-  | { type: "browser_opened"; url: string }
-  | { type: "device_code"; prompt: DeviceCodePrompt }
-  | { type: "terminal_opened"; command: string; terminal?: string }
-  /** No terminal could be opened (or the user runs it): show the command. */
-  | { type: "run_command"; command: string; reason?: string | null }
-  | { type: "finished" };
-
-
+/** Generated from `crates/app/src/events.rs`. */
+export type { AuthEvent } from "./bindings/AuthEvent";
+export type { KnowledgeEvent } from "./bindings/KnowledgeEvent";
 
 export type TerminalLaunch = { type: "opened"; terminal: string } | { type: "manual"; command: string; reason?: string | null };
 
@@ -519,18 +551,6 @@ export type TerminalLaunch = { type: "opened"; terminal: string } | { type: "man
 
 
 
-export type KnowledgeEvent =
-  | { type: "progress"; connection_id: string; schema: string; done: number; total: number }
-  | {
-      type: "finished";
-      connection_id: string;
-      report: { schemas: number; objects: number; changed: number; removed: number; errors: string[]; cancelled: boolean; skipped?: number };
-    }
-  | { type: "cancelled"; connection_id: string }
-  | { type: "failed"; connection_id: string; error: string }
-  /** Joins or table usage learned from query history (no toast). */
-  | { type: "learned"; connection_id: string; report: LearnReport };
-
 export interface OracleClientStatus {
   installed: boolean;
   version: string | null;
@@ -538,6 +558,8 @@ export interface OracleClientStatus {
   /** Found on the computer but not loaded: the user chooses it. */
   found: string | null;
   message: string | null;
+  /** The folder has Instant Client, but it doesn't load (`message` says why): reinstalling wouldn't help. */
+  broken: boolean;
   platform: { os: string; arch: string; download_page: string; download_url: string | null; auto_install: boolean; note: string | null };
 }
 

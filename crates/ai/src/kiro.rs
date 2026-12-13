@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentEvent, AgentSink};
+use crate::meter::Meter;
 use crate::providers::{KeySource, LlmProvider, ProviderAuth, ProviderConfig, ProviderKind};
 use crate::tools::{ToolContext, specs};
 use crate::types::*;
@@ -231,7 +232,8 @@ impl KiroProvider {
     /// the agent config DataBrain manages allows only `@databrain` tools):
     /// test data asks Kiro this way. Each call starts `kiro-cli`, so it is
     /// slower than a model API; dropping the future stops the child.
-    pub(crate) async fn complete(&self, prompt: String, model: Option<&str>) -> Result<String> {
+    /// One tool-less prompt; the credits it spends go to `meter`.
+    pub(crate) async fn complete(&self, prompt: String, model: Option<&str>, meter: &Meter) -> Result<String> {
         let st = self.status().await;
         if !st.signed_in {
             return Err(AiError::Auth(format!("Kiro: {}", st.message.unwrap_or_else(|| "not signed in".into()))));
@@ -243,12 +245,14 @@ impl KiroProvider {
         let r = acp.call(&mut incoming, "session/new", json!({"cwd": acp.cwd.to_string_lossy(), "mcpServers": []}), &cancel, |_| {}).await?;
         let sid = r.get("sessionId").and_then(|s| s.as_str()).ok_or_else(|| AiError::Provider("Kiro did not return a session id".into()))?.to_string();
         let text = Mutex::new(String::new());
-        let on_update = |u: &Value| {
-            if u.get("sessionUpdate").and_then(|k| k.as_str()) == Some("agent_message_chunk")
-                && let Some(s) = u.pointer("/content/text").and_then(|s| s.as_str())
-            {
-                text.lock().push_str(s);
+        let on_update = |u: &Value| match u.get("sessionUpdate").and_then(|k| k.as_str()) {
+            Some("agent_message_chunk") => {
+                if let Some(s) = u.pointer("/content/text").and_then(|s| s.as_str()) {
+                    text.lock().push_str(s);
+                }
             }
+            Some("_kiro_metadata") => meter.credit(credits_of(u)),
+            _ => {}
         };
         let prompt = json!({"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]});
         let r = acp.call(&mut incoming, "session/prompt", prompt, &cancel, on_update).await?;
@@ -299,6 +303,11 @@ impl KiroProvider {
 
         let text = Arc::new(Mutex::new(String::new()));
         let foreign: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+        // Kiro's own tools as trace steps: begun when called, finished when done.
+        let trace = t.ctx.trace.clone();
+        // By Kiro's call id: (step id, its start, when it began, its input's length).
+        type Begun = (i64, i64, std::time::Instant, Option<usize>);
+        let agent_steps: Mutex<HashMap<String, Begun>> = Mutex::new(HashMap::new());
         // Text after a tool call starts a new paragraph.
         let need_break = std::sync::atomic::AtomicBool::new(false);
         let (sid, rid, sink) = (t.session_id.clone(), t.run_id.clone(), t.sink.clone());
@@ -326,6 +335,21 @@ impl KiroProvider {
                     let id = u.get("toolCallId").and_then(|s| s.as_str()).unwrap_or_default().to_string();
                     let title = u.get("title").and_then(|s| s.as_str()).unwrap_or("Kiro tool").to_string();
                     foreign.lock().insert(id.clone(), title.clone());
+                    if let Some(tr) = &trace {
+                        let at = crate::trace::now_ms();
+                        // Lengths only: Kiro's own tools (a shell, files) can read
+                        // and print data and secrets the redaction can't tell.
+                        let input_chars = u.get("rawInput").map(|v| v.to_string().chars().count());
+                        if let Some(step) = tr.add(databrain_workspace::NewAiStep {
+                            kind: "agent_tool".into(),
+                            started_at: at,
+                            tool: Some(title.clone()),
+                            data: json!({"input_chars": input_chars, "by": "kiro"}),
+                            ..Default::default()
+                        }) {
+                            agent_steps.lock().insert(id.clone(), (step, at, std::time::Instant::now(), input_chars));
+                        }
+                    }
                     sink.emit(AgentEvent::ToolStarted {
                         session_id: sid.clone(),
                         run_id: rid.clone(),
@@ -335,11 +359,8 @@ impl KiroProvider {
                     });
                 }
                 Some("_kiro_metadata") => {
-                    let credits: f64 = u
-                        .get("meteringUsage")
-                        .and_then(|m| m.as_array())
-                        .map(|a| a.iter().filter(|m| m["unit"].as_str() == Some("credit")).filter_map(|m| m["value"].as_f64()).sum())
-                        .unwrap_or(0.0);
+                    let credits = credits_of(u);
+                    t.meter.credit(credits);
                     let context = u.get("contextUsagePercentage").and_then(|c| c.as_f64());
                     if credits > 0.0 || context.is_some() {
                         sink.emit(AgentEvent::Metering { session_id: sid.clone(), run_id: rid.clone(), credits, context_percent: context });
@@ -351,6 +372,20 @@ impl KiroProvider {
                     let title = if done { foreign.lock().remove(id) } else { None };
                     if let Some(title) = title {
                         let content = u.get("rawOutput").map(|v| trunc(&v.to_string(), 4000)).unwrap_or_default();
+                        if let (Some(tr), Some((step, at, t0, input_chars))) = (&trace, agent_steps.lock().remove(id)) {
+                            let output_chars = u.get("rawOutput").map(|v| v.to_string().chars().count());
+                            tr.finish(
+                                step,
+                                &databrain_workspace::NewAiStep {
+                                    kind: "agent_tool".into(),
+                                    started_at: at,
+                                    duration_ms: Some(t0.elapsed().as_millis() as i64),
+                                    tool: Some(title.clone()),
+                                    data: json!({"input_chars": input_chars, "output_chars": output_chars, "status": u.get("status"), "by": "kiro"}),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         sink.emit(AgentEvent::ToolFinished {
                             session_id: sid.clone(),
                             run_id: rid.clone(),
@@ -404,6 +439,17 @@ pub(crate) struct KiroTurn {
     /// Earlier turns of this conversation as text, sent when Kiro can't
     /// continue its own session (so the question keeps its context).
     pub history: String,
+    /// The credits the turn spends, as Kiro reports them (also when it is
+    /// stopped or fails: they were billed).
+    pub meter: Meter,
+}
+
+/// Credits a `_kiro.dev/metadata` update reports.
+fn credits_of(u: &Value) -> f64 {
+    u.get("meteringUsage")
+        .and_then(|m| m.as_array())
+        .map(|a| a.iter().filter(|m| m["unit"].as_str() == Some("credit")).filter_map(|m| m["value"].as_f64()).sum())
+        .unwrap_or(0.0)
 }
 
 #[async_trait]
@@ -760,7 +806,7 @@ impl Acp {
             }
             // Process ended: fail everything still waiting.
             let tail = errbuf.lock().trim().to_string();
-            let why = if tail.is_empty() { "kiro-cli exited".to_string() } else { format!("kiro-cli exited: {}", trunc(&tail, 600)) };
+            let why = if tail.is_empty() { "kiro-cli exited".to_string() } else { format!("kiro-cli exited: {}", trunc(&redact_keys(&tail), 600)) };
             for (_, w) in p.lock().drain() {
                 let _ = w.send(Err(AiError::Provider(why.clone())));
             }
@@ -815,7 +861,7 @@ impl Acp {
                 _ = &mut deadline => {
                     self.pending.lock().remove(&id);
                     let tail = self.stderr.lock().trim().to_string();
-                    return Err(AiError::Provider(format!("Kiro did not answer {method} in time{}", if tail.is_empty() { String::new() } else { format!(": {}", trunc(&tail, 300)) })));
+                    return Err(AiError::Provider(format!("Kiro did not answer {method} in time{}", if tail.is_empty() { String::new() } else { format!(": {}", trunc(&redact_keys(&tail), 300)) })));
                 }
             }
         }

@@ -58,6 +58,40 @@ pub(crate) async fn list_history(state: State<'_, AppState>, query: HistoryQuery
 }
 
 #[tauri::command]
+pub(crate) async fn history_trace(state: State<'_, AppState>, id: i64) -> R<Option<databrain_query_engine::QueryTrace>> {
+    api::history_trace(&state, id)
+}
+
+/// Server details: what the server recorded about a finished run, read
+/// when the user clicks (never by the assistant or an MCP client).
+#[tauri::command]
+pub(crate) async fn server_details(
+    state: State<'_, AppState>,
+    connection_id: String,
+    request: databrain_query_engine::ServerDetailsRequest,
+) -> R<databrain_connector_core::ServerDetails> {
+    api::server_details(&state, &connection_id, request).await
+}
+
+/// The assistant's or MCP client's trace that ran History entry `id`.
+#[tauri::command]
+pub(crate) async fn history_ai_trace(state: State<'_, AppState>, id: i64) -> R<Option<databrain_workspace::AiTrace>> {
+    api::history_ai_trace(&state, id)
+}
+
+/// "Export trace…": a conversation's, a turn's, an MCP client's or a run's
+/// trace to `path` (JSON). SQL and error text only with `include_text`.
+#[tauri::command]
+pub(crate) async fn export_trace(state: State<'_, AppState>, of: api::TraceExportOf, include_text: bool, path: String) -> R<()> {
+    api::export_trace(&state, &of, include_text, &paths::checked_str(&path, paths::Purpose::WriteJson)?)
+}
+
+#[tauri::command]
+pub(crate) async fn history_groups(state: State<'_, AppState>, group_ids: Vec<String>) -> R<Vec<HistoryEntry>> {
+    api::history_groups(&state, group_ids)
+}
+
+#[tauri::command]
 pub(crate) async fn clear_history(state: State<'_, AppState>, what: Option<databrain_workspace::HistoryClear>, forget_learned: Option<bool>) -> R<usize> {
     api::clear_history(&state, what, forget_learned.unwrap_or(false))
 }
@@ -65,6 +99,11 @@ pub(crate) async fn clear_history(state: State<'_, AppState>, what: Option<datab
 #[tauri::command]
 pub(crate) async fn delete_history_entry(state: State<'_, AppState>, id: i64) -> R<()> {
     api::delete_history_entry(&state, id)
+}
+
+#[tauri::command]
+pub(crate) async fn delete_history_group(state: State<'_, AppState>, group_id: String) -> R<()> {
+    api::delete_history_group(&state, &group_id)
 }
 
 #[tauri::command]

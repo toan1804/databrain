@@ -22,8 +22,11 @@ mod session;
 mod test_util;
 pub mod xlsx;
 
-pub use engine::{EngineStatus, engine_status, extension_dir, load_engine, set_extension_dir, version_and_platform};
-pub use excel::{excel_scan, excel_sources, file_scan_expr};
+pub use engine::{
+    EngineStatus, engine_status, extension_dir, load_engine, remove_spill_dir, set_extension_dir, set_memory_limit, set_spill_dir, spill_dir,
+    version_and_platform,
+};
+pub use excel::{ExcelSource, excel_scan, excel_sheet_source, excel_sources, file_scan_expr};
 pub use files::{FileFormat, detect_format, scan_expr, view_name};
 pub use outputs::RESULTS_SCHEMA_ID;
 pub use session::DuckSession;
@@ -98,6 +101,12 @@ impl Connector for DuckdbConnector {
                     let _ = conn.execute_batch(&format!("SET extension_directory = {}", quote_literal(&dir)));
                 }
                 let _ = conn.execute_batch("SET autoinstall_known_extensions = true; SET autoload_known_extensions = true;");
+                // Spill folder and memory limit from the app (before the sandbox
+                // lock); DuckDB's defaults stay when they can't be set.
+                let limits = engine::session_settings();
+                if !limits.is_empty() {
+                    let _ = conn.execute_batch(&limits);
+                }
                 attach_files(conn, &files, all_sheets)?;
                 if sandbox {
                     seal(conn, &files)?;
@@ -124,10 +133,10 @@ impl Connector for DuckdbConnector {
             interrupt: conn.interrupt_handle(),
             shared: db.is_some(),
             outputs: self.outputs.clone(),
-            loaded: db.as_ref().map(|d| d.loaded.clone()).unwrap_or_default(),
             sandboxed: sandbox,
             conn: Arc::new(Mutex::new(FileConn { conn, _db: db })),
             state: Default::default(),
+            running: Default::default(),
         }))
     }
 }

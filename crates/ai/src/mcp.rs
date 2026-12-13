@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::tools::{APP_ONLY_TOOLS, Caller, ToolContext, ToolHost, specs};
+use crate::tools::{APP_ONLY_TOOLS, Caller, RUNNING_TOOLS, RunningScope, ToolContext, ToolHost, specs};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -78,7 +78,16 @@ struct Peer {
     /// Tool calls in progress by request id (JSON text): the client's
     /// `notifications/cancelled` stops them.
     calls: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    /// The client is gone ([`EOF_GRACE`] after its input ended): calls in
+    /// progress were stopped, and one that starts now stops at once.
+    calls_stopped: AtomicBool,
 }
+
+/// After the client's input ends, how long its calls may still run (a
+/// script that sends requests and closes its end still gets quick answers)
+/// before they are stopped: a query must not run on for nobody, holding the
+/// next client's.
+const EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Peer {
     /// Send a request to the client and wait for its answer.
@@ -164,7 +173,8 @@ impl ToolHost for McpHost {
         }
         let mut message = format!("DataBrain asks before running {tool}: {summary}");
         if let Some(sql) = detail.get("sql").and_then(|v| v.as_str()) {
-            message.push_str(&format!("\n\n{sql}"));
+            let label = if tool == "run_query" { "SQL (runs as written)" } else { "SQL" };
+            message.push_str(&format!("\n\n{label}:\n{sql}"));
         }
         if let Some(token) = &self.progress {
             self.peer.notify(
@@ -205,6 +215,113 @@ impl ToolHost for McpHost {
 pub struct McpServer {
     pub engine: Arc<QueryEngine>,
     pub hub: Arc<EventHub>,
+    /// This server process's trace (one for all its calls), from `initialize`.
+    pub trace: McpTrace,
+}
+
+/// Steps a server's trace keeps in full; older ones fold into summaries.
+pub const MCP_TRACE_STEPS: usize = 2_000;
+/// Steps added past [`MCP_TRACE_STEPS`] before they are folded (not every call).
+const FOLD_EVERY: usize = 100;
+
+/// An MCP server process's trace: opened at `initialize` (traces on),
+/// ended when the process ends ([`McpServer::end_trace`]).
+#[derive(Default)]
+pub struct McpTrace {
+    tracer: parking_lot::Mutex<Option<Arc<crate::trace::Tracer>>>,
+    /// Who the client said it is (`initialize`): a trace opened later (traces
+    /// turned on meanwhile) is named by it too.
+    client: parking_lot::Mutex<Option<Option<String>>>,
+    /// Steps added since the last fold.
+    added: std::sync::atomic::AtomicUsize,
+}
+
+impl McpServer {
+    pub fn new(engine: Arc<QueryEngine>, hub: Arc<EventHub>) -> Self {
+        Self { engine, hub, trace: McpTrace::default() }
+    }
+
+    /// The trace a call is recorded in: none while traces are off (read
+    /// again at most once a second, so turning them off in the app stops a
+    /// running server's), opened on the first call once they're on.
+    fn tracer(&self) -> Option<Arc<crate::trace::Tracer>> {
+        if !self.engine.traced() {
+            return None;
+        }
+        if let Some(t) = self.trace.tracer.lock().clone() {
+            return Some(t);
+        }
+        let client = self.trace.client.lock().clone()?;
+        self.open_trace(client);
+        self.trace.tracer.lock().clone()
+    }
+
+    /// Open the trace when the client says who it is (traces on; once).
+    fn open_trace(&self, client: Option<String>) {
+        let ws = self.engine.workspace();
+        self.trace.client.lock().get_or_insert_with(|| client.clone());
+        let mut t = self.trace.tracer.lock();
+        if t.is_some() || !self.engine.traced() {
+            return;
+        }
+        *t = crate::trace::Tracer::open(
+            ws.clone(),
+            databrain_workspace::NewAiTrace {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: None,
+                caller: "mcp".into(),
+                owner: self.engine.owner(),
+                client,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+
+    /// A call was recorded: past the cap, its oldest steps fold (every
+    /// [`FOLD_EVERY`] calls, not each).
+    fn recorded(&self, t: &crate::trace::Tracer) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.trace.added.fetch_add(1, Relaxed) + 1 < FOLD_EVERY {
+            return;
+        }
+        self.trace.added.store(0, Relaxed);
+        if let Err(e) = self.engine.workspace().ai_trace_fold(t.id(), MCP_TRACE_STEPS) {
+            tracing::warn!("trace not folded: {e}");
+        }
+        if let Err(e) = self.engine.workspace().ai_trace_cap(databrain_workspace::ai_trace::STEPS_MAX) {
+            tracing::warn!("traces not capped: {e}");
+        }
+    }
+
+    /// End this process's trace (the client closed it, or the process ends).
+    pub fn end_trace(&self, status: &str) {
+        if let Some(t) = self.trace.tracer.lock().take() {
+            let _ = self.engine.workspace().ai_trace_fold(t.id(), MCP_TRACE_STEPS);
+            t.end(status, None);
+        }
+    }
+
+    /// A call that doesn't go through [`ToolContext::call`], as a step.
+    fn traced_call(&self, name: &str, args: &Value, f: impl FnOnce() -> (String, bool)) -> (String, bool) {
+        let Some(t) = self.tracer() else { return f() };
+        let begun = crate::trace::now_ms();
+        let t0 = std::time::Instant::now();
+        let step = t.add(databrain_workspace::NewAiStep {
+            kind: "tool".into(),
+            started_at: begun,
+            tool: Some(name.into()),
+            data: json!({"args": args}),
+            ..Default::default()
+        });
+        let ((content, is_err), record) = crate::tools::with_record(step, f);
+        if let Some(id) = step {
+            let shown = if is_err && !content.starts_with("ERROR") { format!("ERROR: {content}") } else { content.clone() };
+            t.finish(id, &crate::trace::tool_step(begun, t0.elapsed().as_millis() as u64, name, "", args, &record, &shown));
+        }
+        self.recorded(&t);
+        (content, is_err)
+    }
 }
 
 /// MCP tool annotations: what a tool does, so clients can auto-approve the
@@ -224,7 +341,10 @@ fn annotations(name: &str) -> Value {
         | "query_outputs"
         | "list_knowledge_notes"
         | "list_jobs"
-        | "get_job" => (true, false, true),
+        | "get_job"
+        | "list_running_queries" => (true, false, true),
+        // Stops an assistant's own query: it changes no data.
+        "stop_query" => (false, false, true),
         // Refreshes DataBrain's own index of table descriptions.
         "index_tables" => (false, false, true),
         "add_knowledge_note" | "save_query" => (false, false, false),
@@ -245,14 +365,18 @@ fn tool_list() -> Vec<Value> {
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": annotations("list_connections"),
     })];
-    // Creating, changing and running jobs stays in DataBrain's assistant.
-    for t in specs(false).into_iter().filter(|t| !APP_ONLY_TOOLS.contains(&t.name.as_str())) {
-        // `save_query` and notes are allowed; every tool gets a `connection` argument.
+    // Creating, changing and running jobs stays in DataBrain's assistant;
+    // `list_connections` is the one above (MCP's own: no `connection`).
+    for t in specs(false).into_iter().filter(|t| !APP_ONLY_TOOLS.contains(&t.name.as_str()) && t.name != "list_connections") {
+        // `save_query` and notes are allowed; every tool gets a `connection`
+        // argument, but those over every connection (running queries).
         let mut schema = t.parameters.clone();
-        schema["properties"]["connection"] = json!({"type": "string", "description": "Connection name or id (see list_connections)"});
-        let mut req: Vec<Value> = schema["required"].as_array().cloned().unwrap_or_default();
-        req.insert(0, json!("connection"));
-        schema["required"] = Value::Array(req);
+        if !RUNNING_TOOLS.contains(&t.name.as_str()) {
+            schema["properties"]["connection"] = json!({"type": "string", "description": "Connection name or id (see list_connections)"});
+            let mut req: Vec<Value> = schema["required"].as_array().cloned().unwrap_or_default();
+            req.insert(0, json!("connection"));
+            schema["required"] = Value::Array(req);
+        }
         out.push(json!({"name": t.name, "description": t.description, "inputSchema": schema, "annotations": annotations(&t.name)}));
     }
     out
@@ -272,22 +396,46 @@ impl McpServer {
         cancel: tokio_util::sync::CancellationToken,
     ) -> (String, bool) {
         if name == "list_connections" {
-            let list: Vec<Value> = self
-                .connections()
-                .iter()
-                .map(|c| json!({"name": c.name, "id": c.id, "type": c.config.kind.dialect_name(), "environment": c.env, "run_query": c.ai_policy.run_query}))
-                .collect();
-            return if list.is_empty() {
-                ("No connections are shared with MCP. In DataBrain, open a connection's AI settings and enable \"Allow external agents (MCP)\".".into(), false)
-            } else {
-                (serde_json::to_string_pretty(&list).unwrap_or_default(), false)
+            return self.traced_call(name, args, || {
+                let list: Vec<Value> = self
+                    .connections()
+                    .iter()
+                    .map(
+                        |c| json!({"name": c.name, "id": c.id, "type": c.config.kind.dialect_name(), "environment": c.env, "run_query": c.ai_policy.run_query}),
+                    )
+                    .collect();
+                if list.is_empty() {
+                    (
+                        "No connections are shared with MCP. In DataBrain, open a connection's AI settings and enable \"Allow external agents (MCP)\".".into(),
+                        false,
+                    )
+                } else {
+                    (serde_json::to_string_pretty(&list).unwrap_or_default(), false)
+                }
+            });
+        }
+        // Every connection at once, each run checked on its own's rules.
+        if RUNNING_TOOLS.contains(&name) {
+            let scope = RunningScope {
+                engine: self.engine.clone(),
+                hub: self.hub.clone(),
+                caller: Caller::Mcp,
+                session_id: None,
+                provider_id: None,
+                host: Arc::new(McpHost { peer: peer.clone(), progress, cancel: cancel.clone() }),
+                cancel,
             };
+            return self.traced_call(name, args, || {
+                let o = if name == "stop_query" { scope.stop(args) } else { scope.list() };
+                let is_err = o.content.starts_with("ERROR");
+                (o.content, is_err)
+            });
         }
         let Some(conn) = args.get("connection").and_then(|c| c.as_str()) else {
-            return ("missing `connection` argument".into(), true);
+            return self.traced_call(name, args, || ("missing `connection` argument".into(), true));
         };
         let Some(profile) = self.connections().into_iter().find(|c| c.id == conn || c.name.eq_ignore_ascii_case(conn)) else {
-            return (format!("connection `{conn}` not found or not shared with MCP"), true);
+            return self.traced_call(name, args, || (format!("connection `{conn}` not found or not shared with MCP"), true));
         };
         let ctx = ToolContext {
             engine: self.engine.clone(),
@@ -298,8 +446,13 @@ impl McpServer {
             host: Arc::new(McpHost { peer: peer.clone(), progress, cancel: cancel.clone() }),
             cancel,
             results: parking_lot::Mutex::new(vec![]),
+            provider_id: None,
+            trace: self.tracer(),
         };
         let o = ctx.call(name, args).await;
+        if let Some(t) = &ctx.trace {
+            self.recorded(t);
+        }
         let is_err = o.content.starts_with("ERROR");
         (o.content, is_err)
     }
@@ -315,13 +468,25 @@ impl McpServer {
         let method = msg["method"].as_str().unwrap_or("");
         let result: Result<Value, (i64, String)> = match method {
             "initialize" => {
+                // Who the client is (its own name and version), for its trace.
+                let info = msg.pointer("/params/clientInfo");
+                let client = info.and_then(|i| i["name"].as_str()).map(|n| {
+                    format!(
+                        "{} {}",
+                        n.chars().take(80).collect::<String>(),
+                        info.and_then(|i| i["version"].as_str()).unwrap_or("").chars().take(40).collect::<String>()
+                    )
+                    .trim()
+                    .to_string()
+                });
+                self.open_trace(client);
                 let elicitation = msg.pointer("/params/capabilities/elicitation").is_some_and(|c| !c.is_null());
                 peer.elicitation.store(elicitation, Ordering::Relaxed);
                 Ok(json!({
                 "protocolVersion": msg.pointer("/params/protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "databrain", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Use list_connections first. search_schema/describe_table explain the database; run_query executes SQL where the connection allows it; query_result aggregates results locally. list_jobs/get_job read jobs; creating, changing and running jobs is only available in DataBrain's own assistant. When a call is refused because DataBrain needs the user's approval, pass the error's guide on to the user.",
+                "instructions": "Use list_connections first. search_schema/describe_table explain the database; run_query executes SQL where the connection allows it; query_result aggregates results locally. list_running_queries shows what runs now and stop_query stops a query you left running; list_jobs/get_job read jobs; creating, changing and running jobs is only available in DataBrain's own assistant. When a call is refused because DataBrain needs the user's approval, pass the error's guide on to the user.",
                 }))
             }
             "ping" => Ok(json!({})),
@@ -334,6 +499,10 @@ impl McpServer {
                 let key = id.as_ref().map(Value::to_string);
                 if let Some(k) = &key {
                     peer.calls.lock().insert(k.clone(), cancel.clone());
+                }
+                // Started after its client's calls were stopped (read just before the end).
+                if peer.calls_stopped.load(Ordering::SeqCst) {
+                    cancel.cancel();
                 }
                 let (text, is_error) = self.call_tool(name, &args, peer, progress, cancel.clone()).await;
                 if let Some(k) = &key {
@@ -370,14 +539,24 @@ impl McpServer {
         let mut lines = BoundedLines::new(reader, MAX_LINE_BYTES);
         let mut running = FuturesUnordered::new();
         let mut eof = false;
+        let mut eof_at: Option<tokio::time::Instant> = None;
         while !(eof && running.is_empty()) {
             tokio::select! {
+                // The calls still running a while after the client left stop.
+                _ = tokio::time::sleep_until(eof_at.unwrap_or_else(tokio::time::Instant::now) + EOF_GRACE), if eof_at.is_some() && !peer.calls_stopped.load(Ordering::SeqCst) => {
+                    peer.calls_stopped.store(true, Ordering::SeqCst);
+                    for t in peer.calls.lock().values() {
+                        t.cancel();
+                    }
+                    continue;
+                }
                 line = lines.next_line(), if !eof => {
                     let Some(line) = line? else {
                         eof = true;
                         // Nobody can answer now: waiting approvals are declined.
                         peer.closed.store(true, Ordering::SeqCst);
                         peer.pending.lock().clear();
+                        eof_at = Some(tokio::time::Instant::now());
                         continue;
                     };
                     let line = match line {

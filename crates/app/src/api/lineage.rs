@@ -29,6 +29,10 @@ pub struct LineageView {
     pub checks: Vec<LineageCheck>,
     /// Tables whose columns were read from the server for this view.
     pub described: Vec<String>,
+    /// Combined statements (parts on other connections): not traced as a
+    /// whole yet, so left out of the graph; each part can be traced on its
+    /// own connection (UTF-16 offsets into the script).
+    pub combined: Vec<super::CombinedStatementView>,
 }
 
 /// Same-length stand-in for `:name` so the parser accepts the text and every
@@ -73,7 +77,18 @@ pub async fn lineage(
         return Err(invalid(format!("Lineage traces SQL; {} queries aren't supported", kind.traits().name)));
     }
     let ws = state.engine.workspace().clone();
-    let masked = mask_parameters(sql, kind);
+    let mut masked = mask_parameters(sql, kind);
+    // A combined statement's parts run on other connections, in their own
+    // dialects: read in the tab's, it would draw `@"Sales PG"` and the parts'
+    // tables as this connection's. It is left out (blanked, so every offset
+    // stays the editor's), and its parts are listed to be traced each on
+    // its own connection.
+    let combined: Vec<super::CombinedStatementView> = super::combined_parts(state, kind, sql).into_iter().filter(|s| !s.loose).collect();
+    for s in &combined {
+        let (from, to) = (super::utf16_to_byte(sql, s.start), super::utf16_to_byte(sql, s.end));
+        let blank: String = sql[from..to].bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }).collect();
+        masked.replace_range(from..to, &blank);
+    }
     // A bare name is the table of the connection's default schema when
     // several schemas have one (else the one the cache finds first).
     let defaults = connection_id.and_then(|id| ws.get_connection(id).ok()).map(|p| databrain_ai::access::defaults(&p)).unwrap_or_default();
@@ -97,7 +112,12 @@ pub async fn lineage(
             };
             let (schema, name) = preferred.or_else(|| ws.meta_get(id, &parts.join(".")).ok().flatten())?;
             let columns = ws.kn_column_names(id, &schema, &name).ok().flatten()?;
-            let view_sql = views.get(&format!("{schema}.{name}").to_lowercase()).filter(|d| !d.trim().is_empty()).cloned();
+            // Read for this view, or kept from an earlier read (Show DDL, masking).
+            let view_sql = views
+                .get(&format!("{schema}.{name}").to_lowercase())
+                .filter(|d| !d.trim().is_empty())
+                .cloned()
+                .or_else(|| ws.meta_view_sql(id, &schema, &name).ok().flatten());
             Some(databrain_lineage::CatalogTable { name: format!("{schema}.{name}"), columns, view_sql })
         }
     };
@@ -125,7 +145,8 @@ pub async fn lineage(
             if !ws.meta_table(id, &schema, &name).ok().flatten().is_some_and(|c| c.stale) {
                 continue;
             }
-            match tokio::time::timeout_at(deadline, describe(state, id, &schema, &name)).await {
+            // Fresh: a description kept from before the change would be the stale one.
+            match tokio::time::timeout_at(deadline, super::explorer::describe_with(state, id, &schema, &name, true)).await {
                 Ok(Ok(d)) if !d.columns.is_empty() => {
                     described.push(format!("{schema}.{name}"));
                     refreshed = true;
@@ -197,7 +218,7 @@ pub async fn lineage(
                 if !matches!(obj.kind, databrain_connector_core::ObjectKind::View | databrain_connector_core::ObjectKind::MaterializedView) {
                     continue;
                 }
-                match tokio::time::timeout_at(deadline, object_ddl(state, id, &schema, &name, obj.kind)).await {
+                match tokio::time::timeout_at(deadline, object_ddl(state, id, &schema, &name, obj.kind, false)).await {
                     Ok(r) => {
                         let ddl = r.ok().flatten().unwrap_or_default();
                         read_views |= !ddl.trim().is_empty();
@@ -289,5 +310,5 @@ pub async fn lineage(
     for c in &mut checks {
         c.position = c.position.map(at);
     }
-    Ok(LineageView { graph, checks, described })
+    Ok(LineageView { graph, checks, described, combined })
 }

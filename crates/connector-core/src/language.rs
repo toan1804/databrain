@@ -21,30 +21,92 @@ pub fn split_whole(text: &str) -> Vec<StatementSpan> {
 /// Read, write or schema change, by the language's own keywords.
 pub fn classify(text: &str, language: QueryLanguage) -> Classification {
     let keyword = leading_keyword(text);
-    let has = |list: &[&str]| words(text).any(|w| list.iter().any(|k| w.eq_ignore_ascii_case(k)));
     let kind = match language {
         QueryLanguage::Sql => unreachable!("SQL is classified in sql::classify"),
         QueryLanguage::Cypher => {
-            if has(&["CONSTRAINT", "INDEX"]) && has(&["CREATE", "DROP"]) {
-                StatementKind::Ddl
-            } else if has(&["CREATE", "INSERT", "MERGE", "SET", "DELETE", "DETACH", "REMOVE", "DROP", "LOAD", "FOREACH"]) {
-                // INSERT: Neo4j 5's GQL spelling of CREATE.
-                StatementKind::Dml
-            } else if has(&["TERMINATE"]) {
-                // `SHOW TRANSACTIONS YIELD … TERMINATE TRANSACTIONS …` ends others' work.
-                StatementKind::Other
-            } else if has(&["CALL"]) {
-                // Procedures may write.
-                StatementKind::Unknown
-            } else if matches!(keyword.as_str(), "MATCH" | "OPTIONAL" | "WITH" | "RETURN" | "UNWIND" | "SHOW" | "EXPLAIN" | "PROFILE") {
-                StatementKind::Read
+            let written = cypher_kind(text);
+            // Cypher has `\uXXXX` escapes. Should the server decode them
+            // before it reads keywords (as Java character streams may),
+            // `CREATE` is CREATE: read both ways, the stricter wins.
+            // An escape that can't be decoded: Unknown.
+            if text.contains("\\u") || text.contains("\\U") {
+                match decode_unicode_escapes(text) {
+                    Some(decoded) => written.max(cypher_kind(&decoded)),
+                    None => StatementKind::Unknown,
+                }
             } else {
-                StatementKind::Unknown
+                written
             }
         }
         QueryLanguage::MongoJson => mongo_kind(text),
     };
-    Classification { kind, missing_where: false, keyword }
+    // `deleteMany({})`, `updateMany({}, …)`: confirmed as a write without
+    // WHERE is, named by its method (`DELETEMANY`, not the leading `db`).
+    let missing_where = language == QueryLanguage::MongoJson && mongo_info(text).flatten().is_some_and(|i| i.every_document);
+    let keyword = if missing_where { mongo_op(&text.to_ascii_lowercase()).map(|o| o.to_ascii_uppercase()).unwrap_or(keyword) } else { keyword };
+    Classification { kind, missing_where, keyword }
+}
+
+/// A Cypher statement by its keywords (anywhere in the text: a word in a
+/// string counts too, the safe side).
+fn cypher_kind(text: &str) -> StatementKind {
+    let keyword = leading_keyword(text);
+    let has = |list: &[&str]| words(text).any(|w| list.iter().any(|k| w.eq_ignore_ascii_case(k)));
+    if has(&["CONSTRAINT", "INDEX"]) && has(&["CREATE", "DROP"]) {
+        StatementKind::Ddl
+    } else if has(&["CREATE", "INSERT", "MERGE", "SET", "DELETE", "DETACH", "REMOVE", "DROP", "LOAD", "FOREACH"]) {
+        // INSERT: Neo4j 5's GQL spelling of CREATE.
+        StatementKind::Dml
+    } else if has(&["TERMINATE"]) {
+        // `SHOW TRANSACTIONS YIELD … TERMINATE TRANSACTIONS …` ends others' work.
+        StatementKind::Other
+    } else if has(&["CALL"]) {
+        // Procedures may write.
+        StatementKind::Unknown
+    } else if matches!(keyword.as_str(), "MATCH" | "OPTIONAL" | "WITH" | "RETURN" | "UNWIND" | "SHOW" | "EXPLAIN" | "PROFILE") {
+        StatementKind::Read
+    } else {
+        StatementKind::Unknown
+    }
+}
+
+/// `text` with every `\uXXXX` and `\UXXXXXXXX` replaced by its character
+/// (a UTF-16 surrogate pair as one); `None` when one is malformed.
+fn decode_unicode_escapes(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let digits = match after.as_bytes().first() {
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            // `\\`: a backslash, never the start of an escape (`'C:\\users'`).
+            Some(b'\\') => {
+                out.push_str("\\\\");
+                rest = &after[1..];
+                continue;
+            }
+            _ => {
+                out.push('\\');
+                rest = after;
+                continue;
+            }
+        };
+        let hex = after.get(1..1 + digits).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let mut code = u32::from_str_radix(hex, 16).ok()?;
+        rest = &after[1 + digits..];
+        if (0xD800..0xDC00).contains(&code) {
+            // A high surrogate: its low half follows as `\uXXXX`.
+            let low =
+                rest.strip_prefix("\\u").and_then(|r| r.get(..4)).and_then(|h| u32::from_str_radix(h, 16).ok()).filter(|l| (0xDC00..0xE000).contains(l))?;
+            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            rest = &rest[6..];
+        }
+        out.push(char::from_u32(code)?);
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// What a MongoDB command does, from the shell parser the MongoDB connector
@@ -52,9 +114,21 @@ pub fn classify(text: &str, language: QueryLanguage) -> Classification {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MongoInfo {
     pub kind: StatementKind,
+    /// The database command it runs (`find`, `aggregate`, `count`…).
+    pub command: String,
+    /// The shell method written (`find`, `countDocuments`, `runCommand`…);
+    /// `None` for a JSON command.
+    pub method: Option<String>,
+    /// The command's own keys (its options: `explain`, `tailable`…).
+    pub keys: Vec<String>,
+    /// Its cursor never ends by itself (a change stream, a tailable cursor).
+    pub endless: bool,
     /// Collections read and written, `[db, coll]` or `[coll]`.
     pub reads: Vec<Vec<String>>,
     pub writes: Vec<Vec<String>>,
+    /// An update or delete of many documents with an empty filter: it
+    /// changes every document of the collection (SQL's write without WHERE).
+    pub every_document: bool,
     /// `$lookup` equalities between the aggregated collection's fields and
     /// another collection's (only where the field still is the collection's:
     /// see the connector's analyzer).
@@ -92,6 +166,50 @@ fn mongo_info(text: &str) -> Option<Option<MongoInfo>> {
 /// in this process or the command doesn't parse.
 pub fn mongo_joins(text: &str) -> Option<Vec<MongoJoin>> {
     mongo_info(text).flatten().map(|i| i.joins)
+}
+
+/// Why MongoDB command `text` can't be a combined query's part, or `None`
+/// when it can: a read (`classify`) that is one of `find`, `aggregate`
+/// (without `$out` or `$merge`, which make it a write), `countDocuments`
+/// or `distinct` in the shell's form, or `find` or `aggregate` as a JSON
+/// command (`{"distinct": …}` gives one row holding the values), that
+/// doesn't explain and ends (no change stream or tailable cursor). Other
+/// reads give no rows to join (`count`, `listIndexes`…) or run any command
+/// (`runCommand`). Read with the connector's parser, which also runs it:
+/// without it (a program without the MongoDB connector) none can.
+pub fn mongo_part_refusal(text: &str) -> Option<String> {
+    let info = match mongo_info(text) {
+        None => return Some("MongoDB parts can't be checked here (this program has no MongoDB connector)".into()),
+        Some(None) => return Some("it isn't a MongoDB command DataBrain can read".into()),
+        Some(Some(i)) => i,
+    };
+    if info.kind != StatementKind::Read {
+        return Some("a part must only read".into());
+    }
+    // How it is written (the shell method, or a JSON command) and what it
+    // runs, both from the connector's parser: `find().count()` runs count,
+    // `runCommand({find})` is no find.
+    let allowed = matches!(
+        (info.method.as_deref(), info.command.as_str()),
+        (Some("find"), "find")
+            | (Some("aggregate"), "aggregate")
+            | (Some("countDocuments"), "count")
+            | (Some("distinct"), "distinct")
+            | (None, "find" | "aggregate")
+    );
+    if !allowed {
+        return Some(match info.method.as_deref() {
+            Some(m) => format!("a MongoDB part must be find, aggregate, countDocuments or distinct: this one runs {m}"),
+            None => format!("as a JSON command a MongoDB part must be find or aggregate (this one is {})", info.command),
+        });
+    }
+    if info.keys.iter().any(|k| k == "explain") {
+        return Some("a MongoDB part can't explain (that gives a plan, not rows to join)".into());
+    }
+    if info.endless {
+        return Some("a MongoDB part must end (a change stream or a tailable cursor never does)".into());
+    }
+    None
 }
 
 /// `{"find": "orders", …}`, `db.orders.find({…})` or `db.orders.insertOne(…)`.
@@ -318,6 +436,34 @@ mod tests {
         // Still reads: the words in a string or a property name aren't statements.
         assert_eq!(k("SHOW TRANSACTIONS", L::Cypher), S::Read);
         assert_eq!(k("MATCH (n) RETURN n.inserted_at", L::Cypher), S::Read);
+    }
+
+    /// A `\uXXXX` escape can't hide a write keyword: the text is read as
+    /// written and decoded, and the stricter reading wins.
+    #[test]
+    fn cypher_unicode_escapes_dont_hide_writes() {
+        let k = |t: &str| classify(t, QueryLanguage::Cypher).kind;
+        use StatementKind as S;
+        // Refused as a read.
+        assert_eq!(k(r"MATCH (n) \u0043REATE (m:X)"), S::Dml);
+        assert_eq!(k(r"MATCH (n) \u0064\u0065\u006c\u0065\u0074\u0065 n"), S::Dml);
+        assert_eq!(k(r"MATCH (n) \U00000044ELETE n"), S::Dml);
+        assert_eq!(k(r"MATCH (n) RETURN '\u0027 \u0043REATE (x) //'"), S::Dml, "an escaped quote that may end the string");
+        assert_eq!(k(r"\u0043ALL db.x()"), S::Unknown);
+        assert_eq!(k(r"MATCH (n) RETURN '\u00ZZ'"), S::Unknown, "malformed: can't tell");
+        assert_eq!(k(r"RETURN '\uD83D'"), S::Unknown, "a lone surrogate");
+        // Still reads.
+        assert_eq!(k(r"MATCH (n) WHERE n.name = 'caf\u00e9' RETURN n"), S::Read);
+        assert_eq!(k(r"RETURN '\uD83D\uDE00' AS smile"), S::Read);
+        assert_eq!(k(r"MATCH (n) WHERE n.path = 'C:\\users\\an' RETURN n"), S::Read);
+        assert_eq!(decode_unicode_escapes(r"a\u0043\\u0043\U0001F600").as_deref(), Some(r"aC\\u0043😀"));
+    }
+
+    /// Without the MongoDB connector's parser (this crate's tests), no
+    /// MongoDB part is let through: its command can't be checked.
+    #[test]
+    fn mongodb_parts_need_the_connectors_parser() {
+        assert!(mongo_part_refusal("db.orders.find({})").is_some_and(|m| m.contains("can't be checked here")));
     }
 
     #[test]

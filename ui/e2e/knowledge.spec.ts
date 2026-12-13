@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { backend, calls, openApp } from "./app";
+import { backend, calls, openApp, SHOP } from "./app";
 
 const TABLES = ["customers", "orders", "order_items", "products", "payments", "shipments", "invoices", "returns"];
 const join = (id: number, l: string, r: string, lc: string, rc: string, over: Record<string, unknown> = {}) => ({
@@ -41,7 +41,14 @@ test("Knowledge: index, notes and learned joins each have a tab; joins are one l
           { id: "n2", connection_id: "conn-shop", target: null, body: "GMV = sum(amount) of paid orders", author: "ai", status: "proposed", created_at: 0 },
         ],
       },
-      kn_objects: { objects: [], total: 0 },
+      kn_objects: {
+        objects: [
+          { schema: "sales", name: "orders", kind: "table", comment: null, row_estimate: null, columns: [], foreign_keys: [] },
+          { schema: "sales", name: "refunds", kind: "table", comment: null, row_estimate: null, columns: [], foreign_keys: [] },
+        ],
+        total: 2,
+        kept: { "sales.refunds": Date.UTC(2026, 10, 2) },
+      },
       kn_learned: {
         supported: true,
         enabled: true,
@@ -57,6 +64,10 @@ test("Knowledge: index, notes and learned joins each have a tab; joins are one l
 
   const tabs = page.getByRole("tablist", { name: "Knowledge" });
   await expect(tabs.getByRole("tab", { name: /Index\s*120/ })).toBeVisible();
+  // A table kept after the explorer cache lost it says since when; the other doesn't.
+  await tabs.getByRole("tab", { name: /Index/ }).click();
+  await expect(page.getByText(/not seen since/)).toHaveCount(1);
+  await expect(page.getByText("sales.refunds").locator("..").getByText(/not seen since/)).toBeVisible();
   // One approved note, one proposed by the AI to review.
   await expect(tabs.getByRole("tab", { name: /Notes\s*1\s*1/ })).toBeVisible();
   await tabs.getByRole("tab", { name: new RegExp(`Learned\\s*${JOINS.length}`) }).click();
@@ -101,7 +112,7 @@ test("Knowledge: index, notes and learned joins each have a tab; joins are one l
 });
 
 test("Knowledge remembers the last tab", async ({ page }) => {
-  await openApp(page, backend({ kn_get: { state: null, notes: [] }, kn_objects: { objects: [], total: 0 }, kn_learned: { supported: true, enabled: false, state: null, joins: [], tables: [] } }));
+  await openApp(page, backend({ kn_get: { state: null, notes: [] }, kn_objects: { objects: [], total: 0, kept: {} }, kn_learned: { supported: true, enabled: false, state: null, joins: [], tables: [] } }));
   await page.getByRole("button", { name: "AI assistant" }).first().click();
   await page.getByRole("tab", { name: /Knowledge/ }).click();
   await page.getByRole("tablist", { name: "Knowledge" }).getByRole("tab", { name: /Learned/ }).click();
@@ -124,7 +135,7 @@ test("joins recorded from a document: to review, approved or discarded, and mark
     page,
     backend({
       kn_get: { state: null, notes: [] },
-      kn_objects: { objects: [], total: 0 },
+      kn_objects: { objects: [], total: 0, kept: {} },
       kn_learned: { supported: true, enabled: true, state: null, joins: [JOINS[0], proposed, approved], tables: [] },
       kn_join_evidence: [],
     }),
@@ -157,4 +168,32 @@ test("joins recorded from a document: to review, approved or discarded, and mark
   await ok.getByRole("button", { name: /segments/ }).first().click();
   await expect(ok.getByText(/recorded by an MCP client/).last()).toBeVisible();
   await expect(ok.getByText("Given to the AI")).toBeVisible();
+});
+
+test("Knowledge starts fresh for each connection: the last one's excluded tables can't be allowed under this one", async ({ page }) => {
+  const DWH = { ...SHOP, id: "conn-dwh", name: "Shop DWH" };
+  await openApp(page, backend({ list_connections: [SHOP, DWH], kn_get: { state: null, notes: [] }, kn_objects: { objects: [], total: 0, kept: {} } }));
+  // Shop answers at once; Shop DWH's rules come when the test says.
+  await page.evaluate(() => {
+    const w = window as unknown as { __DB_MOCK__: { handlers: Record<string, unknown> }; __dwhRules?: (r: unknown) => void };
+    w.__DB_MOCK__.handlers.ai_scope = (a: { connectionId: string }) =>
+      a.connectionId === "conn-shop" ? [{ schema: "public", table: "orders", allow: false }] : new Promise((r) => (w.__dwhRules = r));
+  });
+  await page.getByRole("button", { name: "AI assistant" }).first().click();
+  await page.getByRole("tab", { name: /Knowledge/ }).click();
+  await page.getByRole("tablist", { name: "Knowledge" }).getByRole("tab", { name: /Index/ }).click();
+  await expect(page.getByText("public.orders")).toBeVisible();
+
+  // Switched: Shop's exclusion is gone while Shop DWH's rules load (Allow would have acted on Shop DWH).
+  await page.getByRole("combobox", { name: "Connection" }).last().selectOption({ label: "Shop DWH" });
+  await expect.poll(async () => (await calls(page, "ai_scope")).some((c) => c.connectionId === "conn-dwh")).toBe(true);
+  await expect(page.getByText("public.orders")).toHaveCount(0);
+  await expect(page.getByText("Excluded tables")).toHaveCount(0);
+
+  // Shop DWH's own exclusion, allowed on Shop DWH.
+  await page.evaluate(() => (window as unknown as { __dwhRules: (r: unknown) => void }).__dwhRules([{ schema: "sales", table: "secrets", allow: false }]));
+  await expect(page.getByText("sales.secrets")).toBeVisible();
+  await page.getByRole("button", { name: "Allow", exact: true }).click();
+  await expect.poll(async () => (await calls(page, "ai_delete_rule")).at(-1)).toEqual({ connectionId: "conn-dwh", schema: "sales", table: "secrets" });
+  expect((await calls(page, "ai_delete_rule")).filter((c) => c.connectionId === "conn-shop")).toHaveLength(0);
 });

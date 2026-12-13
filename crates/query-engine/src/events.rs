@@ -41,6 +41,10 @@ pub enum JobEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<f64>", optional)]
         server_ms: Option<u64>,
+        /// Where its time went (none when traces are off).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trace: Option<Box<crate::QueryTrace>>,
     },
     /// The server finished running the statement and the result is being
     /// downloaded (`elapsed_ms` = time on the server). `notice`: shown to
@@ -53,6 +57,21 @@ pub enum JobEvent {
         #[ts(as = "f64")]
         elapsed_ms: u64,
     },
+    /// A phase of statement `index` began (`at_us`: from the statement's
+    /// start), or, in [`Phase::Session`](crate::trace::Phase), one of its
+    /// steps (`step`). Sent while traces are on, so a running statement
+    /// shows where it is; its finished or failed event brings the trace.
+    PhaseStarted {
+        job_id: String,
+        tab_id: String,
+        index: usize,
+        phase: crate::trace::Phase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        step: Option<crate::trace::SessionStep>,
+        #[ts(as = "f64")]
+        at_us: u64,
+    },
     StatementFailed {
         job_id: String,
         tab_id: String,
@@ -63,6 +82,10 @@ pub enum JobEvent {
         /// Byte offset of the statement within the submitted text, so the
         /// editor can map `error.position` to a location.
         statement_start: usize,
+        /// Where its time went (none when traces are off).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trace: Option<Box<crate::QueryTrace>>,
     },
     JobFinished {
         job_id: String,
@@ -73,6 +96,27 @@ pub enum JobEvent {
         /// The run's session has a transaction open afterwards.
         #[serde(default)]
         in_transaction: bool,
+        /// Why it was stopped, when it was stopped for a reason
+        /// ([`QueryEngine::cancel_with`](crate::QueryEngine::cancel_with)).
+        #[serde(default)]
+        #[ts(optional)]
+        stop_reason: Option<String>,
+    },
+    /// A part of combined statement `index` was read: its rows are
+    /// `output`, a result of the tab (shown after the statement's own).
+    PartFinished {
+        job_id: String,
+        tab_id: String,
+        index: usize,
+        part: String,
+        connection_name: String,
+        /// What pushdown added to it (the output's SQL is what was sent);
+        /// empty: it ran as written.
+        pushed: Vec<String>,
+        output: Box<OutputInfo>,
+        /// Not read again: this tab's earlier output of the part ("Run the
+        /// join only"; its `started_at` says when it was read).
+        reused: bool,
     },
     /// Outputs were added, renamed, pinned or evicted (job/tab ids empty).
     OutputsChanged {
@@ -86,7 +130,8 @@ pub trait EventSink: Send + Sync {
 }
 
 /// Stage of a full export ([`QueryEngine::export_query`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPhase {
     /// Opening a session of its own.
@@ -155,8 +200,10 @@ impl JobEvent {
             | JobEvent::Progress { job_id, .. }
             | JobEvent::StatementFinished { job_id, .. }
             | JobEvent::Downloading { job_id, .. }
+            | JobEvent::PhaseStarted { job_id, .. }
             | JobEvent::StatementFailed { job_id, .. }
             | JobEvent::JobFinished { job_id, .. }
+            | JobEvent::PartFinished { job_id, .. }
             | JobEvent::OutputsChanged { job_id, .. } => job_id,
         }
     }

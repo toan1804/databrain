@@ -27,7 +27,7 @@ import { kbd } from "../../lib/platform";
 import { CellEditor } from "./CellEditor";
 import { MarkdownCell } from "./MarkdownCell";
 import { CellAi } from "./CellAi";
-import { cellKey } from "./shared";
+import { cellKey, combinedPartCount } from "./shared";
 
 // ------------------------------------------------------------------ cell
 
@@ -67,6 +67,7 @@ export function Cell(props: CellProps) {
   } = props;
   const key = cellKey(nbId, cell.id);
   const run = useStore((s) => s.runs[key]);
+  const refused = useStore((s) => s.preRunErrors[key]);
   const connections = useStore((s) => s.connections);
   const [aiOpen, setAiOpen] = useState(false);
   const outRef = useRef<HTMLDivElement>(null);
@@ -87,7 +88,10 @@ export function Cell(props: CellProps) {
   // Reads outputs: runs on Results (chosen automatically, or because the
   // chosen connection is not DuckDB).
   const autoResults = cell.kind === "sql" && !cell.connection_id && (deps?.reads.length ?? 0) > 0 && props.connectionId !== props.notebookConnection;
-  const viaResults = cell.kind === "sql" && (deps?.reads.length ?? 0) > 0 && (autoResults || conn?.config.kind !== "duckdb");
+  // A combined query: its parts on their connections, the query reading them on Results.
+  const [partCount, setPartCount] = useState(0);
+  const combined = cell.kind === "sql" && partCount > 0 ? `combined (Results + ${partCount} part${partCount === 1 ? "" : "s"})` : null;
+  const viaResults = !combined && cell.kind === "sql" && (deps?.reads.length ?? 0) > 0 && (autoResults || conn?.config.kind !== "duckdb");
   return (
     <div
       className={`group relative rounded-xl border bg-panel transition-colors ${focused ? "border-accent/60 shadow-[0_0_0_1px_color-mix(in_srgb,var(--accent)_25%,transparent)]" : "border-line"}`}
@@ -146,6 +150,14 @@ export function Cell(props: CellProps) {
             missing: {deps.missing.map((m) => `results.${m}`).join(", ")}
           </span>
         )}
+        {combined && (
+          <span
+            className="rounded bg-panel-2 px-1.5 py-0.5 text-[10.5px] text-muted"
+            title="Each part runs on its own connection, and the query that reads them runs locally on the Results (DuckDB) connection"
+          >
+            {combined}
+          </span>
+        )}
         {viaResults && (
           <span
             className="rounded bg-panel-2 px-1.5 py-0.5 text-[10.5px] text-muted"
@@ -175,7 +187,7 @@ export function Cell(props: CellProps) {
                 onChange({ connection_id: e.target.value || null })
               }
             >
-              <option value="">{autoResults ? "Results (reads outputs)" : "Notebook connection"}</option>
+              <option value="">{combined ?? (autoResults ? "Results (reads outputs)" : "Notebook connection")}</option>
               {connections.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -243,13 +255,15 @@ export function Cell(props: CellProps) {
             editorKey={key}
             source={cell.source}
             connectionId={props.connectionId}
-            error={run?.errorRange}
+            error={refused ?? run?.errorRange}
             height={cell.editor_height ?? null}
             onResize={(h) => onChange({ editor_height: h })}
             onChange={(source) => onChange({ source })}
             onRun={props.onRun}
             onRunAdvance={props.onRunAdvance}
             onFocus={onFocus}
+            parts
+            onParts={(stmts) => setPartCount(combinedPartCount(stmts))}
           />
         ) : (
           <MarkdownCell
@@ -281,7 +295,7 @@ export function Cell(props: CellProps) {
             ) : (
               <ChevronDown size={12} />
             )}
-            Output{conn ? ` · ${conn.name}` : ""}
+            Output{combined ? " · Results" : conn ? ` · ${conn.name}` : ""}
           </button>
           {!cell.collapsed && (
             <>

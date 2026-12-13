@@ -32,6 +32,38 @@ pub fn list_history(state: &AppState, query: HistoryQuery) -> Result<Vec<History
     Ok(state.workspace.list_history(&query)?)
 }
 
+/// History entry `id`'s trace, when it has one (traces on when it ran).
+pub fn history_trace(state: &AppState, id: i64) -> Result<Option<databrain_query_engine::QueryTrace>> {
+    // A trace a later version wrote with fields this one doesn't know still
+    // reads (unknown fields are ignored); one that doesn't parse is none.
+    Ok(state.workspace.history_trace(id)?.and_then(|t| serde_json::from_str(&t).ok()))
+}
+
+/// Server details of a finished run (the trace's button): read on the
+/// connection's metadata session. The app's alone: the assistant and MCP
+/// clients have no tool for it.
+pub async fn server_details(
+    state: &AppState,
+    connection_id: &str,
+    req: databrain_query_engine::ServerDetailsRequest,
+) -> Result<databrain_connector_core::ServerDetails> {
+    state.engine.server_details(connection_id, req).await
+}
+
+/// The conversation turn or MCP client trace whose step ran History entry
+/// `id` (an assistant's or MCP client's query), while it is kept.
+pub fn history_ai_trace(state: &AppState, id: i64) -> Result<Option<databrain_workspace::AiTrace>> {
+    let ws = &state.workspace;
+    let Some(step) = ws.history_ai_step(id)? else { return Ok(None) };
+    let Some(step) = ws.ai_trace_step(step)? else { return Ok(None) };
+    Ok(ws.ai_trace(&step.trace_id)?)
+}
+
+/// Every entry of these combined statements' groups (the join and its parts).
+pub fn history_groups(state: &AppState, group_ids: Vec<String>) -> Result<Vec<HistoryEntry>> {
+    Ok(state.workspace.history_groups(&group_ids)?)
+}
+
 /// Delete history; with `forget_learned`, also what the AI learned from it
 /// (on every connection).
 pub fn clear_history(state: &AppState, what: Option<databrain_workspace::HistoryClear>, forget_learned: bool) -> Result<usize> {
@@ -51,19 +83,17 @@ pub fn delete_history_entry(state: &AppState, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Delete a combined statement's history: its join and its parts, with their results.
+pub fn delete_history_group(state: &AppState, group_id: &str) -> Result<()> {
+    let ids = state.workspace.delete_history_group(group_id)?;
+    drop_history_results(&state.engine, &ids);
+    Ok(())
+}
+
 /// Results of deleted history entries go too: their outputs (memory and
 /// saved snapshots), except pinned ones and those still shown in a tab.
 pub fn drop_history_results(engine: &QueryEngine, result_ids: &[String]) -> usize {
-    let outs = engine.outputs();
-    let mut n = 0;
-    for id in result_ids {
-        match outs.by_result(id) {
-            Some(o) if !o.pinned && !o.active => n += usize::from(outs.remove(&o.handle).is_ok()),
-            Some(_) => {}
-            // Not an output (any more): just free the stored rows.
-            None => n += usize::from(engine.results().remove(id)),
-        }
-    }
+    let n = result_ids.iter().filter(|id| engine.outputs().drop_history_result(id)).count();
     if n > 0 {
         engine.outputs_changed();
     }
@@ -86,10 +116,10 @@ pub fn save_notebook(state: &AppState, notebook: databrain_workspace::Notebook) 
 pub fn delete_notebook(state: &AppState, id: &str) -> Result<()> {
     if let Ok(nb) = state.workspace.get_notebook(id) {
         for c in nb.cells {
-            state.engine.close_tab(&format!("nb:{id}:{}", c.id));
+            state.engine.close_tab(&SessionRole::Notebook { notebook: id.into(), cell: Some(c.id) }.key());
         }
     }
-    state.engine.close_tab(&format!("nb:{id}"));
+    state.engine.close_tab(&SessionRole::Notebook { notebook: id.into(), cell: None }.key());
     Ok(state.workspace.delete_notebook(id)?)
 }
 

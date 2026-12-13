@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Database, Eye, EyeOff, FileDown, FileUp, ListChecks, Loader2, RefreshCw, Trash2, X } from "lucide-react";
 import { api, toError } from "../../lib/api";
 import type { KnNote, KnObject, KnowledgeView, LearnedView, NotesImportPreview, ScopeRule } from "../../lib/types";
@@ -29,18 +29,27 @@ function savedPart(): Part {
 export function Knowledge() {
   const connections = useStore((s) => s.connections);
   const activeConn = useStore((s) => s.tabs.find((t) => t.id === s.activeTabId)?.connection_id ?? null);
+  const focus = useAi((s) => s.knowledgeFocus);
+  const [connId, setConnId] = useState<string | null>(focus ?? activeConn ?? connections[0]?.id ?? null);
+  // One panel per connection: switching starts a new one, so nothing the
+  // last connection showed (notes, rules, learned joins, the table list) or
+  // still loads can be shown or acted on under this one.
+  return <KnowledgeFor key={connId ?? ""} connId={connId} setConnId={setConnId} />;
+}
+
+function KnowledgeFor({ connId, setConnId }: { connId: string | null; setConnId: (id: string | null) => void }) {
+  const connections = useStore((s) => s.connections);
   const toast = useStore((s) => s.toast);
   const progress = useAi((s) => s.knowledgeProgress);
   const version = useAi((s) => s.knowledgeVersion);
   const indexKnowledge = useAi((s) => s.indexKnowledge);
   const cancelIndex = useAi((s) => s.cancelIndex);
   const focus = useAi((s) => s.knowledgeFocus);
-  const [connId, setConnId] = useState<string | null>(focus ?? activeConn ?? connections[0]?.id ?? null);
   const [data, setData] = useState<KnowledgeView | null>(null);
   // The AI scope's rules: excluded tables are listed to allow them again.
   const [rules, setRules] = useState<ScopeRule[]>([]);
   const [filter, setFilter] = useState("");
-  const [objects, setObjects] = useState<{ list: KnObject[]; total: number } | null>(null);
+  const [objects, setObjects] = useState<{ list: KnObject[]; total: number; kept: Record<string, number> } | null>(null);
   const [note, setNote] = useState({ target: "", body: "" });
   const [targetState, setTargetState] = useState<TargetState>({ status: "empty" });
   const targetOk = targetState.status === "empty" || targetState.status === "ok";
@@ -57,10 +66,16 @@ export function Knowledge() {
   // Opened for a connection (the chat hint): that one, on Index.
   useEffect(() => {
     if (!focus) return;
-    setConnId(focus);
+    // Index, also in the panel the switch starts.
+    try {
+      localStorage.setItem(PART_KEY, "index");
+    } catch {
+      // Remembering the tab is a convenience only.
+    }
     setPartState("index");
     useAi.setState({ knowledgeFocus: null });
-  }, [focus]);
+    setConnId(focus);
+  }, [focus, setConnId]);
   const [learned, setLearned] = useState<LearnedView | null>(null);
   const prog = connId ? progress[connId] : undefined;
   const connName = connections.find((c) => c.id === connId)?.name ?? "notes";
@@ -87,12 +102,20 @@ export function Knowledge() {
     }
   };
 
+  // The connection whose notes are shown: an answer for another one (a
+  // switch while it loaded) is dropped, and nothing of the last one stays
+  // on screen to be approved under this one.
+  const shownConn = useRef(connId);
+  useEffect(() => {
+    if (shownConn.current !== connId) setData(null);
+    shownConn.current = connId;
+  }, [connId]);
   const load = useCallback(() => {
     if (!connId) return;
     api
       .knGet(connId)
-      .then(setData)
-      .catch((e) => toast(toError(e).message, "error"));
+      .then((d) => shownConn.current === connId && setData(d))
+      .catch((e) => shownConn.current === connId && toast(toError(e).message, "error"));
     api
       .aiScope(connId)
       .then((r) => setRules(r ?? []))
@@ -131,7 +154,7 @@ export function Knowledge() {
       () =>
         void api
           .knObjects(connId, filter, 0, OBJECT_PAGE)
-          .then((p) => !stale && setObjects({ list: p.objects, total: p.total }))
+          .then((p) => !stale && setObjects({ list: p.objects, total: p.total, kept: p.kept ?? {} }))
           .catch(() => {}),
       filter ? 150 : 0,
     );
@@ -144,13 +167,18 @@ export function Knowledge() {
     if (!connId || !objects) return;
     void api
       .knObjects(connId, filter, objects.list.length, OBJECT_PAGE)
-      .then((p) => setObjects((o) => (o ? { list: [...o.list, ...p.objects], total: p.total } : o)))
+      .then((p) => setObjects((o) => (o ? { list: [...o.list, ...p.objects], total: p.total, kept: { ...o.kept, ...(p.kept ?? {}) } } : o)))
       .catch((e) => toast(toError(e).message, "error"));
   };
 
   const saveNote = async (n: Partial<KnNote>) => {
     if (!connId) return;
     try {
+      // A note of another connection (shown before a switch) is not saved under this one.
+      if (n.connection_id && n.connection_id !== connId) {
+        toast("This note belongs to another connection: it was not saved", "error");
+        return false;
+      }
       await api.knSaveNote({
         id: n.id ?? "",
         connection_id: connId,
@@ -422,6 +450,14 @@ export function Knowledge() {
                 <span className="ml-1.5 text-[10.5px] text-muted">
                   {o.kind} · {o.columns.length > 0 ? `${o.columns.length} cols` : "columns not read yet"}
                 </span>
+                {objects.kept[`${o.schema}.${o.name}`] !== undefined && (
+                  <span
+                    className="ml-1.5 text-[10.5px] text-warning"
+                    title="The explorer cache lost this table without the server saying it is gone. The AI keeps what it knew until it is read again, at most 60 days."
+                  >
+                    not seen since {new Date(objects.kept[`${o.schema}.${o.name}`]).toLocaleDateString()}
+                  </span>
+                )}
                 <button
                   className="icon-btn float-right hidden h-5 w-5 group-hover:flex"
                   title="Exclude: the AI won't see this table"

@@ -3,6 +3,9 @@ import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, FileCode2, GitFork
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { ResultInfo } from "../../lib/types";
 import { emptyView, lineDiff, sqlPreview } from "../../lib/util";
+import { api, isTauri, toError } from "../../lib/api";
+import { looksCombined } from "../../lib/cost";
+import { runInTabPlan, type RunInTab } from "../../lib/runInTab";
 import { useStore } from "../../store";
 import { canComparePlans, openPlanCompare } from "../PlanCompareTab";
 import { useAi, type ChatItem } from "../../aiStore";
@@ -10,14 +13,45 @@ import { editorBridge } from "../../editorBridge";
 import { Markdown, type CodeRenderer } from "../Markdown";
 import { ResultGrid } from "../ResultGrid";
 
+/**
+ * "Run in tab" on a combined query: opened in a new query tab on the chat's
+ * connection, its parts marked; run at once only when it is that one
+ * combined statement and no part is on a production connection (else the
+ * user checks it and presses Run).
+ */
+export async function runCombinedInTab(code: string): Promise<void> {
+  const st = useStore.getState();
+  const connectionId = useAi.getState().connectionId ?? undefined;
+  const kind = st.connections.find((c) => c.id === connectionId)?.config.kind ?? "duckdb";
+  const id = st.newTab({ title: "AI combined query", sql: code, connection_id: connectionId });
+  let plan: RunInTab;
+  if (!isTauri()) plan = { run: false, why: "Queries run in the DataBrain app." };
+  else if (!connectionId) plan = { run: false, why: "Choose the tab's connection, then press Run." };
+  else {
+    try {
+      plan = runInTabPlan(code, await api.combinedParts(kind, code));
+    } catch (e) {
+      plan = { run: false, why: `Its parts couldn't be read: ${toError(e).message}` };
+    }
+  }
+  if (!plan.run) {
+    st.toast(`Not run yet. ${plan.why}`, "info");
+    return;
+  }
+  void useStore.getState().runTab(id, "all", { doc: code, selFrom: 0, selTo: 0, cursor: 0 });
+}
+
 /** SQL code block with copy / insert / run actions. */
 export function SqlBlock({ code, lang }: { code: string; lang: string }) {
   // No store subscription: a chat has many blocks, and they read the store only when clicked.
   const st = useStore.getState;
   const isSql = !lang || lang === "sql";
+  const combined = isSql && looksCombined(code);
   return (
     <div className="overflow-hidden rounded-md border border-line bg-panel-2">
-      <pre className="max-h-72 overflow-auto p-2 font-mono text-[12px] leading-snug select-text">{code}</pre>
+      {/* Long lines wrap: the panel is narrow, and a line cut at its edge
+          (its scrollbar hidden until scrolled) looked like the whole statement. */}
+      <pre className="max-h-72 overflow-auto whitespace-pre-wrap wrap-anywhere p-2 font-mono text-[12px] leading-snug select-text">{code}</pre>
       <div className="flex gap-1 border-t border-line px-1.5 py-1">
         <button className="btn-ghost h-6 px-1.5 py-0 text-[11px]" onClick={() => void writeText(code).then(() => st().toast("Copied", "success"))}>
           <Copy size={11} /> Copy
@@ -31,13 +65,31 @@ export function SqlBlock({ code, lang }: { code: string; lang: string }) {
               className="btn-ghost h-6 px-1.5 py-0 text-[11px]"
               onClick={() => st().newTab({ title: "AI query", sql: code, connection_id: useAi.getState().connectionId })}
             >
-              <Play size={11} /> Open in tab
+              {combined ? <FileCode2 size={11} /> : <Play size={11} />} Open in tab
             </button>
+            {combined && (
+              <button
+                className="btn-ghost h-6 px-1.5 py-0 text-[11px]"
+                title="Run it in a new query tab, where each part is read whole on its connection (at once unless a part is on a production connection)"
+                onClick={() => void runCombinedInTab(code)}
+              >
+                <Play size={11} /> Run in tab
+              </button>
+            )}
           </>
         )}
       </div>
     </div>
   );
+}
+
+/** A part of a query over several connections, as the approval lists it. */
+interface ApprovalPart {
+  name: string;
+  connection: string;
+  connection_id: string;
+  env: string;
+  sql: string;
 }
 
 /** SQL blocks in answers (module-level, so Markdown's memo holds). */
@@ -150,7 +202,7 @@ function ToolCard({ item }: { item: Extract<ChatItem, { kind: "tool" }> }) {
       {results[0] && <MiniGrid info={results[0]} />}
       {open && (
         <div className="space-y-1.5 border-t border-line p-2">
-          {arg("sql") && <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-[11.5px] select-text">{arg("sql")}</pre>}
+          {arg("sql") && <pre className="overflow-x-auto whitespace-pre-wrap wrap-anywhere font-mono text-[11.5px] select-text">{arg("sql")}</pre>}
           {item.content && (
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-muted select-text">{item.content}</pre>
           )}
@@ -186,8 +238,21 @@ function ApprovalCard({
   onRespond: (id: string, approved: boolean, sql?: string) => void;
 }) {
   const initialSql = typeof item.detail.sql === "string" ? item.detail.sql : undefined;
-  const [sql, setSql] = useState(initialSql ?? "");
+  // Kept on the item, not here: it survives leaving the chat view, and an
+  // automatic approval sends it too.
+  const setApprovalSql = useAi((s) => s.setApprovalSql);
+  const sql = item.editedSql ?? initialSql ?? "";
   const pending = item.state === "pending";
+  // Where it runs: named on the card (the picker beside the chat follows the tab in front).
+  const connName = typeof item.detail.connection === "string" ? item.detail.connection : undefined;
+  // By id (names aren't unique: another connection of the same name could show the wrong badge).
+  const connId = typeof item.detail.connection_id === "string" ? item.detail.connection_id : undefined;
+  const conn = useStore((s) => (connId ? s.connections.find((c) => c.id === connId) : connName ? s.connections.find((c) => c.name === connName) : undefined));
+  const kind = typeof item.detail.kind === "string" ? item.detail.kind : undefined;
+  const lines = sql.split("\n").length;
+  // A query over several connections: each part on its connection (shown by
+  // name, environment and SQL), the query around them in DuckDB.
+  const parts = item.detail.combined === true && Array.isArray(item.detail.parts) ? (item.detail.parts as ApprovalPart[]) : null;
   return (
     <div className={`rounded-lg border p-2 text-[12.5px] ${pending ? "border-warning/50 bg-warning/5" : "border-line"}`}>
       <div className="mb-1 flex items-center gap-1.5 font-medium">
@@ -199,17 +264,48 @@ function ApprovalCard({
           </span>
         )}
       </div>
+      {(connName || kind) && (
+        <div className="mb-1 flex flex-wrap items-center gap-1 text-[11px]">
+          {connName && <span className="rounded border border-line px-1 py-px">on “{connName}”</span>}
+          {conn?.env === "prod" && <span className="rounded border border-danger/60 bg-danger/10 px-1 py-px font-medium text-danger">PRODUCTION</span>}
+          {conn?.config.read_only && <span className="rounded border border-line px-1 py-px text-muted">read-only</span>}
+          {item.detail.only_user === true && <span className="rounded border border-warning/60 px-1 py-px text-warning">only you can approve this</span>}
+          {kind && kind !== "read" && <span className="rounded border border-warning/60 bg-warning/10 px-1 py-px text-warning">{kind === "dml" ? "changes data" : kind === "ddl" ? "changes the schema" : `not a plain read (${kind})`}</span>}
+        </div>
+      )}
       <div className="mb-1.5 text-[11.5px] text-muted">{item.summary}</div>
+      {parts && (
+        <div className="mb-1.5 space-y-1" role="list" aria-label="Parts">
+          {parts.map((p) => (
+            <div key={p.name} role="listitem" className="rounded border border-line px-1.5 py-1">
+              <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                <span className="font-mono font-medium">{p.name}</span>
+                <span>on “{p.connection}”</span>
+                {p.env === "prod" && <span className="rounded border border-danger/60 bg-danger/10 px-1 py-px font-medium text-danger">PRODUCTION</span>}
+                {p.env === "staging" && <span className="rounded border border-line px-1 py-px text-muted">staging</span>}
+              </div>
+              <pre className="mt-0.5 whitespace-pre-wrap wrap-anywhere font-mono text-[11px] text-muted select-text">{p.sql}</pre>
+            </div>
+          ))}
+          <div className="text-[11px] text-muted">Each part is read whole on its connection; the query around them runs in DuckDB. Auto-approve doesn't answer this.</div>
+        </div>
+      )}
       {initialSql !== undefined &&
         (pending ? (
-          <textarea
-            className="field min-h-[70px] font-mono text-[11.5px]"
-            value={sql}
-            aria-label="SQL to run (editable)"
-            onChange={(e) => setSql(e.target.value)}
-          />
+          <>
+            <textarea
+              className="field font-mono text-[11.5px]"
+              // The whole statement in view (up to 24 lines), not a four-line window onto it.
+              rows={Math.min(Math.max(lines, 3), 24)}
+              value={sql}
+              aria-label="SQL to run (editable)"
+              spellCheck={false}
+              onChange={(e) => setApprovalSql(item.id, e.target.value)}
+            />
+            {lines > 24 && <div className="mt-0.5 text-[11px] text-warning">{lines} lines: scroll the box to read all of it before allowing.</div>}
+          </>
         ) : (
-          <pre className="whitespace-pre-wrap font-mono text-[11.5px] select-text">{sql}</pre>
+          <pre className="whitespace-pre-wrap wrap-anywhere font-mono text-[11.5px] select-text">{sql}</pre>
         ))}
       {initialSql === undefined && typeof item.detail.preview === "string" && (
         <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-line bg-panel-2 p-1.5 font-mono text-[11px] select-text">{item.detail.preview}</pre>
@@ -281,10 +377,10 @@ function EditCard({ item, onRespond }: { item: Extract<ChatItem, { kind: "edit" 
           )}
           {pending && (
             <>
-              <button className="btn-ghost py-1" onClick={() => onRespond(item.id, false)}>
+              <button className="btn-ghost py-1" onClick={() => onRespond(item.id, false)} disabled={item.sending}>
                 Reject
               </button>
-              <button className="btn-primary py-1" onClick={() => onRespond(item.id, true)}>
+              <button className="btn-primary py-1" onClick={() => onRespond(item.id, true)} disabled={item.sending}>
                 <Check size={12} /> Accept
               </button>
             </>

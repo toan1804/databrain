@@ -17,10 +17,18 @@ export function uid(): string {
 
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
-  const m = Math.floor(ms / 60_000);
-  const s = Math.round((ms % 60_000) / 1000);
-  return `${m}m ${s}s`;
+  if (ms < 59_950) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+  // Rounded to whole seconds first: 119.6 s is 2m 0s, not 1m 60s.
+  const total = Math.round(ms / 1000);
+  return `${Math.floor(total / 60)}m ${total % 60}s`;
+}
+
+/** "1.2M", "34K", "980". */
+export function shortCount(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+  if (n >= 1e4) return `${Math.round(n / 1e3)}K`;
+  return formatCount(n);
 }
 
 export function formatCount(n: number): string {
@@ -161,11 +169,22 @@ const RESERVED = new Set(
   ).split(" "),
 );
 
+/**
+ * Words reserved in one database only and common as column or schema names
+ * elsewhere (`comment`, `level`, `rank`): quoted there, left readable in
+ * the others.
+ */
+const RESERVED_IN: Partial<Record<ConnectorKind, Set<string>>> = {
+  oracle: new Set("audit comment file level mode number resource session share size start uid".split(" ")),
+  mysql: new Set("groups keys rank system".split(" ")),
+  bigquery: new Set("at current hash new no".split(" ")),
+};
+
 export function quoteIdent(kind: ConnectorKind, ident: string): string {
   const t = traitsOf(kind);
   // Unquoted identifiers fold to upper case in Oracle/Snowflake, lower elsewhere.
   const safe = t.upper_folding ? /^[A-Z_][A-Z0-9_$]*$/ : /^[a-z_][a-z0-9_]*$/;
-  if (safe.test(ident) && !RESERVED.has(ident.toLowerCase())) return ident;
+  if (safe.test(ident) && !RESERVED.has(ident.toLowerCase()) && !RESERVED_IN[kind]?.has(ident.toLowerCase())) return ident;
   switch (t.quote) {
     case "backtick":
       return "`" + ident.replace(/`/g, "``") + "`";
@@ -210,6 +229,29 @@ export function selectTopSql(kind: ConnectorKind, schema: string, table: string,
       return `SELECT *\nFROM ${q}\nFETCH FIRST ${n} ROWS ONLY`;
     default:
       return `SELECT *\nFROM ${q}\nLIMIT ${n};`;
+  }
+}
+
+/**
+ * Sample rows of a table for the table explorer: its first `n` rows, only
+ * those matching `where` (an SQL condition) when given. MongoDB and Neo4j
+ * take no condition here (their own languages): the plain preview.
+ */
+export function sampleSql(kind: ConnectorKind, schema: string, table: string, n: number, where?: string, from?: string): string {
+  const t = traitsOf(kind);
+  const cond = where?.trim().replace(/;+\s*$/, "");
+  if (t.preview === "mongo_find" || t.preview === "cypher") return selectTopSql(kind, schema, table, n);
+  // `from`: how the table is named when not by schema and name (a DuckDB result or file).
+  if (!cond && !from) return selectTopSql(kind, schema, table, n);
+  const q = from ?? qualifiedName(kind, schema, table);
+  if (!cond) return t.row_limit === "top" ? `SELECT TOP ${n} *\nFROM ${q};` : t.row_limit === "fetch_first" ? `SELECT *\nFROM ${q}\nFETCH FIRST ${n} ROWS ONLY` : `SELECT *\nFROM ${q}\nLIMIT ${n};`;
+  switch (t.row_limit) {
+    case "top":
+      return `SELECT TOP ${n} *\nFROM ${q}\nWHERE ${cond};`;
+    case "fetch_first":
+      return `SELECT *\nFROM ${q}\nWHERE ${cond}\nFETCH FIRST ${n} ROWS ONLY`;
+    default:
+      return `SELECT *\nFROM ${q}\nWHERE ${cond}\nLIMIT ${n};`;
   }
 }
 

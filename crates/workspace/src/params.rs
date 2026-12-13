@@ -85,7 +85,7 @@ mod tests {
     use super::*;
 
     fn v(s: &str) -> ParamValue {
-        ParamValue { value: s.into(), raw: false }
+        ParamValue { value: s.into(), raw: false, typed: None }
     }
 
     #[test]

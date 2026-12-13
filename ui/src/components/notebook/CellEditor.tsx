@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { useCombinedParts } from "../combinedExt";
+import type { CombinedStatementView } from "../../lib/bindings/CombinedStatementView";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { useStore } from "../../store";
@@ -23,7 +25,13 @@ export function CellEditor({
   onRun,
   onRunAdvance,
   onFocus,
+  parts = false,
+  onParts,
 }: {
+  /** Mark a combined query's parts (tints, badges, unknown connections, the parts row): a job step's or a notebook cell's SQL. */
+  parts?: boolean;
+  /** Hears the combined statements the backend found (with `parts`). */
+  onParts?: (stmts: CombinedStatementView[]) => void;
   editorKey: string;
   source: string;
   connectionId: string | null;
@@ -44,6 +52,8 @@ export function CellEditor({
   const conn = useStore((s) =>
     s.connections.find((c) => c.id === connectionId),
   );
+  // The parts, as the run reads them (its connection's dialect, Results' without one).
+  useCombinedParts(view, parts ? source : "", conn?.config.kind ?? "duckdb", onParts);
   // Read on each completion request (the cell's connection can change).
   const connRef = useRef(connectionId);
   connRef.current = connectionId;
@@ -63,6 +73,7 @@ export function CellEditor({
             lang: lang.current,
             placeholder: kbd("SQL…  ⌘↵ run · ⇧↵ run & next · ⌘I ask AI"),
             ariaLabel: "SQL cell",
+            partsSummary: parts,
             keys: [
               { key: "Mod-Enter", run: () => (cb.current.onRun(), true), preventDefault: true },
               { key: "Shift-Enter", run: () => (cb.current.onRunAdvance(), true), preventDefault: true },

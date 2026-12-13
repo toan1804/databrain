@@ -84,7 +84,7 @@ impl MysqlSession {
                 last = Some(key);
             }
         }
-        Ok(databrain_connector_core::assemble_metadata(schemas, objects, columns, fks))
+        Ok(databrain_connector_core::assemble_metadata(schemas, objects, columns, Some(fks)))
     }
 
     pub(crate) async fn foreign_keys(&self, schema: &str, table: Option<&str>) -> Result<Vec<(String, ForeignKey)>> {
@@ -122,6 +122,46 @@ mod tests {
     use databrain_connector_core::ExecOptions;
     use std::sync::Arc;
 
+    /// Live: the signed-in user changes its own password (`REPLACE` the
+    /// current one on MySQL 8): the new one signs in, the old one no longer.
+    #[ignore = "live: needs DATABRAIN_MYSQL_HOST (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_change_password() {
+        let Ok(host) = std::env::var("DATABRAIN_MYSQL_HOST") else {
+            panic!("live test: DATABRAIN_MYSQL_HOST not set (run with --ignored)");
+        };
+        use databrain_auth::{AuthMethod, InlineCredentialSource};
+        let connect = |user: String, pw: String| {
+            let host = host.clone();
+            async move {
+                let mut cfg = ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::Password { user: user.clone() });
+                cfg.host = Some(host);
+                cfg.port = std::env::var("DATABRAIN_MYSQL_PORT").ok().and_then(|p| p.parse().ok());
+                MysqlConnector.connect(&cfg, Arc::new(InlineCredentialSource::new(AuthMethod::Password { user }, Some(secrecy::SecretString::from(pw))))).await
+            }
+        };
+        let admin =
+            connect(std::env::var("DATABRAIN_MYSQL_USER").unwrap_or_else(|_| "root".into()), std::env::var("DATABRAIN_MYSQL_PASSWORD").unwrap_or_default())
+                .await
+                .unwrap();
+        let _ = admin.run_internal("drop user if exists 'kb_pw'@'%'").await;
+        admin.run_internal("create user 'kb_pw'@'%' identified by 'Old_pw_1'").await.unwrap();
+        let s = connect("kb_pw".into(), "Old_pw_1".into()).await.unwrap();
+        // A wrong current password is refused where the server checks it (MySQL 8.0.13+ with REPLACE).
+        assert!(s.change_password("wrong", "New'pw\\2").await.is_err());
+        s.change_password("Old_pw_1", "New'pw\\2").await.unwrap();
+        drop(s);
+        assert!(connect("kb_pw".into(), "New'pw\\2".into()).await.is_ok(), "the new password signs in");
+        assert!(connect("kb_pw".into(), "Old_pw_1".into()).await.is_err(), "the old one no longer does");
+        // With NO_BACKSLASH_ESCAPES a backslash is itself: the same password is set.
+        let s = connect("kb_pw".into(), "New'pw\\2".into()).await.unwrap();
+        s.run_internal("set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')").await.unwrap();
+        s.change_password("New'pw\\2", "Third\\3").await.unwrap();
+        drop(s);
+        assert!(connect("kb_pw".into(), "Third\\3".into()).await.is_ok(), "set as typed under NO_BACKSLASH_ESCAPES");
+        admin.run_internal("drop user 'kb_pw'@'%'").await.unwrap();
+    }
+
     /// Live: bulk metadata (one batch query set) and schema fingerprints.
     /// DATABRAIN_MYSQL_HOST (+ _PORT, _USER, _PASSWORD).
     #[ignore = "live: needs DATABRAIN_MYSQL_HOST (cargo test -- --ignored)"]
@@ -149,7 +189,7 @@ mod tests {
             "create function kb_ddl.twice(x int) returns int deterministic return x * 2",
             "create procedure kb_ddl.noop() begin end",
         ] {
-            s.execute(stmt, ExecOptions::default()).await.unwrap().collect().await.unwrap();
+            s.execute(databrain_connector_core::Statement::internal(stmt), ExecOptions::default()).await.unwrap().collect().await.unwrap();
         }
         let ddl = |n: &'static str, k: ObjectKind| {
             let s = &s;
@@ -159,12 +199,12 @@ mod tests {
         assert!(ddl("v", ObjectKind::View).await.contains("VIEW `kb_ddl`.`v` AS"));
         assert!(ddl("twice", ObjectKind::Function).await.contains("FUNCTION `twice`"));
         assert!(ddl("noop", ObjectKind::Procedure).await.contains("PROCEDURE `noop`"));
-        s.execute("drop database kb_ddl", ExecOptions::default()).await.unwrap().collect().await.unwrap();
+        s.execute(databrain_connector_core::Statement::internal("drop database kb_ddl"), ExecOptions::default()).await.unwrap().collect().await.unwrap();
         let run = |sql: &'static str| {
             let s = &s;
             async move {
                 for stmt in sql.split(';').map(str::trim).filter(|x| !x.is_empty()) {
-                    s.execute(stmt, ExecOptions::default()).await.unwrap().collect().await.unwrap();
+                    s.execute(databrain_connector_core::Statement::internal(stmt), ExecOptions::default()).await.unwrap().collect().await.unwrap();
                 }
             }
         };
@@ -188,9 +228,13 @@ mod tests {
 
         let fps = || async { s.explorer_fingerprints().await.unwrap().unwrap() };
         let f0 = fps().await;
-        // Only this test's schemas: tests running alongside change theirs.
+        // Only this test's schemas: tests running alongside create and change
+        // theirs (`kb_tx`, made by the transaction-state test, also starts with `kb_`).
         let ours = |f: &std::collections::HashMap<String, String>| {
-            f.iter().filter(|(k, _)| k.starts_with("kb_")).map(|(k, v)| (k.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>()
+            f.iter()
+                .filter(|(k, _)| matches!(k.as_str(), "kb_a" | "kb_b" | "kb_c"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
         };
         assert_eq!(ours(&f0), ours(&fps().await), "stable");
         run("alter table kb_a.customers add column name text").await;

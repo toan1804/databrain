@@ -62,6 +62,19 @@ pub(crate) async fn reconnect(state: State<'_, AppState>, id: String) -> R<usize
     Ok(api::reconnect(&state, &id))
 }
 
+/// `current`: `None` takes the saved password (it never reaches the window).
+#[tauri::command]
+pub(crate) async fn change_password(state: State<'_, AppState>, id: String, current: Option<String>, new: String) -> R<api::PasswordChanged> {
+    api::change_password(&state, &id, current, new).await
+}
+
+/// Save the new password for other connections with the same login, each
+/// once it signs in there.
+#[tauri::command]
+pub(crate) async fn update_saved_passwords(state: State<'_, AppState>, source: String, ids: Vec<String>, new: String) -> R<Vec<api::PasswordUpdate>> {
+    api::update_saved_passwords(&state, &source, &ids, new).await
+}
+
 #[tauri::command]
 pub(crate) async fn trust_ssh_host_key(state: State<'_, AppState>, host: String, port: u16, fingerprint: String) -> R<usize> {
     api::trust_ssh_host_key(&state, &host, port, &fingerprint)

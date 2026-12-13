@@ -41,7 +41,7 @@ pub(crate) async fn output_diff_sql(
     keys: Vec<String>,
     mapping: Option<Vec<(String, String)>>,
     exact: Option<bool>,
-    options: Option<databrain_query_engine::outputs::CompareOptions>,
+    options: Option<databrain_query_engine::compare::CompareOptions>,
 ) -> R<String> {
     api::output_diff_sql(&state, &before, &after, keys, mapping.unwrap_or_default(), exact.unwrap_or(false), &options.unwrap_or_default())
 }
@@ -53,8 +53,8 @@ pub(crate) async fn output_compare_pairs(
     after: String,
     mapping: Option<Vec<(String, String)>>,
     exact: Option<bool>,
-    options: Option<databrain_query_engine::outputs::CompareOptions>,
-) -> R<Vec<databrain_query_engine::outputs::ComparePair>> {
+    options: Option<databrain_query_engine::compare::CompareOptions>,
+) -> R<Vec<databrain_query_engine::compare::ComparePair>> {
     api::output_compare_pairs(&state, &before, &after, mapping.unwrap_or_default(), exact.unwrap_or(false), &options.unwrap_or_default())
 }
 
@@ -106,4 +106,14 @@ pub(crate) async fn compare_suggest_keys(
     exact: Option<bool>,
 ) -> R<Vec<String>> {
     api::compare_suggest_keys(&state, &before, &after, mapping.unwrap_or_default(), exact.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub(crate) fn results_memory(state: State<'_, AppState>) -> api::ResultsMemory {
+    api::results_memory(&state)
+}
+
+#[tauri::command]
+pub(crate) fn set_results_memory(state: State<'_, AppState>, mb: Option<u64>) -> R<api::ResultsMemory> {
+    api::set_results_memory(&state, mb)
 }

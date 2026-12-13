@@ -26,6 +26,7 @@ import { useEvent } from "../lib/hooks";
 import type { ConnectionView, ConnectorKind, ParamSpan } from "../lib/types";
 import { useStore } from "../store";
 import { editorBridge } from "../editorBridge";
+import { combinedParts } from "./combinedExt";
 import { ghostCompletion } from "./ghostExt";
 import { paramField, setParamSpans } from "./paramsExt";
 import { queryHints } from "./queryHintsExt";
@@ -100,6 +101,10 @@ export interface SqlEditorSetup {
   gutters?: boolean;
   /** Editor-specific keys (run, save…), before the shared ones. */
   keys?: readonly KeyBinding[];
+  /** "Run the join only" of the combined statement at the cursor (query tabs). */
+  runJoin?: (view: EditorView) => void;
+  /** The parts row above a combined query, without the gutters (a job step's SQL). */
+  partsSummary?: boolean;
   onMenu: (at: { x: number; y: number }) => void;
   onDocChange: (text: string) => void;
   onFocus?: () => void;
@@ -114,13 +119,16 @@ export function sqlEditorExtensions(o: SqlEditorSetup): Extension[] {
   return [
     o.gutters ? [lineNumbers(), highlightActiveLineGutter()] : [],
     sqlFolding(),
+    // Combined queries: each part marked in its connection's colour (query
+    // tabs: a gutter bar and the row of the statement's connections too).
+    combinedParts({ gutter: !!o.gutters, summary: !!o.gutters || !!o.partsSummary, onRunJoin: o.runJoin }),
     history(),
     drawSelection(),
     indentOnInput(),
     bracketMatching(),
     closeBrackets(),
     // Keywords for the clause, the connection's tables and columns.
-    sqlAssist(o.connectionId),
+    sqlAssist(o.connectionId, () => o.editorKey),
     // Inline AI suggestions (Tab accepts), when turned on in Settings → Editor.
     ghostCompletion(o.connectionId),
     // Tips after a run: partition / index / cluster key (underlines + hover).

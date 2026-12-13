@@ -11,7 +11,10 @@ pub mod external;
 #[doc(hidden)]
 pub mod invariants;
 pub mod language;
+pub mod mongo_text;
 pub mod quote;
+pub mod server_details;
+pub mod spill_dir;
 pub mod sql;
 pub mod stream;
 pub mod tables;
@@ -28,10 +31,12 @@ use databrain_auth::{AuthContext, CredentialSource};
 pub use arrow;
 pub use catalog::*;
 pub use conn_state::ConnState;
-pub use error::{ConnectorError, ErrorKind, Result};
+pub use error::{ConnectorError, ErrorKind, REFUSED_FOR_AI, Result, SESSION_ENDED};
 pub use quote::*;
+pub use server_details::{DetailItem, RunRef, ServerDetails};
+pub use sql::{Checked, Statement};
 pub use sqlparser;
-pub use stream::{Collected, ExecOptions, ExecSummary, QueryStream, StreamEvent, StreamSender};
+pub use stream::{Collected, ExecOptions, ExecSummary, QueryStream, ServerReport, ServerRetry, StreamEvent, StreamSender, memory_size};
 pub use tokio_util::sync::CancellationToken;
 pub use traits::{QueryLanguage, SourceTraits};
 pub use types::*;
@@ -82,6 +87,18 @@ pub trait Connector: Send + Sync {
     /// Open a new session. Credentials are fetched from `creds` right before
     /// connecting and are not retained by the connector.
     async fn connect(&self, cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource>) -> Result<Box<dyn Session>>;
+
+    /// Sign in with an expired password (in `creds`), setting `new` as the
+    /// sign-in happens: once a password expired, that is the only way the
+    /// server takes a new one (it refuses the sign-in, so no session could
+    /// run ALTER USER). Nothing else is done on the connection. `Unsupported`
+    /// where the driver can't.
+    async fn connect_changing_password(&self, _cfg: &ConnectionConfig, _creds: Arc<dyn CredentialSource>, _new: &str) -> Result<()> {
+        Err(ConnectorError::unsupported(format!(
+            "{} can't change an expired password from DataBrain: ask an administrator to set a new one (or change it with the database's own tools)",
+            self.info().display_name
+        )))
+    }
 }
 
 /// Whether a session has an open transaction ([`Session::transaction_state`]).
@@ -101,6 +118,15 @@ pub enum TxState {
 #[async_trait]
 pub trait Session: Send + Sync {
     fn kind(&self) -> ConnectorKind;
+
+    /// A flavor the server revealed that the configuration didn't say
+    /// (Postgres: `redshift`, reached through a DNS alias, PrivateLink or a
+    /// tunnel). The engine records it on the connection (its `flavor`
+    /// option), so what depends on it (read-only not enforced by the
+    /// server) holds from then on.
+    fn detected_flavor(&self) -> Option<&'static str> {
+        None
+    }
 
     async fn server_version(&self) -> Result<String>;
 
@@ -123,8 +149,9 @@ pub trait Session: Send + Sync {
         self.transaction_state() != TxState::None
     }
 
-    /// Execute a single statement and stream its result.
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream>;
+    /// Execute a single statement and stream its result. User text comes
+    /// as [`Checked`]; DataBrain's own SQL as [`Statement::internal`].
+    async fn execute(&self, stmt: Statement<'_>, opts: ExecOptions) -> Result<QueryStream>;
 
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>>;
 
@@ -151,6 +178,17 @@ pub trait Session: Send + Sync {
         Ok(None)
     }
 
+    /// [`Session::explorer_fingerprints`] of `schemas` only (the ones the
+    /// explorer has listed). The default asks for every schema and keeps
+    /// these; engines whose catalog query is slow on a large database
+    /// (Oracle's ALL_OBJECTS) ask for these only.
+    async fn explorer_fingerprints_of(&self, schemas: &[String]) -> Result<Option<HashMap<String, String>>> {
+        Ok(self.explorer_fingerprints().await?.map(|mut all| {
+            all.retain(|k, _| schemas.iter().any(|s| s == k));
+            all
+        }))
+    }
+
     /// Opaque version of every object [`Session::list_objects`] returns, keyed
     /// by [`version_key`]; it changes when the object's definition, columns
     /// or comment change. Lets a changed schema be refreshed table by table
@@ -168,6 +206,29 @@ pub trait Session: Send + Sync {
     }
 
     async fn describe(&self, schema: &str, name: &str) -> Result<ObjectDetail>;
+
+    /// Change the signed-in user's (the server's name for it) password to `new`
+    /// (`current`: for servers that check it, e.g. SQL Server's
+    /// `OLD_PASSWORD`, Oracle's `REPLACE`). Statements DataBrain writes,
+    /// never in the query history; neither password is logged. Only where
+    /// [`crate::SourceTraits::change_password`] says so.
+    async fn change_password(&self, _current: &str, _new: &str) -> Result<()> {
+        Err(ConnectorError::unsupported(format!("{} passwords can't be changed from DataBrain", self.kind().traits().name)))
+    }
+
+    /// Run statements DataBrain writes and drop what they return.
+    async fn run_internal(&self, sql: &str) -> Result<()> {
+        self.execute(Statement::internal(sql), ExecOptions::default()).await?.collect().await.map(|_| ())
+    }
+
+    /// Whether [`ObjectDetail::ddl`] from [`Session::describe`] is what
+    /// [`Session::object_ddl`] gives for a table or view (the default: it is
+    /// made from it), so the engine can answer the DDL from a description it
+    /// already has instead of asking the server again. `false` where
+    /// `object_ddl` builds a fuller one.
+    fn describe_ddl_is_object_ddl(&self) -> bool {
+        true
+    }
 
     /// Full DDL of an object (explorer "Show DDL"). `None` when the engine
     /// can't produce it. The default uses [`Session::describe`] for tables
@@ -226,15 +287,26 @@ pub trait Session: Send + Sync {
     /// `ANALYZE`): unknown tables/columns and type errors come back as the
     /// error, with `position` (1-based character in `sql`) when the engine
     /// gives one. `Ok(false)` = this engine has no cheap check.
-    async fn check_sql(&self, sql: &str) -> Result<bool> {
+    async fn check_sql(&self, sql: &Checked) -> Result<bool> {
         let Some(prefix) = self.kind().traits().explain else { return Ok(false) };
+        let sql = sql.sql();
         let shift = |mut e: ConnectorError| {
             e.position = e.position.and_then(|p| p.checked_sub(prefix.chars().count() as u32)).filter(|p| *p > 0);
             e
         };
-        let stream = self.execute(&format!("{prefix}{sql}"), ExecOptions::default()).await.map_err(shift)?;
+        let stream = self.execute(Statement::internal(&format!("{prefix}{sql}")), ExecOptions::default()).await.map_err(shift)?;
         stream.collect().await.map_err(shift)?;
         Ok(true)
+    }
+
+    /// What the server recorded about a finished run (Server details,
+    /// docs/design/ai-and-query-trace.md §4.3): read on the connection's
+    /// metadata session when the user clicks, never the user's query again.
+    /// The default reads the fixed SQL of [`server_details::plan`]; HTTP
+    /// APIs and document databases override it. Answers `Unsupported`
+    /// where the database keeps nothing to read.
+    async fn server_details(&self, run: &RunRef) -> Result<ServerDetails> {
+        server_details::by_sql(self, run).await
     }
 
     /// Indexes, partitioning and clustering of a table (editor query hints).
@@ -247,7 +319,7 @@ pub trait Session: Send + Sync {
     /// it (BigQuery dry run, Snowflake and Databricks `EXPLAIN`): the
     /// editor's cost preview. `Ok(None)` = this engine has no estimate
     /// (`SourceTraits::cost_preview` is false).
-    async fn estimate_cost(&self, _sql: &str) -> Result<Option<CostEstimate>> {
+    async fn estimate_cost(&self, _sql: &Checked) -> Result<Option<CostEstimate>> {
         Ok(None)
     }
 
@@ -265,7 +337,99 @@ pub trait Session: Send + Sync {
         }
         Ok(out)
     }
+
+    /// Whether [`Self::schema_columns`] reads foreign keys: then a table it
+    /// returns without keys has none (a key dropped on the server leaves the
+    /// cache). The default describes each table, keys included; override
+    /// with `false` when the engine's own column read leaves them out.
+    fn schema_columns_read_keys(&self) -> bool {
+        true
+    }
+
+    /// Start a bulk load with `sql` (Postgres: `COPY t (cols) FROM STDIN`,
+    /// its data in COPY text format). `Ok(None)`: this session has no bulk
+    /// path, rows go in INSERTs. Loads (job steps and "Load into…") use it.
+    /// `cancel` stops it on the server too, also while it waits (a lock):
+    /// the start, each write and the finish then fail as cancelled.
+    async fn bulk_load(&self, _sql: &str, _cancel: CancellationToken) -> Result<Option<Box<dyn BulkWriter>>> {
+        Ok(None)
+    }
+
+    /// Rows inserted by one prepared INSERT with arrays of bound values
+    /// (array DML), when the session can: `sql` has one placeholder per
+    /// column in the session's style (Oracle `:1`), `columns[i]` holds all
+    /// of column `i`'s values as text (`None`: NULL), bound with the type
+    /// `types[i]` names where the session takes one (Snowflake: `FIXED`,
+    /// `REAL`, `BOOLEAN`, `BINARY` as hex, `TEXT`). Rows inserted, as the
+    /// server counts them; `Ok(None)` when the session has no array binding.
+    /// A call that fails keeps none of its rows.
+    async fn insert_array(&self, _sql: &str, _columns: Vec<Vec<Option<String>>>, _types: &[&str], _cancel: CancellationToken) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Most values (rows × columns) one [`Self::insert_array`] call may
+    /// bind, when the server sets it (Snowflake's drivers stage the binds in
+    /// files past `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`).
+    fn insert_array_values(&self) -> Option<usize> {
+        None
+    }
+
+    /// Rows of `batch` added to `table` through the database's appender
+    /// (DuckDB) or bulk copy (SQL Server), when the session has one:
+    /// `columns` are the table's columns for the batch's, by position; each
+    /// value ends up as an INSERT's literal would. Rows added; `Ok(None)`
+    /// when it can't. A call that fails adds none of its rows.
+    async fn append_rows(&self, _table: &str, _columns: &[String], _batch: arrow::array::RecordBatch, _cancel: CancellationToken) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::append_rows`] may add rows.
+    fn append_rows_possible(&self) -> bool {
+        false
+    }
+
+    /// Why [`Self::append_rows`] can't add rows of `schema` to `table`'s
+    /// `columns` (`Some`), asked before the first call so the load can say
+    /// why it uses INSERTs instead; `None`: it can.
+    async fn append_rows_refused(&self, _table: &str, _columns: &[String], _schema: &arrow::datatypes::SchemaRef) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::insert_array`] may insert, so a load doesn't prepare
+    /// its rows for a session that can't.
+    fn insert_array_possible(&self) -> bool {
+        false
+    }
+
+    /// `table`'s columns and their types as the database names them, read
+    /// without running a query (BigQuery: `tables.get`), for a bulk load to
+    /// check its rows against. `Ok(None)`: the session doesn't read them so.
+    async fn column_types(&self, _table: &str) -> Result<Option<Vec<(String, String)>>> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::bulk_load`] may give a writer, so a load doesn't
+    /// prepare one (read the table's column types) for a session that has
+    /// none: Databricks only with a staging volume.
+    fn bulk_load_possible(&self) -> bool {
+        true
+    }
 }
+
+/// Data of a bulk load ([`Session::bulk_load`]), sent in chunks. Dropped
+/// before [`BulkWriter::finish`], the load is aborted (nothing of it kept).
+/// The server may report a bad row only at the finish.
+#[async_trait]
+pub trait BulkWriter: Send {
+    async fn write(&mut self, data: Vec<u8>) -> Result<()>;
+    /// End the data; rows written, when the server says (`None`: the rows sent).
+    async fn finish(self: Box<Self>) -> Result<Option<u64>>;
+}
+
+/// Where a bulk load's SQL reads files a session staged (Databricks: a
+/// folder of a Unity Catalog volume); the session writes the folder there
+/// as a string literal.
+pub const BULK_FILES: &str = "{databrain_bulk_files}";
 
 /// Connectors available in this build (populated by the app based on
 /// enabled Cargo features).
@@ -343,8 +507,10 @@ mod tests {
                 ("a".into(), "t".into(), col("name")),
                 ("b".into(), "u".into(), col("a_id")),
             ],
-            vec![("b".into(), "u".into(), fk.clone()), ("b".into(), "missing".into(), fk.clone())],
+            Some(vec![("b".into(), "u".into(), fk.clone()), ("b".into(), "missing".into(), fk.clone())]),
         );
+        assert!(m.iter().all(|s| s.foreign_keys_read));
+        assert!(assemble_metadata(&["a".into()], vec![], vec![], None).iter().all(|s| !s.foreign_keys_read), "keys not read");
         assert_eq!(m.iter().map(|s| s.schema.as_str()).collect::<Vec<_>>(), vec!["a", "b", "empty"]);
         assert_eq!(
             m[0].columns[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),

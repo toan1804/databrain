@@ -1,5 +1,6 @@
+import { traitsOf } from "../lib/sourceTraits";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useEvent, useWidth } from "../lib/hooks";
+import { LABELS_THEN_NAMES, useEvent, useLabelsFit } from "../lib/hooks";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { AlertCircle, AlertTriangle, ArrowDown, ArrowRight, Minus, Plus, CheckCircle2, Columns3, ExternalLink, Rows3, Workflow, ChevronDown, ClipboardCopy, Download, Loader2, Maximize2, Network, RefreshCw, TextCursorInput, WifiOff, X } from "lucide-react";
 import { api, isTauri, toError } from "../lib/api";
@@ -11,6 +12,7 @@ import { EXPORTS, exportText, kindLabel, toMermaid, toSvg, type DiagramColors, t
 import { useStore, type Tab } from "../store";
 import { editorBridge } from "../editorBridge";
 import { copyText } from "./CatalogMenus";
+import { openPartLineage } from "./openTabs";
 import { MenuItem, MenuSeparator, Popover } from "./ui";
 import { SplitHandle } from "./SplitHandle";
 
@@ -19,9 +21,18 @@ export function openColumnLineage(from: Tab, node: string, column?: string) {
   const st = useStore.getState();
   if (!from.lineage) return;
   const lineage = { ...from.lineage, column: { node, column } };
-  const same = st.tabs.find((t) => t.lineage?.column && t.lineage.source === from.lineage!.source && t.lineage.column.node === node && t.lineage.column.column === column);
+  // A part's column is not the same column of the main diagram or of another part.
+  const same = st.tabs.find(
+    (t) =>
+      t.lineage?.column &&
+      t.lineage.source === from.lineage!.source &&
+      (t.lineage.part ?? null) === (from.lineage!.part ?? null) &&
+      t.lineage.column.node === node &&
+      t.lineage.column.column === column,
+  );
   if (same) {
-    st.updateTab(same.id, { sql: from.sql });
+    // The source text, its offset and connection may have moved since.
+    st.updateTab(same.id, { sql: from.sql, lineage, connection_id: from.connection_id ?? null });
     return st.setActiveTab(same.id);
   }
   st.newTab({ title: `Lineage · ${column ?? node}`, sql: from.sql, connection_id: from.connection_id ?? null, lineage });
@@ -93,9 +104,8 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
   const [focus, setFocus] = useState<{ node: string; column?: string } | null>(null);
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  // Narrow tab (AI panel open): buttons drop their labels, like the editor's.
-  const [barRef, barWidth] = useWidth<HTMLDivElement>();
-  const iconOnly = barWidth < 900;
+  // Labels show only while they fit (the AI panel, a wide sidebar); then the title narrows; past that the row scrolls.
+  const barRef = useLabelsFit<HTMLDivElement>(LABELS_THEN_NAMES);
   const [showWarnings, setShowWarnings] = useState(false);
   const [dir, setDirState] = useState<Direction>(() => (localStorage.getItem("db.lineage.dir") === "tb" ? "tb" : "lr"));
   /** Nodes the user dragged (view only: the SQL is not changed). */
@@ -291,17 +301,18 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
   const formula = useMemo(() => (graph && focus && tab ? explainColumn(graph, tab.sql, focus.node, focus.column)?.formula : undefined), [graph, focus, tab]);
   if (!tab || !ref) return null;
   const checks = load.status === "ready" ? load.view.checks : [];
+  const combined = load.status === "ready" ? (load.view.combined ?? []) : [];
   const summary = checkSummary(checks, conn?.name);
   const warnings = graph?.warnings ?? [];
   const focusNode = focus && graph?.nodes.find((n) => n.id === focus.node);
   const focusCol = focusNode && focus?.column !== undefined ? focusNode.columns.find((c) => c.name === focus.column) : undefined;
   return (
     <div className="h-full min-h-0 flex-col" style={{ display: visible ? "flex" : "none" }}>
-      <div ref={barRef} className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-[12.5px]">
+      <div ref={barRef} className="group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b border-line px-3 text-[12.5px]">
         <Network size={14} className="shrink-0 text-muted" />
-        <span className="min-w-0 truncate font-medium">{tab.title}</span>
-        {graph && !iconOnly && (
-          <span className="shrink-0 text-muted">
+        <span className="min-w-16 truncate font-medium group-data-tight:min-w-0">{tab.title}</span>
+        {graph && (
+          <span className="shrink-0 text-muted group-data-compact:hidden">
             · {graph.statements.length} statement{graph.statements.length === 1 ? "" : "s"} ·{" "}
             {isChain ? `${shown?.nodes.length ?? 0} tables and results` : `${graph.nodes.filter((n) => n.name).length} nodes`}
           </span>
@@ -323,7 +334,8 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <label className="flex items-center gap-1 text-[11.5px] text-muted" title="Describe uncached tables and check each query with EXPLAIN (never runs it)">
-            <input type="checkbox" checked={check} disabled={!conn} onChange={(e) => setCheck(e.target.checked)} /> {iconOnly ? "Check" : "Check with database"}
+            <input type="checkbox" checked={check} disabled={!conn} onChange={(e) => setCheck(e.target.checked)} /> <span className="group-data-compact:hidden">Check with database</span>
+            <span className="hidden group-data-compact:inline">Check</span>
           </label>
           {!columnTab && (
             <>
@@ -346,7 +358,7 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
                   setPos({});
                 }}
               >
-                {icon} {!iconOnly && text}
+                {icon} <span className="group-data-compact:hidden">{text}</span>
               </button>
             ))}
           </div>
@@ -358,25 +370,26 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
             title={expanded === "all" ? "Show tables only (click a table to list its columns)" : "List the columns the SQL uses in every table"}
             aria-label={expanded === "all" ? "Tables only" : "All columns"}
           >
-            {expanded === "all" ? <Rows3 size={13} /> : <Columns3 size={13} />} {!iconOnly && (expanded === "all" ? "Tables only" : "All columns")}
+            {expanded === "all" ? <Rows3 size={13} /> : <Columns3 size={13} />} <span className="group-data-compact:hidden">{expanded === "all" ? "Tables only" : "All columns"}</span>
           </button>
           )}
           {Object.keys(pos).length > 0 && (
             <button className="btn-ghost py-1" onClick={() => setPos({})} title="Put moved tables back where the layout puts them">
-              {iconOnly ? "Reset" : "Reset layout"}
+              <span className="group-data-compact:hidden">Reset layout</span>
+              <span className="hidden group-data-compact:inline">Reset</span>
             </button>
           )}
           <button className="btn-ghost py-1" onClick={fit} disabled={!lay} title="Fit the diagram to the window" aria-label="Fit">
-            <Maximize2 size={13} /> {!iconOnly && "Fit"}
+            <Maximize2 size={13} /> <span className="group-data-compact:hidden">Fit</span>
           </button>
             </>
           )}
           <button className="btn-ghost py-1" onClick={refresh} disabled={load.status === "loading"} title="Trace the editor's current SQL again" aria-label="Refresh">
-            <RefreshCw size={13} className={load.status === "loading" ? "animate-spin" : ""} /> {!iconOnly && "Refresh"}
+            <RefreshCw size={13} className={load.status === "loading" ? "animate-spin" : ""} /> <span className="group-data-compact:hidden">Refresh</span>
           </button>
           {!columnTab && (
           <button className="btn-ghost py-1" disabled={!graph} onClick={(e) => setMenu({ x: e.clientX, y: e.clientY + 8 })} aria-haspopup="menu" title="Export the diagram" aria-label="Export">
-            <Download size={13} /> {!iconOnly && "Export"} <ChevronDown size={11} />
+            <Download size={13} /> <span className="group-data-compact:hidden">Export</span> <ChevronDown size={11} />
           </button>
           )}
         </div>
@@ -474,8 +487,53 @@ export function LineageTab({ tabId, visible }: { tabId: string; visible: boolean
               {load.message}
             </div>
           )}
-          {shown && lay && shown.nodes.length === 0 && (
+          {shown && lay && shown.nodes.length === 0 && combined.length === 0 && (
             <div className="absolute inset-0 flex items-center justify-center text-[12.5px] text-muted">No tables or columns found in this SQL.</div>
+          )}
+          {combined.length > 0 && !columnTab && (
+            <div
+              className="absolute left-2 top-2 z-10 max-w-[min(30rem,calc(100%-1rem))] rounded-md border border-line bg-panel p-2.5 text-[12px] shadow"
+              role="note"
+              onMouseDown={(e) => e.stopPropagation()}
+              onMouseUp={(e) => e.stopPropagation()}
+            >
+              <div className="font-medium">{combined.length === 1 ? "A query over several connections isn't traced as a whole yet" : `${combined.length} queries over several connections aren't traced as a whole yet`}</div>
+              <div className="mt-0.5 text-muted">Its parts run on their own connections, so each is traced there:</div>
+              {combined
+                .filter((s) => s.error)
+                .map((s) => (
+                  // A statement whose parts can't be read (a part not closed …) has no buttons: say why.
+                  <div key={`e${s.start}`} className="mt-1 text-danger">
+                    {s.error!.message}
+                  </div>
+                ))}
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {combined.flatMap((s) =>
+                  s.parts.map((p) => {
+                    // A MongoDB part isn't SQL: nothing to trace.
+                    const notSql = !!p.connection && traitsOf(p.connection.kind).language !== "sql";
+                    return (
+                      <button
+                        key={`${s.start}:${p.name}`}
+                        className="btn-ghost border border-line py-0.5 text-[11.5px]"
+                        disabled={!p.connection || notSql}
+                        title={
+                          !p.connection
+                            ? (p.unknown ?? `No connection named ${p.reference}`)
+                            : notSql
+                              ? `Not traced: lineage traces SQL, and ${p.name} is a ${traitsOf(p.connection.kind).name} command`
+                              : `Lineage of part ${p.name} on ${p.connection.name}, in a new tab`
+                        }
+                        onClick={() => tab && openPartLineage(tab, p)}
+                      >
+                        <Network size={11} /> {p.name} · {p.connection?.name ?? `${p.reference}?`}
+                        {notSql && " (not traced)"}
+                      </button>
+                    );
+                  }),
+                )}
+              </div>
+            </div>
           )}
           {shown && lay && (
             <svg className="absolute inset-0 h-full w-full select-none" role="img" aria-label="Lineage diagram">

@@ -77,8 +77,14 @@ pub struct Tunnel {
     local_port: u16,
     fingerprint: String,
     cancel: CancellationToken,
+    /// Why the SSH server last refused to connect to the target.
+    forward_error: Arc<Mutex<Option<String>>>,
     _session: Arc<Handle<Verifier>>,
 }
+
+/// Wait after a failed accept (out of file descriptors…) before the next:
+/// trying again at once would spin a core until the cause goes away.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 impl Tunnel {
     pub fn local_port(&self) -> u16 {
@@ -88,6 +94,14 @@ impl Tunnel {
     /// Server host key fingerprint (to pin on first use).
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Why the SSH server last couldn't connect to the target (`db:5432`
+    /// refused, unknown host, forwarding not allowed), if it couldn't. The
+    /// local socket is closed then, so a driver only sees the connection
+    /// end: its error says nothing of the tunnel without this.
+    pub fn forward_error(&self) -> Option<String> {
+        self.forward_error.lock().expect("poisoned").clone()
     }
 
     pub async fn open(spec: TunnelSpec<'_>) -> Result<Tunnel, TunnelError> {
@@ -144,22 +158,31 @@ impl Tunnel {
         let local_port = listener.local_addr().map_err(|e| TunnelError::Other(e.to_string()))?.port();
         let session = Arc::new(session);
         let cancel = CancellationToken::new();
+        let forward_error = Arc::new(Mutex::new(None));
         let (target_host, target_port) = (spec.target_host.to_string(), spec.target_port);
-        let s = session.clone();
-        let c = cancel.clone();
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, peer) = tokio::select! {
-                    r = listener.accept() => match r { Ok(x) => x, Err(_) => continue },
-                    _ = c.cancelled() => break,
-                };
+        let (s, c, errors) = (session.clone(), cancel.clone(), forward_error.clone());
+        let via = addr.clone();
+        // Dropped (closed) when the loop ends, at the tunnel's drop.
+        let listener = Arc::new(listener);
+        tokio::spawn(accept_loop(
+            move || {
+                let l = listener.clone();
+                async move { l.accept().await }
+            },
+            cancel.clone(),
+            move |mut sock: tokio::net::TcpStream, peer: std::net::SocketAddr| {
                 let s = s.clone();
                 let (h, p) = (target_host.clone(), target_port);
-                let c = c.clone();
+                let (c, errors, via) = (c.clone(), errors.clone(), via.clone());
                 tokio::spawn(async move {
-                    let ch = match s.channel_open_direct_tcpip(h, p as u32, peer.ip().to_string(), peer.port() as u32).await {
+                    let ch = match s.channel_open_direct_tcpip(h.clone(), p as u32, peer.ip().to_string(), peer.port() as u32).await {
                         Ok(ch) => ch,
-                        Err(_) => return,
+                        Err(e) => {
+                            // The socket is closed: the driver's error will
+                            // only say the connection ended. Kept for it.
+                            *errors.lock().expect("poisoned") = Some(format!("the SSH server {via} couldn't connect to {h}:{p} ({e})"));
+                            return;
+                        }
                     };
                     let mut stream = ch.into_stream();
                     tokio::select! {
@@ -167,9 +190,31 @@ impl Tunnel {
                         _ = c.cancelled() => {}
                     }
                 });
-            }
-        });
-        Ok(Tunnel { local_port, fingerprint, cancel, _session: session })
+            },
+        ));
+        Ok(Tunnel { local_port, fingerprint, cancel, forward_error, _session: session })
+    }
+}
+
+/// Accept connections (`accept`) and hand each to `forward` until `cancel`;
+/// after a failed accept, wait [`ACCEPT_BACKOFF`] (or the cancel) first.
+async fn accept_loop<S, A, Fut>(mut accept: A, cancel: CancellationToken, mut forward: impl FnMut(S, std::net::SocketAddr))
+where
+    A: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(S, std::net::SocketAddr)>>,
+{
+    loop {
+        let r = tokio::select! {
+            r = accept() => r,
+            _ = cancel.cancelled() => return,
+        };
+        match r {
+            Ok((sock, peer)) => forward(sock, peer),
+            Err(_) => tokio::select! {
+                _ = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                _ = cancel.cancelled() => return,
+            },
+        }
     }
 }
 
@@ -244,18 +289,23 @@ mod tests {
         assert_eq!(expand_home("/abs"), "/abs");
     }
 
-    /// In-process SSH server: password auth + direct-tcpip forwarding.
+    /// In-process SSH server: password auth (alice / pw), public-key auth
+    /// (the key in `key`) and direct-tcpip forwarding, refused (as sshd
+    /// does) when it can't connect to the target.
     mod server {
         use russh::Channel;
-        use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+        use russh::keys::PublicKey;
+        use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
 
-        #[derive(Clone)]
-        pub struct Srv;
+        #[derive(Clone, Default)]
+        pub struct Srv {
+            pub key: Option<PublicKey>,
+        }
 
         impl server::Server for Srv {
             type Handler = Srv;
             fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Srv {
-                Srv
+                self.clone()
             }
         }
 
@@ -264,6 +314,11 @@ mod tests {
 
             async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
                 Ok(if user == "alice" && password == "pw" { Auth::Accept } else { Auth::reject() })
+            }
+
+            async fn auth_publickey(&mut self, user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+                let ok = user == "alice" && self.key.as_ref().is_some_and(|k| k.key_data() == key.public_key.key_data());
+                Ok(if ok { Auth::Accept } else { Auth::reject() })
             }
 
             #[allow(clippy::too_many_arguments)]
@@ -278,11 +333,14 @@ mod tests {
                 _s: &mut Session,
             ) -> Result<(), Self::Error> {
                 let addr = format!("{host}:{port}");
-                reply.accept().await;
                 tokio::spawn(async move {
-                    if let Ok(mut tcp) = tokio::net::TcpStream::connect(addr).await {
-                        let mut ch = channel.into_stream();
-                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ch).await;
+                    match tokio::net::TcpStream::connect(addr).await {
+                        Ok(mut tcp) => {
+                            reply.accept().await;
+                            let mut ch = channel.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ch).await;
+                        }
+                        Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
                     }
                 });
                 Ok(())
@@ -290,15 +348,33 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn tunnel_end_to_end_with_host_key_pinning() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // Echo server as the "database".
-        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_port = echo.local_addr().unwrap().port();
+    /// An SSH server (`srv`) on a random port, and its host key's fingerprint.
+    async fn ssh_server(srv: server::Srv) -> (u16, String) {
+        let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let cfg = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
+        let ssh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ssh.local_addr().unwrap().port();
         tokio::spawn(async move {
-            loop {
-                let (mut s, _) = echo.accept().await.unwrap();
+            while let Ok((sock, _)) = ssh.accept().await {
+                let (cfg, srv) = (cfg.clone(), srv.clone());
+                tokio::spawn(async move {
+                    if let Ok(s) = russh::server::run_stream(cfg, sock, srv).await {
+                        let _ = s.await;
+                    }
+                });
+            }
+        });
+        (port, fp)
+    }
+
+    /// A TCP echo server (the "database").
+    async fn echo_server() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
                     while let Ok(n) = s.read(&mut buf).await {
@@ -309,23 +385,215 @@ mod tests {
                 });
             }
         });
-        // SSH server.
+        port
+    }
+
+    fn spec<'a>(ssh_port: u16, fp: &'a str, auth: &'a SshAuth, secret: SshSecret, target_port: u16) -> TunnelSpec<'a> {
+        TunnelSpec { ssh_host: "127.0.0.1", ssh_port, user: "alice", auth, secret, expected_fingerprint: Some(fp), target_host: "127.0.0.1", target_port }
+    }
+
+    async fn echoes(port: u16) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return false };
+        let mut buf = [0u8; 4];
+        c.write_all(b"ping").await.is_ok() && c.read_exact(&mut buf).await.is_ok() && &buf == b"ping"
+    }
+
+    /// Key sign-in: a key file without a passphrase, one with (the right
+    /// passphrase opens it), a wrong passphrase or none for an encrypted
+    /// key (refused, naming the file and never the passphrase), and a key
+    /// the server doesn't know (authentication failed).
+    #[tokio::test]
+    async fn key_sign_in_with_and_without_a_passphrase() {
+        use russh::keys::ssh_key::LineEnding;
         let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
-        let expected_fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let cfg = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
-        let ssh = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ssh_port = ssh.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let (sock, _) = ssh.accept().await.unwrap();
-                let cfg = cfg.clone();
-                tokio::spawn(async move {
-                    if let Ok(s) = russh::server::run_stream(cfg, sock, server::Srv).await {
-                        let _ = s.await;
-                    }
-                });
+        let (port, fp) = ssh_server(server::Srv { key: Some(key.public_key().clone()) }).await;
+        let target = echo_server().await;
+        let dir = std::env::temp_dir().join(format!("databrain-ssh-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain");
+        std::fs::write(&plain, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        let locked = dir.join("locked");
+        let enc = key.encrypt(&mut rand::rng(), "Pass-SECRET-1").unwrap();
+        std::fs::write(&locked, enc.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        let other = dir.join("other");
+        let stranger = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        std::fs::write(&other, stranger.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        let auth = |p: &std::path::Path| SshAuth::Key { path: p.to_string_lossy().into_owned() };
+
+        let a = auth(&plain);
+        let t = Tunnel::open(spec(port, &fp, &a, SshSecret::None, target)).await.unwrap();
+        assert!(echoes(t.local_port()).await);
+        // An empty passphrase is none.
+        assert!(Tunnel::open(spec(port, &fp, &a, SshSecret::KeyPassphrase(String::new()), target)).await.is_ok());
+
+        let a = auth(&locked);
+        let t = Tunnel::open(spec(port, &fp, &a, SshSecret::KeyPassphrase("Pass-SECRET-1".into()), target)).await.unwrap();
+        assert!(echoes(t.local_port()).await);
+        for wrong in [SshSecret::KeyPassphrase("Wrong-SECRET-2".into()), SshSecret::None] {
+            let e = Tunnel::open(spec(port, &fp, &a, wrong, target)).await.err().expect("refused").to_string();
+            assert!(e.contains("cannot load SSH key") && e.contains("locked"), "{e}");
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+        let a = auth(&other);
+        assert!(matches!(Tunnel::open(spec(port, &fp, &a, SshSecret::None, target)).await, Err(TunnelError::AuthFailed(_))));
+        let a = auth(&dir.join("missing"));
+        let e = Tunnel::open(spec(port, &fp, &a, SshSecret::None, target)).await.err().expect("refused").to_string();
+        assert!(e.contains("cannot load SSH key") && e.contains("missing"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Password sign-in needs a password: a key passphrase (or nothing) in
+    /// its place is "not set", before anything is sent; a wrong password's
+    /// error doesn't carry it.
+    #[tokio::test]
+    async fn a_password_sign_in_needs_the_password() {
+        let (port, fp) = ssh_server(server::Srv::default()).await;
+        for secret in [SshSecret::KeyPassphrase("pw".into()), SshSecret::None] {
+            let e = Tunnel::open(spec(port, &fp, &SshAuth::Password, secret, 1)).await.err().expect("refused").to_string();
+            assert_eq!(e, "SSH password is not set");
+        }
+        let e = Tunnel::open(spec(port, &fp, &SshAuth::Password, SshSecret::Password("Wrong-SECRET-3".into()), 1)).await.err().expect("refused");
+        assert!(matches!(e, TunnelError::AuthFailed(_)) && !e.to_string().contains("SECRET"), "{e}");
+    }
+
+    /// Dropping the tunnel closes its port and ends the connections it
+    /// forwards (the database sees them end too).
+    #[tokio::test]
+    async fn drop_closes_the_port_and_the_forwarded_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (port, fp) = ssh_server(server::Srv::default()).await;
+        let target = echo_server().await;
+        let t = Tunnel::open(spec(port, &fp, &SshAuth::Password, SshSecret::Password("pw".into()), target)).await.unwrap();
+        let local = t.local_port();
+        let mut open = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        open.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        open.read_exact(&mut buf).await.unwrap();
+        drop(t);
+        let n = tokio::time::timeout(Duration::from_secs(5), open.read(&mut buf)).await.expect("the forwarded connection ended");
+        assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+        let mut refused = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err() {
+                refused = true;
+                break;
             }
-        });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused, "the local port still accepts");
+    }
+
+    /// A target the SSH server can't reach: the local connection is closed
+    /// (the driver sees it end) and the tunnel says why, for the error the
+    /// user gets; a reachable one leaves nothing to say.
+    #[tokio::test]
+    async fn a_target_the_server_cant_reach_is_reported() {
+        use tokio::io::AsyncReadExt;
+        let (port, fp) = ssh_server(server::Srv::default()).await;
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let t = Tunnel::open(spec(port, &fp, &SshAuth::Password, SshSecret::Password("pw".into()), closed)).await.unwrap();
+        assert_eq!(t.forward_error(), None);
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", t.local_port())).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await.expect("closed");
+        assert!(matches!(n, Ok(0) | Err(_)));
+        let e = t.forward_error().expect("the reason is kept");
+        assert!(e.contains(&format!("127.0.0.1:{port}")) && e.contains(&format!("127.0.0.1:{closed}")) && e.contains("ConnectFailed"), "{e}");
+
+        let target = echo_server().await;
+        let t = Tunnel::open(spec(port, &fp, &SshAuth::Password, SshSecret::Password("pw".into()), target)).await.unwrap();
+        assert!(echoes(t.local_port()).await);
+        assert_eq!(t.forward_error(), None);
+    }
+
+    /// A host certificate is pinned by its host key (the CA's key is not
+    /// what is trusted); a plain key by its own.
+    #[tokio::test]
+    async fn certificate_host_keys_are_pinned_by_the_host_key() {
+        use client::Handler;
+        use russh::keys::ssh_key::certificate::{Builder, CertType};
+        let host = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let ca = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let mut b = Builder::new(vec![7u8; 16], host.public_key().key_data().clone(), 0, u64::MAX).unwrap();
+        b.cert_type(CertType::Host).unwrap().key_id("db-bastion").unwrap().valid_principal("bastion").unwrap();
+        let cert = b.sign(&ca).unwrap();
+        let host_fp = host.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let ca_fp = ca.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let check = |expected: Option<&str>, key: PublicKeyOrCertificate| {
+            let seen = Arc::new(Mutex::new(None));
+            let mut v = Verifier { expected: expected.map(str::to_string), seen: seen.clone() };
+            async move {
+                let ok = v.check_server_key(&key).await.unwrap();
+                let seen = seen.lock().unwrap().clone();
+                (ok, seen)
+            }
+        };
+        assert_eq!(check(Some(&host_fp), PublicKeyOrCertificate::Certificate(cert.clone())).await, (true, Some(host_fp.clone())));
+        assert_eq!(check(Some(&ca_fp), PublicKeyOrCertificate::Certificate(cert.clone())).await, (false, Some(host_fp.clone())));
+        assert_eq!(check(None, PublicKeyOrCertificate::Certificate(cert)).await, (false, Some(host_fp.clone())), "unseen: refused, fingerprint shown");
+        let plain = PublicKeyOrCertificate::PublicKey { key: host.public_key().clone(), hash_alg: None };
+        assert_eq!(check(Some(&host_fp), plain).await, (true, Some(host_fp)));
+    }
+
+    /// A failed accept (out of file descriptors) is tried again after a
+    /// pause, not at once in a loop that spins a core; connections after it
+    /// are forwarded, and the cancel ends the loop.
+    #[tokio::test]
+    async fn accept_errors_back_off_and_recover() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tries = Arc::new(AtomicUsize::new(0));
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let t = tries.clone();
+        let f = forwarded.clone();
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let task = tokio::spawn(accept_loop(
+            move || {
+                let n = t.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0..4 => Err(std::io::Error::other("Too many open files")),
+                        4 => Ok(((), peer)),
+                        _ => std::future::pending().await,
+                    }
+                }
+            },
+            cancel.clone(),
+            move |(), _| {
+                f.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        tokio::time::sleep(ACCEPT_BACKOFF * 4 + Duration::from_millis(150)).await;
+        assert_eq!(tries.load(Ordering::SeqCst), 6, "4 failures, 1 connection, then waiting");
+        assert_eq!(forwarded.load(Ordering::SeqCst), 1);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task).await.expect("the cancel ends it").unwrap();
+
+        // Failing without end: a few tries a second, not millions.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let t = tries.clone();
+        let task = tokio::spawn(accept_loop(
+            move || {
+                t.fetch_add(1, Ordering::SeqCst);
+                async { Err::<((), std::net::SocketAddr), _>(std::io::Error::other("Too many open files")) }
+            },
+            cancel.clone(),
+            |(), _| {},
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        let n = tries.load(Ordering::SeqCst);
+        assert!((2..=10).contains(&n), "{n} accepts in 300 ms");
+    }
+
+    #[tokio::test]
+    async fn tunnel_end_to_end_with_host_key_pinning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo_port = echo_server().await;
+        let (ssh_port, expected_fp) = ssh_server(server::Srv::default()).await;
 
         let open = |fp: Option<String>, pw: &str| {
             let pw = pw.to_string();

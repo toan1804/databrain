@@ -44,10 +44,18 @@ const VERSIONS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// next incremental refresh) are read meanwhile, outside the write queue,
 /// and everything is saved afterwards, in order with other cache writes.
 pub async fn list_objects(state: &AppState, id: &str, schema: &str) -> Result<Vec<DbObject>> {
-    let objs = state.engine.list_objects(id, schema).await?;
+    list_objects_in(state, id, schema, Lane::User).await
+}
+
+/// [`list_objects`] on `lane`'s catalog session: a schema the user opened
+/// ([`Lane::User`]), or one listed ahead of time ([`Lane::Background`]).
+/// The object versions read after it (for the next refresh) is background
+/// work either way: nobody waits for it.
+pub async fn list_objects_in(state: &AppState, id: &str, schema: &str, lane: Lane) -> Result<Vec<DbObject>> {
+    let objs = state.engine.list_objects_in(id, schema, lane).await?;
     if cacheable(state, id, schema) {
         let (engine, id3, sc3) = (state.engine.clone(), id.to_string(), schema.to_string());
-        let mut versions = tokio::spawn(async move { engine.object_versions(&id3, &sc3).await.ok().flatten() });
+        let mut versions = tokio::spawn(async move { engine.object_versions_in(&id3, &sc3, Lane::Background).await.ok().flatten() });
         let (ws, id2, sc, o2) = (state.workspace.clone(), id.to_string(), schema.to_string(), objs.clone());
         state.meta.push(async move {
             let got = match tokio::time::timeout(VERSIONS_WAIT, &mut versions).await {
@@ -148,27 +156,40 @@ pub struct SchemaRefresh {
 
 /// Bring one schema's listing up to date, table by table when the engine
 /// has object versions and the schema was listed before; otherwise list it.
+/// `lane`: the user's Refresh, or the explorer checking a schema it showed
+/// from its cache (in the background, [`Lane::Background`]).
 pub async fn refresh_schema(state: &AppState, id: &str, schema: &str) -> Result<SchemaRefresh> {
-    refresh_schema_at(state, id, schema, None).await
+    refresh_schema_in(state, id, schema, Lane::User).await
 }
 
-async fn refresh_schema_at(state: &AppState, id: &str, schema: &str, fingerprint: Option<&str>) -> Result<SchemaRefresh> {
+/// [`refresh_schema`] on `lane`'s catalog session.
+pub async fn refresh_schema_in(state: &AppState, id: &str, schema: &str, lane: Lane) -> Result<SchemaRefresh> {
+    refresh_schema_at(state, id, schema, None, true, lane).await
+}
+
+/// `fingerprint`: the schema's new one, when revalidation found it moved.
+/// `asked`: the user's Refresh. Either re-lists a schema whose objects
+/// didn't change, for its row estimates (in the fingerprint, not in
+/// object versions).
+async fn refresh_schema_at(state: &AppState, id: &str, schema: &str, fingerprint: Option<&str>, asked: bool, lane: Lane) -> Result<SchemaRefresh> {
+    // The schema changed (or Refresh was asked): its tables are described again.
+    state.engine.forget_descriptions(id);
     // Compare against the listings saved so far, not ones still queued.
     state.meta.flush().await;
     let ws = state.engine.workspace();
     let full =
         |objects: Vec<DbObject>, n: usize| SchemaRefresh { schema: schema.to_string(), mode: RefreshMode::Full, added: n, changed: 0, removed: 0, objects };
     if !cacheable(state, id, schema) {
-        let objs = state.engine.list_objects(id, schema).await?;
+        let objs = state.engine.list_objects_in(id, schema, lane).await?;
         let n = objs.len();
         return Ok(full(objs, n));
     }
     let old = ws.meta_versions(id, schema)?;
     let listed = ws.meta_listing(id, schema)?;
-    let new = state.engine.object_versions(id, schema).await?;
+    let new = state.engine.object_versions_in(id, schema, lane).await?;
     let (Some(new), Some(listed)) = (new.clone(), listed.filter(|_| !old.is_empty())) else {
         // First listing, or no versions: list everything.
-        let objs = state.engine.list_objects(id, schema).await?;
+        let objs = state.engine.list_objects_in(id, schema, lane).await?;
         ws.meta_put_listing(id, schema, &objs, new.as_ref(), fingerprint)?;
         let n = objs.len();
         return Ok(full(objs, n));
@@ -191,19 +212,27 @@ async fn refresh_schema_at(state: &AppState, id: &str, schema: &str, fingerprint
     touched.dedup();
     let changed = touched.len().saturating_sub(added);
     if touched.is_empty() && removed.is_empty() {
-        if let Some(fp) = fingerprint {
-            ws.meta_set_listed_fp(id, schema, fp)?;
+        if fingerprint.is_none() && !asked {
+            return Ok(SchemaRefresh { schema: schema.into(), mode: RefreshMode::Unchanged, added: 0, changed: 0, removed: 0, objects: listed.objects });
         }
-        return Ok(SchemaRefresh { schema: schema.into(), mode: RefreshMode::Unchanged, added: 0, changed: 0, removed: 0, objects: listed.objects });
+        // No definition changed, but the fingerprint moved (row estimates
+        // count there) or the user asked: one listing reads the estimates.
+        // Same versions, so no table's columns become stale.
+        // Refresh reports no change of definitions (its objects carry the
+        // new estimates); revalidation a listing, so the explorer takes them.
+        let objs = state.engine.list_objects_in(id, schema, lane).await?;
+        ws.meta_put_listing(id, schema, &objs, Some(&new), fingerprint)?;
+        let mode = if asked { RefreshMode::Unchanged } else { RefreshMode::Full };
+        return Ok(SchemaRefresh { schema: schema.into(), mode, added: 0, changed: 0, removed: 0, objects: objs });
     }
     if touched.len() as f64 > (new.len().max(1) as f64) * FULL_RELIST_SHARE && touched.len() > 20 {
-        let objs = state.engine.list_objects(id, schema).await?;
+        let objs = state.engine.list_objects_in(id, schema, lane).await?;
         ws.meta_put_listing(id, schema, &objs, Some(&new), fingerprint)?;
         return Ok(SchemaRefresh { schema: schema.into(), mode: RefreshMode::Full, added, changed, removed: removed.len(), objects: objs });
     }
     let mut upserts = Vec::new();
     for chunk in touched.chunks(500) {
-        upserts.extend(state.engine.list_objects_named(id, schema, chunk).await?);
+        upserts.extend(state.engine.list_objects_named_in(id, schema, chunk, lane).await?);
     }
     // Only rows whose version moved (a name may cover a table and a function).
     upserts.retain(|o| {
@@ -251,7 +280,11 @@ pub async fn revalidate_explorer(state: &AppState, id: &str, open: &[String], fo
         return Ok(out);
     }
     let listed = ws.meta_listed_schemas(id)?;
-    let fps = state.engine.explorer_fingerprints(id).await?;
+    // The listed schemas only (the others have nothing to compare with), on
+    // the background session like the refreshes below: what the user waits
+    // for (Show DDL, Columns, completion) never queues behind this check.
+    let names: Vec<String> = listed.iter().map(|(s, _)| s.clone()).filter(|s| cacheable(state, id, s)).collect();
+    let fps = state.engine.explorer_fingerprints(id, &names).await?;
     ws.meta_touch_checked(id)?;
     let open: std::collections::HashSet<&str> = open.iter().map(String::as_str).collect();
     // Open schemas first.
@@ -281,7 +314,7 @@ pub async fn revalidate_explorer(state: &AppState, id: &str, open: &[String], fo
             out.deferred.push(schema);
             continue;
         }
-        match refresh_schema_at(state, id, &schema, fp.as_deref()).await {
+        match refresh_schema_at(state, id, &schema, fp.as_deref(), false, Lane::Background).await {
             Ok(r) => out.refreshed.push(r),
             // E.g. dropped meanwhile: the schema list refresh removes it.
             Err(_) => out.deferred.push(schema),
@@ -348,8 +381,15 @@ pub async fn complete_routines(state: &AppState, id: &str, schema: Option<&str>,
 }
 
 /// DDL of an object for the explorer's "Show DDL".
-pub async fn object_ddl(state: &AppState, id: &str, schema: &str, name: &str, kind: databrain_connector_core::ObjectKind) -> Result<Option<String>> {
-    state.engine.object_ddl(id, schema, name, kind).await
+pub async fn object_ddl(
+    state: &AppState,
+    id: &str,
+    schema: &str,
+    name: &str,
+    kind: databrain_connector_core::ObjectKind,
+    fresh: bool,
+) -> Result<Option<String>> {
+    state.engine.object_ddl_with(id, schema, name, kind, fresh).await
 }
 
 /// Functions/procedures of an Oracle package (`pkg.` completion).
@@ -362,21 +402,79 @@ pub fn complete_columns_local(state: &AppState, id: &str, schema: &str, name: &s
     Ok(state.engine.workspace().kn_column_names(id, schema, name)?)
 }
 
+/// A table's description: one made in the last half minute (or still being
+/// made) is reused, as opening a table describes it twice
+/// (`databrain_query_engine::DESCRIBE_KEEP`).
 pub async fn describe(state: &AppState, id: &str, schema: &str, name: &str) -> Result<ObjectDetail> {
-    let d = state.engine.describe(id, schema, name).await?;
+    describe_with(state, id, schema, name, false).await
+}
+
+/// [`describe`]; `fresh`: asked of the server now (Refresh).
+pub async fn describe_with(state: &AppState, id: &str, schema: &str, name: &str, fresh: bool) -> Result<ObjectDetail> {
+    if !fresh && let Some(d) = described_from_cache(state, id, schema, name) {
+        return Ok(d);
+    }
+    // Before the read: a description kept from earlier is older still.
+    let read_at = databrain_workspace::now_ms();
+    let d = if fresh { state.engine.describe_fresh(id, schema, name).await? } else { state.engine.describe(id, schema, name).await? };
     if !d.columns.is_empty() {
         let (ws, id2, s2, n2, cols, fks) =
             (state.workspace.clone(), id.to_string(), schema.to_string(), name.to_string(), d.columns.clone(), d.foreign_keys.clone());
-        state.meta.push_blocking(move || drop(ws.meta_put_table(&id2, &s2, &n2, &cols, Some(&fks))));
+        // Its comment and row estimate too: the tab opened from the cache shows them.
+        let object = databrain_connector_core::DbObject { schema: schema.to_string(), name: name.to_string(), ..d.object.clone() };
+        state.meta.push_blocking(move || {
+            let _ = ws.meta_put_described_object(&id2, &object);
+            drop(ws.meta_put_table_read_at(&id2, &s2, &n2, &cols, Some(&fks), read_at))
+        });
     }
     Ok(d)
 }
 
-/// Every table of a schema with its columns and foreign keys (ER diagram).
-pub async fn schema_tables(state: &AppState, id: &str, schema: &str) -> Result<Vec<databrain_connector_core::TableColumns>> {
-    let mut tables = state.engine.schema_columns(id, schema).await?;
-    tables.sort_by(|a, b| a.table.cmp(&b.table));
-    Ok(tables)
+/// The table's description as the explorer cache holds it, when that is a
+/// whole one (from a describe, not a schema-wide read), not marked stale,
+/// and read after anything DataBrain last ran that may have changed the
+/// connection's tables: the table tab then opens without asking the server
+/// (its Refresh does). Not for DuckDB's query outputs (`results.main`),
+/// which other runs redefine.
+fn described_from_cache(state: &AppState, id: &str, schema: &str, name: &str) -> Option<ObjectDetail> {
+    if schema == "results.main" {
+        return None;
+    }
+    let t = state.engine.workspace().meta_described(id, schema, name).ok().flatten()?;
+    Some(ObjectDetail { object: t.object, columns: t.columns, ddl: None, foreign_keys: t.foreign_keys })
+}
+
+/// A schema's tables for the ER diagram, and where they came from.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct SchemaTables {
+    pub tables: Vec<databrain_connector_core::TableColumns>,
+    /// Why the server couldn't be read, when the tables are the explorer
+    /// cache's (offline): what DataBrain has seen of the schema.
+    pub offline: Option<String>,
+    /// Cached tables that may have changed since they were read.
+    pub stale: bool,
+}
+
+/// Every table of a schema with its columns and foreign keys (ER diagram):
+/// read live and kept in the explorer cache; when the server can't be
+/// read, the cached tables (and why), so the diagram works offline.
+pub async fn schema_tables(state: &AppState, id: &str, schema: &str) -> Result<SchemaTables> {
+    match state.engine.schema_columns(id, schema).await {
+        Ok((mut tables, keys_read)) => {
+            tables.sort_by(|a, b| a.table.cmp(&b.table));
+            let (ws, id2, s2, t2) = (state.workspace.clone(), id.to_string(), schema.to_string(), tables.clone());
+            state.meta.push_blocking(move || drop(ws.meta_put_schema_tables(&id2, &s2, &t2, keys_read)));
+            Ok(SchemaTables { tables, offline: None, stale: false })
+        }
+        Err(e) => {
+            let (tables, stale) = state.workspace.meta_schema_tables(id, schema)?;
+            if tables.is_empty() {
+                return Err(e);
+            }
+            Ok(SchemaTables { tables, offline: Some(e.message), stale })
+        }
+    }
 }
 
 pub async fn table_layout(state: &AppState, id: &str, schema: &str, name: &str) -> Result<databrain_connector_core::TableLayout> {
@@ -397,6 +495,14 @@ pub async fn schema_diff(
 /// Excel: the first sheet, or one statement per non-empty sheet with `all_sheets`.
 #[cfg(feature = "duckdb-engine")]
 pub fn file_scan_sql(path: &str, all_sheets: bool) -> Result<String> {
+    file_scan_sql_with(path, all_sheets, true)
+}
+
+/// [`file_scan_sql`]; without `preview`, the statements read every row (no
+/// `LIMIT`), for an import.
+#[cfg(feature = "duckdb-engine")]
+pub fn file_scan_sql_with(path: &str, all_sheets: bool, preview: bool) -> Result<String> {
+    let limit = if preview { "\nLIMIT 1000;" } else { ";" };
     use databrain_connector_duckdb::{FileFormat, detect_format, excel_sources, file_scan_expr};
     let fmt = detect_format(path)
         .ok_or_else(|| EngineError::new("invalid", "unsupported file type (use .csv/.tsv/.parquet/.json/.ndjson/.xlsx or a Delta/Iceberg folder)"))?;
@@ -408,14 +514,17 @@ pub fn file_scan_sql(path: &str, all_sheets: bool) -> Result<String> {
         let many = srcs.len() > 1;
         return Ok(srcs
             .into_iter()
-            .map(|(sheet, src)| {
-                let label = if many { format!("-- Sheet: {sheet}\n") } else { String::new() };
-                format!("{label}SELECT *\nFROM {src}\nLIMIT 1000;")
+            .map(|s| {
+                let mut label = if many { format!("-- Sheet: {}\n", s.sheet) } else { String::new() };
+                if let Some(l) = &s.left_out {
+                    label.push_str(&format!("-- The table {l}: title rows above it and cells far from it are left out\n"));
+                }
+                format!("{label}SELECT *\nFROM {}{limit}", s.sql)
             })
             .collect::<Vec<_>>()
             .join("\n\n"));
     }
-    Ok(format!("SELECT *\nFROM {}\nLIMIT 1000;", file_scan_expr(path, fmt)))
+    Ok(format!("SELECT *\nFROM {}{limit}", file_scan_expr(path, fmt)))
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -424,6 +533,11 @@ pub struct ExcelSheet {
     pub name: String,
     pub range: Option<String>,
     pub hidden: bool,
+    /// What is read when cells are left out (title rows above the table,
+    /// blocks far from it), e.g. `reads A4:D30 of A1:KO5001`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub left_out: Option<String>,
 }
 
 /// Sheets of an .xlsx file (workbook order) with their used ranges.
@@ -432,6 +546,64 @@ pub fn excel_sheets(path: &str) -> Result<Vec<ExcelSheet>> {
     Ok(databrain_connector_duckdb::xlsx::sheets(path)
         .map_err(|e| EngineError::new("invalid", e))?
         .into_iter()
-        .map(|s| ExcelSheet { name: s.name, range: s.range, hidden: s.hidden })
+        .map(|s| ExcelSheet { left_out: s.left_out(), name: s.name, range: s.range, hidden: s.hidden })
         .collect())
+}
+
+/// Rows a table explorer query gave (a profile, statistics, top values).
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct ExploreRows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    #[ts(type = "number")]
+    pub duration_ms: u64,
+}
+
+/// Most rows an explorer query returns (they are shown, not paged).
+const EXPLORE_ROWS: usize = 1000;
+
+/// Run one table explorer query (a column profile, the table's statistics,
+/// a column's top values, an exact count) on the session `key` (the table
+/// tab's, closed with it, which stops it) and return its rows. It goes
+/// through the engine as origin `explorer`: one read or refused (a read
+/// asks nothing on production, so nothing is confirmed here), kept in the
+/// history. Its rows are returned, not kept: the result is dropped once
+/// read, so explorer reads don't fill the results list.
+pub async fn explore_query(state: &AppState, connection_id: &str, key: &str, sql: &str) -> Result<ExploreRows> {
+    let req = databrain_query_engine::RunRequest {
+        connection_id: connection_id.to_string(),
+        tab_id: key.to_string(),
+        sql: sql.to_string(),
+        base_offset: 0,
+        row_limit: Some(EXPLORE_ROWS),
+        confirmed: false,
+        origin: databrain_workspace::Origin::Explorer,
+        session_key: None,
+        output_name: None,
+        params: Default::default(),
+        output_masks: None,
+        part_rows: None,
+        pushdown: None,
+        only_part: None,
+        reuse_parts: false,
+        ai_parts: None,
+        ai_step: None,
+    };
+    let outcomes = state.engine.run_and_wait(&state.hub, req, None).await?;
+    let [o] = outcomes.as_slice() else {
+        return Err(EngineError::new("invalid", "The explorer runs one statement"));
+    };
+    if let Some(e) = &o.error {
+        return Err(e.clone());
+    }
+    let Some(r) = &o.result else {
+        return Err(EngineError::new("invalid", "The statement returned no rows"));
+    };
+    let page = fetch_page(state, r.id.clone(), ViewSpec::default(), 0, EXPLORE_ROWS).await;
+    let reg = state.engine.outputs().clone();
+    let id = r.id.clone();
+    let _ = blocking(move || reg.remove(&id)).await;
+    state.engine.outputs_changed();
+    Ok(ExploreRows { columns: r.columns.iter().map(|c| c.name.clone()).collect(), rows: page?.rows, duration_ms: o.duration_ms })
 }

@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use databrain_connector_core::{CatalogInfo, ColumnInfo, ConnectionConfig, DbObject, ForeignKey, ObjectKind, SchemaInfo, version_key};
+use databrain_connector_core::{CatalogInfo, ColumnInfo, ConnectionConfig, DbObject, ForeignKey, ObjectKind, SchemaInfo, TableColumns, version_key};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
@@ -35,6 +35,14 @@ pub struct CachedListing {
     /// When it was listed (ms).
     #[ts(as = "f64")]
     pub listed_at: i64,
+}
+
+/// A table's cached whole description ([`Workspace::meta_described`]).
+#[derive(Debug, Clone)]
+pub struct DescribedTable {
+    pub object: DbObject,
+    pub columns: Vec<ColumnInfo>,
+    pub foreign_keys: Vec<ForeignKey>,
 }
 
 /// What DataBrain knows of a table without asking the database: the newer
@@ -77,10 +85,39 @@ pub struct ExplorerCacheState {
 
 /// Which server a connection points at (kind, address, database, user,
 /// options, SSH hop). A change makes the cached explorer meaningless.
+/// Settings key: the connection moved; its next index asks first.
+pub(crate) fn index_ask_key(connection_id: &str) -> String {
+    format!("ai_index_ask.{connection_id}")
+}
+
+/// Options that say how a connection reaches its server or runs there (the
+/// compute it uses, how results come back, the driver, TLS, a one-time
+/// passcode), not which server, database or user it is: changing one keeps
+/// the cached explorer, the AI's tables and its scope. Every other option
+/// counts as part of what the connection points at, so one a connector
+/// adds later clears them until it is listed here.
+const SAME_SERVER_OPTIONS: &[&str] = &[
+    "warehouse",
+    "warehouse_id",
+    "cluster_id",
+    "http_path",
+    "fetch_parallel",
+    "result_transfer",
+    "maximum_bytes_billed",
+    "passcode",
+    "tls",
+    "trust_cert",
+    "driver",
+    "client_lib_dir",
+];
+
 fn identity(cfg: &ConnectionConfig) -> String {
     // Session handling (timeouts) doesn't change what the connection points at.
-    let options: std::collections::BTreeMap<&String, &String> =
-        cfg.options.iter().filter(|(k, _)| !databrain_connector_core::SESSION_OPTIONS.contains(&k.as_str())).collect();
+    let options: std::collections::BTreeMap<&String, &String> = cfg
+        .options
+        .iter()
+        .filter(|(k, _)| !databrain_connector_core::SESSION_OPTIONS.contains(&k.as_str()) && !SAME_SERVER_OPTIONS.contains(&k.as_str()))
+        .collect();
     let mut v = serde_json::json!({
         "kind": cfg.kind, "host": cfg.host, "port": cfg.port, "database": cfg.database,
         "file": cfg.file_path, "auth": cfg.auth, "options": options,
@@ -97,9 +134,26 @@ fn identity(cfg: &ConnectionConfig) -> String {
 /// shown online.
 pub const UNLISTED_COLUMNS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// A write begun ([`Workspace::begin_write`]) and not ended after this long
+/// was left by a process that stopped in it: it no longer counts as going on.
+pub const OPEN_WRITE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// Move each connection's write count on ([`Workspace::mark_written`]).
+fn bump_writes(tx: &rusqlite::Transaction<'_>, connection_ids: &[String]) -> Result<()> {
+    let mut st = tx.prepare_cached("INSERT INTO conn_writes (connection_id, seq) VALUES (?1, 1) ON CONFLICT (connection_id) DO UPDATE SET seq = seq + 1")?;
+    for id in connection_ids {
+        st.execute(params![id])?;
+    }
+    Ok(())
+}
+
 /// SQL: `m` (a `meta_columns` row) may be out of date.
 /// `?4` is the cut-off: `now_ms() - UNLISTED_COLUMNS_TTL_MS`.
-const STALE_SQL: &str = "(m.stale OR (m.seen_at < ?4 AND NOT EXISTS (SELECT 1 FROM meta_schemas s WHERE s.connection_id = m.connection_id \
+/// Also stale: read no later than DataBrain last ran something that may
+/// have changed the connection's tables (`meta_tables_changed`).
+const STALE_SQL: &str = "(m.stale \
+     OR m.seen_at <= coalesce((SELECT t.changed_at FROM meta_tables_changed t WHERE t.connection_id = m.connection_id), -1) \
+     OR (m.seen_at < ?4 AND NOT EXISTS (SELECT 1 FROM meta_schemas s WHERE s.connection_id = m.connection_id \
      AND s.schema_name = m.schema_name AND s.listed_at IS NOT NULL)))";
 
 impl Workspace {
@@ -128,6 +182,13 @@ impl Workspace {
             .optional()?
             .flatten();
         let old_versions = Self::versions_tx(&tx, connection_id, schema)?;
+        // A listing with tables answers for every table of the schema; one
+        // without any may be a server that shows this user nothing: what
+        // the AI may use is kept (see `keep_tx`).
+        let answered = objects.iter().any(|o| o.kind.is_relation());
+        if !answered {
+            Self::keep_tx(&tx, connection_id, Some(schema))?;
+        }
         tx.execute("DELETE FROM meta_objects WHERE connection_id = ?1 AND schema_name = ?2", params![connection_id, schema])?;
         Self::meta_insert(&tx, connection_id, objects, versions)?;
         let names: HashSet<&str> = objects.iter().map(|o| o.name.as_str()).collect();
@@ -146,6 +207,9 @@ impl Workspace {
         };
         Self::columns_changed(&tx, connection_id, schema, &changed, &names)?;
         Self::mark_listed(&tx, connection_id, schema, fingerprint)?;
+        if answered {
+            Self::kept_answered_tx(&tx, connection_id, schema)?;
+        }
         Self::ai_refresh_tx(&tx, connection_id, Some(schema))?;
         tx.commit()?;
         Ok(())
@@ -165,6 +229,12 @@ impl Workspace {
     ) -> Result<()> {
         let mut c = self.conn.lock();
         let tx = c.transaction()?;
+        // As a listing: versions that name tables answer for the schema;
+        // none left is kept for the AI.
+        let answered = versions.keys().any(|k| k.split_once(':').is_some_and(|(kind, _)| parse_kind(kind).is_relation()));
+        if !answered {
+            Self::keep_tx(&tx, connection_id, Some(schema))?;
+        }
         {
             let mut del = tx.prepare_cached("DELETE FROM meta_objects WHERE connection_id = ?1 AND schema_name = ?2 AND kind = ?3 AND name = ?4")?;
             for k in removed.iter().chain(upserts.iter().map(|o| version_key(o.kind, &o.name)).collect::<Vec<_>>().iter()) {
@@ -191,6 +261,9 @@ impl Workspace {
         let changed: Vec<&str> = upserts.iter().map(|o| o.name.as_str()).collect();
         Self::columns_changed(&tx, connection_id, schema, &changed, &names.iter().map(String::as_str).collect())?;
         Self::mark_listed(&tx, connection_id, schema, fingerprint)?;
+        if answered {
+            Self::kept_answered_tx(&tx, connection_id, schema)?;
+        }
         Self::ai_refresh_tx(&tx, connection_id, Some(schema))?;
         tx.commit()?;
         Ok(())
@@ -207,9 +280,23 @@ impl Workspace {
             st.query_map(params![connection_id, schema], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         let mut del = tx.prepare_cached("DELETE FROM meta_columns WHERE connection_id = ?1 AND schema_name = ?2 AND table_name = ?3")?;
+        let mut lost = false;
         for t in cached.iter().filter(|t| !present.contains(t.as_str())) {
             del.execute(params![connection_id, schema, t])?;
+            lost = true;
         }
+        if lost {
+            Self::index_unread_tx(tx, connection_id, Some(schema))?;
+        }
+        Ok(())
+    }
+
+    /// Columns an index run read are gone from the cache (`schema`, or the
+    /// whole connection): the fingerprint the run left no longer says the
+    /// schema is read, so the next run reads it again instead of skipping
+    /// it as unchanged.
+    pub(crate) fn index_unread_tx(tx: &rusqlite::Transaction<'_>, connection_id: &str, schema: Option<&str>) -> Result<()> {
+        tx.execute("DELETE FROM kn_schema_state WHERE connection_id = ?1 AND (?2 IS NULL OR schema_name = ?2)", params![connection_id, schema])?;
         Ok(())
     }
 
@@ -319,10 +406,14 @@ impl Workspace {
     }
 
     fn drop_schema_tx(tx: &rusqlite::Transaction<'_>, connection_id: &str, schema: &str) -> Result<()> {
+        // The list it is missing from says nothing of its tables: what the
+        // AI may use of them is kept (see `keep_tx`).
+        Self::keep_tx(tx, connection_id, Some(schema))?;
         for t in ["meta_objects", "meta_columns", "meta_schemas"] {
             tx.execute(&format!("DELETE FROM {t} WHERE connection_id = ?1 AND schema_name = ?2"), params![connection_id, schema])?;
         }
-        // Nothing left there for the AI either.
+        // Nothing an index run read is left there.
+        Self::index_unread_tx(tx, connection_id, Some(schema))?;
         Self::ai_refresh_tx(tx, connection_id, Some(schema))?;
         Ok(())
     }
@@ -487,25 +578,64 @@ impl Workspace {
     }
 
     /// Clear the cache when the connection now points at another server/user,
-    /// and the AI's index of its objects with it (they describe the old
-    /// server; notes and learned joins are the user's and stay).
-    pub fn meta_check_identity(&self, connection_id: &str, cfg: &ConnectionConfig) -> Result<()> {
+    /// the AI's index of its objects, and what the AI may use there (its
+    /// scope): rules chosen for the old server's schemas would otherwise
+    /// allow same-named schemas of the new one, which the user never chose.
+    /// Notes and learned joins are the user's and stay. One transaction.
+    /// Whether anything was cleared.
+    pub fn meta_check_identity(&self, connection_id: &str, cfg: &ConnectionConfig) -> Result<bool> {
         let id = identity(cfg);
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
         let old: Option<Option<String>> =
-            self.conn.lock().query_row("SELECT identity FROM meta_conn_state WHERE connection_id = ?1", [connection_id], |r| r.get(0)).optional()?;
-        match old.flatten() {
-            Some(o) if o == id => return Ok(()),
+            tx.query_row("SELECT identity FROM meta_conn_state WHERE connection_id = ?1", [connection_id], |r| r.get(0)).optional()?;
+        let moved = match old.flatten() {
+            Some(o) if o == id => return Ok(false),
             // Cached before identities were recorded: assume it is the same server.
-            None => {}
+            None => false,
             Some(_) => {
-                self.meta_clear(connection_id)?;
-                self.kn_clear(connection_id)?;
+                Self::meta_clear_tx(&tx, connection_id, false)?;
+                Self::kn_clear_tx(&tx, connection_id)?;
+                tx.execute("DELETE FROM ai_scope WHERE connection_id = ?1", [connection_id])?;
+                // The schemas chosen for indexing too: the next "Index for
+                // AI" would read them (and allow each again) without asking.
+                // It asks: until the user chooses, an index run is refused.
+                let policy: Option<Option<String>> =
+                    tx.query_row("SELECT ai_policy_json FROM connections WHERE id = ?1", [connection_id], |r| r.get(0)).optional()?;
+                if let Some(mut p) = policy.flatten().and_then(|j| serde_json::from_str::<crate::AiPolicy>(&j).ok())
+                    && !p.index_schemas.is_empty()
+                {
+                    p.index_schemas.clear();
+                    tx.execute("UPDATE connections SET ai_policy_json = ?2 WHERE id = ?1", params![connection_id, serde_json::to_string(&p)?])?;
+                }
+                tx.execute(
+                    "INSERT INTO settings (key, value_json) VALUES (?1, 'true') ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                    [index_ask_key(connection_id)],
+                )?;
+                true
             }
-        }
-        self.conn.lock().execute(
+        };
+        tx.execute(
             "INSERT INTO meta_conn_state (connection_id, identity) VALUES (?1, ?2) ON CONFLICT (connection_id) DO UPDATE SET identity = excluded.identity",
             params![connection_id, id],
         )?;
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    /// The connection moved to another server since its index scope was
+    /// chosen ([`Self::meta_check_identity`]): an index run must wait for
+    /// the user to choose what the AI may use there.
+    pub fn ai_index_must_choose(&self, connection_id: &str) -> bool {
+        self.get_setting(&index_ask_key(connection_id)).ok().flatten().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// The user chose the index scope (after a move, see
+    /// [`Self::ai_index_must_choose`]).
+    pub fn ai_index_chosen(&self, connection_id: &str) -> Result<()> {
+        if self.ai_index_must_choose(connection_id) {
+            self.set_setting(&index_ask_key(connection_id), &serde_json::json!(false))?;
+        }
         Ok(())
     }
 
@@ -517,19 +647,90 @@ impl Workspace {
     /// A table as described by the server: columns, and its foreign keys
     /// when the caller has them (`None` records them as not known).
     pub fn meta_put_table(&self, connection_id: &str, schema: &str, table: &str, columns: &[ColumnInfo], foreign_keys: Option<&[ForeignKey]>) -> Result<()> {
+        self.meta_put_table_read_at(connection_id, schema, table, columns, foreign_keys, now_ms())
+    }
+
+    /// [`Self::meta_put_table`] for a description read from the server at
+    /// `read_at` (ms; saved later, from a queue): a change DataBrain ran
+    /// between the read and the save ([`Self::meta_tables_may_have_changed`])
+    /// is then newer, and the saved description stale.
+    pub fn meta_put_table_read_at(
+        &self,
+        connection_id: &str,
+        schema: &str,
+        table: &str,
+        columns: &[ColumnInfo],
+        foreign_keys: Option<&[ForeignKey]>,
+        read_at: i64,
+    ) -> Result<()> {
         let fks = foreign_keys.map(|f| serde_json::to_string(f).unwrap_or_else(|_| "[]".into()));
         let mut c = self.conn.lock();
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO meta_columns (connection_id, schema_name, table_name, columns_json, seen_at, fks_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+            "INSERT INTO meta_columns (connection_id, schema_name, table_name, columns_json, seen_at, fks_json, described) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT (connection_id, schema_name, table_name) DO UPDATE SET columns_json = excluded.columns_json, seen_at = excluded.seen_at, \
-             fks_json = excluded.fks_json, stale = 0",
-            params![connection_id, schema, table, serde_json::to_string(columns).unwrap_or_else(|_| "[]".into()), now_ms(), fks],
+             fks_json = excluded.fks_json, stale = 0, described = excluded.described",
+            params![connection_id, schema, table, serde_json::to_string(columns).unwrap_or_else(|_| "[]".into()), read_at, fks, foreign_keys.is_some()],
         )?;
         // The AI's search row of the table, when it may use it.
+        Self::kept_described_tx(&tx, connection_id, schema, table)?;
         Self::ai_refresh_table_tx(&tx, connection_id, schema, table)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Every table of a schema as read from the server (the ER diagram), in
+    /// one transaction. `keys_read`: the read covered foreign keys, so a
+    /// table's list replaces the cached one, an empty one too (a key
+    /// dropped on the server goes). Otherwise an empty list keeps the keys
+    /// cached before: that read leaves them out.
+    pub fn meta_put_schema_tables(&self, connection_id: &str, schema: &str, tables: &[TableColumns], keys_read: bool) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        let now = now_ms();
+        for t in tables {
+            let fks = (keys_read || !t.foreign_keys.is_empty()).then(|| serde_json::to_string(&t.foreign_keys).unwrap_or_else(|_| "[]".into()));
+            tx.execute(
+                "INSERT INTO meta_columns (connection_id, schema_name, table_name, columns_json, seen_at, fks_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (connection_id, schema_name, table_name) DO UPDATE SET columns_json = excluded.columns_json, seen_at = excluded.seen_at, \
+                 fks_json = coalesce(excluded.fks_json, meta_columns.fks_json), stale = 0, described = 0",
+                params![connection_id, schema, t.table, serde_json::to_string(&t.columns).unwrap_or_else(|_| "[]".into()), now, fks],
+            )?;
+            Self::kept_described_tx(&tx, connection_id, schema, &t.table)?;
+            Self::ai_refresh_table_tx(&tx, connection_id, schema, &t.table)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every table of `schema` whose columns are cached, by name, with its
+    /// foreign keys when known (the ER diagram offline), and whether any
+    /// of them may be out of date.
+    pub fn meta_schema_tables(&self, connection_id: &str, schema: &str) -> Result<(Vec<TableColumns>, bool)> {
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached(&format!(
+            "SELECT m.table_name, m.columns_json, m.fks_json, {STALE_SQL} FROM meta_columns m \
+             WHERE m.connection_id = ?1 AND m.schema_name = ?2 ORDER BY m.table_name"
+        ))?;
+        let mut stale = false;
+        let rows = st
+            .query_map(params![connection_id, schema, 0, now_ms() - UNLISTED_COLUMNS_TTL_MS], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tables = rows
+            .into_iter()
+            .map(|(table, cols, fks, s)| {
+                stale |= s;
+                TableColumns {
+                    table,
+                    columns: serde_json::from_str(&cols).unwrap_or_default(),
+                    foreign_keys: fks.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default(),
+                }
+            })
+            .filter(|t| !t.columns.is_empty())
+            .collect();
+        Ok((tables, stale))
     }
 
     /// A table as DataBrain knows it without asking the server (exact schema
@@ -602,6 +803,142 @@ impl Workspace {
         Ok(row.map(|(j, stale)| CachedColumns { columns: serde_json::from_str(&j).unwrap_or_default(), stale }))
     }
 
+    /// A table's whole description as last read from the server (columns,
+    /// foreign keys, and its object row's comment and row estimate), when
+    /// the cache holds one that is still current (see [`STALE_SQL`]): the
+    /// table tab opens from it. `None` when it was never described, may be out of date, or came
+    /// from a schema-wide read (which may lack defaults or keys). Exact
+    /// schema and table names.
+    pub fn meta_described(&self, connection_id: &str, schema: &str, table: &str) -> Result<Option<DescribedTable>> {
+        let row: Option<(String, Option<String>, bool)> = {
+            let c = self.conn.lock();
+            c.query_row(
+                &format!(
+                    "SELECT m.columns_json, m.fks_json, {STALE_SQL} FROM meta_columns m \
+                     WHERE m.connection_id = ?1 AND m.schema_name = ?2 AND m.table_name = ?3 AND m.described = 1"
+                ),
+                params![connection_id, schema, table, now_ms() - UNLISTED_COLUMNS_TTL_MS],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        };
+        let Some((columns, Some(fks), false)) = row else { return Ok(None) };
+        let (Ok(columns), Ok(fks)) = (serde_json::from_str::<Vec<ColumnInfo>>(&columns), serde_json::from_str::<Vec<ForeignKey>>(&fks)) else {
+            return Ok(None);
+        };
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let Some(object) = self.meta_object(connection_id, schema, table)?.filter(|o| o.name == table && o.schema == schema && o.kind.is_relation()) else {
+            return Ok(None);
+        };
+        Ok(Some(DescribedTable { object, columns, foreign_keys: fks }))
+    }
+
+    /// Something run at `at` (ms) may have changed these connections'
+    /// tables (DDL run from DataBrain, a COMMIT): their cached columns read
+    /// no later than that count as stale, so the next look reads them
+    /// again. One row a connection, whatever its cache holds.
+    pub fn meta_tables_may_have_changed(&self, connection_ids: &[String], at: i64) -> Result<()> {
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached(
+            "INSERT INTO meta_tables_changed (connection_id, changed_at) VALUES (?1, ?2) \
+             ON CONFLICT (connection_id) DO UPDATE SET changed_at = max(changed_at, excluded.changed_at)",
+        )?;
+        for id in connection_ids {
+            st.execute(params![id, at])?;
+        }
+        Ok(())
+    }
+
+    /// Something run may have written on these connections' databases (DML,
+    /// DDL, a load, saved grid edits, anything not a read): their write
+    /// count moves on, so rows read from them before now aren't reused.
+    pub fn mark_written(&self, connection_ids: &[String]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        bump_writes(&tx, connection_ids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A write starts on these connections' databases at `at` (ms): their
+    /// count moves on, and until [`Self::end_write`] a read from them is
+    /// never reused (it may see part of the write, as a load committing
+    /// batch by batch). Returns the write's rows, for `end_write`. Rows
+    /// older than [`OPEN_WRITE_TTL_MS`] (a process that ended in a write)
+    /// are dropped.
+    pub fn begin_write(&self, connection_ids: &[String], at: i64) -> Result<Vec<i64>> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM conn_writes_open WHERE since < ?1", params![at - OPEN_WRITE_TTL_MS])?;
+        bump_writes(&tx, connection_ids)?;
+        let mut open = Vec::with_capacity(connection_ids.len());
+        {
+            let mut st = tx.prepare_cached("INSERT INTO conn_writes_open (connection_id, since) VALUES (?1, ?2)")?;
+            for id in connection_ids {
+                st.execute(params![id, at])?;
+                open.push(tx.last_insert_rowid());
+            }
+        }
+        tx.commit()?;
+        Ok(open)
+    }
+
+    /// The write of [`Self::begin_write`] (its rows `open`) still goes on
+    /// at `at`: it counts for another [`OPEN_WRITE_TTL_MS`].
+    pub fn renew_write(&self, open: &[i64], at: i64) -> Result<()> {
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached("UPDATE conn_writes_open SET since = ?2 WHERE id = ?1")?;
+        for id in open {
+            st.execute(params![id, at])?;
+        }
+        Ok(())
+    }
+
+    /// The write of [`Self::begin_write`] is done (however it ended): the
+    /// count moves on again (a read during it counts as before it).
+    pub fn end_write(&self, connection_ids: &[String], open: &[i64]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        bump_writes(&tx, connection_ids)?;
+        {
+            let mut st = tx.prepare_cached("DELETE FROM conn_writes_open WHERE id = ?1")?;
+            for id in open {
+                st.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The connection's write count (0: nothing DataBrain ran wrote there)
+    /// and whether a write is going on there now (`now`, ms; this process
+    /// or another one on the workspace).
+    pub fn write_state(&self, connection_id: &str, now: i64) -> Result<(i64, bool)> {
+        let c = self.conn.lock();
+        let seq = c.query_row("SELECT seq FROM conn_writes WHERE connection_id = ?1", params![connection_id], |r| r.get(0)).optional()?.unwrap_or(0);
+        let writing: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM conn_writes_open WHERE connection_id = ?1 AND since >= ?2)",
+            params![connection_id, now - OPEN_WRITE_TTL_MS],
+            |r| r.get(0),
+        )?;
+        Ok((seq, writing))
+    }
+
+    /// The table's object row as a describe gave it (its comment and row
+    /// estimate, which some listings lack, e.g. BigQuery's): what it
+    /// doesn't say keeps what the listing said.
+    pub fn meta_put_described_object(&self, connection_id: &str, object: &DbObject) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO meta_objects (connection_id, schema_name, name, kind, comment, row_estimate, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT (connection_id, schema_name, kind, name) DO UPDATE SET comment = coalesce(excluded.comment, comment), \
+             row_estimate = coalesce(excluded.row_estimate, row_estimate)",
+            params![connection_id, object.schema, object.name, kind_str(object.kind), object.comment, object.row_estimate, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Cached column names of a table (exact schema id, any-case name).
     pub fn meta_column_names(&self, connection_id: &str, schema: &str, table: &str) -> Result<Option<Vec<String>>> {
         let c = self.conn.lock();
@@ -619,23 +956,37 @@ impl Workspace {
     /// `schema.name` or bare `name` (case-insensitive; the schema may be the
     /// last part of a `catalog.schema` id). Returns (schema, name).
     pub fn meta_get(&self, connection_id: &str, reference: &str) -> Result<Option<(String, String)>> {
-        let (schema, name) = match reference.rsplit_once('.') {
-            Some((s, n)) => (Some(s.replace(['"', '`', '[', ']'], "")), n),
-            None => (None, reference),
-        };
-        let name = name.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']');
+        // The last name is the table (a quoted one may contain dots).
+        let (schema, name) = crate::paths::split_reference(reference);
         Ok(self
             .conn
             .lock()
             .query_row(
                 "SELECT schema_name, name FROM meta_objects \
                  WHERE connection_id = ?1 AND lower(name) = lower(?2) AND kind NOT IN ('function', 'procedure', 'package', 'sequence', 'other') \
-                   AND (?3 IS NULL OR lower(schema_name) = lower(?3) OR lower(schema_name) LIKE '%.' || lower(?3)) \
+                   AND (?3 IS NULL OR lower(schema_name) = lower(?3) OR substr(lower(schema_name), -length(?3) - 1) = '.' || lower(?3)) \
                  ORDER BY length(schema_name) LIMIT 1",
                 params![connection_id, name, schema],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// Every cached table/view `reference` may mean (as [`Self::meta_get`]
+    /// reads it), shortest schema first: a bare name can be in several
+    /// schemas, and the caller picks one it may use.
+    pub fn meta_find_named(&self, connection_id: &str, reference: &str) -> Result<Vec<(String, String)>> {
+        // The last name is the table (a quoted one may contain dots).
+        let (schema, name) = crate::paths::split_reference(reference);
+        let c = self.conn.lock();
+        let mut st = c.prepare_cached(
+            "SELECT DISTINCT schema_name, name FROM meta_objects \
+             WHERE connection_id = ?1 AND lower(name) = lower(?2) AND kind NOT IN ('function', 'procedure', 'package', 'sequence', 'other') \
+               AND (?3 IS NULL OR lower(schema_name) = lower(?3) OR substr(lower(schema_name), -length(?3) - 1) = '.' || lower(?3)) \
+             ORDER BY length(schema_name), schema_name",
+        )?;
+        let rows = st.query_map(params![connection_id, name, schema], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// A cached object of `schema` named `name` (any case): tables and views
@@ -658,13 +1009,15 @@ impl Workspace {
     /// `Ok(None)` when the table, or a column that was asked for, is not
     /// cached (columns are cached only for tables that were opened).
     pub fn meta_resolve_path(&self, connection_id: &str, path: &str) -> Result<Option<String>> {
+        use crate::paths::{path_parts, path_text, table_path};
         if let Some((s, n)) = self.meta_get(connection_id, path)? {
-            return Ok(Some(format!("{s}.{n}")));
+            return Ok(Some(table_path(&s, &n, None)));
         }
-        let Some((table, col)) = path.rsplit_once('.') else { return Ok(None) };
-        let Some((s, n)) = self.meta_get(connection_id, table)? else { return Ok(None) };
+        let mut parts = path_parts(path);
+        let Some(col) = parts.pop().filter(|_| !parts.is_empty()) else { return Ok(None) };
+        let Some((s, n)) = self.meta_get(connection_id, &path_text(&parts))? else { return Ok(None) };
         let cols = self.meta_column_names(connection_id, &s, &n)?.unwrap_or_default();
-        Ok(cols.into_iter().find(|c| c.eq_ignore_ascii_case(col)).map(|c| format!("{s}.{n}.{c}")))
+        Ok(cols.into_iter().find(|c| c.eq_ignore_ascii_case(&col)).map(|c| table_path(&s, &n, Some(&c))))
     }
 
     /// Cached functions/procedures/packages whose name contains `query`, in
@@ -698,15 +1051,102 @@ impl Workspace {
         Ok(self.conn.lock().query_row("SELECT count(*) FROM meta_objects WHERE connection_id = ?1", [connection_id], |r| r.get(0))?)
     }
 
-    pub fn meta_clear(&self, connection_id: &str) -> Result<()> {
+    /// Whether `schema.name` is a view (or materialized view) as the cache lists it.
+    pub fn meta_is_view(&self, connection_id: &str, schema: &str, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT 1 FROM meta_objects WHERE connection_id = ?1 AND schema_name = ?2 AND name = ?3 AND kind IN ('view', 'materialized_view') LIMIT 1",
+                params![connection_id, schema, name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Keep a view's definition (its DDL as the database gives it), with the
+    /// view's current version.
+    pub fn meta_view_sql_put(&self, connection_id: &str, schema: &str, name: &str, sql: &str) -> Result<()> {
         let c = self.conn.lock();
-        c.execute("DELETE FROM meta_objects WHERE connection_id = ?1", [connection_id])?;
-        c.execute("DELETE FROM meta_columns WHERE connection_id = ?1", [connection_id])?;
-        c.execute("DELETE FROM meta_schemas WHERE connection_id = ?1", [connection_id])?;
-        c.execute("DELETE FROM meta_catalogs WHERE connection_id = ?1", [connection_id])?;
-        c.execute("UPDATE meta_conn_state SET catalogs_at = NULL, schemas_at = NULL, checked_at = NULL WHERE connection_id = ?1", [connection_id])?;
-        // The tables the AI could use are gone with them (its scope stays).
-        Self::ai_forget_tx(&c, connection_id)?;
+        let version: Option<String> = c
+            .query_row(
+                "SELECT version FROM meta_objects WHERE connection_id = ?1 AND schema_name = ?2 AND name = ?3 AND kind IN ('view', 'materialized_view') LIMIT 1",
+                params![connection_id, schema, name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        c.execute(
+            "INSERT INTO meta_views (connection_id, schema_name, name, sql, version, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (connection_id, schema_name, name) DO UPDATE SET sql = excluded.sql, version = excluded.version, seen_at = excluded.seen_at",
+            params![connection_id, schema, name, sql, version, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a view's kept definition is tied to a version the database
+    /// gives (so a change is seen); false: none kept, or the database gives
+    /// no versions (read it again before trusting it).
+    pub fn meta_view_sql_versioned(&self, connection_id: &str, schema: &str, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT 1 FROM meta_views WHERE connection_id = ?1 AND schema_name = ?2 AND name = ?3 AND version IS NOT NULL",
+                params![connection_id, schema, name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// A view's kept definition, while it is current: the view is still
+    /// listed, as a view, at the version it was read at (where the database
+    /// gives versions). `None`: not known.
+    pub fn meta_view_sql(&self, connection_id: &str, schema: &str, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT v.sql FROM meta_views v JOIN meta_objects o ON o.connection_id = v.connection_id AND o.schema_name = v.schema_name \
+                   AND o.name = v.name AND o.kind IN ('view', 'materialized_view') \
+                 WHERE v.connection_id = ?1 AND v.schema_name = ?2 AND v.name = ?3 AND v.version IS o.version LIMIT 1",
+                params![connection_id, schema, name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn meta_clear(&self, connection_id: &str) -> Result<()> {
+        // One transaction: all of it goes, or none (an error halfway left
+        // the AI's tables pointing at a cache that was gone).
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        Self::meta_clear_tx(&tx, connection_id, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `keep`: the user cleared the cache of a server that is still the
+    /// same, so what the AI may use is kept until it is read again (see
+    /// `keep_tx`). Not when the connection points elsewhere.
+    pub(crate) fn meta_clear_tx(tx: &rusqlite::Transaction<'_>, connection_id: &str, keep: bool) -> Result<()> {
+        if keep {
+            Self::keep_tx(tx, connection_id, None)?;
+        } else {
+            Self::kept_forget_tx(tx, connection_id)?;
+        }
+        tx.execute("DELETE FROM meta_objects WHERE connection_id = ?1", [connection_id])?;
+        tx.execute("DELETE FROM meta_columns WHERE connection_id = ?1", [connection_id])?;
+        tx.execute("DELETE FROM meta_views WHERE connection_id = ?1", [connection_id])?;
+        tx.execute("DELETE FROM meta_schemas WHERE connection_id = ?1", [connection_id])?;
+        tx.execute("DELETE FROM meta_catalogs WHERE connection_id = ?1", [connection_id])?;
+        Self::index_unread_tx(tx, connection_id, None)?;
+        tx.execute("UPDATE meta_conn_state SET catalogs_at = NULL, schemas_at = NULL, checked_at = NULL WHERE connection_id = ?1", [connection_id])?;
+        // The tables the AI could use are gone with them, but those kept
+        // (its scope stays).
+        Self::ai_refresh_tx(tx, connection_id, None)?;
         Ok(())
     }
 }
@@ -717,6 +1157,83 @@ mod tests {
 
     fn o(schema: &str, name: &str, kind: ObjectKind) -> DbObject {
         DbObject { schema: schema.into(), name: name.into(), kind, comment: None, row_estimate: None }
+    }
+
+    /// A view's kept definition is given while it is current: still listed
+    /// as a view at the version it was read at; never for a table, a
+    /// changed or dropped view, or after the cache is cleared.
+    #[test]
+    fn view_definitions_are_kept_while_current() {
+        let ws = Workspace::open_in_memory().unwrap();
+        let v = |x: &str| [("view:v".to_string(), x.to_string())].into_iter().collect::<HashMap<_, _>>();
+        ws.meta_put_listing("c", "s", &[o("s", "v", ObjectKind::View), o("s", "t", ObjectKind::Table)], Some(&v("1")), None).unwrap();
+        assert!(ws.meta_is_view("c", "s", "v").unwrap() && !ws.meta_is_view("c", "s", "t").unwrap());
+        assert_eq!(ws.meta_view_sql("c", "s", "v").unwrap(), None, "not read yet");
+        ws.meta_view_sql_put("c", "s", "v", "create view s.v as select a from s.t").unwrap();
+        assert_eq!(ws.meta_view_sql("c", "s", "v").unwrap().as_deref(), Some("create view s.v as select a from s.t"));
+        ws.meta_view_sql_put("c", "s", "t", "not a view").unwrap();
+        assert_eq!(ws.meta_view_sql("c", "s", "t").unwrap(), None, "a table has none");
+        // Changed since (another version): not given.
+        ws.meta_put_listing("c", "s", &[o("s", "v", ObjectKind::View)], Some(&v("2")), None).unwrap();
+        assert_eq!(ws.meta_view_sql("c", "s", "v").unwrap(), None);
+        // Read again, then dropped, then the cache cleared.
+        ws.meta_view_sql_put("c", "s", "v", "create view s.v as select b from s.t").unwrap();
+        assert!(ws.meta_view_sql("c", "s", "v").unwrap().is_some());
+        ws.meta_put_listing("c", "s", &[], Some(&HashMap::new()), None).unwrap();
+        assert_eq!(ws.meta_view_sql("c", "s", "v").unwrap(), None, "dropped");
+        ws.meta_put_listing("c", "s", &[o("s", "v", ObjectKind::View)], Some(&v("2")), None).unwrap();
+        assert!(ws.meta_view_sql("c", "s", "v").unwrap().is_some(), "listed again at the version it was read at");
+        ws.meta_clear("c").unwrap();
+        assert_eq!(ws.meta_view_sql("c", "s", "v").unwrap(), None);
+    }
+
+    /// A table whose name contains a dot is found by its quoted path, and
+    /// paths come back quoted (a note target reads back the same table).
+    #[test]
+    fn dotted_table_names_resolve_when_quoted() {
+        let ws = Workspace::open_in_memory().unwrap();
+        ws.meta_put_schema("c", "sales", &[o("sales", "orders.2024", ObjectKind::Table), o("sales", "orders", ObjectKind::Table)]).unwrap();
+        let cols = vec![ColumnInfo { name: "amount".into(), data_type: "int".into(), nullable: true, is_primary_key: false, default: None, comment: None }];
+        ws.meta_put_columns("c", "sales", "orders.2024", &cols).unwrap();
+        assert_eq!(ws.meta_get("c", r#"sales."orders.2024""#).unwrap(), Some(("sales".into(), "orders.2024".into())));
+        assert_eq!(ws.meta_get("c", r#""orders.2024""#).unwrap(), Some(("sales".into(), "orders.2024".into())), "bare, quoted");
+        assert_eq!(ws.meta_resolve_path("c", r#"sales."orders.2024""#).unwrap().as_deref(), Some(r#"sales."orders.2024""#));
+        assert_eq!(ws.meta_resolve_path("c", r#"sales."orders.2024".AMOUNT"#).unwrap().as_deref(), Some(r#"sales."orders.2024".amount"#));
+        // Unquoted, the dots are levels: table `2024` of schema `sales.orders`.
+        assert_eq!(ws.meta_get("c", "sales.orders.2024").unwrap(), None);
+        assert_eq!(ws.meta_find_named("c", r#"sales."orders.2024""#).unwrap(), vec![("sales".to_string(), "orders.2024".to_string())]);
+        // Plain names as before.
+        assert_eq!(ws.meta_resolve_path("c", "sales.orders").unwrap().as_deref(), Some("sales.orders"));
+    }
+
+    /// The ER diagram's tables: saved from a live read, read back offline;
+    /// an empty key list keeps the keys known before.
+    #[test]
+    fn schema_tables_round_trip_and_keep_known_keys() {
+        let ws = Workspace::open_in_memory().unwrap();
+        let col = |n: &str| ColumnInfo { name: n.into(), data_type: "int".into(), nullable: false, is_primary_key: n == "id", default: None, comment: None };
+        let fk = ForeignKey { columns: vec!["customer_id".into()], ref_schema: "s".into(), ref_table: "customers".into(), ref_columns: vec!["id".into()] };
+        let t = |name: &str, cols: &[&str], fks: Vec<ForeignKey>| TableColumns {
+            table: name.into(),
+            columns: cols.iter().map(|c| col(c)).collect(),
+            foreign_keys: fks,
+        };
+        assert_eq!(ws.meta_schema_tables("c", "s").unwrap(), (vec![], false), "nothing cached");
+        ws.meta_put_schema_tables("c", "s", &[t("orders", &["id", "customer_id"], vec![fk.clone()]), t("customers", &["id"], vec![])], true).unwrap();
+        let (tables, _) = ws.meta_schema_tables("c", "s").unwrap();
+        assert_eq!(tables, vec![t("customers", &["id"], vec![]), t("orders", &["id", "customer_id"], vec![fk.clone()])]);
+        assert!(ws.meta_schema_tables("c", "other").unwrap().0.is_empty() && ws.meta_schema_tables("d", "s").unwrap().0.is_empty());
+        // A later read that leaves keys out (Snowflake, Databricks) keeps them; new columns replace the old.
+        ws.meta_put_schema_tables("c", "s", &[t("orders", &["id", "customer_id", "total"], vec![])], false).unwrap();
+        let (tables, _) = ws.meta_schema_tables("c", "s").unwrap();
+        assert_eq!(tables[1], t("orders", &["id", "customer_id", "total"], vec![fk.clone()]));
+        // One that reads keys and finds none: the key was dropped on the server.
+        ws.meta_put_schema_tables("c", "s", &[t("orders", &["id", "customer_id", "total"], vec![])], true).unwrap();
+        let (tables, _) = ws.meta_schema_tables("c", "s").unwrap();
+        assert_eq!(tables[1], t("orders", &["id", "customer_id", "total"], vec![]), "dropped key gone");
+        // What a describe cached is there too.
+        ws.meta_put_columns("c", "s", "items", &[col("id")]).unwrap();
+        assert_eq!(ws.meta_schema_tables("c", "s").unwrap().0.iter().map(|t| t.table.as_str()).collect::<Vec<_>>(), vec!["customers", "items", "orders"]);
     }
 
     #[test]
@@ -892,6 +1409,62 @@ mod tests {
         assert_eq!(ws.meta_foreign_keys_to("other", "orders").unwrap(), None, "nothing known: can't tell");
     }
 
+    /// An index run skips a schema whose fingerprint it kept. When the
+    /// columns it read leave the cache, the fingerprint goes with them, so
+    /// the next run reads the schema again; when nothing is lost it stays.
+    #[test]
+    fn losing_indexed_columns_forgets_the_index_fingerprint() {
+        let k = |name: &str| crate::KnObject {
+            schema: "sales".into(),
+            name: name.into(),
+            kind: "table".into(),
+            comment: None,
+            row_estimate: None,
+            columns: cols(&["id"]),
+            foreign_keys: vec![],
+        };
+        let indexed = || {
+            let ws = Workspace::open_in_memory().unwrap();
+            ws.meta_put_schemas("c", None, &[sch("sales", None), sch("hr", None)]).unwrap();
+            ws.kn_replace_schema("c", "sales", &[k("orders"), k("items")]).unwrap();
+            ws.kn_set_fingerprint("c", "sales", Some("fp")).unwrap();
+            ws.kn_set_fingerprint("c", "hr", Some("fp")).unwrap();
+            ws
+        };
+        let kept = |ws: &Workspace| ws.kn_fingerprints("c").unwrap().contains_key("sales");
+        let both = [o("sales", "orders", ObjectKind::Table), o("sales", "items", ObjectKind::Table)];
+
+        // Nothing lost: the same listing, a describe, another schema's listing.
+        let ws = indexed();
+        ws.meta_put_schema("c", "sales", &both).unwrap();
+        ws.meta_put_columns("c", "sales", "orders", &cols(&["id", "total"])).unwrap();
+        ws.meta_put_schema("c", "hr", &[]).unwrap();
+        ws.meta_put_schemas("c", None, &[sch("sales", None), sch("hr", None)]).unwrap();
+        assert!(kept(&ws), "an unchanged schema is still skipped");
+        assert!(ws.kn_fingerprints("c").unwrap().contains_key("hr"));
+
+        // A listing without a table that had columns.
+        ws.meta_put_schema("c", "sales", &both[..1]).unwrap();
+        assert!(!kept(&ws), "a listing dropped items' columns");
+        assert!(ws.kn_fingerprints("c").unwrap().contains_key("hr"), "other schemas keep theirs");
+
+        // An empty listing, an incremental refresh, a schema list without it, a cleared cache.
+        let ws = indexed();
+        ws.meta_put_schema("c", "sales", &[]).unwrap();
+        assert!(!kept(&ws), "an empty listing");
+        let ws = indexed();
+        ws.meta_put_schema("c", "sales", &both).unwrap();
+        ws.meta_apply_changes("c", "sales", &[], &["table:items".into()], &Default::default(), None).unwrap();
+        assert!(!kept(&ws), "a refresh that removes a table");
+        let ws = indexed();
+        ws.meta_put_schemas("c", None, &[sch("hr", None)]).unwrap();
+        assert!(!kept(&ws), "the schema left the schema list");
+        assert!(ws.kn_fingerprints("c").unwrap().contains_key("hr"));
+        let ws = indexed();
+        ws.meta_clear("c").unwrap();
+        assert!(ws.kn_fingerprints("c").unwrap().is_empty(), "the cache was cleared");
+    }
+
     #[test]
     fn columns_of_schemas_never_listed_go_stale_after_a_day() {
         let ws = Workspace::open_in_memory().unwrap();
@@ -942,22 +1515,44 @@ mod tests {
         ws.kn_save_note(note).unwrap();
         ws.meta_put_schemas("c", None, &[sch("s", None)]).unwrap();
         ws.meta_put_schema("c", "s", &[o("s", "t", ObjectKind::Table)]).unwrap();
+        ws.ai_put_rule("c", &crate::ScopeRule { schema: "s".into(), table: String::new(), allow: true }).unwrap();
         cfg.read_only = true;
-        ws.meta_check_identity("c", &cfg).unwrap();
+        assert!(!ws.meta_check_identity("c", &cfg).unwrap(), "nothing cleared");
         assert!(ws.meta_listing("c", "s").unwrap().is_some(), "same server");
         cfg.options.insert("connect_timeout_secs".into(), "90".into());
         cfg.options.insert("idle_disconnect_minutes".into(), "0".into());
         ws.meta_check_identity("c", &cfg).unwrap();
         assert!(ws.meta_listing("c", "s").unwrap().is_some(), "session settings don't change the server");
-        assert_eq!(ws.kn_count("c").unwrap(), 1, "the index stays for the same server");
+        assert_eq!(ws.ai_catalog("c").count().unwrap(), 1, "the index stays for the same server");
+        assert!(!ws.ai_scope("c").unwrap().is_empty(), "and what the AI may use");
+        // How it reaches the server or runs there: the same server.
+        for (k, v) in [("warehouse", "WH2"), ("http_path", "/sql/1.0/warehouses/b"), ("tls", "true"), ("trust_cert", "true"), ("passcode", "123456")] {
+            cfg.options.insert(k.into(), v.into());
+            assert!(!ws.meta_check_identity("c", &cfg).unwrap(), "{k} keeps the cache");
+        }
+        assert_eq!(ws.ai_catalog("c").count().unwrap(), 1);
+        assert!(!ws.ai_scope("c").unwrap().is_empty());
+        // An option that may point elsewhere (a role sees other tables; one
+        // DataBrain doesn't know counts too): cleared.
+        for k in ["role", "some_new_option"] {
+            let mut other = cfg.clone();
+            other.options.insert(k.into(), "x".into());
+            assert_ne!(identity(&other), identity(&cfg), "{k} is part of what the connection points at");
+        }
         cfg.host = Some("db2".into());
-        ws.meta_check_identity("c", &cfg).unwrap();
+        assert!(ws.meta_check_identity("c", &cfg).unwrap(), "cleared");
+        // What the AI may use was chosen for the old server's schemas: a
+        // same-named schema on the new one isn't allowed by it.
+        assert!(ws.ai_scope("c").unwrap().is_empty());
+        ws.meta_put_schema("c", "s", &[o("s", "t", ObjectKind::Table)]).unwrap();
+        assert!(ws.ai_catalog("c").objects().unwrap().is_empty(), "the new server's s.t isn't allowed");
+        ws.meta_clear("c").unwrap();
         assert!(ws.meta_listing("c", "s").unwrap().is_none());
         assert!(ws.meta_schemas("c", None).unwrap().is_none());
         assert_eq!(ws.meta_count("c").unwrap(), 0);
         // The AI index described the old server too; the user's notes stay.
-        assert_eq!(ws.kn_count("c").unwrap(), 0);
-        assert!(ws.kn_get("c", "s.t").unwrap().is_none());
+        assert_eq!(ws.ai_catalog("c").count().unwrap(), 0);
+        assert!(ws.ai_catalog("c").get("s.t").unwrap().is_none());
         assert_eq!(ws.kn_notes("c").unwrap().len(), 1);
     }
 
@@ -965,5 +1560,47 @@ mod tests {
         fn delete_connection_cache_for_test(&self, id: &str) {
             self.meta_clear(id).unwrap();
         }
+    }
+
+    /// A description is current until DataBrain runs something that may
+    /// change the connection's tables; one read before that and saved
+    /// after stays stale (also after a restart: the time is saved). A
+    /// describe's comment and row estimate fill what the listing lacked.
+    #[test]
+    fn described_tables_and_changes() {
+        let ws = Workspace::open_in_memory().unwrap();
+        let col = |n: &str| ColumnInfo { name: n.into(), data_type: "int".into(), nullable: true, is_primary_key: false, default: None, comment: None };
+        let listed = DbObject { schema: "s".into(), name: "t".into(), kind: ObjectKind::Table, comment: Some("from the listing".into()), row_estimate: None };
+        ws.meta_put_schema("c", "s", std::slice::from_ref(&listed)).unwrap();
+        ws.meta_put_table_read_at("c", "s", "t", &[col("id")], Some(&[]), 100).unwrap();
+        assert!(ws.meta_described("c", "s", "t").unwrap().is_some());
+        assert!(ws.meta_described("c", "s", "T").unwrap().is_none(), "exact names");
+        // Without keys known it isn't a description.
+        ws.meta_put_table("c", "s", "u", &[col("id")], None).unwrap();
+        assert!(ws.meta_described("c", "s", "u").unwrap().is_none());
+
+        ws.meta_tables_may_have_changed(&["c".to_string()], 200).unwrap();
+        assert!(ws.meta_described("c", "s", "t").unwrap().is_none(), "changed since");
+        assert!(ws.meta_table("c", "s", "t").unwrap().unwrap().stale, "the explorer reads it again too");
+        ws.meta_put_table_read_at("c", "s", "t", &[col("id")], Some(&[]), 150).unwrap();
+        assert!(ws.meta_described("c", "s", "t").unwrap().is_none(), "read before the change, saved after: still stale");
+        // An older change doesn't undo a newer one.
+        ws.meta_tables_may_have_changed(&["c".to_string()], 120).unwrap();
+        ws.meta_put_table_read_at("c", "s", "t", &[col("id"), col("x")], Some(&[]), 250).unwrap();
+        let d = ws.meta_described("c", "s", "t").unwrap().unwrap();
+        assert_eq!(d.columns.len(), 2);
+        assert_eq!((d.object.comment.as_deref(), d.object.row_estimate), (Some("from the listing"), None));
+
+        ws.meta_put_described_object("c", &DbObject { comment: None, row_estimate: Some(42), ..listed.clone() }).unwrap();
+        let o = ws.meta_described("c", "s", "t").unwrap().unwrap().object;
+        assert_eq!((o.comment.as_deref(), o.row_estimate), (Some("from the listing"), Some(42)), "a describe without a comment keeps the listing's");
+        ws.meta_put_described_object("c", &DbObject { comment: Some("described".into()), row_estimate: None, ..listed }).unwrap();
+        let o = ws.meta_described("c", "s", "t").unwrap().unwrap().object;
+        assert_eq!((o.comment.as_deref(), o.row_estimate), (Some("described"), Some(42)));
+        // Another connection isn't touched.
+        ws.meta_put_schema("d", "s", &[DbObject { schema: "s".into(), name: "t".into(), kind: ObjectKind::Table, comment: None, row_estimate: None }]).unwrap();
+        ws.meta_put_table_read_at("d", "s", "t", &[col("id")], Some(&[]), 100).unwrap();
+        ws.meta_tables_may_have_changed(&["c".to_string()], 300).unwrap();
+        assert!(ws.meta_described("d", "s", "t").unwrap().is_some());
     }
 }

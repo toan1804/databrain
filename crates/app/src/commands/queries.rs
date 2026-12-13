@@ -44,19 +44,32 @@ pub(crate) async fn estimate_cost(
     session_key: String,
     sql: String,
     params: Option<std::collections::HashMap<String, databrain_connector_core::sql::ParamValue>>,
+    auto: Option<bool>,
 ) -> R<databrain_connector_core::CostEstimate> {
-    api::estimate_cost(&state, &connection_id, &session_key, &sql, &params.unwrap_or_default()).await
+    api::estimate_cost(&state, &connection_id, &session_key, &sql, &params.unwrap_or_default(), auto.unwrap_or(false)).await
 }
 
 #[tauri::command]
-pub(crate) async fn statement_at_cursor(kind: ConnectorKind, text: String, cursor: usize) -> R<Option<Span>> {
-    Ok(api::statement_at_cursor(kind, &text, cursor))
+pub(crate) async fn statement_at_cursor(state: State<'_, AppState>, kind: ConnectorKind, text: String, cursor: usize) -> R<Option<Span>> {
+    Ok(api::statement_at_cursor(&state, kind, &text, cursor))
 }
 
 /// Every statement of an editor text (next/previous statement keys).
 #[tauri::command]
-pub(crate) async fn statement_spans(kind: ConnectorKind, text: String) -> R<Vec<Span>> {
-    Ok(api::statement_spans(kind, &text))
+pub(crate) async fn statement_spans(state: State<'_, AppState>, kind: ConnectorKind, text: String) -> R<Vec<Span>> {
+    Ok(api::statement_spans(&state, kind, &text))
+}
+
+/// The combined statements of an editor text and their parts' connections.
+#[tauri::command]
+pub(crate) async fn combined_parts(state: State<'_, AppState>, kind: ConnectorKind, text: String) -> R<Vec<api::CombinedStatementView>> {
+    Ok(api::combined_parts(&state, kind, &text))
+}
+
+/// A combined query's part's columns as pushdown last read them (none asked of the server).
+#[tauri::command]
+pub(crate) async fn kept_part_columns(state: State<'_, AppState>, connection_id: String, sql: String) -> R<Vec<String>> {
+    Ok(state.engine.kept_part_columns(&connection_id, &sql))
 }
 
 #[tauri::command]
@@ -65,8 +78,25 @@ pub(crate) async fn run_query(state: State<'_, AppState>, req: RunRequest) -> R<
 }
 
 #[tauri::command]
+pub(crate) async fn rerun_output(state: State<'_, AppState>, req: RunRequest, handle: String) -> R<RunResponse> {
+    api::rerun_output(&state, req, &handle)
+}
+
+#[tauri::command]
 pub(crate) async fn cancel_query(state: State<'_, AppState>, job_id: String) -> R<bool> {
     Ok(api::cancel_query(&state, &job_id))
+}
+
+/// Every query running now on this workspace (History → Running now).
+#[tauri::command]
+pub(crate) async fn list_running_queries(state: State<'_, AppState>) -> R<Vec<databrain_workspace::RunningQuery>> {
+    Ok(api::list_running(&state))
+}
+
+/// Stop a running query, wherever it runs.
+#[tauri::command]
+pub(crate) async fn stop_running_query(state: State<'_, AppState>, id: String) -> R<api::StopOutcome> {
+    api::stop_running(&state, &id)
 }
 
 #[tauri::command]

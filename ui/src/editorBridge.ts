@@ -46,24 +46,34 @@ export const editorBridge = {
     const len = v.state.doc.length;
     v.dispatch({ selection: { anchor: Math.min(from, len), head: Math.min(to, len) }, scrollIntoView: true });
   },
-  /** Editor snapshot for the AI (`get_editor`). */
-  snapshot(key: string | null | undefined): { sql: string; selection: string | null } | null {
+  /** Editor snapshot for the AI (`get_editor`); `range` is where the selection is. */
+  snapshot(key: string | null | undefined): { sql: string; selection: string | null; range: { from: number; to: number } | null } | null {
     const v = this.get(key);
     if (!v) return null;
     const { from, to } = v.state.selection.main;
-    return { sql: v.state.doc.toString(), selection: to > from ? v.state.sliceDoc(from, to) : null };
+    return { sql: v.state.doc.toString(), selection: to > from ? v.state.sliceDoc(from, to) : null, range: to > from ? { from, to } : null };
   },
   /**
-   * Apply an accepted AI proposal. Returns false if the editor is gone.
-   * `target` is the text the proposal was made for (the selection then): a
-   * `replace_selection` edit replaces it even if the selection has moved since.
+   * Apply an accepted AI proposal. Returns false if the editor is gone, or
+   * the text it was made for is no longer there. `at`: the editor when it
+   * was made, its selection (`null`: none) and its whole text. A
+   * `replace_selection` edit replaces that selection even if the cursor has
+   * moved since; one that replaces the whole text (`replace_all`, or no
+   * selection then) only when the text is still the same: it would
+   * otherwise throw away what was typed since, unseen.
    */
-  apply(key: string | null | undefined, p: EditProposal, target?: string): boolean {
+  apply(key: string | null | undefined, p: EditProposal, at?: { selection: string | null; doc: string }): boolean {
     const v = this.get(key);
     if (!v) return false;
     let { from, to } = v.state.selection.main;
     const len = v.state.doc.length;
-    if (p.mode === "replace_selection" && target && v.state.sliceDoc(from, to) !== target) {
+    const whole = p.mode === "replace_all" || (p.mode === "replace_selection" && !!at && at.selection === null);
+    if (at && whole && v.state.doc.toString() !== at.doc) return false;
+    const target = at?.selection;
+    if (p.mode === "replace_selection" && at && at.selection === null) {
+      from = 0;
+      to = len;
+    } else if (p.mode === "replace_selection" && target && v.state.sliceDoc(from, to) !== target) {
       const doc = v.state.doc.toString();
       // The occurrence nearest to the cursor.
       let best = -1;
@@ -73,6 +83,12 @@ export const editorBridge = {
       if (best >= 0) {
         from = best;
         to = best + target.length;
+      } else {
+        // The text the proposal was made for is no longer in the editor
+        // (it was edited since): nothing says where the proposal belongs,
+        // and replacing whatever is selected now, or the whole script,
+        // would lose text the proposal never saw.
+        return false;
       }
     }
     const change =

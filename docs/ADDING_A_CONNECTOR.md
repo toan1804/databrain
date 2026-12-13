@@ -39,7 +39,7 @@ This guide is for developers and AI coding agents adding a new connector (databa
    | `config.rs` | `ConnectionConfig` → driver settings (host, port, TLS, options) |
    | `error.rs` | Driver errors → `ConnectorError` with the right `ErrorKind` (Auth, Connection, Query, Cancelled…), `code` and `position` |
    | `types.rs` | Native types → Arrow `ColType` |
-   | `exec.rs` | `execute`: stream rows as Arrow batches (`BatchBuilder`), honour `ExecOptions` (row limit, cancel) |
+   | `exec.rs` | `execute`: run `stmt.sql()` and stream rows as Arrow batches (`BatchBuilder`), honour `ExecOptions` (row limit, cancel) |
    | `schema.rs` | Catalog queries |
    | `session.rs` | `impl Session`, plus the live tests |
 
@@ -97,6 +97,12 @@ Each part lists what drives the feature, what you implement or set, and how "not
   - `apply_style()`: the transaction that wraps the edits. Without an arm, edits commit statement by statement. Oracle uses a PL/SQL block.
   - Non-SQL kinds are refused with a message (`result_source`).
 
+### 3.4a Query traces
+
+- **What comes with the result:** send `StreamEvent::Server(ServerReport)` before `Done` with what the server gives for free: its id for the run (`query_id`), bytes scanned, rows read, a cache hit, requests sent again. Ids and numbers only, never SQL, a message or a value (a comment the user wrote in the query is their text). Test it with `QueryStream::collect_reported` on the connector's mock.
+- **The session's id on the server:** where the database has one that its statistics are keyed on (a pid, a thread id, a SID), add the query to `session_id_sql` in `crates/query-engine/src/sessions.rs`, and the database to `servers_say_their_session_id` (`crates/app/tests/table_rules_live.rs`) when CI's live job runs it.
+- **Server details** (the trace's button, docs/design/ai-and-query-trace.md §4.3): `Session::server_details(run)` reads what the server kept of a finished run, on the metadata session, when the user clicks. A SQL database adds an arm to `plan` in `crates/connector-core/src/server_details.rs` (fixed text: ids checked to be ids, the run's text a quoted literal) and its missing privileges to `refusal` (mapped from the server's real error, with the grant for a DBA; anything else is shown as the server wrote it); an HTTP API or a document database overrides the method (Databricks, BigQuery, MongoDB). A database that keeps nothing goes in `no_server` with why. Test the SQL and each refusal offline, and the allowed and refused case in `crates/app/tests/server_details_live.rs` when CI's live job runs it. Server details is the app's alone: never add a tool for it.
+
 ### 3.5 Query plan
 
 - `plan_support()` in `crates/query-engine/src/plan.rs` says whether the kind has Explain and Analyze, and `explain_on` reads the plan. Without an arm the Plan tab returns "X has no query plan DataBrain can read".
@@ -128,14 +134,14 @@ Outputs of any connection are Arrow and can be joined in the Results connection 
   - `keyed: false` when the database has no row-level UPDATE/MERGE (hides Update, Merge and Sync by key);
   - `transactions: None` when the load can't run in one transaction (each statement commits; the run says so). `ddl_commits: true` when DDL commits implicitly.
 - **Names in load problems and DDL hints:** `catalog_word`, `schema_word`, `create_catalog_sql` and `create_schema_sql` in `crates/query-engine/src/load.rs`.
-- **Tables a step reads and writes** (job dependencies, AI table rules): `table_refs` in `crates/connector-core/src/tables.rs` (SQL via the parser; non-SQL languages are `opaque` unless you add an analyzer, as MongoDB does with `set_mongo_analyzer`).
+- **Tables a step reads and writes** (job dependencies, AI table rules, PII masking): `table_refs` in `crates/connector-core/src/tables.rs` (SQL via the parser; non-SQL languages are `opaque` unless you add an analyzer, as MongoDB does with `set_mongo_analyzer`). Add the engine's functions that read a table named in a string, run SQL from text (here or on another server), or return another query's rows to `reads_through_text`, with a refused test for each in `tables_read_through_text_are_hidden` and an allowed case for the engine: otherwise such a function is reported as a read of a table named after it, which no rule matches. A way of naming a table that sqlparser reads wrong for the engine is fixed in `parser_text`.
 - **Text escaping** of `:name` values and loads: `quote_string` in `crates/connector-core/src/sql/params.rs`. Add an arm if the database reads `\` in strings or doesn't take `''`.
 
 ### 3.10 AI assistant
 
 - **Prompt:** `traits.dialect_name` names the language. A non-SQL language needs `language_rules` in `crates/ai/src/agent.rs` (how to write a query, with examples).
-- **Row caps:** `traits.row_limit` (`cap_rows` in `crates/ai/src/policy.rs`). Non-SQL queries aren't capped by DataBrain; the connector must honour `ExecOptions.max_rows`.
-- **Table access rules:** `defaults()` in `crates/ai/src/access.rs` gives the default catalog and schema that complete an unqualified name. Without an arm the rules can't resolve unqualified names, so they match less.
+- **Row caps:** `traits.row_limit` (`cap_rows` in `crates/ai/src/policy.rs`). Only `RowLimit::Limit` engines get a cap in the SQL (a trailing `LIMIT n` on a single `SELECT`); everywhere else, and for non-SQL queries, the connector must honour `ExecOptions.max_rows`.
+- **Table access rules:** `usual_defaults()` in `crates/ai/src/access.rs` gives the default catalog and schema that complete an unqualified name, and `QueryEngine::default_namespace` (`crates/query-engine/src/metadata.rs`) asks the server for the current ones (a role's `search_path` or default schema may differ). Give the new type an arm in both, with the same levels. Without them the rules can't resolve unqualified names, so they match less.
 - **PII masking:** `crates/ai/src/pii.rs` works on SQL. A non-SQL language needs its own handling (see MongoDB) or a note that masking applies only to result columns.
 - **Knowledge (reading columns for the AI):** `bulk_metadata` and `schema_object_counts`; `explorer_fingerprints` must cover everything the explorer lists (tables, views, routines, sequences, columns, comments), as both the explorer and index runs use it. The defaults describe tables one by one, which is slow on large databases; override them with catalog queries. `BULK` in `ui/src/lib/indexScope.ts` marks kinds whose metadata comes in large batches.
 
@@ -151,7 +157,7 @@ History, the job log and the AI audit log store SQL through `redact_text`. If th
 
 - `classify(sql, kind)` (`crates/connector-core/src/sql/classify.rs`) decides read, write (`Dml`), schema change (`Ddl`), session state or `Unknown`. Test the database's own write forms: procedure calls, `EXPLAIN ANALYZE` of a write, `SELECT … INTO`, writes inside CTEs, statements without a separator.
 - `read_only_allows` and `unknown_functions` (`crates/connector-core/src/sql/read_only.rs`) decide what runs on a read-only connection and which function calls need confirmation.
-- `server_read_only()` decides whether a read-only connection is enforced by the server or only by DataBrain's classifier. Implement it in `connect()` when the config says `read_only` (a read-only transaction, session or file), and test that a write fails on the server.
+- `server_read_only()` decides whether a read-only connection is enforced by the server or only by DataBrain's classifier. Implement it in `connect()` when the config says `read_only` (a read-only transaction, session or file), and test that a write fails on the server. A flavor whose read-only mode isn't confirmed (Redshift) is left out by `ConnectionConfig::server_read_only`, which the AI policy reads.
 - `connector-core/src/invariants.rs` runs splitting, classification and quoting properties over `ConnectorKind::ALL`, and `fuzz/` fuzzes them. Run them for the new kind.
 
 ## 4. Lists kept by hand
@@ -189,7 +195,7 @@ What each connector supports today, from the code above. Add a column for the ne
 | Query language | SQL | SQL | SQL | SQL | SQL | SQL | SQL | SQL | SQL | SQL | Shell commands | Cypher |
 | Name levels | 2 | 2 | 2 | 3 | 2 | 3 | 3 | 3 | 3 | 2 | 2 | 2 |
 | SSH tunnel | – | ✓ | ✓ | ✓ | ✓ | – | – | – | – | ✓ | ✓ | ✓ |
-| Read-only enforced by the server | ✓ | ✓ | ✓ | – | – | – | – | – | ✓ | ✓ | – | – |
+| Read-only enforced by the server | ✓ | ✓ (not Redshift) | ✓ | – | – | – | – | – | ✓ | ✓ | – | – |
 | Manual commit | ✓ | ✓ | ✓ | ✓ | – | – | – | – | – | – | – | – |
 | Check SQL before run (EXPLAIN) | ✓ | ✓ | ✓ | – | – | ✓ | – | – | ✓ | ✓ | – | ✓ |
 | Plan tab | Explain | Explain + Analyze | Explain + Analyze | Explain | Explain | Explain | Explain | – | Explain + Analyze | – | – | – |
@@ -200,10 +206,13 @@ What each connector supports today, from the code above. Add a column for the ne
 | Schema compare | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | – | – |
 | Job load target | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | Insert / Replace only | – | – |
 | Load in one transaction | ✓ | ✓ | ✓ unless DDL | ✓ | – | – | – | – | ✓ | – | – | – |
+| Part of a combined query | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (never reused) | ✓ | find, aggregate, countDocuments, distinct²| – |
 
 Sources: `ui/src/lib/sourceTraits.json` (language, levels, explain, formatter, load), each connector's `info().capabilities.ssh`, `server_read_only`, `TX_KINDS`, `plan_support`, `apply_style`. Grid edits also need a primary key that `describe` reports.
 
 ¹ Only where `describe` reports a primary key. The Databricks and BigQuery metadata queries report none, and ClickHouse reports its sorting key; edits on these three have not been checked against a live server.
+
+² Read whole, no parameters, nothing pushed into it, never reused by Run the join only (`mongo_part_refusal` in `crates/connector-core/src/language.rs`).
 
 ## 6. Tests
 

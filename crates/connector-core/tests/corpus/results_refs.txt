@@ -1,0 +1,44 @@
+# `results.<name>` references in DuckDB SQL, as the backend
+# (`connector-core` `external::referenced_results`) and the UI
+# (`ui/src/lib/sqlText.ts` `outputRefs`) read them: both run this file.
+#
+# One case per line: the SQL, ` => `, then the references as JSON
+# `[name, start, end]`, where start..end is the name as written (its
+# quotes included), in characters. `\n` in the SQL is a line break.
+# The backend lists each name once (ASCII case ignored), in order.
+
+
+# Plain, quoted, any case
+select * from results.sales => [["sales", 22, 27]]
+SELECT * FROM RESULTS.Sales => [["Sales", 22, 27]]
+select * from "results"."my sales" => [["my sales", 24, 34]]
+select * from "RESULTS".x => [["x", 24, 25]]
+select * from results."a ""q"" b" => [["a \"q\" b", 22, 33]]
+select * from results.r12 a join results.R12 b using (id) => [["r12", 22, 25], ["R12", 41, 44]]
+select * from results.sales_2024, results.x1 => [["sales_2024", 22, 32], ["x1", 42, 44]]
+
+# Strings, comments, quoted names and dollar quotes hide references
+select 'results.x' from results.y => [["y", 32, 33]]
+select 'it''s results.x' from results.y => [["y", 38, 39]]
+select E'it\'s results.x' from results.y => [["y", 39, 40]]
+select 1 -- results.x\nfrom results.y => [["y", 35, 36]]
+/* results.x */ select * from results.y => [["y", 38, 39]]
+/* a /* nested */ results.x */ select * from results.y => [["y", 53, 54]]
+select $$results.x$$, $t$ results.z $t$ from results.y => [["y", 53, 54]]
+select "results.x" from results.y => [["y", 32, 33]]
+
+# Spaces and comments between the parts
+select * from results . sales => [["sales", 24, 29]]
+select * from results /* c */ . /* d */ sales => [["sales", 40, 45]]
+select * from results -- c\n . -- d\n sales => [["sales", 36, 41]]
+
+# Not references
+select * from myresults.x, results_x.y, x.results.z, xresults.w => []
+select results from t => []
+select * from results => []
+
+# Names outside ASCII, and `$` inside a name
+select * from results.khách => [["khách", 22, 27]]
+select * from results.a$b => [["a$b", 22, 25]]
+select * from x$results.y, results$x.y => []
+select * from results."đã xong" join results.ü using (id) => [["đã xong", 22, 31], ["ü", 45, 46]]

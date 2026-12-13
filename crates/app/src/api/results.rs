@@ -11,7 +11,11 @@ pub fn result_info(state: &AppState, result_id: &str) -> Result<ResultInfo> {
 
 pub async fn fetch_page(state: &AppState, result_id: String, view: ViewSpec, offset: usize, limit: usize) -> Result<Page> {
     let rs = state.results().get(&result_id)?;
-    blocking(move || Ok(rs.lock().page(&view, offset, limit.min(MAX_PAGE))?)).await
+    blocking(move || {
+        // A result on disk: its view is built without holding its lock.
+        Ok(databrain_result_store::with_view(&rs, &view, |g| g.page(&view, offset, limit.min(MAX_PAGE)))?)
+    })
+    .await
 }
 
 pub async fn find_in_result(
@@ -24,7 +28,7 @@ pub async fn find_in_result(
     whole_word: bool,
 ) -> Result<FindResult> {
     let rs = state.results().get(&result_id)?;
-    blocking(move || Ok(rs.lock().find_with(&view, &query, columns.as_deref(), limit.clamp(1, 100_000), whole_word)?)).await
+    blocking(move || Ok(databrain_result_store::find(&rs, &view, &query, columns.as_deref(), limit.clamp(1, 100_000), whole_word)?)).await
 }
 
 /// Count / distinct / sum / min / max / avg of the selected cells.
@@ -37,12 +41,12 @@ pub async fn summarize_selection(
     limit: usize,
 ) -> Result<databrain_result_store::SelectionSummary> {
     let rs = state.results().get(&result_id)?;
-    blocking(move || Ok(rs.lock().summarize(&view, &columns, offset, limit.min(MAX_COPY_ROWS))?)).await
+    blocking(move || Ok(databrain_result_store::with_view(&rs, &view, |g| g.summarize(&view, &columns, offset, limit.min(MAX_COPY_ROWS)))?)).await
 }
 
 pub async fn column_stats(state: &AppState, result_id: String, view: ViewSpec, column: usize) -> Result<ColumnStats> {
     let rs = state.results().get(&result_id)?;
-    blocking(move || Ok(rs.lock().column_stats(&view, column)?)).await
+    blocking(move || Ok(databrain_result_store::column_stats(&rs, &view, column)?)).await
 }
 
 /// Export the view to a user-chosen file. Returns rows written.
@@ -53,11 +57,23 @@ pub async fn export_result(state: &AppState, result_id: String, view: ViewSpec, 
     }
     let rs = state.results().get(&result_id)?;
     blocking(move || {
-        let (schema, batches) = {
-            let mut g = rs.lock();
-            (g.schema(), g.view_batches(&view, 10_000)?)
-        };
-        write_export(&path, schema, &batches, options)
+        // Written a batch at a time: a result on disk is never read whole.
+        let named = |e: databrain_export::ExportError| EngineError::new("invalid", format!("{}: {e}", path.display()));
+        let schema = rs.lock().schema();
+        let mut w = databrain_export::FileWriter::create(&path, schema, options).map_err(named)?;
+        let mut failed = None;
+        let r = databrain_result_store::for_each_batch(&rs, &view, 10_000, &mut |b| {
+            w.write(&b).map_err(|e| {
+                let msg = e.to_string();
+                failed = Some(e);
+                databrain_result_store::Error::Spill(msg)
+            })
+        });
+        match (r, failed) {
+            (_, Some(e)) => Err(named(e)),
+            (Err(e), None) => Err(e.into()),
+            (Ok(()), None) => w.finish().map_err(named),
+        }
     })
     .await
 }
@@ -76,23 +92,9 @@ pub async fn export_full_result(state: &AppState, result_id: &str, options: Expo
     let o = state.engine.outputs().by_result(result_id).ok_or_else(|| invalid("The query of this result is no longer known; run it again"))?;
     let ui = state.ui.clone();
     let id = export_id.to_string();
-    let progress = move |p: databrain_query_engine::ExportProgress| {
-        let mut v = serde_json::to_value(p).unwrap_or_default();
-        v["export_id"] = serde_json::Value::String(id.clone());
-        ui.emit(EXPORT_EVENT, v);
-    };
+    let progress =
+        move |p: databrain_query_engine::ExportProgress| ui.emit(EXPORT_EVENT, crate::events::payload(crate::events::ExportProgressEvent::new(&id, p)));
     state.engine.export_query(export_id, &o.connection_id, Some(o.session()), &o.sql, &path, options, &progress).await
-}
-
-fn write_export(
-    path: &Path,
-    schema: databrain_connector_core::arrow::datatypes::SchemaRef,
-    batches: &[databrain_connector_core::arrow::array::RecordBatch],
-    options: ExportOptions,
-) -> Result<u64> {
-    // Written to a new temp file beside it and renamed (see FileWriter), so a
-    // failed export never leaves a half-written file under the chosen name.
-    export_file(path, schema, batches, options).map_err(|e| EngineError::new("invalid", format!("{}: {e}", path.display())))
 }
 
 /// Serialize rows `[offset, offset+limit)` of the view (optionally a subset of
@@ -100,11 +102,10 @@ fn write_export(
 pub async fn copy_rows(state: &AppState, result_id: String, view: ViewSpec, offset: usize, limit: usize, options: ExportOptions) -> Result<String> {
     let rs = state.results().get(&result_id)?;
     blocking(move || {
-        let (schema, batch) = {
-            let mut g = rs.lock();
+        let (schema, batch) = databrain_result_store::with_view(&rs, &view, |g| {
             let (b, _) = g.view_slice(&view, offset, limit.min(MAX_COPY_ROWS))?;
-            (g.schema(), b)
-        };
+            Ok((g.schema(), b))
+        })?;
         export_to_string(schema, [&batch], options).map_err(|e| EngineError::new("internal", e.to_string()))
     })
     .await
@@ -157,12 +158,23 @@ pub async fn apply_edits(
     result_id: &str,
     changes: Vec<databrain_query_engine::edit::RowChange>,
 ) -> Result<databrain_query_engine::edit::ApplyReport> {
+    apply_edits_confirmed(state, result_id, changes, false).await
+}
+
+/// [`apply_edits`]; `confirmed`: the user agreed to save on a production
+/// connection (refused there without it, code `needs_confirmation`).
+pub async fn apply_edits_confirmed(
+    state: &AppState,
+    result_id: &str,
+    changes: Vec<databrain_query_engine::edit::RowChange>,
+    confirmed: bool,
+) -> Result<databrain_query_engine::edit::ApplyReport> {
     let (o, schema) = edit_source(state, result_id)?;
     // The target again (not the UI's copy), read from the database: the key
     // and columns it allows now.
     let target = state.engine.edit_target(&o, &schema, false).await?;
     let stmts = state.engine.edit_statements(&target, &schema, &changes)?;
-    state.engine.apply_edits(&target, o.session(), &stmts).await
+    state.engine.apply_edits_with(&target, o.session(), &stmts, confirmed).await
 }
 
 /// Foreign keys from and to the table a result was read from.
@@ -193,6 +205,14 @@ pub struct LoadResultArgs {
     /// The user confirmed writing into a production connection.
     #[serde(default)]
     pub confirmed: bool,
+    /// The result was cut short (row limit or memory): run its query again
+    /// and load every row it returns, streamed, instead of the rows held.
+    #[serde(default)]
+    pub every_row: Option<bool>,
+    /// "No rows empties the table": with no rows, Delete rows then insert,
+    /// Replace table and Sync leave the table empty instead of being refused.
+    #[serde(default)]
+    pub empty_clears: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -207,6 +227,9 @@ impl LoadResultArgs {
             key_columns: self.key_columns.clone(),
             create_table: self.create_table,
             confirmed: self.confirmed,
+            empty_clears: self.empty_clears.unwrap_or(false),
+            // Shown only to the user who loads (the dialog), never kept for the assistant.
+            key_values_in_error: true,
             ..Default::default()
         }
     }
@@ -226,7 +249,7 @@ struct LoadProgress {
 impl databrain_query_engine::LoadObserver for LoadProgress {
     fn event(&self, e: databrain_query_engine::LoadEvent) {
         if let databrain_query_engine::LoadEvent::Progress { done, total, .. } = e {
-            self.ui.emit(LOAD_EVENT, serde_json::json!({"load_id": self.id, "done": done, "total": total}));
+            self.ui.emit(LOAD_EVENT, crate::events::payload(crate::events::LoadProgressEvent { load_id: self.id.clone(), done, total }));
         }
     }
 }
@@ -242,9 +265,19 @@ pub async fn load_result(state: &AppState, result_id: &str, args: LoadResultArgs
     }
     let cancel = databrain_connector_core::CancellationToken::new();
     LOADS.lock().insert(load_id.to_string(), cancel.clone());
-    let tab = format!("__load__:{load_id}");
+    let tab = databrain_workspace::SessionRole::Load(load_id.to_string()).key();
     let obs = LoadProgress { ui: state.ui.clone(), id: load_id.to_string() };
-    let r = state.engine.write_output(&o.handle, &args.target_connection_id, &tab, &args.spec(), &cancel, &obs).await;
+    let r = if args.every_row == Some(true) && o.truncated {
+        // Masks and the AI's rules applied to what the AI or a client ran:
+        // only the user's own query is run again as the user.
+        if o.origin != databrain_workspace::Origin::User {
+            LOADS.lock().remove(load_id);
+            return Err(invalid("Only your own queries run again for a load; this result came from the AI or a client. Load the rows it holds instead."));
+        }
+        state.engine.load_query(&o.connection_id, &o.session_key, &o.sql, &args.target_connection_id, &tab, &args.spec(), &cancel, &obs).await
+    } else {
+        state.engine.write_output(&o.handle, &args.target_connection_id, &tab, &args.spec(), &cancel, &obs).await
+    };
     LOADS.lock().remove(load_id);
     state.engine.close_tab(&tab);
     r
@@ -269,7 +302,7 @@ pub async fn dry_run_result_load(state: &AppState, result_id: &str, args: LoadRe
         left -= n;
     }
     let rows = databrain_query_engine::LoadRows { schema: rows.schema, batches: sample };
-    let tab = format!("__loadcheck__:{}", uuid::Uuid::new_v4());
+    let tab = databrain_workspace::SessionRole::Load(format!("check:{}", uuid::Uuid::new_v4())).key();
     let r = state.engine.dry_run_load(Some(&rows), None, &args.target_connection_id, &tab, &args.spec()).await;
     state.engine.close_tab(&tab);
     Ok(r)
@@ -392,7 +425,7 @@ pub(crate) fn store_test_data(
     data: databrain_query_engine::testdata::TestData,
 ) -> Result<TestDataOutput> {
     let profile = state.workspace.get_connection(connection_id)?;
-    let tab = format!("__testdata__:{connection_id}:{schema}.{name}");
+    let tab = databrain_workspace::SessionRole::TestData(format!("{connection_id}:{schema}.{name}")).key();
     let outputs = state.engine.outputs();
     outputs.close_tab(&tab);
     let id = uuid::Uuid::new_v4().to_string();
@@ -409,6 +442,10 @@ pub(crate) fn store_test_data(
         row_limit: None,
         origin: databrain_workspace::Origin::User,
         session_key: String::new(),
+        part: None,
+        part_of: None,
+        started_at: None,
+        write_seq: None,
     });
     state.engine.outputs_changed();
     Ok(TestDataOutput { output, seed: data.seed, notes: data.notes, table: data.table })

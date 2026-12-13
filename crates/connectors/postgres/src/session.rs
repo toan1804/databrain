@@ -21,6 +21,8 @@ pub struct PgSession {
     pub(crate) read_only: bool,
     /// Amazon Redshift (PostgreSQL 8.0 catalog): its own metadata queries.
     pub(crate) redshift: bool,
+    /// Redshift found at connect time, not in the configuration.
+    pub(crate) detected_redshift: bool,
 }
 
 impl PgSession {
@@ -29,10 +31,107 @@ impl PgSession {
     }
 }
 
+/// Data of a `COPY … FROM STDIN`; dropped unfinished, the COPY is aborted.
+/// Stopped (`cancel`), the server is asked to cancel it too, so a COPY
+/// that waits (a lock, a trigger) ends there as well.
+struct CopyWriter {
+    sink: std::pin::Pin<Box<tokio_postgres::CopyInSink<std::io::Cursor<Vec<u8>>>>>,
+    cancel: databrain_connector_core::CancellationToken,
+    cancel_token: tokio_postgres::CancelToken,
+    tls: MakeTlsConnector,
+}
+
+/// How long a cancelled COPY may take to end once the server was asked.
+const COPY_CANCEL_WAIT: Duration = Duration::from_secs(10);
+
+/// A COPY's error with the server's CONTEXT (`COPY t, line 3, column x: …`):
+/// which row failed.
+fn copy_err(e: &tokio_postgres::Error) -> ConnectorError {
+    let mut c = map_err(e);
+    if !c.is_cancelled()
+        && let Some(w) = e.as_db_error().and_then(|d| d.where_())
+    {
+        c.message.push_str("\nCONTEXT: ");
+        c.message.push_str(w);
+    }
+    c
+}
+
+/// Run `work` (a step of a COPY) unless `cancel` fires first: then ask the
+/// server to cancel and give `work` a bounded time to end with that.
+async fn cancellable<T>(
+    work: impl std::future::Future<Output = std::result::Result<T, tokio_postgres::Error>>,
+    cancel: &databrain_connector_core::CancellationToken,
+    cancel_token: &tokio_postgres::CancelToken,
+    tls: &MakeTlsConnector,
+) -> Result<T> {
+    tokio::pin!(work);
+    tokio::select! {
+        r = &mut work => r.map_err(|e| copy_err(&e)),
+        _ = cancel.cancelled() => {
+            let _ = cancel_token.cancel_query(tls.clone()).await;
+            let _ = tokio::time::timeout(COPY_CANCEL_WAIT, &mut work).await;
+            Err(ConnectorError::cancelled())
+        }
+    }
+}
+
+#[async_trait]
+impl databrain_connector_core::BulkWriter for CopyWriter {
+    async fn write(&mut self, data: Vec<u8>) -> Result<()> {
+        use futures::SinkExt;
+        if self.cancel.is_cancelled() {
+            return Err(ConnectorError::cancelled());
+        }
+        let CopyWriter { sink, cancel, cancel_token, tls } = self;
+        cancellable(sink.send(std::io::Cursor::new(data)), cancel, cancel_token, tls).await
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<Option<u64>> {
+        if self.cancel.is_cancelled() {
+            return Err(ConnectorError::cancelled());
+        }
+        let CopyWriter { sink, cancel, cancel_token, tls } = &mut *self;
+        cancellable(sink.as_mut().finish(), cancel, cancel_token, tls).await.map(Some)
+    }
+}
+
 #[async_trait]
 impl Session for PgSession {
+    fn detected_flavor(&self) -> Option<&'static str> {
+        self.detected_redshift.then_some("redshift")
+    }
+
     fn kind(&self) -> ConnectorKind {
         ConnectorKind::Postgres
+    }
+
+    /// `ALTER USER … PASSWORD` for the role that signed in
+    /// (`session_user`), the password hashed here as psql's `\password`
+    /// does (the server's log and statistics never see it): as the
+    /// server's `password_encryption` says, SCRAM-SHA-256 from PostgreSQL
+    /// 10 unless it is `md5`; MD5 before 10 (an older server would take a
+    /// SCRAM verifier for the password itself) and on Redshift. Hashed
+    /// here, so the server's `passwordcheck` rules don't see it.
+    async fn change_password(&self, _current: &str, new: &str) -> Result<()> {
+        let redshift = self.redshift || self.detected_redshift;
+        let row = self
+            .client()
+            .query_one(
+                if redshift {
+                    "select session_user::text, 0, 'md5'"
+                } else {
+                    "select session_user::text, current_setting('server_version_num')::int, current_setting('password_encryption')"
+                },
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        let (user, version, encryption): (String, i32, String) = (row.get(0), row.get(1), row.get(2));
+        // A prepared statement takes no parameters here (utility command),
+        // and simple queries are logged by tokio-postgres at debug: the
+        // logging leaves `tokio_postgres` at info (crates/app logging).
+        self.client().batch_execute(&password_sql(&user, version, &encryption, new)).await.map_err(|e| map_err(&e))
     }
 
     async fn server_version(&self) -> Result<String> {
@@ -48,7 +147,24 @@ impl Session for PgSession {
         self.client().simple_query("select 1").await.map(|_| ()).map_err(|e| map_err(&e))
     }
 
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream> {
+    /// `COPY … FROM STDIN` (not on Redshift, which has no COPY from the
+    /// client, nor read-only: rows go in INSERTs, which are refused there).
+    async fn bulk_load(&self, sql: &str, cancel: databrain_connector_core::CancellationToken) -> Result<Option<Box<dyn databrain_connector_core::BulkWriter>>> {
+        if self.redshift || self.read_only {
+            return Ok(None);
+        }
+        if cancel.is_cancelled() {
+            return Err(ConnectorError::cancelled());
+        }
+        let client = self.client();
+        let cancel_token = client.cancel_token();
+        // The start waits for the table's lock: Stop ends that wait too.
+        let sink = cancellable(client.copy_in::<_, std::io::Cursor<Vec<u8>>>(sql), &cancel, &cancel_token, &self.tls).await?;
+        Ok(Some(Box::new(CopyWriter { sink: Box::pin(sink), cancel, cancel_token, tls: self.tls.clone() })))
+    }
+
+    async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
+        let sql = stmt.sql();
         let (tx, stream) = QueryStream::channel(4);
         let link = self.link.clone();
         let cancel_token = link.client().cancel_token();
@@ -241,6 +357,11 @@ impl Session for PgSession {
         Ok(objs)
     }
 
+    /// Its table DDL is fuller than describe's (constraints, indexes): never answered from a description.
+    fn describe_ddl_is_object_ddl(&self) -> bool {
+        false
+    }
+
     /// Tables: columns, every constraint (pg_get_constraintdef), partition
     /// key, other indexes and comments. Views as before. Functions and
     /// procedures: pg_get_functiondef (all overloads).
@@ -266,21 +387,25 @@ impl Session for PgSession {
         if !kind.is_relation() {
             return Ok(None);
         }
-        let d = self.describe(schema, name).await?;
-        if d.object.kind != ObjectKind::Table {
-            return Ok(d.ddl);
-        }
-        // Names quoted the way Postgres prints them (only when needed).
+        // Names quoted the way Postgres prints them (only when needed), the
+        // kind and the comment: a view's DDL comes from its description, a
+        // table's is built below (not a whole description first).
         let head = self
             .client()
-            .query_one(
-                "select c.oid, format('%I.%I', n.nspname, c.relname) from pg_catalog.pg_class c \
+            .query_opt(
+                "select c.oid, format('%I.%I', n.nspname, c.relname), c.relkind::text, obj_description(c.oid, 'pg_class') \
+                 from pg_catalog.pg_class c \
                  join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2",
                 &[&schema, &name],
             )
             .await
-            .map_err(|e| map_err(&e))?;
-        let (oid, full): (u32, String) = (head.get(0), head.get(1));
+            .map_err(|e| map_err(&e))?
+            // Dropped since it was listed: the statement's answer, not a lost connection.
+            .ok_or_else(|| ConnectorError::query(format!("object not found: {schema}.{name}")))?;
+        let (oid, full, relkind, table_comment): (u32, String, String, Option<String>) = (head.get(0), head.get(1), head.get(2), head.get(3));
+        if !matches!(relkind.as_str(), "r" | "p") {
+            return Ok(self.describe(schema, name).await?.ddl);
+        }
         let cols = q(
             "select quote_ident(a.attname), pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
                     pg_catalog.pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, a.attgenerated::text, \
@@ -343,7 +468,7 @@ impl Session for PgSession {
             ddl.push_str(&format!("\n{};", r.get::<_, String>(0).replacen(" ON ONLY ", " ON ", 1)));
         }
         let lit = databrain_connector_core::quote_literal;
-        if let Some(c) = d.object.comment.as_deref().filter(|c| !c.is_empty()) {
+        if let Some(c) = table_comment.as_deref().filter(|c| !c.is_empty()) {
             ddl.push_str(&format!("\n\nCOMMENT ON TABLE {full} IS {};", lit(c)));
         }
         for (col, cm) in &comments {
@@ -362,7 +487,10 @@ impl Session for PgSession {
 
     /// Everything `list_objects` lists, per schema: relations and sequences
     /// (row version + columns + constraints + comments) and routines (all
-    /// overloads), so any DDL on any of them changes the value.
+    /// overloads), so any DDL on any of them changes the value. Row
+    /// estimates count coarsely, by power of two (`reltuples` changes with
+    /// every ANALYZE): a table that doubles or halves changes it, so the
+    /// listing's and the AI's estimates are read again then.
     async fn explorer_fingerprints(&self) -> Result<Option<std::collections::HashMap<String, String>>> {
         // Redshift: no xmin / hashtext on its catalog; schemas are listed again.
         if self.redshift {
@@ -371,10 +499,11 @@ impl Session for PgSession {
         let rows = self
             .client()
             .query(
-                "with rel as (select c.oid, c.relnamespace ns, c.xmin, c.relname from pg_catalog.pg_class c \
+                "with rel as (select c.oid, c.relnamespace ns, c.xmin, c.relname, c.reltuples from pg_catalog.pg_class c \
                               where c.relkind in ('r','p','v','m','f','S') and not c.relispartition), \
                  h as ( \
                    select ns, hashtext(oid::text || ':' || xmin::text || ':' || relname) h from rel \
+                   union all select ns, hashtext(oid::text || ':rows:' || floor(log(2, greatest(reltuples, 0)::numeric + 1))::text) from rel \
                    union all select r.ns, hashtext(a.attrelid::text || ':' || a.attnum || ':' || a.xmin::text) \
                      from pg_catalog.pg_attribute a join rel r on r.oid = a.attrelid where a.attnum > 0 \
                    union all select r.ns, hashtext(k.oid::text || ':' || k.xmin::text) from pg_catalog.pg_constraint k join rel r on r.oid = k.conrelid \
@@ -424,8 +553,8 @@ impl Session for PgSession {
         if self.redshift {
             return self.rs_table_layout(schema, name).await;
         }
-        use databrain_connector_core::{TableLayout, group_indexes, parse_call_list, query_text, quote_literal, truthy};
-        let (s, t) = (quote_literal(schema), quote_literal(name));
+        use databrain_connector_core::{TableLayout, group_indexes, parse_call_list, query_text, quote_literal_pg, truthy};
+        let (s, t) = (quote_literal_pg(schema), quote_literal_pg(name));
         let idx = query_text(
             self,
             &format!(
@@ -600,3 +729,41 @@ impl Session for PgSession {
 
 #[cfg(test)]
 mod tests;
+
+/// `ALTER USER` setting `new` for `user`, hashed as the server keeps it:
+/// SCRAM-SHA-256 from PostgreSQL 10 (`version`: `server_version_num`)
+/// unless `password_encryption` is `md5`, MD5 before (and on Redshift,
+/// which passes version 0). The password itself is never in the text.
+pub(crate) fn password_sql(user: &str, version: i32, encryption: &str, new: &str) -> String {
+    let hashed = if version >= 100_000 && !encryption.eq_ignore_ascii_case("md5") {
+        postgres_protocol::password::scram_sha_256(new.as_bytes())
+    } else {
+        postgres_protocol::password::md5(new.as_bytes(), user)
+    };
+    format!("ALTER USER {} PASSWORD {}", quote(user), databrain_connector_core::quote_literal_pg(&hashed))
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    /// The hash the server's version and `password_encryption` take; the
+    /// password never in the statement (it is logged at debug); a user
+    /// name with quotes quoted.
+    #[test]
+    fn password_changes_send_the_hash_only() {
+        let new = "New'pw\\-SECRET";
+        let scram = password_sql("app", 160_000, "scram-sha-256", new);
+        assert!(scram.starts_with("ALTER USER \"app\" PASSWORD 'SCRAM-SHA-256$4096:"), "{scram}");
+        assert_ne!(scram, password_sql("app", 160_000, "scram-sha-256", new), "a new salt each time");
+        let md5 = password_sql("app", 160_000, "MD5", new);
+        assert_eq!(md5, format!("ALTER USER \"app\" PASSWORD '{}'", postgres_protocol::password::md5(new.as_bytes(), "app")));
+        assert!(password_sql("app", 90_600, "on", new).contains("PASSWORD 'md5"), "before 10: MD5");
+        assert!(password_sql("app", 0, "md5", new).contains("PASSWORD 'md5"), "Redshift");
+        let odd = password_sql("o\"brien", 160_000, "scram-sha-256", new);
+        assert!(odd.starts_with("ALTER USER \"o\"\"brien\" PASSWORD '"), "{odd}");
+        for sql in [scram, md5, odd] {
+            assert!(!sql.contains("SECRET"), "{sql}");
+        }
+    }
+}

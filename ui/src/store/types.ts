@@ -1,5 +1,8 @@
-import type { AuthEvent, CompareSource, CompareSpec, EngineError, ObjectKind, OutputInfo, ParamValue, PlannedStatement, ResultInfo, RunStatus, TabState } from "../lib/types";
+import type { PendingEdits } from "../lib/gridEdits";
+import type { AuthEvent, CompareSource, CompareSpec, EditTarget, EngineError, ObjectKind, OutputInfo, ParamValue, PlannedStatement, ResultInfo, RunStatus, TabState } from "../lib/types";
 import type { RunTips } from "../queryTips";
+import type { QueryTrace } from "../lib/bindings/QueryTrace";
+import type { LiveTrace } from "../lib/trace";
 import type { AppSlice } from "./appSlice";
 import type { ConnectionsSlice } from "./connectionsSlice";
 import type { ExplorerSlice } from "./explorerSlice";
@@ -17,6 +20,8 @@ export interface Tab extends TabState {
   file_mtime?: number;
   /** Read-only DDL view of an object (explorer "Show DDL"); not saved across restarts. */
   ddl?: DdlRef | null;
+  /** Table explorer of a table or view (explorer double-click, "Open table"); not saved across restarts. */
+  table?: DdlRef | null;
   /** Lineage diagram of SQL from an editor (`sql` holds the analysed text); not saved across restarts. */
   lineage?: LineageRef | null;
   /** Job editor (the job is saved in the workspace); not saved across restarts. */
@@ -37,6 +42,10 @@ export interface Tab extends TabState {
 export interface ErRef {
   schema: string;
   label: string;
+  /** A table to trace when the diagram opens (its links highlighted): the table explorer's "ER diagram around it". */
+  focus?: string | null;
+  /** When it was asked for: asking again (the same table) traces it again. */
+  focus_at?: number | null;
 }
 
 /** The two schemas a compare tab shows (the script changes `target`). */
@@ -73,6 +82,8 @@ export interface LineageRef {
   whole: boolean;
   /** A tab of one column's flow (node by name, as node ids follow the analysis). */
   column?: { node: string; column?: string } | null;
+  /** One part of a combined query, traced on its own connection (its name). */
+  part?: string | null;
 }
 
 /** The object a DDL tab shows (on the tab's connection). */
@@ -83,12 +94,18 @@ export interface DdlRef {
 }
 
 /** Tabs that hold an editable SQL editor (not notebooks, outputs or DDL views). */
-export const isQueryTab = (t: Tab | undefined): t is Tab => !!t && !t.notebook_id && !t.output_ref && !t.ddl && !t.lineage && !t.job_id && !t.plan && !t.compare && !t.diff && !t.er && !t.dashboard_id;
+export const isQueryTab = (t: Tab | undefined): t is Tab => !!t && !t.notebook_id && !t.output_ref && !t.ddl && !t.table && !t.lineage && !t.job_id && !t.plan && !t.compare && !t.diff && !t.er && !t.dashboard_id;
 
 export type StatementStatus = "pending" | "running" | "done" | "error" | "cancelled";
 
 export interface StatementRun {
   plan: PlannedStatement;
+  /**
+   * The statement as written in the editor when it was run (`plan.sql` is
+   * what ran: parameters bound): editor positions count in this. Absent in
+   * a run restored after a restart.
+   */
+  written?: string;
   status: StatementStatus;
   result?: ResultInfo;
   output?: OutputInfo;
@@ -103,6 +120,20 @@ export interface StatementRun {
   downloading?: boolean;
   /** Time it took on the server (excluding the download), when known. */
   serverMs?: number;
+  /** Where its time went (absent when traces are off). */
+  trace?: QueryTrace;
+  /** While it runs (traces on): its phases so far, the one it is in last. */
+  live?: LiveTrace;
+  /** Another tab's result added to this one's (+ in the result tabs): read-only, in `kept`, while its own tab keeps it. */
+  added?: boolean;
+  /** A part of a combined query (its rows, read on `connection`): in `parts`, read-only. */
+  /** `reused`: not read again ("Run the join only"; its output's `started_at` says when it was read). */
+  part?: { name: string; connection: string; pushed: string[]; reused?: boolean };
+}
+
+/** A result added to a tab from another tab (by its output), shown while that tab keeps it. */
+export interface AddedResult {
+  handle: string;
 }
 
 export interface TabRun {
@@ -110,18 +141,30 @@ export interface TabRun {
   running: boolean;
   startedAt: number;
   finishedStatus?: RunStatus;
+  /** Why it was stopped, when stopped for a reason (from History, by the assistant). */
+  stopReason?: string;
   durationMs?: number;
   statements: StatementRun[];
   /** Results kept from earlier runs of the tab (the user's "Keep"), shown
    * before this run's. Their `plan.index` is negative, so it never clashes
    * with a statement of this run. */
   kept?: StatementRun[];
+  /** The parts of the run's combined queries, after its statements (negative `plan.index`). */
+  parts?: StatementRun[];
   /** `plan.index` of the result shown in the grid (negative: a kept one). */
   activeIndex: number | null;
   errorRange?: { from: number; to: number };
   /** Suggestions to improve the query, computed after it ran. */
   tips?: RunTips;
   connectionId?: string;
+  /** This job refreshes one result of the run (its statement index); the others stay as they were. */
+  refreshOf?: number;
+  /** The run is one part of a combined query ("Run this part"): its name. */
+  onlyPart?: string;
+  /** The session it ran on, when not its run key's (a notebook cell's `nb:{id}`). */
+  sessionKey?: string;
+  /** The name it gave its output (a notebook cell's). */
+  outputName?: string;
 }
 
 export interface Toast {
@@ -136,6 +179,19 @@ export interface ConfirmState {
   confirmLabel: string;
   onConfirm: () => void;
   onCancel?: () => void;
+  /** A second answer besides the confirm button (Commit or Roll back). */
+  alt?: { label: string; onConfirm: () => void };
+}
+
+/** A result grid in edit mode: the table it edits and the changes not saved yet. */
+export interface GridEditState {
+  target: EditTarget;
+  edits: PendingEdits;
+  /**
+   * A save of these changes is on its way: Save and the grid wait (here,
+   * not in the grid, which a tab or result switch mounts again meanwhile).
+   */
+  saving?: boolean;
 }
 
 export type SidebarPanel = "connections" | "saved" | "notebooks" | "jobs" | "outputs" | "history";

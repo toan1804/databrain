@@ -12,8 +12,11 @@
 //! schema (`USE`, `SET search_path`), is refused.
 
 use databrain_connector_core::ConnectorKind;
-use databrain_connector_core::tables::{TableName, table_refs};
+use databrain_connector_core::sql::ParsedStatement;
+use databrain_connector_core::tables::{TableName, TableRefs, table_refs};
 use databrain_workspace::{AiPolicy, ConnectionProfile};
+
+use crate::policy::{Rule, TableList, TablesUnknownCause};
 
 /// Whether any table rule is set.
 pub fn has_rules(p: &AiPolicy) -> bool {
@@ -73,9 +76,66 @@ pub fn is_default_schema(defaults: &[Option<String>], schema: &str) -> bool {
     parts.iter().zip(tail).all(|(p, d)| d.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(p)))
 }
 
+/// What the server said an unqualified name resolves to, per connection id
+/// ([`learn_defaults`]).
+static LEARNED: std::sync::LazyLock<parking_lot::RwLock<std::collections::HashMap<String, Learned>>> = std::sync::LazyLock::new(Default::default);
+
+#[derive(Debug, Clone)]
+struct Learned {
+    /// Outermost first; `None` keeps the usual default of that level.
+    levels: Vec<Option<String>>,
+    /// The schema an unqualified name ends up in can't be told (several
+    /// searched, or the server couldn't be asked).
+    ambiguous: bool,
+}
+
+/// Ask the server where an unqualified name resolves on this connection
+/// (its current database and schema) and use that for the table rules from
+/// now on, instead of the engine's usual default (`public`, `dbo`, the
+/// user): a role with another `search_path` or default schema would
+/// otherwise have `orders` checked as `public.orders` while it reads
+/// `hr.orders`. Only asked when the connection has table rules.
+///
+/// Fail-closed: when the name may resolve in more than one schema (a
+/// `search_path` of several, a SQL Server schema other than `dbo`), or the
+/// server can't be asked, the schema of an unqualified name counts as
+/// unknown, so rules that depend on it refuse the name.
+pub async fn learn_defaults(engine: &databrain_query_engine::QueryEngine, profile: &ConnectionProfile) {
+    if !has_rules(&profile.ai_policy) {
+        return;
+    }
+    match engine.default_namespace(&profile.id).await {
+        Ok(Some(ns)) => remember(&profile.id, Learned { levels: ns.levels, ambiguous: ns.ambiguous }),
+        Ok(None) => {}
+        Err(_) => remember(&profile.id, Learned { levels: vec![], ambiguous: true }),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn remember_defaults(connection_id: &str, namespace: Vec<Option<String>>) {
+    remember(connection_id, Learned { levels: namespace, ambiguous: false });
+}
+
+fn remember(connection_id: &str, learned: Learned) {
+    LEARNED.write().insert(connection_id.to_string(), learned);
+}
+
 /// Levels of names on this engine (table included) and the defaults that
-/// complete an unqualified name, outermost first (`None` = not known).
+/// complete an unqualified name, outermost first (`None` = not known):
+/// what the server said ([`learn_defaults`]), else the engine's usual ones.
 pub fn defaults(profile: &ConnectionProfile) -> Vec<Option<String>> {
+    let usual = usual_defaults(profile);
+    let Some(learned) = LEARNED.read().get(&profile.id).cloned() else { return usual };
+    let mut d = if learned.levels.len() == usual.len() { learned.levels.into_iter().zip(usual).map(|(l, u)| l.or(u)).collect() } else { usual };
+    if learned.ambiguous
+        && let Some(schema) = d.last_mut()
+    {
+        *schema = None;
+    }
+    d
+}
+
+fn usual_defaults(profile: &ConnectionProfile) -> Vec<Option<String>> {
     let c = &profile.config;
     let opt = |k: &str| c.opt(k).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let db = c.database.clone().filter(|d| !d.trim().is_empty());
@@ -149,23 +209,44 @@ fn matches_any(patterns: &[String], full: &[String], unknown: bool) -> Match {
     if undecided { Match::Unknown } else { Match::No }
 }
 
+/// A table access refusal: why (for the model) and the rule (for the trace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub rule: Rule,
+    pub reason: String,
+}
+
+impl From<Refusal> for String {
+    fn from(r: Refusal) -> String {
+        r.reason
+    }
+}
+
 /// May the AI read (or write) this table? `Err` says why not.
-fn allowed(profile: &ConnectionProfile, name: &TableName, write: bool) -> Result<(), String> {
+fn allowed(profile: &ConnectionProfile, name: &TableName, write: bool) -> Result<(), Refusal> {
     let p = &profile.ai_policy;
     let (allow, deny, what) = if write { (&p.write_allow, &p.write_deny, "write") } else { (&p.read_allow, &p.read_deny, "read") };
+    let (deny_list, allow_list) = if write { (TableList::WriteDeny, TableList::WriteAllow) } else { (TableList::ReadDeny, TableList::ReadAllow) };
     let (full, unknown) = qualify(profile, name);
     let shown = full.join(".");
     let hint = "write the table's full name (catalog.schema.table): the access rules can't tell which catalog or schema it is in";
+    let unqualified = |shown: &str| Refusal {
+        rule: Rule::TablesUnknown { cause: TablesUnknownCause::NotQualified, table: Some(shown.to_string()) },
+        reason: format!("{shown}: {hint}"),
+    };
+    let denied = |list: TableList, reason: String| Refusal { rule: Rule::TableDenied { table: shown.clone(), list }, reason };
     match matches_any(deny, &full, unknown) {
-        Match::Yes => return Err(format!("the AI may not {what} {shown} on this connection (it matches the {what} deny list)")),
-        Match::Unknown => return Err(format!("{shown}: {hint}")),
+        Match::Yes => return Err(denied(deny_list, format!("the AI may not {what} {shown} on this connection (it matches the {what} deny list)"))),
+        Match::Unknown => return Err(unqualified(&shown)),
         Match::No => {}
     }
     if has_list(allow) {
         match matches_any(allow, &full, unknown) {
             Match::Yes => {}
-            Match::Unknown => return Err(format!("{shown}: {hint}")),
-            Match::No => return Err(format!("the AI may only {what} tables matching {} on this connection; {shown} doesn't match", list(allow))),
+            Match::Unknown => return Err(unqualified(&shown)),
+            Match::No => {
+                return Err(denied(allow_list, format!("the AI may only {what} tables matching {} on this connection; {shown} doesn't match", list(allow))));
+            }
         }
     }
     Ok(())
@@ -178,19 +259,58 @@ fn list(l: &[String]) -> String {
 /// Check the tables `sql` reads and writes against the connection's rules.
 /// `Ok` when no rules are set.
 pub fn check_sql(profile: &ConnectionProfile, sql: &str) -> Result<(), String> {
+    check_sql_rule(profile, sql).map_err(String::from)
+}
+
+/// [`check_sql`], with the rule that refused.
+pub fn check_sql_rule(profile: &ConnectionProfile, sql: &str) -> Result<(), Refusal> {
     if !has_rules(&profile.ai_policy) {
         return Ok(());
     }
-    let r = table_refs(sql, profile.config.kind);
+    check_refs(profile, table_refs(sql, profile.config.kind))
+}
+
+/// [`check_sql`] for a script already read ([`parse_script`](databrain_connector_core::sql::parse_script)),
+/// with the rule that refused.
+pub fn check_parsed(profile: &ConnectionProfile, sql: &str, pieces: &[ParsedStatement]) -> Result<(), Refusal> {
+    if !has_rules(&profile.ai_policy) {
+        return Ok(());
+    }
+    // Other query languages read the script whole (MongoDB `$lookup`).
+    if !profile.config.kind.traits().language.is_sql() {
+        return check_sql_rule(profile, sql);
+    }
+    let mut r = TableRefs::default();
+    for p in pieces {
+        databrain_connector_core::tables::merge(&mut r, p.table_refs());
+    }
+    check_refs(profile, r)
+}
+
+fn check_refs(profile: &ConnectionProfile, r: TableRefs) -> Result<(), Refusal> {
+    let unknown = |cause, reason: String| Refusal { rule: Rule::TablesUnknown { cause, table: None }, reason };
     if r.changes_default {
-        return Err(
+        return Err(unknown(
+            TablesUnknownCause::DefaultChanged,
             "changing the default database or schema (USE, SET search_path…) isn't allowed while table access rules are set; qualify the table names instead"
                 .into(),
-        );
+        ));
+    }
+    if r.hidden {
+        let what = r.opaque.iter().filter(|k| k.ends_with("()") || matches!(k.as_str(), "IDENTIFIER" | "TABLE ONLY")).cloned().collect::<Vec<_>>().join(", ");
+        return Err(unknown(
+            TablesUnknownCause::Hidden,
+            format!(
+                "table access rules are set on this connection, and the tables this query reads through {what} can't be checked (they are named in text, at run time, or in another query's results); name the tables in the query instead"
+            ),
+        ));
     }
     if let Some(k) = r.opaque.first() {
-        return Err(format!(
-            "table access rules are set on this connection, and the tables a {k} statement uses can't be checked; use plain SELECT/INSERT/UPDATE/DELETE statements that name their tables"
+        return Err(unknown(
+            TablesUnknownCause::Opaque,
+            format!(
+                "table access rules are set on this connection, and the tables a {k} statement uses can't be checked; use plain SELECT/INSERT/UPDATE/DELETE statements that name their tables"
+            ),
         ));
     }
     for t in &r.reads {
@@ -209,11 +329,16 @@ pub fn check_write_table(profile: &ConnectionProfile, table: &str) -> Result<(),
     }
     let name: TableName =
         table.split('.').map(|p| p.trim().trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string()).filter(|p| !p.is_empty()).collect();
-    allowed(profile, &name, true)
+    allowed(profile, &name, true).map_err(String::from)
 }
 
 /// Check one table the AI would read by name (`catalog.schema.table`).
 pub fn check_read_table(profile: &ConnectionProfile, table: &str) -> Result<(), String> {
+    read_table_refusal(profile, table).map_err(String::from)
+}
+
+/// [`check_read_table`], with the rule that refused.
+pub fn read_table_refusal(profile: &ConnectionProfile, table: &str) -> Result<(), Refusal> {
     if !has_rules(&profile.ai_policy) {
         return Ok(());
     }
@@ -283,6 +408,156 @@ mod tests {
         assert!(check_sql(&p, "call x()").unwrap_err().contains("can't be checked"));
         // No rules: anything goes (other checks still apply elsewhere).
         assert!(check_sql(&profile(ConnectorKind::Postgres, None, AiPolicy::default()), "call x()").is_ok());
+    }
+
+    /// The schema the server says is current replaces the engine's usual
+    /// one: a role whose search_path starts with `hr` reads `hr.pay` when
+    /// it writes `pay`.
+    #[test]
+    fn unqualified_names_follow_the_servers_current_schema() {
+        let pol = AiPolicy { read_deny: parse_patterns("%.hr.%"), ..Default::default() };
+        let mut p = profile(ConnectorKind::Postgres, Some("app"), pol);
+        p.id = "learned-defaults-test".into();
+        assert!(check_sql(&p, "select * from pay").is_ok(), "app.public.pay by the usual default");
+        remember_defaults(&p.id, vec![Some("app".into()), Some("hr".into())]);
+        assert!(check_sql(&p, "select * from pay").unwrap_err().contains("app.hr.pay"));
+        assert!(check_sql(&p, "select * from public.pay").is_ok(), "a qualified name is what it says");
+        // What the server didn't say keeps the usual default; another connection is not affected.
+        remember_defaults(&p.id, vec![None, None]);
+        assert!(check_sql(&p, "select * from pay").is_ok());
+        let mut other = p.clone();
+        other.id = "learned-defaults-other".into();
+        remember_defaults(&p.id, vec![Some("app".into()), Some("hr".into())]);
+        assert!(check_sql(&other, "select * from pay").is_ok());
+    }
+
+    /// A name that may resolve in more than one schema (a search_path of
+    /// several, a SQL Server schema other than `dbo`), or whose schema the
+    /// server couldn't say, is refused by rules that depend on its schema;
+    /// a name with its schema, and rules that don't name one, still work.
+    #[test]
+    fn ambiguous_or_unlearned_schemas_refuse_unqualified_names() {
+        // search_path = hr, public; `salaries` exists only in public, which the rules deny.
+        let pol = AiPolicy { read_deny: parse_patterns("public.salaries"), ..Default::default() };
+        let mut p = profile(ConnectorKind::Postgres, Some("app"), pol);
+        p.id = "ambiguous-defaults-test".into();
+        remember(&p.id, Learned { levels: vec![Some("app".into()), Some("hr".into())], ambiguous: true });
+        assert!(check_sql(&p, "select * from salaries").unwrap_err().contains("full name"));
+        assert!(check_sql(&p, "select * from public.salaries").unwrap_err().contains("deny"));
+        assert!(check_sql(&p, "select * from hr.salaries").is_ok());
+        // An allow-list of one schema doesn't let the other's tables through a bare name.
+        let mut allow = profile(ConnectorKind::Postgres, Some("app"), AiPolicy { read_allow: parse_patterns("%.hr.%"), ..Default::default() });
+        allow.id = "ambiguous-allow-test".into();
+        remember(&allow.id, Learned { levels: vec![Some("app".into()), Some("hr".into())], ambiguous: true });
+        assert!(check_sql(&allow, "select * from pay").is_err());
+        assert!(check_sql(&allow, "select * from hr.pay").is_ok());
+        // A rule on the table's name alone doesn't depend on the schema.
+        let mut bare = profile(ConnectorKind::Postgres, Some("app"), AiPolicy { read_deny: parse_patterns("salaries"), ..Default::default() });
+        bare.id = "ambiguous-bare-test".into();
+        remember(&bare.id, Learned { levels: vec![], ambiguous: true });
+        assert!(check_sql(&bare, "select * from pay").is_ok());
+        assert!(check_sql(&bare, "select * from salaries").is_err());
+        // SQL Server: the lookup failed.
+        let mut ms = profile(ConnectorKind::Mssql, Some("app"), AiPolicy { read_deny: parse_patterns("app.dbo.pay"), ..Default::default() });
+        ms.id = "ambiguous-mssql-test".into();
+        assert!(check_sql(&ms, "select * from pay").is_err(), "the usual dbo");
+        assert!(check_sql(&ms, "select * from other").is_ok());
+        remember(&ms.id, Learned { levels: vec![], ambiguous: true });
+        assert!(check_sql(&ms, "select * from other").unwrap_err().contains("full name"));
+        assert!(check_sql(&ms, "select * from app.sales.other").is_ok());
+    }
+
+    /// Tables named outside a FROM clause: `TABLE t`, `IDENTIFIER('…')`,
+    /// and functions that read a table named in text or another query's
+    /// results. The rules see the table, or refuse what they can't see.
+    #[test]
+    fn tables_named_outside_the_from_clause_are_checked() {
+        let deny = AiPolicy { read_deny: parse_patterns("%.hr.%"), ..Default::default() };
+        let pg = profile(ConnectorKind::Postgres, Some("app"), deny.clone());
+        for sql in ["table hr.pay", "select 1 union table hr.pay", "with x as (table hr.pay) select * from x"] {
+            assert!(check_sql(&pg, sql).unwrap_err().contains("hr.pay"), "{sql}");
+        }
+        assert!(check_sql(&pg, "table sales.orders").is_ok());
+        assert!(check_sql(&pg, "select 1 union table sales.orders").is_ok());
+        for sql in [
+            "select table_to_xml('hr.pay', true, false, '')",
+            "select query_to_xml('select * from hr.pay', true, false, '')",
+            "select * from ts_stat('select tsv from hr.notes')",
+        ] {
+            assert!(check_sql(&pg, sql).unwrap_err().contains("can't be checked"), "{sql}");
+        }
+        for kind in [ConnectorKind::Snowflake, ConnectorKind::Databricks] {
+            let p = profile(kind, Some("app"), deny.clone());
+            assert!(check_sql(&p, "select * from identifier('main.hr.pay')").unwrap_err().contains("deny"), "{kind:?}");
+            assert!(check_sql(&p, "select * from identifier('main.sales.orders')").is_ok(), "{kind:?}");
+        }
+        let sf = profile(ConnectorKind::Snowflake, Some("app"), deny);
+        for sql in
+            ["select * from identifier($t)", "select * from table(result_scan(last_query_id()))", "select * from table(information_schema.query_history())"]
+        {
+            assert!(check_sql(&sf, sql).unwrap_err().contains("can't be checked"), "{sql}");
+        }
+        // No rules: nothing to check.
+        assert!(check_sql(&profile(ConnectorKind::Snowflake, None, AiPolicy::default()), "select * from identifier($t)").is_ok());
+    }
+
+    /// One-part `TABLE t` and Postgres `ONLY`, which sqlparser reads wrong
+    /// (`TABLE only pay` as a table `only`, `FROM ONLY pay` as a table
+    /// `only` named `pay`): checked as the table they name.
+    #[test]
+    fn one_part_table_and_only_are_checked() {
+        let deny = AiPolicy { read_deny: parse_patterns("%.public.pay, %.hr.%"), ..Default::default() };
+        let pg = profile(ConnectorKind::Postgres, Some("app"), deny);
+        for sql in [
+            "table pay",
+            "with x as (table pay) select * from x",
+            "select * from a.t union all (table pay)",
+            "select 1 union table only pay",
+            "select 1 as id union all table only hr.pay",
+            "table only pay",
+            "select * from only pay",
+            "select * from s.orders o join only pay p using (id)",
+        ] {
+            assert!(check_sql(&pg, sql).unwrap_err().contains("pay"), "{sql}");
+        }
+        for sql in ["table orders", "with x as (table orders) select * from x", "select 1 union table only orders", "select * from only orders"] {
+            assert!(check_sql(&pg, sql).is_ok(), "{sql}: {:?}", check_sql(&pg, sql));
+        }
+    }
+
+    /// Snowflake `TABLE('…')`, and functions that return a table named in
+    /// text on other engines (Databricks `table_changes`, ClickHouse
+    /// `dictionary`, SQL Server `openquery`, …).
+    #[test]
+    fn table_literals_and_text_reading_functions_are_checked() {
+        let deny = AiPolicy { read_deny: parse_patterns("%.hr.%"), ..Default::default() };
+        let sf = profile(ConnectorKind::Snowflake, Some("app"), deny.clone());
+        assert!(check_sql(&sf, "select $3 as x from table('main.hr.pay')").unwrap_err().contains("deny"));
+        assert!(check_sql(&sf, "select $3 as x from table('main.sales.orders')").is_ok());
+        for sql in ["select * from table($t)", "select * from table(:t)", "select * from table(?)"] {
+            assert!(check_sql(&sf, sql).unwrap_err().contains("can't be checked"), "{sql}");
+        }
+        for (kind, sql) in [
+            (ConnectorKind::Databricks, "select * from table_changes('hr.pay', 0)"),
+            (ConnectorKind::Databricks, "select * from remote_query('pg', database => 'hr', query => 'select * from pay')"),
+            (ConnectorKind::Clickhouse, "select * from dictionary('hr.pay_dict')"),
+            (ConnectorKind::Clickhouse, "select * from remote('host:9000', 'hr', 'pay')"),
+            (ConnectorKind::Mssql, "select * from openquery(srv, 'select * from hr.pay')"),
+            (ConnectorKind::Bigquery, "select * from external_query('proj.us.conn', 'select * from hr.pay')"),
+            (ConnectorKind::Duckdb, "select * from postgres_query('pg', 'select * from hr.pay')"),
+            (ConnectorKind::Oracle, "select dbms_xmlgen.getxml('select * from hr.pay') from dual"),
+        ] {
+            let p = profile(kind, Some("app"), deny.clone());
+            assert!(check_sql(&p, sql).unwrap_err().contains("can't be checked"), "{kind:?}: {sql}");
+        }
+        for (kind, sql) in [
+            (ConnectorKind::Databricks, "select * from main.sales.orders"),
+            (ConnectorKind::Clickhouse, "select * from sales.orders"),
+            (ConnectorKind::Mssql, "select * from app.sales.orders"),
+            (ConnectorKind::Duckdb, "select * from app.sales.orders"),
+        ] {
+            assert!(check_sql(&profile(kind, Some("app"), deny.clone()), sql).is_ok(), "{kind:?}: {sql}");
+        }
     }
 
     #[test]

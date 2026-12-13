@@ -7,7 +7,7 @@ import { AlertTriangle, FileDown, ArrowDownToLine, CalendarClock, Copy, Database
 import { api, toError } from "../lib/api";
 import { kbd, modalOpen } from "../lib/platform";
 import type { RunParams, Job, JobEdge, JobNode } from "../lib/types";
-import { NODE_H, NODE_W, addDownstream, addEdge, ancestors, descendants, edgeProblem, missingLinks, newNode, nodeStatus, readSql, removeEdge, removeNode, scheduleText, updateStep, upstreamOf } from "../lib/jobGraph";
+import { NODE_H, NODE_W, actionSettings, addDownstream, addEdge, ancestors, cappedReads, descendants, edgeProblem, missingLinks, newNode, nodeStatus, readSql, rebaseClashes, rebaseDeleted, rebaseJob, removeEdge, removeNode, scheduleText, updateStep, upstreamOf } from "../lib/jobGraph";
 import { isQueryTab, useStore } from "../store";
 import { useJobs } from "../jobsStore";
 import { openOutput, resultsConnection } from "../outputs";
@@ -16,7 +16,8 @@ import { MenuItem, MenuSeparator, Popover } from "./ui";
 import { JobPanel } from "./job/JobPanel";
 import { NodeCard } from "./job/NodeCard";
 import { NodePanel } from "./job/NodePanel";
-import { EDITOR_KEY, isResults, latestTab } from "./job/shared";
+import { EDITOR_KEY, applyPatch, isResults, latestTab, type Patch } from "./job/shared";
+import { saveBeforeQuit } from "../quit";
 
 const SAVE_DELAY = 600;
 const PANEL_KEY = "db.job.panel";
@@ -28,9 +29,11 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   const toast = useStore((s) => s.toast);
   const connections = useStore((s) => s.connections);
   const run = useJobs((s) => s.runs[jobId]);
+  const jobNames = useJobs((s) => s.jobs);
   const taken = useTakenNames(jobId);
   // Running per the run's own events too (the job list can lag behind).
-  const running = useJobs((s) => !!s.running[jobId] || s.runs[jobId]?.status === "running");
+  // Running here, or in the background runner (Stop asks it to stop).
+  const running = useJobs((s) => !!s.running[jobId] || s.runs[jobId]?.status === "running" || !!s.elsewhere[jobId]);
   // The last run, also one from before this session (for "Resume").
   const savedRun = useJobs((s) => s.jobs.find((j) => j.id === jobId)?.last_run ?? undefined);
   const jobSavedAt = useJobs((s) => s.jobs.find((j) => j.id === jobId)?.updated_at ?? 0);
@@ -38,6 +41,12 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   const [loadError, setLoadError] = useState<string | null>(null);
   const [save, setSave] = useState<{ state: "saved" | "pending" | "saving" | "error"; message?: string }>({ state: "saved" });
   const [sel, setSel] = useState<Selection>(null);
+  // A run to show (its notification was clicked): the side panel shows the
+  // job's runs, so no step stays selected.
+  const runToShow = useJobs((s) => s.shownRun[jobId]);
+  useEffect(() => {
+    if (runToShow != null) setSel(null);
+  }, [runToShow]);
   const [menu, setMenu] = useState<Menu>(null);
   const [view, setView] = useState({ x: 40, y: 30, k: 1 });
   const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null);
@@ -48,6 +57,18 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   /** Edits not saved yet (saved when the tab closes). */
   const dirty = useRef(false);
+  /** The job as last loaded or saved: the version the edits here are based on. */
+  const basis = useRef<Job | null>(null);
+  /** The save under way: the next one waits for it (it is based on what it saves). */
+  const saving = useRef<Promise<unknown>>(Promise.resolve());
+  /** Ask whether to keep the edits here over a change made elsewhere. */
+  const conflict = useRef<() => void>(() => {});
+  /** The save sent and not answered yet: its edits aren't saved until it is. */
+  const inFlight = useRef(false);
+  /** The "changed elsewhere" dialog is open, or its "Keep my changes" is under way: one handles both signals (the change event and the refused save). */
+  const asking = useRef(false);
+  /** Bumped when the saved version is shown in place of the edits here: a save sent before doesn't come back to ask about edits already given up. */
+  const shown = useRef(0);
 
   useEffect(() => {
     void useJobs.getState().init();
@@ -57,22 +78,94 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
       .getJob(jobId)
       .then((j) => {
         latest.current = j;
+        basis.current = j;
         setJob(j);
       })
       .catch((e) => setLoadError(toError(e).message));
     // Changed elsewhere (the assistant's update_job): show the saved version.
-    const onChanged = (ev: Event) => {
-      if ((ev as CustomEvent<{ id: string }>).detail?.id !== jobId) return;
+    const showSaved = () => {
       clearTimeout(timer.current);
       dirty.current = false;
+      shown.current += 1;
       void api
         .getJob(jobId)
         .then((j) => {
           latest.current = j;
+          basis.current = j;
           setJob(j);
           setSave({ state: "saved" });
         })
         .catch(() => {});
+    };
+    // Keep the edits made here: put on top of the version saved since
+    // (never the older version of the job, which would undo the change made
+    // elsewhere and turn SQL the assistant wrote before into the user's).
+    const keepMine = async () => {
+      try {
+        // The save sent before the change elsewhere: its answer first (the
+        // edits it carried are kept in `latest` either way).
+        await saving.current;
+        const theirs = await api.getJob(jobId);
+        const base = basis.current;
+        const mine = latest.current;
+        if (!base || !mine) {
+          asking.current = false;
+          return showSaved();
+        }
+        const merged = rebaseJob(base, mine, theirs);
+        const clashes = rebaseClashes(base, mine, theirs);
+        const deleted = rebaseDeleted(base, mine, theirs);
+        basis.current = theirs;
+        latest.current = merged;
+        dirty.current = true;
+        setJob(merged);
+        if (clashes.length)
+          useStore
+            .getState()
+            .toast(`Changed elsewhere too, so its new version is kept: ${clashes.join(", ")}. Make your change to ${clashes.length > 1 ? "them" : "it"} again.`, "info");
+        // Deleted elsewhere while edited here: said either way, never silently gone.
+        const say = (list: JobNode[], text: (names: string, many: boolean) => string) =>
+          list.length && useStore.getState().toast(text(list.map((n) => n.name).join(", "), list.length > 1), "info");
+        say(deleted.kept, (names, many) => `Deleted elsewhere, kept here because you changed ${many ? "their" : "its"} SQL: ${names}. Delete ${many ? "them" : "it"} again if ${many ? "they" : "it"} should go.`);
+        say(deleted.replaced, (names, many) => `Deleted elsewhere, and a step of ${many ? "their names" : "that name"} exists there now, so it is kept instead: ${names}. Make your change to ${many ? "them" : "it"} again.`);
+        say(deleted.dropped, (names, many) => `Deleted elsewhere, so your changes to ${names} are gone. Add ${many ? "them" : "it"} again if needed.`);
+        asking.current = false;
+        await persistRef.current();
+      } catch (e) {
+        asking.current = false;
+        setSave({ state: "error", message: toError(e).message });
+      }
+    };
+    const ask = () => {
+      // One dialog for both signals of the same change (the event and the
+      // refused save): a second one would answer the first "no".
+      if (asking.current) return;
+      asking.current = true;
+      // Saving over the change made elsewhere needs the click: closing the
+      // dialog (Escape, or another dialog taking its place) shows its version.
+      useStore.getState().askConfirm({
+        title: "This job was changed elsewhere",
+        reasons: [
+          "The assistant (or another window) changed it, and you have changes to it that are not saved yet.",
+          "Keep my changes: yours are saved on top of the new version. Cancel: the new version is shown, and your unsaved changes are lost.",
+        ],
+        confirmLabel: "Keep my changes",
+        onConfirm: () => void keepMine(),
+        onCancel: () => {
+          asking.current = false;
+          showSaved();
+        },
+      });
+    };
+    conflict.current = ask;
+    const onChanged = (ev: Event) => {
+      if ((ev as CustomEvent<{ id: string }>).detail?.id !== jobId) return;
+      // A save under way carries edits that aren't saved yet: they count.
+      if (!dirty.current && !inFlight.current) return showSaved();
+      // Edits here not saved yet (the last moment's, or a save that failed):
+      // the user chooses, rather than losing them without a word.
+      clearTimeout(timer.current);
+      ask();
     };
     window.addEventListener("db:job-changed", onChanged);
     return () => window.removeEventListener("db:job-changed", onChanged);
@@ -80,20 +173,61 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
 
   const persist = useCallback(async () => {
     clearTimeout(timer.current);
-    const j = latest.current;
-    if (!j) return true;
-    dirty.current = false;
-    setSave({ state: "saving" });
+    // One save at a time, each based on the version the one before saved.
+    // The slot is taken before waiting: two calls waiting on the same save
+    // would otherwise both send the same version, and the second would be
+    // refused as "changed elsewhere".
+    // Read before waiting: a Cancel meanwhile gave up the edits this save
+    // would carry (`latest` may still hold them until the saved version loads).
+    const gen = shown.current;
+    const prev = saving.current;
+    let done!: () => void;
+    saving.current = new Promise<void>((r) => (done = r));
     try {
-      await api.saveJob(j);
-      setSave({ state: "saved" });
-      void useJobs.getState().refresh().catch(() => {});
-      return true;
-    } catch (e) {
-      setSave({ state: "error", message: toError(e).message });
-      return false;
+      await prev;
+      if (gen !== shown.current) return false;
+      const j = latest.current;
+      if (!j) return true;
+      // Nothing changed since the save before this one: already saved.
+      if (!dirty.current && j === basis.current) return true;
+      dirty.current = false;
+      setSave({ state: "saving" });
+      inFlight.current = true;
+      const call = api.saveJob(j);
+      try {
+        // The job as saved: the app's version (which steps are the
+        // assistant's, when it was saved), the base of the next save.
+        const saved = await call;
+        basis.current = saved;
+        const next = latest.current === j ? saved : rebaseJob(j, latest.current ?? j, saved);
+        latest.current = next;
+        setJob(next);
+        setSave({ state: dirty.current ? "pending" : "saved" });
+        void useJobs.getState().refresh().catch(() => {});
+        return true;
+      } catch (e) {
+        // The edits it carried were given up meanwhile (Cancel showed the saved version).
+        if (gen !== shown.current) return false;
+        // Still not saved: a change from elsewhere must not drop it, and closing the tab tries again.
+        if (latest.current === j) dirty.current = true;
+        const err = toError(e);
+        // Saved elsewhere since this version was loaded: the user chooses.
+        if (err.kind === "conflict") {
+          dirty.current = true;
+          setSave({ state: "error", message: err.message });
+          conflict.current();
+          return false;
+        }
+        setSave({ state: "error", message: err.message });
+        return false;
+      }
+    } finally {
+      inFlight.current = false;
+      done();
     }
   }, []);
+  const persistRef = useRef(persist);
+  persistRef.current = persist;
 
   /** Change the job locally and save it shortly after. */
   const update = useCallback(
@@ -111,10 +245,27 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     },
     [persist],
   );
-  // Save what's pending when the tab closes.
+  // Save what's pending when the tab closes, and when the app quits.
   useEffect(() => () => void (dirty.current && persist()), [persist]);
+  // A save that fails on quit is reported (quitting asks), unless its edits were given up meanwhile.
+  useEffect(
+    () =>
+      saveBeforeQuit(async () => {
+        if (dirty.current && !(await persist()) && dirty.current) throw new Error(`the job "${latest.current?.name ?? "Untitled"}"`);
+      }),
+    [persist],
+  );
 
-  const updateNode = useCallback((id: string, patch: Partial<JobNode>) => update((j) => updateStep(j, id, patch)), [update]);
+  const updateNode = useCallback(
+    (id: string, patch: Patch<JobNode>) =>
+      update((j) => {
+        const n = j.nodes.find((x) => x.id === id);
+        if (!n) return j;
+        const p = typeof patch === "function" ? patch(n) : patch;
+        return p ? updateStep(j, id, p) : j;
+      }),
+    [update],
+  );
 
   // The tab title follows the job's name.
   const name = job?.name;
@@ -270,8 +421,12 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
         update((j) => removeNode(j, id));
         setSel(null);
       };
-      if (!n.sql.trim()) return go();
-      useStore.getState().askConfirm({ title: `Delete step "${n.name}"?`, reasons: ["Its SQL and links are removed from the job."], confirmLabel: "Delete", onConfirm: go });
+      // What the step holds, by its kind: a load or export step has no SQL of
+      // its own, and still a target, a mode and before/after SQL to lose.
+      const lost = actionSettings(n);
+      if (n.kind !== "query" && n.sql.trim()) lost.push("its SQL");
+      if (lost.length === 0) return go();
+      useStore.getState().askConfirm({ title: `Delete step "${n.name}"?`, reasons: [`Removed from the job with its links: ${lost.join(", ")}.`], confirmLabel: "Delete", onConfirm: go });
     },
     [update],
   );
@@ -326,6 +481,12 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     return { up: ancestors(job, selected.id), down: descendants(job, selected.id) };
   }, [job, selected]);
   const warnings = useMemo(() => (job ? missingLinks(job) : []), [job]);
+  // Steps reading a query tab's output that stopped at its row limit or memory: they'd fail.
+  const outputs = useStore((s) => s.outputs);
+  const capped = useMemo(() => {
+    const resultsId = connections.find((c) => c.config.kind === "duckdb" && c.config.options?.databrain_results === "1")?.id;
+    return job ? cappedReads(job, outputs, resultsId) : [];
+  }, [job, outputs, connections]);
 
   if (loadError) return <div className="p-6 text-[13px] text-danger">{loadError}</div>;
   if (!job) {
@@ -364,7 +525,7 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
           onChange={(e) => update((j) => ({ ...j, name: e.target.value }))}
         />
         <span className="flex items-center gap-1 text-[11.5px] text-muted" title={job.schedule.enabled ? "Runs while DataBrain is open" : undefined}>
-          <CalendarClock size={12} /> {scheduleText(job.schedule)}
+          <CalendarClock size={12} /> {scheduleText(job.schedule, (id) => jobNames.find((x) => x.id === id)?.name)}
         </span>
         <SaveState save={save} />
         <div className="ml-auto flex items-center gap-1">
@@ -484,8 +645,21 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
           <div className="pointer-events-none absolute bottom-2 left-2 rounded-md border border-line bg-panel/90 px-2 py-1 text-[10.5px] text-muted">
             Drag a step's ● handle onto another step to run it after · right-click a step to add downstream steps · drag steps to move · {kbd("⌘")}+scroll to zoom
           </div>
-          {warnings.length > 0 && (
+          {warnings.length + capped.length > 0 && (
             <div className="absolute right-2 top-2 max-w-sm space-y-1">
+              {capped.map((w) => (
+                <div
+                  key={`capped:${w.node}:${w.reads}`}
+                  role="alert"
+                  className="flex w-full items-start gap-1.5 rounded-md border border-warning/40 bg-panel px-2 py-1 text-[11.5px] text-warning shadow"
+                >
+                  <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                  <span>
+                    {byId.get(w.node)?.name} reads results.{w.reads}, which holds only its first {w.rows.toLocaleString()} rows (a row limit or the memory a
+                    result may keep): the step fails before it runs. Run that query without a row limit first.
+                  </span>
+                </div>
+              ))}
               {warnings.map((w) => (
                 <button
                   key={`${w.node}:${w.reads}`}
@@ -538,17 +712,17 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
               canResume={canResume}
               onResume={() => void resume()}
               onRunWith={(params) => void start(undefined, params)}
-              onChange={(patch) => update((j) => ({ ...j, ...patch }))}
+              onChange={(patch) => update((j) => applyPatch(j, patch))}
               onSelect={(id) => setSel({ node: id })}
             />
           )}
         </aside>
       </div>
       {menu && (
-        <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
+        <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-max max-w-[calc(100vw-16px)]">
           {menu.node ? (
             <>
-              {nodeStatus(byId.get(menu.node)!, run)?.status === "running" ? (
+              {["running", "waiting"].includes(nodeStatus(byId.get(menu.node)!, run)?.status ?? "") ? (
                 <MenuItem icon={<Square size={12} />} label="Stop this step" danger onClick={() => (setMenu(null), void useJobs.getState().cancelStep(jobId, menu.node!))} />
               ) : (
                 <MenuItem icon={<Play size={13} />} label="Run this step" disabled={running} onClick={() => (setMenu(null), void start([menu.node!]))} />

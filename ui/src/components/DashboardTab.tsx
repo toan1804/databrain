@@ -86,6 +86,8 @@ export function DashboardTab({ tabId, visible }: { tabId: string; visible: boole
 
   const refresh = (c: ChartPin) => {
     if (!dash) return;
+    // Its connection was deleted: the card says so, and there is nothing to run it on.
+    if (!useStore.getState().connections.some((x) => x.id === c.connection_id)) return;
     // Each chart on a session of its own: they refresh at the same time.
     void useStore.getState().runSql(runKey(dash.id, c.id), c.connection_id, c.sql, 0, undefined, null, {}, DASH_ROW_LIMIT);
   };
@@ -169,7 +171,7 @@ function ChartCard({ dash, chart, onRefresh, onRemove }: { dash: Dashboard; char
           </span>
         )}
         {run?.running && <Loader2 size={12} className="animate-spin text-muted" />}
-        <button className="icon-btn h-6 w-6" title="Run the query again" aria-label="Refresh chart" disabled={run?.running} onClick={onRefresh}>
+        <button className="icon-btn h-6 w-6" title="Run the query again" aria-label="Refresh chart" disabled={run?.running || !conn} onClick={onRefresh}>
           <RefreshCw size={12} />
         </button>
         <button className="icon-btn h-6 w-6" title="Open the query in a tab" aria-label="Open query" onClick={openQuery}>

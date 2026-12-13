@@ -86,3 +86,23 @@ export function toChanges(e: PendingEdits): RowChange[] {
   for (const key of e.deletes.values()) out.push({ op: "delete", key });
   return out;
 }
+
+/**
+ * `cur` without the changes `saved` holds (a save went out with `saved`):
+ * a cell still holding the value saved, a deletion saved, a new row saved
+ * (the same row object). What changed since stays.
+ */
+export function withoutSaved(cur: PendingEdits, saved: PendingEdits): PendingEdits {
+  if (cur === saved) return emptyEdits();
+  const updates = new Map(cur.updates);
+  for (const [id, u] of cur.updates) {
+    const s = saved.updates.get(id);
+    if (!s) continue;
+    const values = new Map([...u.values].filter(([col, v]) => !(s.values.has(col) && s.values.get(col) === v)));
+    if (values.size) updates.set(id, { ...u, values });
+    else updates.delete(id);
+  }
+  const deletes = new Map([...cur.deletes].filter(([id]) => !saved.deletes.has(id)));
+  const sent = new Set(saved.inserts);
+  return { updates, deletes, inserts: cur.inserts.filter((r) => !sent.has(r)) };
+}

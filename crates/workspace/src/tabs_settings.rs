@@ -97,7 +97,9 @@ impl Workspace {
 
     pub fn all_settings(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
         let c = self.conn.lock();
-        let mut stmt = c.prepare("SELECT key, value_json FROM settings")?;
+        // Stop requests between processes aren't settings (`request_job_stop`).
+        let prefix = crate::jobs::store::JOB_STOP_PREFIX;
+        let mut stmt = c.prepare(&format!("SELECT key, value_json FROM settings WHERE substr(key, 1, {}) <> '{prefix}'", prefix.len()))?;
         let mut out = serde_json::Map::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (k, v) = row?;
@@ -113,5 +115,51 @@ impl Workspace {
             params![key, serde_json::to_string(value)?],
         )?;
         Ok(())
+    }
+}
+
+/// Setting: keep a trace of each statement and of the assistant's work
+/// (docs/design/ai-and-query-trace.md §4.4). On unless set to `false`.
+pub const TRACE_SETTING: &str = "trace_enabled";
+
+impl Workspace {
+    /// Whether traces are kept ([`TRACE_SETTING`]), read each time (the MCP
+    /// server and the job runner follow a change made in the app).
+    pub fn trace_enabled(&self) -> bool {
+        self.get_setting(TRACE_SETTING).ok().flatten().and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+}
+
+/// Setting: read each session's id on the server when it opens ("Find runs
+/// again on the server"), so Server details finds a run after its session
+/// closed. Off unless set to `true`.
+pub const TRACE_SESSION_IDS_SETTING: &str = "trace_session_ids";
+
+impl Workspace {
+    /// Whether [`TRACE_SESSION_IDS_SETTING`] is on.
+    pub fn trace_session_ids(&self) -> bool {
+        self.get_setting(TRACE_SESSION_IDS_SETTING).ok().flatten().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+}
+
+/// Setting: stop a query the assistant or an MCP client runs after this
+/// many seconds (0 = no limit). The app saves whole minutes, 1 to 1440.
+pub const AI_QUERY_TIME_LIMIT_SETTING: &str = "ai_query_time_limit_secs";
+/// Default for [`AI_QUERY_TIME_LIMIT_SETTING`]: 10 minutes.
+pub const AI_QUERY_TIME_LIMIT_DEFAULT_SECS: u64 = 600;
+
+impl Workspace {
+    /// How long a query the assistant or an MCP client runs may take
+    /// ([`AI_QUERY_TIME_LIMIT_SETTING`]), read each time (the MCP server
+    /// follows a change made in the app). `None`: no limit (0 or less).
+    /// Unset or unreadable: the default, never no limit. Fractions of a
+    /// second are kept (tests use 0.2).
+    pub fn ai_query_time_limit(&self) -> Option<std::time::Duration> {
+        let saved = self.get_setting(AI_QUERY_TIME_LIMIT_SETTING).ok().flatten().and_then(|v| v.as_f64()).filter(|s| s.is_finite());
+        match saved {
+            Some(s) if s <= 0.0 => None,
+            Some(s) => Some(std::time::Duration::try_from_secs_f64(s).unwrap_or(std::time::Duration::from_secs(AI_QUERY_TIME_LIMIT_DEFAULT_SECS))),
+            None => Some(std::time::Duration::from_secs(AI_QUERY_TIME_LIMIT_DEFAULT_SECS)),
+        }
     }
 }

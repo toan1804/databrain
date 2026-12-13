@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { openTable } from "./openTabs";
 import { AlertCircle, ChevronDown, Eye, Loader2, Play, Search, Table2, TextCursorInput, X } from "lucide-react";
 import { api, toError } from "../lib/api";
-import { RESULTS_SCHEMA_ID, cachedHits, matchRange, objectMatches, rankHits, splitSchema, tablePath } from "../lib/catalog";
+import { RESULTS_SCHEMA_ID, cachedHits, isRelationKind, matchRange, objectMatches, rankHits, splitSchema, tablePath } from "../lib/catalog";
 import type { ConnectionView, DbObject } from "../lib/types";
 import { selectTopSql } from "../lib/util";
 import { editorBridge } from "../editorBridge";
@@ -11,6 +12,10 @@ import { ObjectMenu } from "./CatalogMenus";
 import { kbd } from "../lib/platform";
 
 /** SQL reference for an object (DuckDB attached files are addressed as `files.x`). */
+
+/** How long a click waits for a second one before it acts as a single click. */
+const DOUBLE_CLICK_MS = 250;
+
 export function objectRef(conn: ConnectionView, obj: DbObject): string {
   return tablePath(conn.config.kind, obj.schema, obj.name);
 }
@@ -324,6 +329,10 @@ function HitRow({
 }) {
   const m = matchRange(query, obj.name);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // A click reveals the table in the explorer, which closes the search (and
+  // this row): it waits for a possible second click, so a double click can insert.
+  const clickTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(clickTimer.current), []);
   const isView = obj.kind === "view" || obj.kind === "materialized_view";
   const where = path.catalog ? `${path.catalog} › ${path.schema}` : path.schema;
   return (
@@ -332,8 +341,17 @@ function HitRow({
       aria-selected={selected}
       title={`${where} › ${obj.name}${obj.comment ? `\n${obj.comment}` : ""}`}
       onMouseMove={onHover}
-      onClick={onReveal}
-      onDoubleClick={onInsert}
+      onClick={(e) => {
+        clearTimeout(clickTimer.current);
+        if (e.detail > 1) return;
+        clickTimer.current = setTimeout(onReveal, DOUBLE_CLICK_MS);
+      }}
+      onDoubleClick={() => {
+        clearTimeout(clickTimer.current);
+        // A table or view opens its explorer; other objects go into the editor.
+        if (isRelationKind(obj.kind)) openTable(conn, obj);
+        else onInsert();
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenu({ x: e.clientX, y: e.clientY });

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use databrain_auth::SwitchableStore;
 use databrain_query_engine::{EngineError, EventSink, JobEvent, Result};
 use databrain_workspace::Workspace;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::{self, AppState};
 
@@ -64,13 +64,8 @@ pub fn headless_state(dir: &Path) -> Result<AppState> {
     state.jobs = Arc::new(crate::jobs::JobsState::new("cli"));
     state.set_credential_store(store, dir.to_path_buf());
     state.set_snapshot_dir(dir.join("outputs"));
-    api::apply_oracle_client_setting(&state);
-    api::setup_oracle_agent(&state, dir);
-    #[cfg(feature = "duckdb-engine")]
-    let _ = api::load_duckdb_engine_from_settings(&state.workspace);
-    // Extensions the app copied from its bundle.
-    #[cfg(feature = "duckdb")]
-    databrain_connector_duckdb::set_extension_dir(Some(dir.join("duckdb_extensions").to_string_lossy().into_owned()));
+    api::setup_drivers(&state.engine, &state.workspace, dir, api::OracleClientSetting::AtStart);
+    api::setup_oracle_agent(&state);
     Ok(state)
 }
 
@@ -204,6 +199,10 @@ pub fn set_enabled(state: &AppState, dir: &Path, on: bool) -> Result<BackgroundS
             // Reload when it was loaded already (a new app path).
             let _ = run("launchctl", &["bootout", &format!("gui/{uid}/{LABEL}")]);
             run("launchctl", &["bootstrap", &format!("gui/{uid}"), &loc.to_string_lossy()])?;
+            // The runner's notifications are DataBrain's: ask for them now,
+            // while the user is here to answer.
+            #[cfg(target_os = "macos")]
+            crate::notify_mac::ask_ahead();
         } else if cfg!(windows) {
             let tr = format!("\"{}\" tick", runner.display());
             run("schtasks", &["/Create", "/F", "/SC", "MINUTE", "/MO", "1", "/TN", WINDOWS_TASK, "/TR", &tr])?;
@@ -235,27 +234,111 @@ pub fn set_enabled(state: &AppState, dir: &Path, on: bool) -> Result<BackgroundS
     status(state, dir)
 }
 
-/// A desktop notification (best effort; nothing when the OS has no way).
-pub fn notify(title: &str, body: &str) {
-    let _ = if cfg!(target_os = "macos") {
-        let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        std::process::Command::new("osascript").args(["-e", &format!("display notification \"{}\" with title \"{}\"", q(body), q(title))]).output()
+/// A job run a notification is about: a click on it opens the run (macOS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct JobRunRef {
+    pub job_id: String,
+    #[ts(type = "number")]
+    pub run_id: i64,
+}
+
+/// How long the background runner waits for the user's answer when macOS
+/// first asks whether DataBrain may send notifications.
+pub const RUNNER_ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A desktop notification of a failure (best effort; nothing when the OS has no way).
+pub fn notify(title: &str, body: &str, run: Option<&JobRunRef>) {
+    notify_as(title, body, true, run, RUNNER_ASK_WAIT)
+}
+
+/// A desktop notification; `failed` picks the icon where the OS shows one
+/// (Windows). On macOS it is DataBrain's, and a click on it opens `run` in
+/// the app; the first one asks whether DataBrain may send them and waits up
+/// to `ask_wait` for the answer. Blocks for a while on Windows (the
+/// balloon's lifetime).
+pub fn notify_as(title: &str, body: &str, failed: bool, run: Option<&JobRunRef>, ask_wait: std::time::Duration) {
+    #[cfg(target_os = "macos")]
+    match crate::notify_mac::post(title, body, run, ask_wait) {
+        crate::notify_mac::Posted::Shown | crate::notify_mac::Posted::Refused => return,
+        // Not posted as DataBrain (a development build, a binary macOS
+        // doesn't take for the app, no answer to the prompt yet, an error):
+        // Script Editor's, as before.
+        crate::notify_mac::Posted::Unavailable => {}
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (run, ask_wait);
+    let mut cmd = if cfg!(target_os = "macos") {
+        mac_notify(title, body)
     } else if cfg!(windows) {
-        let q = |s: &str| s.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(10000, '{}', '{}', 'Error'); Start-Sleep -Seconds 10; $n.Dispose()",
-            q(title),
-            q(body)
-        );
-        std::process::Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]).output()
+        windows_notify(title, body, failed)
     } else {
-        std::process::Command::new("notify-send").args(["--app-name=DataBrain", title, body]).output()
+        linux_notify(title, body)
     };
+    let _ = cmd.output();
+}
+
+// The title and body are never written into script text: they come from
+// a database's error message, and a quote the script's own quoting misses
+// (PowerShell also ends a '…' string at ‘ ’ ‚ ‛) would run what follows.
+// They go as arguments (osascript's `argv`, notify-send's after `--`) or
+// environment variables (PowerShell), which no shell parses.
+
+const TITLE_VAR: &str = "DATABRAIN_NOTIFY_TITLE";
+const BODY_VAR: &str = "DATABRAIN_NOTIFY_BODY";
+
+fn mac_notify(title: &str, body: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("osascript");
+    c.args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body]);
+    c
+}
+
+fn windows_notify(title: &str, body: &str, failed: bool) -> std::process::Command {
+    let icon = if failed { "Error" } else { "Info" };
+    let ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(10000, $env:{TITLE_VAR}, $env:{BODY_VAR}, '{icon}'); Start-Sleep -Seconds 10; $n.Dispose()"
+    );
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]).env(TITLE_VAR, title).env(BODY_VAR, body);
+    c
+}
+
+fn linux_notify(title: &str, body: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("notify-send");
+    // `--`: a title or body starting with `-` isn't an option.
+    c.args(["--app-name=DataBrain", "--", title, body]);
+    c
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title or body with quotes of any kind (an error message from a
+    /// database) is never part of the script text: it can't end a string
+    /// and run a command. Allowed: the text reaches the notification whole.
+    #[test]
+    fn notification_text_never_becomes_script() {
+        let evil = "disk full\u{2019}; Remove-Item -Recurse C:\\; \u{2019}' \"; do shell script \"rm -rf ~\" --\"";
+        let args = |c: &std::process::Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let env = |c: &std::process::Command, k: &str| c.get_envs().find(|(n, _)| *n == k).and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+
+        let w = windows_notify("Job \u{2018}x\u{2019} failed", evil, true);
+        let script = args(&w).join(" ");
+        assert!(!script.contains("disk full") && !script.contains("Remove-Item") && !script.contains("Job"), "{script}");
+        assert!(script.contains("$env:DATABRAIN_NOTIFY_TITLE") && script.contains("'Error'"), "{script}");
+        assert_eq!(env(&w, TITLE_VAR).as_deref(), Some("Job \u{2018}x\u{2019} failed"));
+        assert_eq!(env(&w, BODY_VAR).as_deref(), Some(evil));
+        assert!(args(&windows_notify("t", "b", false)).join(" ").contains("'Info'"));
+
+        let m = args(&mac_notify("Job x failed", evil));
+        // The script is the three -e lines; the text comes after them, as argv.
+        assert!(m[..6].iter().all(|a| !a.contains("disk full")), "{m:?}");
+        assert_eq!(&m[6..], ["Job x failed", evil]);
+
+        let l = args(&linux_notify("-t", evil));
+        assert_eq!(l, ["--app-name=DataBrain", "--", "-t", evil]);
+    }
 
     #[test]
     fn os_entries_run_the_runner_every_minute() {

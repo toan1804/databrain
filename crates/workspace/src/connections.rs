@@ -151,6 +151,29 @@ impl Workspace {
         rows.into_iter().collect()
     }
 
+    /// The saved connections of the workspace file at `path`, read without
+    /// opening it for writing: no migration, no maintenance, nothing written
+    /// (`dbr` checking a name while the app may have it open). `None` when
+    /// it can't be read so (another DataBrain version's schema, a file being
+    /// set up): the caller leaves the check to the app.
+    pub fn read_connections(path: &std::path::Path) -> Option<Vec<ConnectionProfile>> {
+        use rusqlite::{Connection, OpenFlags};
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        c.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
+        if usize::try_from(version).ok()? != Self::SCHEMA_VERSION {
+            return None;
+        }
+        let mut stmt = c
+            .prepare(
+                "SELECT id, name, config_json, color, env, folder_id, has_secret, created_at, updated_at, ai_policy_json \
+                 FROM connections ORDER BY sort_order, name COLLATE NOCASE",
+            )
+            .ok()?;
+        let rows = stmt.query_map([], connection_row).ok()?.collect::<rusqlite::Result<Vec<_>>>().ok()?;
+        rows.into_iter().collect::<Result<Vec<_>>>().ok()
+    }
+
     pub fn get_connection(&self, id: &str) -> Result<ConnectionProfile> {
         let c = self.conn.lock();
         c.query_row(
@@ -198,8 +221,11 @@ impl Workspace {
             ],
         )?;
         drop(c);
-        // Another server (or user): the cached explorer describes something else.
-        self.meta_check_identity(&p.id, &p.config)?;
+        // Another server (or user): the cached explorer describes something
+        // else, and what the AI may use was chosen for the old one.
+        if self.meta_check_identity(&p.id, &p.config)? {
+            tracing::info!(connection = %p.id, "points at another server: explorer cache, AI index and AI scope cleared");
+        }
         self.get_connection(&p.id)
     }
 
@@ -214,7 +240,6 @@ impl Workspace {
         if n == 0 {
             return Err(Error::NotFound(format!("connection {id}")));
         }
-        tx.execute("DELETE FROM kn_objects WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM kn_fts WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM kn_notes WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM kn_state WHERE connection_id = ?1", [id])?;
@@ -227,8 +252,11 @@ impl Workspace {
         tx.execute("DELETE FROM meta_schemas WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM meta_catalogs WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM meta_conn_state WHERE connection_id = ?1", [id])?;
+        tx.execute("DELETE FROM meta_views WHERE connection_id = ?1", [id])?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [crate::meta_cache::index_ask_key(id)])?;
         tx.execute("DELETE FROM ai_scope WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM ai_tables WHERE connection_id = ?1", [id])?;
+        tx.execute("DELETE FROM ai_kept WHERE connection_id = ?1", [id])?;
         tx.execute("UPDATE tabs SET connection_id = NULL WHERE connection_id = ?1", [id])?;
         tx.commit()?;
         Ok(())

@@ -3,13 +3,25 @@
 // merge by key; a missing table is created). Also the last step of
 // importing a CSV/Excel/Parquet file: query it, then load the result.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Loader2, Square, Upload } from "lucide-react";
-import { api, onLoadProgress, toError } from "../lib/api";
+import { api, toError } from "../lib/api";
+import { useLoads } from "../loadsStore";
 import type { LoadDryRun, LoadMode, LoadReport, ResultInfo } from "../lib/types";
 import { formatCount, uid } from "../lib/util";
 import { useStore } from "../store";
-import { DryRunReport, LoadTargetCheck, isKeyedMode, loadModesFor, loadResultAsking, loadTargetBlocked, useLoadTarget } from "./job/LoadFields";
+import { Warnings } from "./job/shared";
+import {
+  DryRunReport,
+  EmptyClearsField,
+  LoadTargetCheck,
+  emptiesWithoutRows,
+  isKeyedMode,
+  loadModesFor,
+  loadResultAsking,
+  loadTargetBlocked,
+  useLoadTarget,
+} from "./job/LoadFields";
 import { Modal } from "./ui";
 
 /** The table generated test data was made for (its output's SQL is `-- Test data for <table> (…)`). */
@@ -35,6 +47,7 @@ export function LoadIntoDialog({
   sql,
   outputName,
   connectionId,
+  tabId,
   onClose,
 }: {
   info: ResultInfo;
@@ -42,19 +55,39 @@ export function LoadIntoDialog({
   outputName?: string | null;
   /** Connection the rows came from: the default target for generated test data. */
   connectionId?: string;
+  /** The result's tab: an "every row" load runs its query again on that tab's session. */
+  tabId?: string;
   onClose: () => void;
 }) {
   const toast = useStore((s) => s.toast);
   const connections = useStore((s) => s.connections);
   const writable = useMemo(() => connections.filter((c) => !c.config.read_only), [connections]);
   const generated = testDataTable(sql) !== null;
-  const [target, setTarget] = useState((generated && writable.find((c) => c.id === connectionId)?.id) || (writable[0]?.id ?? ""));
+  const fieldId = useId();
+  // Generated test data goes back into the table it was made for, on its
+  // own connection. Any other result has no default: its own connection
+  // would offer its own table with Append (rows loaded twice), and the
+  // first in the list is nobody's choice.
+  const [target, setTarget] = useState((generated && writable.find((c) => c.id === connectionId)?.id) || "");
   const [table, setTable] = useState(() => suggestTable(sql, outputName));
   const [mode, setMode] = useState<LoadMode>("append");
   const [keys, setKeys] = useState<string[]>([]);
   const [create, setCreate] = useState(!generated);
+  const [emptyClears, setEmptyClears] = useState(false);
   const [dry, setDry] = useState<{ busy: boolean; report?: LoadDryRun }>({ busy: false });
-  const [run, setRun] = useState<{ id: string; done: number; total: number } | null>(null);
+  // The load running from this dialog: its progress comes through the loads
+  // store, which keeps following it if the dialog closes (the activity bar).
+  const [runId, setRunId] = useState<string | null>(null);
+  const run = useLoads((s) => (runId ? s.items.find((l) => l.id === runId && l.status === "running") : undefined)) ?? null;
+  // Left (closed, "Continue in background") while it runs: the bar shows it from now on.
+  const left = useRef(false);
+  useEffect(
+    () => () => {
+      left.current = true;
+      if (useLoads.getState().inDialog) useLoads.getState().setInDialog(null);
+    },
+    [],
+  );
   const [report, setReport] = useState<LoadReport | null>(null);
   const targetKind = connections.find((c) => c.id === target)?.config.kind;
   const modes = useMemo(() => loadModesFor(targetKind), [targetKind]);
@@ -64,19 +97,29 @@ export function LoadIntoDialog({
   }, [modes, mode]);
   const keyed = isKeyedMode(mode);
   const hint = modes.find((m) => m.mode === mode)?.hint;
-  const args = { target_connection_id: target, table, mode, key_columns: keyed ? keys : [], create_table: create, confirmed: false };
+  // A result cut short (row limit or memory): run its query again and stream every row (default).
+  const [everyRow, setEveryRow] = useState(info.truncated);
+  const streaming = info.truncated && everyRow;
+  const args = {
+    target_connection_id: target,
+    table,
+    mode,
+    key_columns: keyed ? keys : [],
+    create_table: create,
+    confirmed: false,
+    every_row: streaming,
+    empty_clears: emptiesWithoutRows(mode) && emptyClears,
+  };
   const targetCheck = useLoadTarget(target, table);
   const blocked = loadTargetBlocked(targetCheck, mode, create);
-  const ready = !!target && !!table.trim() && (!keyed || keys.length > 0) && !blocked;
+  // Not while the table is being checked: what it says (it exists and is
+  // dropped, or its columns don't fit) is what the user loads on.
+  const checking = targetCheck.status === "checking";
+  const ready = !!target && !!table.trim() && (!keyed || keys.length > 0) && !blocked && !checking;
   // A dry run is about the settings it was made with.
   const keyList = keys.join(",");
-  useEffect(() => setDry({ busy: false }), [target, table, mode, keyList, create]);
+  useEffect(() => setDry({ busy: false }), [target, table, mode, keyList, create, emptyClears]);
 
-  const runId = useRef<string | null>(null);
-  useEffect(() => {
-    const un = onLoadProgress((e) => e.load_id === runId.current && setRun((r) => (r ? { ...r, done: e.done, total: e.total } : r)));
-    return () => void un.then((f) => f());
-  }, []);
 
   const check = async () => {
     setDry({ busy: true });
@@ -89,28 +132,55 @@ export function LoadIntoDialog({
   };
   const load = async () => {
     const id = uid();
+    const loads = useLoads.getState();
+    // Asked while it shows here; "Continue in background" or closing hands it to the bar.
+    const shownHere = () => useLoads.getState().inDialog === id;
     try {
       // Progress and Stop once the load starts (after a production prompt).
-      const r = await loadResultAsking(info.id, args, id, () => {
-        runId.current = id;
-        setRun({ id, done: 0, total: info.total_rows });
-      });
+      const r = await loadResultAsking(
+        info.id,
+        args,
+        id,
+        () => {
+          loads.begin({ id, table, target: targetName || "the connection", total: streaming ? 0 : info.total_rows, tabId: streaming ? tabId : undefined });
+          // Not after the dialog was left: a start again (after a production
+          // prompt) would hide the load from the bar, its end with it.
+          if (!left.current) loads.setInDialog(id);
+          setRunId(id);
+        },
+        () => {
+          loads.dismiss(id);
+          setRunId(null);
+        },
+      );
       if (!r) return;
-      setReport(r);
-      toast(`Loaded ${formatCount(r.rows)} rows into ${table}`, "success");
+      const here = shownHere();
+      loads.finish(id, r.rows);
+      if (here) setReport(r);
     } catch (e) {
-      toast(toError(e).message, "error");
+      const err = toError(e);
+      const here = shownHere();
+      if (err.kind === "cancelled") loads.stopped(id);
+      else {
+        loads.fail(id, err.message);
+        if (here) toast(err.message, "error");
+      }
     } finally {
-      setRun(null);
-      runId.current = null;
+      setRunId(null);
     }
+  };
+  // Leave the dialog, keep the load: the activity bar follows it.
+  const toBackground = () => {
+    left.current = true;
+    useLoads.getState().setInDialog(null);
+    onClose();
   };
   const targetName = connections.find((c) => c.id === target)?.name ?? "";
 
   return (
     <Modal
       title="Load rows into a table"
-      onClose={() => !run && onClose()}
+      onClose={() => (run ? toBackground() : onClose())}
       width={520}
       footer={
         report ? (
@@ -118,9 +188,14 @@ export function LoadIntoDialog({
             Close
           </button>
         ) : run ? (
-          <button className="btn-ghost mr-auto" onClick={() => void api.cancelLoad(run.id)}>
-            <Square size={12} /> Stop
-          </button>
+          <>
+            <button className="btn-ghost mr-auto" onClick={() => useLoads.getState().cancel(run.id)} disabled={run.stopping}>
+              {run.stopping ? <Loader2 size={12} className="animate-spin" /> : <Square size={12} />} Stop
+            </button>
+            <button className="btn-ghost border border-line" onClick={toBackground} title="Close this dialog; the bar at the bottom shows the load until it ends">
+              Continue in background
+            </button>
+          </>
         ) : (
           <>
             <button className="btn-ghost mr-auto border border-line" disabled={!ready || dry.busy} onClick={() => void check()} title="Run the load on up to 1,000 rows and roll it back (or check each statement), keeping nothing">
@@ -129,8 +204,8 @@ export function LoadIntoDialog({
             <button className="btn-ghost" onClick={onClose}>
               Cancel
             </button>
-            <button className="btn-primary" disabled={!ready} onClick={() => void load()}>
-              <Upload size={13} /> Load {formatCount(info.total_rows)} rows
+            <button className="btn-primary" disabled={!ready} title={checking ? "Checking the table first…" : undefined} onClick={() => void load()}>
+              <Upload size={13} /> {streaming ? "Load every row" : `Load ${formatCount(info.total_rows)} rows`}
             </button>
           </>
         )
@@ -144,6 +219,7 @@ export function LoadIntoDialog({
             {report.deleted > 0 ? `, ${formatCount(report.deleted)} deleted` : ""}
             {report.transaction ? ", in one transaction" : ""}.
           </p>
+          <Warnings warnings={report.warnings} />
           {report.notices.map((n, i) => (
             <p key={i} className="text-[11.5px] text-muted">
               {n}
@@ -153,31 +229,45 @@ export function LoadIntoDialog({
       ) : (
         <div className="space-y-3 text-[12.5px]">
           {info.truncated && (
-            <p className="rounded-md bg-warning/10 px-2 py-1.5 text-[11.5px] text-warning">
-              The result stopped at {formatCount(info.total_rows)} rows (the row limit, or the memory a result may keep): only those are loaded. Raise the
-              row limit and run again, select fewer columns, or use a job, which loads every row when they fit.
-            </p>
+            <div className="space-y-1.5 rounded-md bg-warning/10 px-2 py-1.5 text-[11.5px]" role="radiogroup" aria-label="Rows to load">
+              <p className="text-warning">The result stopped at {formatCount(info.total_rows)} rows (the row limit, or the memory a result may keep).</p>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input type="radio" name="every-row" className="mt-0.5" checked={everyRow} onChange={() => setEveryRow(true)} />
+                <span>Every row: run the query again and write its rows as they arrive (they aren't all kept in memory)</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input type="radio" name="every-row" className="mt-0.5" checked={!everyRow} onChange={() => setEveryRow(false)} />
+                <span>Only the {formatCount(info.total_rows)} rows of the result</span>
+              </label>
+            </div>
           )}
           <div className="grid grid-cols-2 gap-2">
-            <label className="space-y-1">
-              <span className="block text-[11.5px] font-medium text-muted">Into connection</span>
-              <select className="field" value={target} onChange={(e) => setTarget(e.target.value)}>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldId}-target`} className="block text-[11.5px] font-medium text-muted">
+                Into connection
+              </label>
+              <select id={`${fieldId}-target`} className="field" value={target} onChange={(e) => setTarget(e.target.value)}>
                 {writable.length === 0 && <option value="">No connection allows writes</option>}
+                {writable.length > 0 && target === "" && <option value="">Choose a connection…</option>}
                 {writable.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
                   </option>
                 ))}
               </select>
-            </label>
-            <label className="space-y-1">
-              <span className="block text-[11.5px] font-medium text-muted">Table</span>
-              <input className="field font-mono" placeholder="schema.table" value={table} onChange={(e) => setTable(e.target.value)} />
-            </label>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldId}-table`} className="block text-[11.5px] font-medium text-muted">
+                Table
+              </label>
+              <input id={`${fieldId}-table`} className="field font-mono" placeholder="schema.table" value={table} onChange={(e) => setTable(e.target.value)} />
+            </div>
           </div>
-          <label className="block space-y-1">
-            <span className="block text-[11.5px] font-medium text-muted">Mode</span>
-            <select className="field" value={mode} onChange={(e) => setMode(e.target.value as LoadMode)}>
+          <div className="block space-y-1">
+            <label htmlFor={`${fieldId}-mode`} className="block text-[11.5px] font-medium text-muted">
+              Mode
+            </label>
+            <select id={`${fieldId}-mode`} className="field" value={mode} onChange={(e) => setMode(e.target.value as LoadMode)}>
               {modes.map((m) => (
                 <option key={m.mode} value={m.mode}>
                   {m.text}
@@ -185,7 +275,8 @@ export function LoadIntoDialog({
               ))}
             </select>
             {hint && <span className="block text-[11.5px] text-muted">{hint}</span>}
-          </label>
+          </div>
+          <EmptyClearsField mode={mode} checked={emptyClears} onChange={setEmptyClears} />
           {keyed && (
             <fieldset className="space-y-1">
               <legend className="text-[11.5px] font-medium text-muted">Key columns (identify a row)</legend>
@@ -212,10 +303,15 @@ export function LoadIntoDialog({
           {run && (
             <div className="space-y-1" role="status">
               <div className="flex items-center gap-2 text-[11.5px] text-muted">
-                <Loader2 size={12} className="animate-spin" /> Writing {formatCount(run.done)} of {formatCount(run.total)} rows…
+                <Loader2 size={12} className="animate-spin" /> Writing {formatCount(run.done)}
+                {run.total ? ` of ${formatCount(run.total)}` : ""} rows…
               </div>
               <div className="h-1.5 overflow-hidden rounded bg-hover">
-                <div className="h-full bg-accent transition-all" style={{ width: `${run.total ? Math.min(100, (run.done / run.total) * 100) : 0}%` }} />
+                {run.total ? (
+                  <div className="h-full bg-accent transition-all" style={{ width: `${Math.min(100, (run.done / run.total) * 100)}%` }} />
+                ) : (
+                  <div className="h-full w-1/3 animate-pulse bg-accent" />
+                )}
               </div>
             </div>
           )}

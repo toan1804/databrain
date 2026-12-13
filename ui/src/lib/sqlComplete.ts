@@ -3,8 +3,9 @@
 // and `schema.` / `alias.` paths. Pure logic over a metadata provider (tested
 // without CodeMirror); see components/sqlAssist.ts for the editor adapter.
 import type { ConnectorKind, DbObject, SchemaInfo } from "./types";
-import { mayHaveCatalog, schemaLabel } from "./catalog";
-import { traitsOf } from "./sourceTraits";
+import { duckFilesPrefix, mayHaveCatalog, schemaLabel } from "./catalog";
+import { type SourceTraits, traitsOf } from "./sourceTraits";
+import { blankLiterals, lexOptionsFor } from "./sqlText";
 import { quoteIdent } from "./util";
 
 export interface MetaProvider {
@@ -31,6 +32,8 @@ export interface MetaProvider {
   packageMembers?(schema: string, pkg: string): Promise<DbObject[]>;
   /** Extra virtual tables, e.g. DuckDB `results.<output>`. */
   virtualTables?(): { schema: string; name: string; columns: string[] }[];
+  /** The columns of a CTE of the statement, when known (a combined query's part); asks no server. */
+  cteColumns?(name: string): Promise<string[] | undefined> | string[] | undefined;
 }
 
 export type OptionType = "keyword" | "function" | "procedure" | "package" | "table" | "view" | "column" | "schema" | "catalog" | "alias";
@@ -83,36 +86,13 @@ const EXPR_KEYWORDS = new Set(["select", "where", "on", "and", "or", "by", "havi
 
 // ------------------------------------------------------------------ lexing
 
-/** Replace strings and comments with spaces (offsets preserved). */
-export function blankLiterals(sql: string): string {
-  let out = "";
-  let i = 0;
-  while (i < sql.length) {
-    const c = sql[i];
-    const n = sql[i + 1];
-    if (c === "-" && n === "-") {
-      const j = sql.indexOf("\n", i);
-      const end = j < 0 ? sql.length : j;
-      out += " ".repeat(end - i);
-      i = end;
-    } else if (c === "/" && n === "*") {
-      const j = sql.indexOf("*/", i + 2);
-      const end = j < 0 ? sql.length : j + 2;
-      out += sql.slice(i, end).replace(/[^\n]/g, " ");
-      i = end;
-    } else if (c === "'") {
-      let j = i + 1;
-      while (j < sql.length && !(sql[j] === "'" && sql[j + 1] !== "'")) j += sql[j] === "'" ? 2 : 1;
-      const end = Math.min(sql.length, j + 1);
-      out += " ".repeat(end - i);
-      i = end;
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
+/** Whether this database reads `\` as an escape inside `'…'` (MySQL, BigQuery, ClickHouse…). */
+export function backslashEscapes(kind: ConnectorKind): boolean {
+  return (traitsOf(kind) as { syntax?: SourceTraits["syntax"] }).syntax?.backslash_escapes === true;
 }
+
+// The lexer is shared with the rest of the UI (lib/sqlText.ts).
+export { blankLiterals } from "./sqlText";
 
 /** [start, end) of the statement around `pos` (split on `;`). */
 export function statementBounds(clean: string, pos: number): [number, number] {
@@ -192,6 +172,89 @@ export function tableRefs(stmt: string): TableRef[] {
     }
   }
   return out;
+}
+
+/** Words that end an expression but never name it (`CASE … END`, `x IS NULL`). */
+const NOT_A_NAME = new Set(["end", "null", "true", "false", "asc", "desc", "and", "or", "not", "distinct", "all"]);
+/** Words after which the next one is an operand, not a name (`a AND b`; `AT TIME ZONE x` apart). */
+const OPERAND_AFTER = new Set(["and", "or", "not", "is", "in", "like", "ilike", "between", "when", "then", "else", "case", "interval", "distinct"]);
+
+/** Clause words that end a select list or a FROM list at the top level. */
+const CLAUSE = /\b(select|from|where|group|order|limit|union|intersect|except|having|qualify|window|into|fetch|offset)\b/gi;
+
+/**
+ * The columns a query gives, read from its text (a combined query's part):
+ * the names in its top-level select list (an alias, else a column's last
+ * name; an expression without a name is left out), or, for `SELECT * FROM
+ * t`, the table it reads (`star`). `null` when neither can be told.
+ */
+export function selectListColumns(sql: string, kind: ConnectorKind): { columns: string[] } | { star: string[] } | null {
+  const clean = blankLiterals(sql, lexOptionsFor(kind));
+  // Quoted names hidden too, for finding the structure (`"order"` is no ORDER BY).
+  const bare = clean.replace(/"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]/g, (m) => "x".repeat(m.length));
+  // Top-level clause words, in order.
+  const words: { at: number; end: number; word: string }[] = [];
+  let depth = 0;
+  for (const m of bare.matchAll(new RegExp(`[()]|${CLAUSE.source}`, "gi"))) {
+    if (m[0] === "(") depth++;
+    else if (m[0] === ")") depth--;
+    else if (depth === 0) words.push({ at: m.index, end: m.index + m[0].length, word: m[0].toLowerCase() });
+  }
+  const sel = words.findIndex((w) => w.word === "select");
+  if (sel < 0) return null;
+  const from = words[sel].end;
+  const next = words[sel + 1];
+  const to = next?.at ?? clean.length;
+  const fromList = next?.word === "from" ? [next.end, words[sel + 2]?.at ?? clean.length] : null;
+  // The list's items, split at its top-level commas.
+  const items: [number, number][] = [];
+  let d = 0;
+  let at = from;
+  for (let i = from; i < to; i++) {
+    const c = bare[i];
+    if (c === "(") d++;
+    else if (c === ")") d--;
+    else if (c === "," && d === 0) {
+      items.push([at, i]);
+      at = i + 1;
+    }
+  }
+  items.push([at, to]);
+  const path = new RegExp(`^${IDENT}(?:\\s*\\.\\s*${IDENT})*(?:\\s*::\\s*[\\w ]+(?:\\([\\d,\\s]*\\))?)?$`);
+  const named = new RegExp(`(?:\\bas\\s+|[\\w)\\]"\`]\\s+)(${IDENT})$`, "i");
+  const columns: string[] = [];
+  for (const [a, b] of items) {
+    let t = clean.slice(a, b).trim();
+    if (a === from) t = t.replace(/^(?:distinct\s+on\s*\([^)]*\)|distinct|all)\s+/i, "").replace(/^top\s+\d+(?:\s+percent)?\s+/i, "");
+    if (!t) continue;
+    if (t === "*") {
+      if (items.length > 1 || !fromList) return null;
+      const list = clean.slice(fromList[0], fromList[1]);
+      const refs = tableRefs(`from ${list}`);
+      return refs.length === 1 && !/\bjoin\b|,/i.test(bare.slice(fromList[0], fromList[1])) ? { star: refs[0].parts } : null;
+    }
+    if (/\.\s*\*$/.test(t)) return null;
+    // `… AS name`: always its name (a cast before it too: `x::int AS y`).
+    const as = new RegExp(`\\bas\\s+(${IDENT})$`, "i").exec(t);
+    if (as) {
+      columns.push(unquote(as[1]));
+      continue;
+    }
+    if (path.test(t)) {
+      // `t.col` or `col::type`: the column's own name.
+      const ps = splitPath(t.replace(/\s*::.*$/, "").replace(/\s*\.\s*/g, "."));
+      columns.push(unquote(ps[ps.length - 1]));
+      continue;
+    }
+    const m = named.exec(t);
+    if (!m || NOT_A_NAME.has(m[1].toLowerCase())) continue;
+    // `a AND b`, `x AT TIME ZONE z`: an operand, not a name (`AS b` always is one).
+    const before = t.slice(0, m.index + m[0].length - m[1].length).trimEnd();
+    const word = /(\w+)$/.exec(before)?.[1]?.toLowerCase();
+    if ((word && OPERAND_AFTER.has(word)) || /\bat\s+time$/i.test(before)) continue;
+    columns.push(unquote(m[1]));
+  }
+  return columns.length ? { columns } : null;
 }
 
 /** Names defined as CTEs (`WITH name AS (`). */
@@ -312,7 +375,9 @@ function findSchema(p: MetaProvider, written: string[]): SchemaInfo | undefined 
   if (written.length !== 1) return undefined;
   const def = defaultSchema(schemas);
   const byLabel = schemas.filter((s) => eq(schemaLabel(s), written[0]) || eq(s.name, written[0]));
-  return byLabel.find((s) => s.catalog && def?.catalog && s.catalog === def.catalog) ?? byLabel[0];
+  const found = byLabel.find((s) => s.catalog && def?.catalog && s.catalog === def.catalog) ?? byLabel[0];
+  // DuckDB reads `catalog.table` as the catalog's `main` (attached files: `files.sales`).
+  return found ?? (p.kind === "duckdb" ? schemas.find((s) => eq(s.name, `${written[0]}.main`)) : undefined);
 }
 
 /** Resolve a table reference to (schema id, table) using known metadata. */
@@ -336,6 +401,10 @@ async function columnsFor(
   p: MetaProvider,
   parts: string[],
 ): Promise<{ table: string; columns: string[]; roles?: Record<string, string>; comments?: Record<string, string> } | undefined> {
+  if (parts.length === 1 && p.cteColumns) {
+    const cte = await p.cteColumns(parts[0]);
+    if (cte) return { table: parts[0], columns: cte };
+  }
   const virt = p.virtualTables?.() ?? [];
   const last = parts[parts.length - 1].toLowerCase();
   const v = virt.find((t) => t.name.toLowerCase() === last && (parts.length === 1 || parts[parts.length - 2].toLowerCase() === t.schema.toLowerCase()));
@@ -355,7 +424,8 @@ export function tableApply(p: MetaProvider, o: DbObject): string {
   const k = p.kind;
   const def = defaultSchema(p.schemas());
   const known = (p.schemas() ?? []).find((s) => s.name === o.schema);
-  if (k === "duckdb" && o.schema.endsWith(".files")) return `files.${quoteIdent(k, o.name)}`;
+  const files = k === "duckdb" ? duckFilesPrefix(o.schema) : null;
+  if (files) return `${files}.${quoteIdent(k, o.name)}`;
   if (k === "duckdb" && o.schema === "results.main") return `results.${quoteIdent(k, o.name)}`;
   let parts: string[];
   if (threeLevel(k) && (known?.catalog || o.schema.includes("."))) {
@@ -491,7 +561,7 @@ export async function completeSql(doc: string, pos: number, provider: MetaProvid
   // Read the schema list once per request (it is consulted per table option).
   const schemaList = provider.schemas();
   const p: MetaProvider = { ...provider, schemas: () => schemaList };
-  const clean = blankLiterals(doc);
+  const clean = blankLiterals(doc, lexOptionsFor(provider.kind));
   // Inside a string or comment: no completion.
   if (clean[pos - 1] === " " && doc[pos - 1] !== " " && doc[pos - 1] !== "\n" && doc[pos - 1] !== "\t") return null;
   const [s0] = statementBounds(clean, pos);
@@ -501,7 +571,20 @@ export async function completeSql(doc: string, pos: number, provider: MetaProvid
 
   // Current token: dotted path ending at the cursor.
   let start = pos;
-  while (start > s0 && /[\w$."`[\]]/.test(clean[start - 1])) start--;
+  while (start > s0) {
+    const c = clean[start - 1];
+    // A quoted part as a whole: it may hold spaces (`"my schema".`).
+    const open = c === '"' || c === "`" ? c : c === "]" ? "[" : null;
+    if (open && start - 1 > s0) {
+      const at = clean.lastIndexOf(open, start - 2);
+      if (at >= s0 && !clean.slice(at, start).includes("\n")) {
+        start = at;
+        continue;
+      }
+    }
+    if (!/[\w$."`[\]]/.test(c)) break;
+    start--;
+  }
   let token = clean.slice(start, pos);
   if (!PATH_RE.test(token)) {
     // Keep only the trailing simple word.
@@ -635,7 +718,9 @@ export async function completeSql(doc: string, pos: number, provider: MetaProvid
       const r = refs[i];
       opts.push({ label: r.alias ?? r.parts[r.parts.length - 1], type: "alias", detail: r.alias ? r.parts.join(".") : "table", apply: `${quoteIdent(k, r.alias ?? r.parts[r.parts.length - 1])}.`, reopen: true, boost: 4 });
     });
-    opts.push(...kw(fns, typed, 2, "function").map((f) => ({ ...f, apply: `${f.label}(` })));
+    // ClickHouse function names are case-sensitive (`toDate`, `countIf`): inserted as they are written, whatever case was typed.
+    const fnOptions = k === "clickhouse" ? fns.map((w): SqlOption => ({ label: w, type: "function", boost: 2 })) : kw(fns, typed, 2, "function");
+    opts.push(...fnOptions.map((f) => ({ ...f, apply: `${f.label}(` })));
     // The connection's own functions and packages (procedures can't be used in SQL).
     if (typed.length >= 1 && p.routines) {
       for (const o of await p.routines(null, typed)) if (o.kind !== "procedure") opts.push(routineOption(p, o, routineApply(p, o), 1));

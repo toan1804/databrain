@@ -8,12 +8,16 @@ import { relativeTime } from "../lib/util";
 import { useStore } from "../store";
 import { useAi } from "../aiStore";
 import { ComboInput, Modal } from "./ui";
+import { AiQueryLimitSettings } from "./AiQueryLimitSettings";
+import { TraceSettings } from "./TraceSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { EditorSettings } from "./EditorSettings";
 import { UsageDetails } from "./ProviderUsage";
 import { DuckdbEngineSettings } from "./DuckdbEngine";
 import { UpdateSettings } from "./UpdateBanner";
 import { BackgroundJobsSettings } from "./BackgroundJobsSettings";
+import { DbrCommandSettings } from "./DbrCommandSettings";
+import { ResultsMemorySettings } from "./ResultsMemorySettings";
 
 export const PROVIDER_KINDS: { kind: ProviderKind; label: string; base: string; auth: ProviderAuth[]; model: string; hint?: string }[] = [
   {
@@ -106,7 +110,12 @@ export function SettingsDialog() {
           {section === "queries" && <Queries />}
           {section === "jobs" && <BackgroundJobsSettings />}
           {section === "duckdb" && <DuckdbEngineSettings />}
-          {section === "terminal" && <TerminalSettings />}
+          {section === "terminal" && (
+            <>
+              <DbrCommandSettings />
+              <TerminalSettings />
+            </>
+          )}
           {section === "security" && <CredentialStore />}
           {section === "mcp" && <Mcp />}
           {section === "audit" && <Audit />}
@@ -149,8 +158,11 @@ function Queries() {
         connection session (the query keeps running) and lists ways to make it cheaper above the result. Faster queries get no tips. 0 turns
         tips off.
       </p>
+      <AiQueryLimitSettings />
+      <TraceSettings />
       <ConnectTimeout />
       <IdleDisconnect />
+      <ResultsMemorySettings />
       <h3 className="pt-3 text-[13px] font-medium">History</h3>
       <HistoryRetention
         setting="history_retention_days"

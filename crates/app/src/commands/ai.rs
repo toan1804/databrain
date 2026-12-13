@@ -101,6 +101,42 @@ pub(crate) async fn ai_session_messages(state: State<'_, AppState>, session_id: 
     ai_api::session_messages(&state, &session_id)
 }
 
+/// A conversation's turns' traces, in order (MCP: `session_id` is the trace's id).
+#[tauri::command]
+pub(crate) async fn ai_traces(state: State<'_, AppState>, session_id: String) -> R<Vec<databrain_workspace::AiTrace>> {
+    Ok(state.workspace.ai_traces_of_session(&session_id)?)
+}
+
+/// MCP servers' traces (one per server process), newest first.
+#[tauri::command]
+pub(crate) async fn ai_mcp_traces(state: State<'_, AppState>) -> R<Vec<databrain_workspace::AiTrace>> {
+    Ok(state.workspace.ai_mcp_traces(100)?)
+}
+
+/// One trace (an MCP server's, read again while it runs).
+#[tauri::command]
+pub(crate) async fn ai_trace(state: State<'_, AppState>, trace_id: String) -> R<Option<databrain_workspace::AiTrace>> {
+    Ok(state.workspace.ai_trace(&trace_id)?)
+}
+
+/// A page of a trace's steps (the newest 200 before `before_seq`).
+#[tauri::command]
+pub(crate) async fn ai_trace_steps(state: State<'_, AppState>, trace_id: String, before_seq: Option<u32>) -> R<Vec<databrain_workspace::AiTraceStep>> {
+    Ok(state.workspace.ai_trace_steps(&trace_id, before_seq, databrain_workspace::ai_trace::STEPS_PAGE)?)
+}
+
+/// The queries a trace step ran (their history entries).
+#[tauri::command]
+pub(crate) async fn ai_step_history(state: State<'_, AppState>, step_id: i64) -> R<Vec<databrain_workspace::HistoryEntry>> {
+    Ok(state.workspace.history_of_ai_step(step_id)?)
+}
+
+#[tauri::command]
+pub(crate) async fn ai_leave_session(state: State<'_, AppState>, id: String) -> R<()> {
+    ai_api::leave_session(&state, &id);
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn ai_delete_session(state: State<'_, AppState>, id: String) -> R<()> {
     ai_api::delete_session(&state, &id)
@@ -120,6 +156,16 @@ pub(crate) async fn mcp_config() -> R<serde_json::Value> {
 #[tauri::command]
 pub(crate) async fn kn_get(state: State<'_, AppState>, connection_id: String) -> R<ai_api::KnowledgeView> {
     ai_api::knowledge(&state, &connection_id)
+}
+
+#[tauri::command]
+pub(crate) async fn kn_table_notes(state: State<'_, AppState>, connection_id: String, schema: String, name: String) -> R<ai_api::TableNotes> {
+    ai_api::table_notes(&state, &connection_id, &schema, &name)
+}
+
+#[tauri::command]
+pub(crate) async fn check_sample_sql(state: State<'_, AppState>, connection_id: String, sql: String) -> R<()> {
+    ai_api::check_sample_sql(&state, &connection_id, &sql)
 }
 
 #[tauri::command]
@@ -201,6 +247,17 @@ pub(crate) async fn hint_layouts(state: State<'_, AppState>, connection_id: Stri
 }
 
 #[tauri::command]
+pub(crate) async fn type_hints(
+    state: State<'_, AppState>,
+    connection_id: String,
+    written: String,
+    bound: Option<String>,
+    result: Vec<databrain_connector_core::sql::TypedColumn>,
+) -> R<databrain_connector_core::sql::TypeHints> {
+    ai_api::type_hints(&state, &connection_id, &written, bound.as_deref(), result).await
+}
+
+#[tauri::command]
 pub(crate) async fn kn_check_target(state: State<'_, AppState>, connection_id: String, target: String) -> R<ai_api::TargetCheck> {
     Ok(ai_api::check_target(&state, &connection_id, &target).await)
 }
@@ -223,9 +280,4 @@ pub(crate) async fn kn_read_notes_file(state: State<'_, AppState>, connection_id
 #[tauri::command]
 pub(crate) async fn kn_import_notes(state: State<'_, AppState>, connection_id: String, actions: Vec<databrain_workspace::ImportAction>) -> R<usize> {
     ai_api::import_notes(&state, &connection_id, actions).await
-}
-
-#[tauri::command]
-pub(crate) async fn kn_clear(state: State<'_, AppState>, connection_id: String) -> R<()> {
-    ai_api::clear_knowledge(&state, &connection_id)
 }

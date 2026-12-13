@@ -10,10 +10,10 @@ use std::sync::Arc;
 use databrain_auth::{SecretRef, SecretStore};
 use databrain_connector_core::sql::{split_statements, statement_at};
 use databrain_connector_core::{ConnectionConfig, ConnectorInfo, ConnectorKind, ConnectorRegistry, DbObject, ObjectDetail, SchemaInfo};
-use databrain_export::{ExportOptions, export_file, export_to_string};
-use databrain_query_engine::{EngineError, EventHub, EventSink, QueryEngine, Result, RunRequest, RunResponse, TestResult};
+use databrain_export::{ExportOptions, export_to_string};
+use databrain_query_engine::{EngineError, EventHub, EventSink, Lane, QueryEngine, Result, RunRequest, RunResponse, TestResult};
 use databrain_result_store::{ColumnStats, FindResult, Page, ResultInfo, ResultStore, ViewSpec};
-use databrain_workspace::{ConnectionProfile, Folder, FolderKind, HistoryEntry, HistoryQuery, SavedQuery, TabState, Workspace};
+use databrain_workspace::{ConnectionProfile, Folder, FolderKind, HistoryEntry, HistoryQuery, SavedQuery, SessionRole, TabState, Workspace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,8 @@ mod lineage;
 mod outputs;
 mod queries;
 mod results;
+mod running;
+mod trace_export;
 pub use connections::*;
 pub use drivers::*;
 pub use explorer::*;
@@ -35,6 +37,8 @@ pub use lineage::*;
 pub use outputs::*;
 pub use queries::*;
 pub use results::*;
+pub use running::*;
+pub use trace_export::*;
 
 /// Largest page the grid may request at once.
 const MAX_PAGE: usize = 5_000;
@@ -213,7 +217,7 @@ fn invalid(msg: impl Into<String>) -> EngineError {
 }
 
 /// Run CPU-heavy work off the async runtime threads.
-async fn blocking<T, F>(f: F) -> Result<T>
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,

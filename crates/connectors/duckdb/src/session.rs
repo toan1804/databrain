@@ -7,7 +7,7 @@ use databrain_connector_core::{
     quote_literal,
 };
 
-use crate::database::{FileConn, Loaded};
+use crate::database::FileConn;
 use crate::error::{map_err, sandbox_hint};
 use crate::exec::run;
 use crate::outputs::RESULTS_SCHEMA_ID;
@@ -16,8 +16,6 @@ pub struct DuckSession {
     pub(crate) conn: Arc<Mutex<FileConn>>,
     pub(crate) interrupt: Arc<duckdb::InterruptHandle>,
     pub(crate) outputs: Option<Arc<ExternalTablesSlot>>,
-    /// Output tables loaded in the database: lowercase name → version key.
-    pub(crate) loaded: Arc<Loaded>,
     /// Runs in a sealed instance (see [`seal`](crate::sandbox::seal)).
     pub(crate) sandboxed: bool,
     /// The session's connection is to a database file other sessions share.
@@ -25,6 +23,52 @@ pub struct DuckSession {
     /// Transactions, followed from the statements run: the driver's
     /// `is_autocommit()` always says yes.
     pub(crate) state: Arc<databrain_connector_core::conn_state::ConnState>,
+    /// Which statement holds the connection (see [`Running`]).
+    pub(crate) running: Arc<Running>,
+}
+
+/// Which statement holds the connection, so Stop interrupts only its own
+/// statement: DuckDB's interrupt stops whatever runs on the connection, so a
+/// Stop for a statement still waiting for it stopped the one running (and
+/// the stopped one then ran), and a Stop whose watcher ran late could reach
+/// the next statement.
+#[derive(Default)]
+pub(crate) struct Running {
+    current: Mutex<u64>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Running {
+    /// A new statement's number (never 0).
+    fn ticket(&self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Statement `id` holds the connection (called with the connection's
+    /// lock held) until the returned guard drops.
+    fn start(self: &Arc<Self>, id: u64) -> RunningGuard {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = id;
+        RunningGuard(self.clone(), id)
+    }
+
+    /// Run `f` (the interrupt) only while statement `id` holds the connection.
+    fn interrupt_if(&self, id: u64, f: impl FnOnce()) {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == id {
+            f();
+        }
+    }
+}
+
+pub(crate) struct RunningGuard(Arc<Running>, u64);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut current = self.0.current.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == self.1 {
+            *current = 0;
+        }
+    }
 }
 
 impl DuckSession {
@@ -89,13 +133,102 @@ impl Session for DuckSession {
         self.strings("select 1".into(), vec![]).await.map(|_| ())
     }
 
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream> {
-        self.state.observe(sql, ConnectorKind::Duckdb);
+    /// The appender: the rows go into a temporary table of their own types
+    /// (the appender converts nothing, so its types must match), then one
+    /// `INSERT INTO table (columns) SELECT …` converts each value with
+    /// DuckDB's casts, as an INSERT's literals are; the temporary table is
+    /// dropped. In the load's transaction when it has one.
+    async fn append_rows(
+        &self,
+        table: &str,
+        columns: &[String],
+        batch: databrain_connector_core::arrow::array::RecordBatch,
+        cancel: databrain_connector_core::CancellationToken,
+    ) -> Result<Option<u64>> {
+        use databrain_connector_core::arrow::datatypes::{Field, Schema};
+        if batch.num_rows() == 0 {
+            return Ok(Some(0));
+        }
+        let n = batch.num_rows() as u64;
+        // Columns `c0`, `c1`, …: the rows' own names may clash or need quoting.
+        let normal = crate::outputs::normalize_for_duckdb(&batch)?;
+        let renamed = Arc::new(Schema::new(
+            normal.schema().fields().iter().enumerate().map(|(i, f)| Field::new(format!("c{i}"), f.data_type().clone(), true)).collect::<Vec<_>>(),
+        ));
+        let rows = databrain_connector_core::arrow::array::RecordBatch::try_new(renamed.clone(), normal.columns().to_vec())
+            .map_err(|e| ConnectorError::internal(e.to_string()))?;
+        let rows = crate::outputs::to_arrow58(&rows)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = format!("databrain_append_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let defs = renamed.fields().iter().map(|f| format!("{} {}", f.name(), crate::outputs::duck_type(f.data_type()))).collect::<Vec<_>>().join(", ");
+        let target_cols = columns.iter().map(|c| databrain_connector_core::quote_ident(ConnectorKind::Duckdb, c)).collect::<Vec<_>>().join(", ");
+        let source_cols = (0..columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+        let insert = format!(
+            "INSERT INTO {} ({target_cols}) SELECT {source_cols} FROM temp.main.{temp}",
+            databrain_connector_core::quote_path(ConnectorKind::Duckdb, table)
+        );
+        let interrupt = self.interrupt.clone();
+        let watch = cancel.clone();
+        let stop = tokio::spawn(async move {
+            watch.cancelled().await;
+            interrupt.interrupt();
+        });
+        let r = self
+            .with_conn(move |c| {
+                c.execute_batch(&format!("CREATE TEMP TABLE {temp} ({defs})")).map_err(map_err)?;
+                let run = || -> Result<()> {
+                    {
+                        let mut app = c.appender_to_catalog_and_db(&temp, "temp", "main").map_err(map_err)?;
+                        app.append_record_batch(rows).map_err(map_err)?;
+                        app.flush().map_err(map_err)?;
+                    }
+                    c.execute_batch(&insert).map_err(map_err)
+                };
+                let r = run();
+                let _ = c.execute_batch(&format!("DROP TABLE IF EXISTS temp.main.{temp}"));
+                r
+            })
+            .await;
+        stop.abort();
+        if cancel.is_cancelled() {
+            return Err(ConnectorError::cancelled());
+        }
+        r.map(|()| Some(n))
+    }
+
+    fn append_rows_possible(&self) -> bool {
+        true
+    }
+
+    /// The pairs DuckDB's casts convert differently from an INSERT's
+    /// literal ([`appender_refused`]), from the table's column types.
+    async fn append_rows_refused(
+        &self,
+        table: &str,
+        columns: &[String],
+        schema: &databrain_connector_core::arrow::datatypes::SchemaRef,
+    ) -> Result<Option<String>> {
+        let sql = format!("DESCRIBE SELECT * FROM {}", databrain_connector_core::quote_path(ConnectorKind::Duckdb, table));
+        let types: Vec<(String, String)> =
+            self.strings(sql, vec![]).await?.into_iter().filter_map(|r| Some((r.first()?.clone()?, r.get(1)?.clone()?))).collect();
+        for (f, c) in schema.fields().iter().zip(columns) {
+            // DuckDB's names are case-insensitive.
+            let target = types.iter().find(|(n, _)| n == c).or_else(|| types.iter().find(|(n, _)| n.eq_ignore_ascii_case(c)));
+            if let Some(why) = target.and_then(|(_, t)| appender_refused(f, t)) {
+                return Ok(Some(format!("{c}: {why}")));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
+        let sql = stmt.sql();
+        let state = self.state.clone();
         let (tx, stream) = QueryStream::channel(4);
         let conn = self.conn.clone();
         let sql = sql.to_string();
         let (cancel, interrupt) = (opts.cancel.clone(), self.interrupt.clone());
-        let (outputs, loaded) = (self.outputs.clone(), self.loaded.clone());
+        let outputs = self.outputs.clone();
         let sandboxed = self.sandboxed;
         let shared = self.shared;
         let done = tokio_util::sync::CancellationToken::new();
@@ -106,11 +239,14 @@ impl Session for DuckSession {
         // alive until this task ends; `biased` checks `done` first so a query
         // that already finished is never interrupted.
         let keepalive = conn.clone();
+        // Interrupted only while this statement holds the connection.
+        let (running, id) = (self.running.clone(), self.running.ticket());
+        let watch = running.clone();
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = done.cancelled() => {}
-                _ = cancel.cancelled() => interrupt.interrupt(),
+                _ = cancel.cancelled() => watch.interrupt_if(id, || interrupt.interrupt()),
             }
             drop(keepalive);
         });
@@ -120,7 +256,16 @@ impl Session for DuckSession {
                 tx.blocking_send(Err(ConnectorError::internal("lock poisoned")));
                 return;
             };
-            if let Err(e) = run(&g, &sql, &opts, &tx, outputs.as_deref(), &loaded, shared) {
+            // Ends (before the connection is let go) when the statement does.
+            let _running = running.start(id);
+            // Stopped while it waited for the connection: it doesn't run.
+            if opts.cancel.is_cancelled() {
+                tx.blocking_send(Err(ConnectorError::cancelled()));
+                return;
+            }
+            // Followed as it runs (a statement stopped before it ran changes nothing).
+            state.observe(&sql, ConnectorKind::Duckdb);
+            if let Err(e) = run(&g, &sql, &opts, &tx, outputs.as_deref(), shared, sandboxed) {
                 let e = if opts.cancel.is_cancelled() {
                     ConnectorError::cancelled()
                 } else if sandboxed {
@@ -141,7 +286,7 @@ impl Session for DuckSession {
                  from duckdb_schemas() \
                  where (not internal or (schema_name = 'main' and database_name not in ('system', 'temp'))) \
                    and schema_name <> 'pg_catalog' and database_name <> 'results' \
-                 order by database_name = current_database() desc, schema_name = 'files' desc, 1, 2"
+                 order by database_name = current_database() desc, database_name in ('files', 'attached_files') desc, 1, 2"
                     .into(),
                 vec![],
             )
@@ -258,7 +403,11 @@ impl Session for DuckSession {
                 })
             })
             .chain(self.output_objects())
-            .filter(|o| databrain_connector_core::object_matches(query, &o.schema, &o.name))
+            // `files.sales` names the `files` catalog's `main` too, as DuckDB reads it.
+            .filter(|o| {
+                databrain_connector_core::object_matches(query, &o.schema, &o.name)
+                    || o.schema.strip_suffix(".main").is_some_and(|cat| databrain_connector_core::object_matches(query, cat, &o.name))
+            })
             .collect();
         databrain_connector_core::rank_matches(query, &mut hits, limit);
         Ok(hits)
@@ -350,26 +499,41 @@ impl Session for DuckSession {
             let columns = self.output_columns().into_iter().find(|t| t.table == name).map(|t| t.columns).unwrap_or_default();
             return Ok(ObjectDetail { object, columns, ddl: None, foreign_keys: vec![] });
         }
-        let object = self
-            .list_objects(schema)
-            .await?
-            .into_iter()
-            .filter(|o| o.name == name)
-            .min_by_key(|o| !o.kind.is_relation())
-            .ok_or_else(|| ConnectorError::query(format!("object not found: {schema}.{name}")))?;
-        let columns = self.columns(schema, Some(name)).await?.into_iter().next().map(|t| t.columns).unwrap_or_default();
+        // The table or view by name with its DDL, in one query (not the
+        // schema's every table, view, sequence and macro); another object
+        // (a sequence, a macro) from the listing.
         let (db, sch) = schema.split_once('.').unwrap_or((schema, "main"));
-        let ddl = self
+        let row = self
             .strings(
-                "select sql from duckdb_tables() where database_name = ? and schema_name = ? and table_name = ? \
-                 union all select sql from duckdb_views() where database_name = ? and schema_name = ? and view_name = ?"
+                "select 'table', comment, estimated_size::varchar, sql from duckdb_tables() where database_name = ? and schema_name = ? and table_name = ? \
+                 union all select 'view', comment, null, sql from duckdb_views() where database_name = ? and schema_name = ? and view_name = ? and not internal"
                     .into(),
                 vec![db.into(), sch.into(), name.into(), db.into(), sch.into(), name.into()],
             )
             .await?
             .into_iter()
-            .next()
-            .and_then(|r| r[0].clone());
+            .next();
+        let (object, ddl) = match row {
+            Some(r) => (
+                DbObject {
+                    schema: schema.to_string(),
+                    name: name.to_string(),
+                    kind: if r[0].as_deref() == Some("view") { ObjectKind::View } else { ObjectKind::Table },
+                    comment: r[1].clone().filter(|c| !c.is_empty()),
+                    row_estimate: r[2].as_deref().and_then(|n| n.parse().ok()),
+                },
+                r[3].clone(),
+            ),
+            None => (
+                self.list_objects(schema)
+                    .await?
+                    .into_iter()
+                    .find(|o| o.name == name)
+                    .ok_or_else(|| ConnectorError::query(format!("object not found: {schema}.{name}")))?,
+                None,
+            ),
+        };
+        let columns = self.columns(schema, Some(name)).await?.into_iter().next().map(|t| t.columns).unwrap_or_default();
         Ok(ObjectDetail { object, columns, ddl, foreign_keys: vec![] })
     }
 
@@ -412,6 +576,33 @@ impl DuckSession {
     }
 }
 
+/// Why a value of Arrow type `source` doesn't go through the appender into
+/// a column of DuckDB type `target`: the appender's cast would write
+/// something other than the INSERT's literal. Floats are cast as binary
+/// floats (a double `2.5` into an INTEGER rounds half to even, `1.005` into
+/// DECIMAL(5,2) is `1.00`; a FLOAT `0.1` into a DOUBLE is `0.100000001…`),
+/// where the literal's decimal text rounds half away from zero; an instant
+/// with a time zone into anything but TIMESTAMPTZ is converted in the
+/// session's time zone, where the literal carries its offset; an exact
+/// decimal carried as text is a number literal (`00123.50` into VARCHAR is
+/// `123.50`), so it goes only into number columns, which read the text alike.
+pub(crate) fn appender_refused(f: &databrain_connector_core::arrow::datatypes::Field, target: &str) -> Option<String> {
+    use databrain_connector_core::arrow::datatypes::DataType as D;
+    let t = target.trim().to_ascii_uppercase();
+    let source = f.data_type();
+    if databrain_connector_core::value::is_decimal_text(f) {
+        let number = t.starts_with("DECIMAL") || matches!(t.as_str(), "DOUBLE" | "FLOAT" | "HUGEINT" | "BIGINT" | "INTEGER" | "SMALLINT" | "TINYINT");
+        return (!number).then(|| format!("a decimal as text into {target} would be written as text, not as the number the INSERT writes"));
+    }
+    let fine = match source {
+        D::Float64 => matches!(t.as_str(), "DOUBLE" | "FLOAT" | "VARCHAR"),
+        D::Float32 => matches!(t.as_str(), "FLOAT" | "VARCHAR"),
+        D::Timestamp(_, Some(_)) => t == "TIMESTAMP WITH TIME ZONE",
+        _ => true,
+    };
+    (!fine).then(|| format!("{source} into {target} would be converted differently from an INSERT's value"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,7 +610,90 @@ mod tests {
     use crate::test_util::*;
     use databrain_auth::AuthMethod;
 
-    use databrain_connector_core::{ConnectionConfig, ConnectorKind};
+    use databrain_connector_core::{CancellationToken, ConnectionConfig, ConnectorKind, ExecOptions, Statement};
+
+    /// Stop of a statement still waiting for the connection stops only it:
+    /// the one running goes on, and the stopped one never runs. A Stop of the
+    /// running one still stops it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_while_waiting_stops_only_that_statement() {
+        let t = std::time::Duration::from_secs(20);
+        let s = session(ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None)).await;
+        let long = "select count(*) from range(400000000) a where a.range % 7 = 3";
+        let running = s.execute(Statement::internal(long), ExecOptions::default()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let stop = CancellationToken::new();
+        let waiting = s.execute(Statement::internal("create table stopped(a int)"), ExecOptions { cancel: stop.clone(), ..Default::default() }).await.unwrap();
+        stop.cancel();
+        let r = tokio::time::timeout(t, running.collect()).await.expect("no hang").expect("the running statement isn't stopped");
+        assert_eq!(r.num_rows(), 1);
+        let e = tokio::time::timeout(t, waiting.collect()).await.expect("no hang").unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
+        let n = tokio::time::timeout(t, q(&*s, "select count(*) from duckdb_tables() where table_name = 'stopped'")).await.expect("no hang");
+        let n = databrain_connector_core::arrow::util::display::array_value_to_string(n.batches[0].column(0), 0).unwrap();
+        assert_eq!(n, "0", "it never ran");
+        // A real Stop still stops the running statement.
+        let stop = CancellationToken::new();
+        let running = s.execute(Statement::internal(long), ExecOptions { cancel: stop.clone(), ..Default::default() }).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stop.cancel();
+        let e = tokio::time::timeout(t, running.collect()).await.expect("stopped quickly").unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
+        assert_eq!(tokio::time::timeout(t, q(&*s, "select 1")).await.expect("no hang").num_rows(), 1, "still usable");
+    }
+
+    /// The appender is refused for the pairs its casts convert differently
+    /// from an INSERT's literal, read from the table's column types.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn appender_refuses_pairs_converted_differently() {
+        use databrain_connector_core::arrow::datatypes::{DataType as D, Field, Schema, TimeUnit};
+        let s = session(ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None)).await;
+        q(&*s, "create table \"T\" (i integer, d decimal(5,2), f float, x double, v varchar, ts timestamp, tz timestamptz, tm time)").await;
+        let schema = |dt: D| Arc::new(Schema::new(vec![Field::new("c", dt, true)]));
+        let tz = D::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        for (dt, col) in [(D::Float64, "i"), (D::Float64, "d"), (D::Float32, "x"), (D::Float32, "D"), (tz.clone(), "ts"), (tz.clone(), "v"), (tz.clone(), "tm")]
+        {
+            let why = s.append_rows_refused("T", &[col.into()], &schema(dt.clone())).await.unwrap();
+            assert!(why.as_deref().is_some_and(|w| w.starts_with(&format!("{col}: "))), "{dt:?} into {col}: {why:?}");
+        }
+        for (dt, col) in [
+            (D::Float64, "x"),
+            (D::Float64, "f"),
+            (D::Float64, "v"),
+            (D::Float32, "f"),
+            (D::Float32, "V"),
+            (tz, "tz"),
+            (D::Int64, "x"),
+            (D::Decimal128(38, 10), "i"),
+        ] {
+            assert_eq!(s.append_rows_refused("T", &[col.into()], &schema(dt.clone())).await.unwrap(), None, "{dt:?} into {col}");
+        }
+        // An exact decimal carried as text (`numeric` from another database).
+        let decimal_text = Arc::new(Schema::new(vec![
+            Field::new("c", D::Utf8, true).with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), "numeric(12,2)".to_string())].into()),
+        ]));
+        assert!(s.append_rows_refused("T", &["v".into()], &decimal_text).await.unwrap().is_some(), "decimal text into varchar");
+        assert_eq!(s.append_rows_refused("T", &["d".into()], &decimal_text).await.unwrap(), None, "decimal text into decimal");
+        assert_eq!(s.append_rows_refused("T", &["v".into()], &schema(D::Utf8)).await.unwrap(), None, "text into varchar");
+    }
+
+    /// The interrupt reaches a statement only while it holds the connection.
+    #[test]
+    fn an_interrupt_reaches_only_its_own_statement() {
+        let r = Arc::new(Running::default());
+        let (a, b) = (r.ticket(), r.ticket());
+        let hits = std::cell::Cell::new(0);
+        r.interrupt_if(a, || hits.set(hits.get() + 1));
+        assert_eq!(hits.get(), 0, "not started");
+        let held = r.start(a);
+        r.interrupt_if(b, || hits.set(hits.get() + 10));
+        r.interrupt_if(a, || hits.set(hits.get() + 1));
+        assert_eq!(hits.get(), 1);
+        drop(held);
+        let _b = r.start(b);
+        r.interrupt_if(a, || hits.set(hits.get() + 100));
+        assert_eq!(hits.get(), 1, "a's late Stop doesn't reach b");
+    }
 
     #[tokio::test]
     async fn catalogs_first() {

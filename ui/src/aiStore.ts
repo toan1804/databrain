@@ -4,6 +4,7 @@
 
 import { create } from "zustand";
 import { api, isTauri, onAiEvent, onKnowledgeEvent, toError } from "./lib/api";
+import { aiAllows, textRefusal } from "./lib/combinedAi";
 import { isListRecord, readStored } from "./lib/storage";
 import type {
   IndexPlan,
@@ -48,6 +49,8 @@ export type ChatItem =
       auto?: boolean;
       /** The answer is being sent; shown as decided once the backend took it. */
       sending?: boolean;
+      /** The SQL as the user changed it in the card (what an approval sends, by hand or automatic). */
+      editedSql?: string;
     }
   | {
       id: string;
@@ -56,9 +59,16 @@ export type ChatItem =
       targetKey: string | null;
       proposal: EditProposal;
       before: string;
+      /** The editor when it was proposed: its selection (`null`: none) and whole text. */
+      at?: { selection: string | null; doc: string };
+      /** The editor as the assistant last read it (its question's context, or get_editor):
+       * what Auto-approve applies onto, the user having seen nothing. */
+      seen?: { selection: string | null; doc: string };
       state: "pending" | "accepted" | "rejected" | "expired";
       /** Applied by "Auto-approve" rather than by hand. */
       auto?: boolean;
+      /** Being applied and answered: a second Accept (a double click) does nothing. */
+      sending?: boolean;
     }
   | {
       id: string;
@@ -99,6 +109,8 @@ export interface Conversation {
   tokens: { input: number; output: number };
   credits: number;
   contextPercent: number | null;
+  /** Stop was pressed before the run's id came back: the run is stopped as soon as it does. */
+  stopAsked?: boolean;
   queued: (SendInput & { id: string })[];
   lastInput: SendInput | null;
   autoApprove: boolean;
@@ -108,6 +120,8 @@ export interface Conversation {
   loading: boolean;
   /** Restored tab whose messages are read when it is shown. */
   needsLoad?: boolean;
+  /** The editor as the assistant last read it: an edit applied by Auto-approve lands only on that. */
+  seen?: { key: string; selection: string | null; doc: string } | null;
 }
 
 /** Fields of the shown conversation mirrored at the top of the store. */
@@ -225,7 +239,11 @@ interface AiState extends Mirrored {
   /** Send a waiting question now (after a failure or Stop, when it is not sent on its own). */
   sendQueued: (id: string) => void;
   loadSession: (id: string) => Promise<void>;
+  /** Bumped per conversation (session id) when its trace has a new step: its open trace reloads. */
+  traceTicks: Record<string, number>;
   respondApproval: (itemId: string, approved: boolean, editedSql?: string, auto?: boolean) => Promise<void>;
+  /** Keep the SQL the user typed in an approval card (kept across panel switches; sent by any approval of it). */
+  setApprovalSql: (itemId: string, sql: string) => void;
   respondEdit: (itemId: string, accepted: boolean, auto?: boolean) => Promise<void>;
   /** Approve every request of the shown conversation (queries, writes, jobs, edits) without asking. Off for a new or another conversation. */
   setAutoApprove: (on: boolean) => void;
@@ -256,15 +274,18 @@ export function runContext(key: string | null | undefined): {
   resultId: string | null;
   error: string | null;
   failed: PlannedStatement | null;
+  /** The failed statement as written in the editor (`failed.sql` is what ran). */
+  failedWritten: string | null;
 } {
   const run = key ? useStore.getState().runs[key] : undefined;
-  if (!run) return { resultId: null, error: null, failed: null };
+  if (!run) return { resultId: null, error: null, failed: null, failedWritten: null };
   const active = shownStatement(run);
   const failed = run.statements.find((s) => s.status === "error");
   return {
     resultId: active?.result?.id ?? run.statements.find((s) => s.result)?.result?.id ?? null,
     error: failed?.error?.message ?? null,
     failed: failed?.plan ?? null,
+    failedWritten: failed?.written ?? null,
   };
 }
 
@@ -291,6 +312,63 @@ export function lineOf(doc: string, offset: number): number {
   return n;
 }
 
+/** Tools whose approval is never given by Auto-approve: a job reaches other connections, and runs later without asking. */
+const NEVER_AUTO = new Set(["create_job", "update_job", "run_job"]);
+
+/** Editor texts that may go to the AI, of those named; `why` says what was left out. */
+type EditorTexts = { editor: string | null; selection: string | null; failed: string | null };
+
+/**
+ * `texts` with what may not go to `providerId` left out: a combined
+ * statement with a part on a connection that doesn't allow the AI (or that
+ * can't be read). `snap`: the editor they came from (the selection's place
+ * in it). Fails closed: a text that can't be checked is left out.
+ */
+export async function leaveOutClosedParts(
+  texts: EditorTexts,
+  snap: { sql: string; selection: string | null; range: { from: number; to: number } | null } | null,
+  connectionId: string | null,
+  providerId: string | null,
+): Promise<{ texts: EditorTexts; why: string[] }> {
+  if (![texts.editor, texts.selection, texts.failed, snap?.sql].some((t) => t?.includes("@"))) return { texts, why: [] };
+  const conns = () => useStore.getState().connections;
+  const kind = conns().find((c) => c.id === connectionId)?.config.kind ?? "duckdb";
+  const allows = (id: string) => aiAllows(conns().find((c) => c.id === id), providerId);
+  const partsOf = (t: string) => api.combinedParts(kind, t);
+  const out = { ...texts };
+  const why: string[] = [];
+  const labels = { editor: "the editor's SQL", selection: "the selected SQL", failed: "the failed statement" } as const;
+  for (const k of ["editor", "selection", "failed"] as const) {
+    const t = out[k];
+    if (!t) continue;
+    const inDoc = k === "selection" && snap?.range && t === snap.selection ? { doc: snap.sql, ...snap.range } : undefined;
+    const r = await textRefusal(t, partsOf, allows, inDoc).catch(() => "its combined statements couldn't be checked");
+    if (r) {
+      out[k] = null;
+      why.push(`${labels[k]} (${r})`);
+    }
+  }
+  return { texts: out, why };
+}
+
+/**
+ * Whether Auto-approve may answer this request for the user: it was given
+ * for the conversation's own connection. A call aimed at another connection
+ * (`connection: "Prod"` from a test chat), one only the user may approve
+ * (`only_user`: a function that could write where the AI may not), and
+ * jobs wait for a click.
+ */
+export function autoApprovable(chatConnection: string | null, tool: string, detail: Record<string, unknown>): boolean {
+  // A query over several connections is always the user's to approve
+  // (docs/design/combined-phase4.md §2.2): it reads several connections' worth at once.
+  if (detail.only_user === true || detail.combined === true || NEVER_AUTO.has(tool)) return false;
+  if (typeof detail.connection_id === "string") return detail.connection_id === chatConnection;
+  if (typeof detail.connection === "string") return useStore.getState().connections.find((c) => c.id === chatConnection)?.name === detail.connection;
+  return true;
+}
+
+const NOT_APPLIED_EDITED = "Not applied: the SQL this change was made for is no longer in the editor (it was edited since). Ask again.";
+
 function defaultTargetKey(): string | null {
   const st = useStore.getState();
   const focused = editorBridge.focused();
@@ -299,7 +377,7 @@ function defaultTargetKey(): string | null {
     return focused;
   }
   // Only query tabs have an editor to read or write.
-  return active?.notebook_id || active?.ddl || active?.job_id || active?.lineage || active?.output_ref ? null : (active?.id ?? null);
+  return active?.notebook_id || active?.ddl || active?.table || active?.job_id || active?.lineage || active?.output_ref ? null : (active?.id ?? null);
 }
 
 /** What the assistant is doing now, for the status line while it works. */
@@ -348,6 +426,19 @@ export const useAi = create<AiState>((set, get) => {
   const byRun = (runId: string) => get().chats.find((c) => c.runId === runId);
   /** A conversation waits for ai_send to return its run id. */
   const starting = () => get().chats.some((c) => c.running && c.runId === null);
+  /** Decline a request no conversation will answer (its run's was closed), so the backend doesn't wait. */
+  const decline = (r: AiUiRequest) =>
+    void api
+      .aiRespond(r.request_id, r.type === "edit_proposal" ? { accepted: false } : r.type === "editor_request" ? { sql: null, note: "The conversation was closed" } : { approved: false })
+      .catch(() => {});
+  /** Nothing is starting any more: what was kept for a run nobody claimed is for no conversation. */
+  const settleEarly = () => {
+    if (starting()) return;
+    const stale = earlyRequests;
+    early = [];
+    earlyRequests = [];
+    for (const r of stale) decline(r);
+  };
 
   /** Open tabs (saved conversations only), restored at the next start. */
   const persist = () => {
@@ -434,6 +525,8 @@ export const useAi = create<AiState>((set, get) => {
     }
   };
 
+  const bumpTrace = (sessionId: string) => set({ traceTicks: { ...get().traceTicks, [sessionId]: (get().traceTicks[sessionId] ?? 0) + 1 } });
+
   const handleAgent = (e: AgentEvent) => {
     const c = byRun(e.run_id);
     if (!c) {
@@ -500,8 +593,13 @@ export const useAi = create<AiState>((set, get) => {
       case "metering":
         update(id, (c) => ({ credits: c.credits + e.credits, contextPercent: e.context_percent ?? c.contextPercent }));
         break;
+      case "trace_step":
+        bumpTrace(e.session_id);
+        break;
       case "finished":
       case "failed": {
+        // The turn's end is written to its trace just after: read again then.
+        if (e.session_id) setTimeout(() => bumpTrace(e.session_id), 400);
         // The budget moved: refresh it if it is shown.
         if (get().providerId && get().usage[get().providerId!]) void get().loadUsage(get().providerId!, true);
         const providerId = get().providerId;
@@ -553,7 +651,7 @@ export const useAi = create<AiState>((set, get) => {
         return;
       }
       // Stale run: decline so the backend does not wait for the timeout.
-      void api.aiRespond(r.request_id, r.type === "edit_proposal" ? { accepted: false } : { approved: false });
+      decline(r);
       return;
     }
     const id = c.id;
@@ -561,11 +659,22 @@ export const useAi = create<AiState>((set, get) => {
     if (r.type === "editor_request") {
       const snap = editorBridge.snapshot(key);
       const ctx = runContext(key);
-      void api.aiRespond(
-        r.request_id,
-        snap
-          ? { sql: snap.sql, selection: snap.selection, last_error: ctx.error, failed_sql: ctx.failed?.sql.trim() ?? null, result_id: ctx.resultId }
-          : { sql: null, note: "No editor is open" },
+      if (!snap) {
+        void api.aiRespond(r.request_id, { sql: null, note: "No editor is open" });
+        return;
+      }
+      const failed = ctx.failed?.sql.trim() ?? null;
+      if (key) update(id, () => ({ seen: { key, selection: snap.selection, doc: snap.sql } }));
+      void leaveOutClosedParts({ editor: snap.sql, selection: snap.selection, failed }, snap, connectionForKey(key) ?? c.connectionId, get().providerId).then(
+        ({ texts, why }) =>
+          api.aiRespond(r.request_id, {
+            sql: texts.editor,
+            selection: texts.selection,
+            last_error: ctx.error,
+            failed_sql: texts.failed,
+            result_id: ctx.resultId,
+            ...(why.length ? { note: `Left out: ${why.join("; ")}` } : {}),
+          }),
       );
       return;
     }
@@ -578,7 +687,7 @@ export const useAi = create<AiState>((set, get) => {
         unread: c.unread || unread,
         items: [...c.items, { id: itemId, kind: "approval", requestId: r.request_id, tool: r.tool, summary: r.summary, detail: r.detail ?? {}, state: "pending" }],
       }));
-      if (c.autoApprove) void get().respondApproval(itemId, true, undefined, true);
+      if (c.autoApprove && autoApprovable(c.connectionId, r.tool, r.detail ?? {})) void get().respondApproval(itemId, true, undefined, true);
       return;
     }
     if (c.items.some((i) => i.kind === "edit" && i.requestId === r.request_id)) return;
@@ -595,6 +704,9 @@ export const useAi = create<AiState>((set, get) => {
           targetKey: target,
           proposal: r.proposal,
           before: target ? (editorBridge.snapshot(target)?.selection ?? editorBridge.snapshot(target)?.sql ?? "") : "",
+          // The editor as the proposal saw it: applied only onto that.
+          at: target ? { selection: editorBridge.snapshot(target)?.selection ?? null, doc: editorBridge.snapshot(target)?.sql ?? "" } : undefined,
+          seen: target && c.seen?.key === target ? { selection: c.seen.selection, doc: c.seen.doc } : undefined,
           state: "pending",
         },
       ],
@@ -642,6 +754,7 @@ export const useAi = create<AiState>((set, get) => {
       set({ alsoConnections: uniq });
     },
     usage: {},
+    traceTicks: {},
     loadUsage: async (providerId, force = false) => {
       const cur = get().usage[providerId];
       if (cur?.loading || (!force && cur?.data && Date.now() - cur.at < 60_000)) return;
@@ -744,7 +857,9 @@ export const useAi = create<AiState>((set, get) => {
       // The shown restored conversation is read now; the others when opened.
       const shown = chat(get().activeChatId);
       if (shown?.needsLoad && shown.sessionId) void loadMessages(shown.id, shown.sessionId);
-      const [settings] = await Promise.all([api.getSettings(), get().refreshProviders()]);
+      // Listeners are in place; providers that can't be listed now are
+      // listed again from the panel, so the start doesn't stop here.
+      const [settings] = await Promise.all([api.getSettings().catch(() => ({}) as Record<string, unknown>), get().refreshProviders().catch(() => {})]);
       const pid = typeof settings.ai_provider === "string" ? settings.ai_provider : null;
       const providers = get().providers;
       const provider = providers.find((p) => p.id === pid) ?? providers[0];
@@ -788,8 +903,10 @@ export const useAi = create<AiState>((set, get) => {
       const { chatId: _ignored, ...plain } = input;
       void _ignored;
       if (c.running) {
-        // Asked while this conversation works: sent when its answer is done.
-        update(id, (c) => ({ queued: [...c.queued, { ...plain, id: uid() }] }));
+        // Asked while this conversation works: sent when its answer is done,
+        // about the editor it was asked from (not whichever is in front then).
+        const asked = targetKey !== undefined ? targetKey : defaultTargetKey();
+        update(id, (c) => ({ queued: [...c.queued, { ...plain, targetKey: asked, connectionId: connectionId ?? connectionForKey(asked), id: uid() }] }));
         return;
       }
       if (!get().providerId) {
@@ -807,7 +924,7 @@ export const useAi = create<AiState>((set, get) => {
       let failedLine: number | null = null;
       if (mode === "fix_error" && rc.failed) {
         const doc = editorBridge.snapshot(key)?.sql;
-        const at = doc !== undefined ? locateStatement(doc, rc.failed) : null;
+        const at = doc !== undefined ? locateStatement(doc, { ...rc.failed, sql: rc.failedWritten ?? rc.failed.sql }) : null;
         if (doc !== undefined && at) {
           editorBridge.select(key, at.from, at.to);
           failedLine = lineOf(doc, at.from);
@@ -829,17 +946,39 @@ export const useAi = create<AiState>((set, get) => {
       // One conversation across questions, also after switching connections
       // (each turn is told which connection it is on). New chat starts over.
       const sessionId = c.sessionId;
+      // Auto-approve was given for the connection the conversation was on:
+      // it doesn't follow the conversation to another one (a chat on a
+      // test database asked from a production tab would run there unasked).
+      const moved = c.autoApprove && !!c.connectionId && c.connectionId !== conn;
+      if (moved) st.toast("Auto-approve was turned off: this question is on another connection than the conversation was", "info");
       update(id, (c) => ({
+        ...(moved ? { autoApprove: false } : {}),
         items: [...c.items, { id: uid(), kind: "user", text: message, mode }],
         running: true,
         runId: null,
         lastInput: plain,
+        // What the assistant is shown of the editor (an edit it proposes is made for that).
+        seen: key && snap ? { key, selection: snap.selection, doc: snap.sql } : null,
         targetKey: key,
         connectionId: conn,
         unread: false,
       }));
       set({ open: true, view: "chat" });
       localStorage.setItem("db.ai.open", "1");
+      // A combined statement whose parts' connections don't allow the AI is
+      // left out (the turn runs without it and says why). Checked once this
+      // conversation is marked running, so a second question queues.
+      const guarded = await leaveOutClosedParts(
+        { editor: ctx.editor_sql ?? null, selection: ctx.selection ?? null, failed: ctx.failed_sql ?? null },
+        snap,
+        conn,
+        get().providerId,
+      );
+      if (guarded.why.length) {
+        Object.assign(ctx, { editor_sql: guarded.texts.editor, selection: guarded.texts.selection, failed_sql: guarded.texts.failed });
+        ctx.left_out = [ctx.left_out, ...guarded.why].filter(Boolean).join("; ");
+        st.toast(`Left out of the question: ${guarded.why.join("; ")}`, "info");
+      }
       try {
         const runId = await api.aiSend({
           session_id: sessionId,
@@ -854,6 +993,14 @@ export const useAi = create<AiState>((set, get) => {
         // Closed while starting: stop the run it started.
         if (!chat(id)) {
           void api.aiCancel(runId);
+          settleEarly();
+          return;
+        }
+        // Stop pressed while it was starting: stopped now that it can be named.
+        if (chat(id)?.stopAsked) {
+          update(id, () => ({ runId, stopAsked: false }));
+          void get().cancel(id);
+          settleEarly();
           return;
         }
         update(id, () => ({ runId }));
@@ -862,10 +1009,7 @@ export const useAi = create<AiState>((set, get) => {
         const reqs = earlyRequests.filter((x) => x.run_id === runId);
         early = early.filter((x) => x.run_id !== runId);
         earlyRequests = earlyRequests.filter((x) => x.run_id !== runId);
-        if (!starting()) {
-          early = [];
-          earlyRequests = [];
-        }
+        settleEarly();
         for (const x of evs) handleAgent(x);
         for (const x of reqs) handleRequest(x);
       } catch (e) {
@@ -873,14 +1017,42 @@ export const useAi = create<AiState>((set, get) => {
         const providerId = get().providerId;
         update(id, (c) => ({
           running: false,
+          // A Stop pressed while it was starting has nothing left to stop (the next question must not be stopped by it).
+          stopAsked: false,
           items: [...c.items, { id: uid(), kind: "error", text: err.message, providerId: needsProviderSettings(err) ? providerId : undefined, retry: plain }],
         }));
+        settleEarly();
       }
     },
 
     cancel: async (chatId) => {
-      const id = chat(chatId ?? get().activeChatId)?.runId;
-      if (id) await api.aiCancel(id);
+      const c = chat(chatId ?? get().activeChatId);
+      if (!c?.running) return;
+      const runId = c.runId;
+      // Not started yet (its id isn't known): stopped when it comes back.
+      if (!runId) {
+        update(c.id, () => ({ stopAsked: true }));
+        return;
+      }
+      const found = await api.aiCancel(runId).catch(() => false);
+      if (found) return;
+      // The backend no longer knows this run (it ended and its last event
+      // was lost): the conversation is ended here, or it would stay
+      // "running" for good and every question would only queue.
+      update(c.id, (x) =>
+        x.runId !== runId
+          ? {}
+          : {
+              running: false,
+              runId: null,
+              items: x.items.map((i): ChatItem => {
+                if (i.kind === "assistant") return { ...i, streaming: false };
+                if (i.kind === "tool" && !i.done) return { ...i, done: true };
+                if ((i.kind === "approval" || i.kind === "edit") && i.state === "pending") return { ...i, state: "expired" };
+                return i;
+              }),
+            },
+      );
     },
 
     newChat: (opts = {}) => {
@@ -910,6 +1082,8 @@ export const useAi = create<AiState>((set, get) => {
       const c = chat(id);
       if (!c) return;
       if (c.runId) void api.aiCancel(c.runId).catch(() => {});
+      // Its results stop being shown: the memory budget may free them.
+      if (c.sessionId) void api.aiLeaveSession(c.sessionId).catch(() => {});
       // Nobody will answer its open requests: decline them now.
       for (const i of c.items) {
         if (i.kind === "approval" && i.state === "pending") void api.aiRespond(i.requestId, { approved: false }).catch(() => {});
@@ -949,7 +1123,9 @@ export const useAi = create<AiState>((set, get) => {
       let id: string;
       if (shown && isBlank(shown)) {
         id = shown.id;
-        update(id, () => ({ sessionId }));
+        // Auto-approve was set for the empty chat, not for a conversation
+        // opened into it; nor is its connection the conversation's (read from the session).
+        update(id, () => ({ sessionId, autoApprove: false, connectionId: null }));
         set({ view: "chat" });
       } else {
         const c = { ...emptyConversation(), sessionId };
@@ -966,7 +1142,7 @@ export const useAi = create<AiState>((set, get) => {
       if (!on) return;
       // What is already waiting is approved too.
       for (const i of chat(id)?.items ?? []) {
-        if (i.kind === "approval" && i.state === "pending") void get().respondApproval(i.id, true, undefined, true);
+        if (i.kind === "approval" && i.state === "pending" && autoApprovable(chat(id)?.connectionId ?? null, i.tool, i.detail)) void get().respondApproval(i.id, true, undefined, true);
         if (i.kind === "edit" && i.state === "pending") void get().respondEdit(i.id, true, true);
       }
     },
@@ -975,11 +1151,14 @@ export const useAi = create<AiState>((set, get) => {
       const c = chatOfItem(itemId);
       const item = c?.items.find((i) => i.id === itemId);
       if (!c || !item || item.kind !== "approval" || item.state !== "pending" || item.sending) return;
-      const detail = editedSql !== undefined ? { ...item.detail, sql: editedSql } : item.detail;
+      // What the card shows is what is approved: the user's edit, however the approval comes.
+      const sql = editedSql ?? item.editedSql;
+      const detail = approved && sql !== undefined ? { ...item.detail, sql } : item.detail;
       patchItem(c.id, itemId, { sending: true } as Partial<ChatItem>);
       try {
         // Shown as decided only once the backend took the answer; false = nothing waits any more.
-        const delivered = await api.aiRespond(item.requestId, { approved, detail });
+        // `auto`: Auto-approve answered (kept in the trace; the backend never decides on it).
+        const delivered = await api.aiRespond(item.requestId, { approved, detail, auto: !!auto });
         patchItem(c.id, itemId, { state: delivered ? (approved ? "approved" : "denied") : "expired", detail, auto: delivered && !!auto, sending: false } as Partial<ChatItem>);
       } catch (e) {
         patchItem(c.id, itemId, { sending: false } as Partial<ChatItem>);
@@ -987,12 +1166,22 @@ export const useAi = create<AiState>((set, get) => {
       }
     },
 
+    setApprovalSql: (itemId, sql) => {
+      const c = chatOfItem(itemId);
+      const item = c?.items.find((i) => i.id === itemId);
+      if (c && item?.kind === "approval" && item.state === "pending" && !item.sending) patchItem(c.id, itemId, { editedSql: sql } as Partial<ChatItem>);
+    },
+
     respondEdit: async (itemId, accepted, auto) => {
       const c = chatOfItem(itemId);
       const item = c?.items.find((i) => i.id === itemId);
-      if (!c || !item || item.kind !== "edit" || item.state !== "pending") return;
+      if (!c || !item || item.kind !== "edit" || item.state !== "pending" || item.sending) return;
+      patchItem(c.id, itemId, { sending: true } as Partial<ChatItem>);
       const chatConn = c.connectionId;
       let ok = accepted;
+      // Applied unseen (Auto-approve): only onto the editor the assistant read;
+      // by the user's click: onto the editor the card was shown with.
+      const at = auto && item.seen ? item.seen : item.at;
       if (accepted) {
         // SQL over outputs (results.<name>) runs on the Results (DuckDB) connection.
         const readsOutputs = referencedOutputs(item.proposal.sql).length > 0;
@@ -1010,27 +1199,46 @@ export const useAi = create<AiState>((set, get) => {
           // The whole query tab becomes a query over outputs: switch it to Results.
           const results = await resultsConnection().catch(() => null);
           const sql = withDuckdbHeader(item.proposal.sql);
-          if (!editorBridge.apply(item.targetKey, { ...item.proposal, sql })) {
-            st.toast("The target editor was closed", "error");
+          if (!editorBridge.apply(item.targetKey, { ...item.proposal, sql }, at)) {
+            st.toast(editorBridge.get(item.targetKey) ? NOT_APPLIED_EDITED : "Not applied: the target editor was closed", "error");
             ok = false;
           } else if (results) {
-            st.updateTab(tab.id, { connection_id: results });
-            st.toast("This query reads outputs, so the tab now runs on Results (DuckDB)", "info");
+            // As the toolbar switches it: with a transaction open on the tab,
+            // the user commits or rolls back first. Not awaited: the assistant
+            // waits for this answer, and hears it now while the user decides.
+            void st
+              .setTabConnection(tab.id, results)
+              .then((moved) =>
+                useStore
+                  .getState()
+                  .toast(
+                    moved
+                      ? "This query reads outputs, so the tab now runs on Results (DuckDB)"
+                      : "This query reads outputs (results.<name>): run it on the Results (DuckDB) connection",
+                    "info",
+                  ),
+              );
           }
-        } else if (!editorBridge.apply(item.targetKey, item.proposal, item.before)) {
-          useStore.getState().toast("The target editor was closed", "error");
+        } else if (!editorBridge.apply(item.targetKey, item.proposal, at ?? (item.before ? { selection: item.before, doc: "" } : undefined))) {
+          useStore.getState().toast(
+            editorBridge.get(item.targetKey) ? NOT_APPLIED_EDITED : "Not applied: the target editor was closed",
+            "error",
+          );
           ok = false;
         } else if (readsOutputs && tab && tabKind !== "duckdb") {
           st.toast("The inserted SQL reads outputs (results.<name>); run it on the Results (DuckDB) connection", "info");
         }
       }
+      // The assistant's next edit is made on top of this one.
+      const now = ok && item.targetKey ? editorBridge.snapshot(item.targetKey) : null;
+      if (now && item.targetKey) update(c.id, () => ({ seen: { key: item.targetKey!, selection: now.selection, doc: now.sql } }));
       // The editor change (if any) is done; tell the assistant, and say so when it stopped waiting.
       try {
         const delivered = await api.aiRespond(item.requestId, { accepted: ok });
-        patchItem(c.id, itemId, { state: ok ? "accepted" : delivered ? "rejected" : "expired", auto: ok && !!auto } as Partial<ChatItem>);
+        patchItem(c.id, itemId, { state: ok ? "accepted" : delivered ? "rejected" : "expired", auto: ok && !!auto, sending: false } as Partial<ChatItem>);
         if (ok && !delivered) useStore.getState().toast("Applied in the editor; the assistant had already stopped waiting", "info");
       } catch (e) {
-        patchItem(c.id, itemId, { state: ok ? "accepted" : "rejected", auto: ok && !!auto } as Partial<ChatItem>);
+        patchItem(c.id, itemId, { state: ok ? "accepted" : "rejected", auto: ok && !!auto, sending: false } as Partial<ChatItem>);
         useStore.getState().toast(`The assistant was not told: ${toError(e).message}`, "error");
       }
     },
@@ -1049,7 +1257,7 @@ export const useAi = create<AiState>((set, get) => {
           return;
         }
         set((s) => ({ knowledgeProgress: { ...s.knowledgeProgress, [connectionId]: undefined } }));
-        if (opts.choose || (plan.large && plan.scope.length === 0)) {
+        if (opts.choose || plan.ask || (plan.large && plan.scope.length === 0)) {
           set({ indexPicker: { connectionId, plan } });
           return;
         }

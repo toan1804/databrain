@@ -32,27 +32,31 @@ impl QueryEngine {
         if split_statements(sql, kind).len() != 1 {
             return Err(EngineError::new("invalid", "Only a single statement can be exported again"));
         }
-        let c = classify(sql, kind);
-        if !c.kind.is_read() {
-            return Err(EngineError::new("invalid", format!("Only queries that read data are run again for an export ({} would run again)", c.keyword)));
+        let checked = Checked::new(sql, kind);
+        if !checked.kind().is_read() {
+            return Err(EngineError::new(
+                "invalid",
+                format!("Only queries that read data are run again for an export ({} would run again)", checked.classification().keyword),
+            ));
         }
         let cancel = CancellationToken::new();
         self.exports.lock().insert(export_id.to_string(), cancel.clone());
         // The original session, when its transaction holds rows others can't see.
         let shared = session_key.filter(|k| self.sessions.lock().get(&(connection_id.to_string(), k.to_string())).is_some_and(|s| s.session.in_transaction()));
         // Busy like a running query until the export ends.
-        let claim = match shared {
-            Some(k) => match self.claim(connection_id, k, cancel.clone(), "A query is running in this tab: wait for it, or commit, to export everything") {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    self.exports.lock().remove(export_id);
-                    return Err(e);
-                }
-            },
-            None => None,
+        let hold = shared.map(|k| Hold::session(k, cancel.clone(), "A query is running in this tab: wait for it, or commit, to export everything"));
+        let claim = match self.guarded_or_refuse(connection_id, hold, Intent::Inspect) {
+            Ok((_, c)) => c,
+            Err(e) => {
+                self.exports.lock().remove(export_id);
+                return Err(e);
+            }
         };
-        let tab = shared.map_or_else(|| format!("__export__:{export_id}"), str::to_string);
-        let out = self.export_stream(connection_id, &tab, sql, path, opts, &cancel, progress).await;
+        let tab = shared.map_or_else(|| SessionRole::Export(export_id.to_string()).key(), str::to_string);
+        // Run again: a function it calls may write (as in a run).
+        let written = crate::run::read_may_write(checked.sql(), kind, crate::run::server_guards(&profile.config)).then(|| self.write_mark(connection_id));
+        let out = self.export_stream(connection_id, &tab, &checked, path, opts, &cancel, progress).await;
+        drop(written);
         self.exports.lock().remove(export_id);
         if claim.is_none() {
             self.drop_session(connection_id, &tab);
@@ -75,7 +79,7 @@ impl QueryEngine {
         &self,
         connection_id: &str,
         tab: &str,
-        sql: &str,
+        sql: &Checked,
         path: &std::path::Path,
         opts: databrain_export::ExportOptions,
         cancel: &CancellationToken,
@@ -92,7 +96,8 @@ impl QueryEngine {
             _ = cancel.cancelled() => return Err(ConnectorError::cancelled().into()),
         };
         report(ExportPhase::Running, 0, None);
-        let mut stream = session.execute(sql, ExecOptions { batch_size: 10_000, cancel: cancel.clone(), max_rows: None, output_masks: None }).await?;
+        let mut stream =
+            session.execute(sql.statement(), ExecOptions { batch_size: 10_000, cancel: cancel.clone(), max_rows: None, output_masks: None }).await?;
         let mut writer: Option<databrain_export::FileWriter> = None;
         let fail = |e: databrain_export::ExportError| EngineError::new("invalid", e.to_string());
         let mut rows = 0u64;
@@ -130,7 +135,7 @@ impl QueryEngine {
                     phase = ExportPhase::Downloading;
                     report(phase, rows, writer.as_ref());
                 }
-                Some(Ok(StreamEvent::Notice(_))) => {}
+                Some(Ok(StreamEvent::Notice(_) | StreamEvent::Server(_))) => {}
                 Some(Ok(StreamEvent::Done(_))) => {
                     return match writer {
                         Some(w) => {

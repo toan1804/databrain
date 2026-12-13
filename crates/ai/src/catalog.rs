@@ -63,6 +63,19 @@ impl<'a> AiTables<'a> {
         }
     }
 
+    /// When the explorer cache lost `o` without the server saying it is
+    /// gone (ms): what is known of it is from before then (see
+    /// [`AiCatalog::missing_since`]).
+    pub fn missing_since(&self, o: &KnObject) -> Result<Option<i64>> {
+        Ok(self.cat.missing_since(&o.schema, &o.name)?)
+    }
+
+    /// The tables [`Self::missing_since`] would answer for, by
+    /// `schema.name`: one query for a list of them.
+    pub fn kept(&self) -> Result<std::collections::HashMap<String, i64>> {
+        Ok(self.cat.kept()?)
+    }
+
     pub fn resolve_path(&self, path: &str) -> Result<Option<(KnObject, Option<String>)>> {
         match self.cat.resolve_path(path)?.filter(|(o, _)| self.readable(&o.full_name())) {
             Some((o, c)) => Ok(Some((self.scrub(o)?, c))),
@@ -185,6 +198,12 @@ mod boundary {
             // Joins learned from the user's own history; shown only when
             // both tables pass AiTables (knowledge.rs).
             ("learn.rs", ".tables_named("),
+            // PII masking traces views to the tables they read (any view,
+            // in the AI's scope or not: masking must see them all); nothing
+            // of it goes to the model (tools/query.rs `view_catalog`,
+            // `read_view_definitions`).
+            ("query.rs", ".meta_get("),
+            ("query.rs", ".kn_column_names("),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut bad = vec![];

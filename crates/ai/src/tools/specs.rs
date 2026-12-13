@@ -49,7 +49,7 @@ pub fn specs(include_editor: bool) -> Vec<ToolSpec> {
         ),
         s(
             "run_query",
-            "Execute SQL on the current connection, or on another one with `connection` (not for results.<name> outputs: use query_outputs). Write it in that connection's dialect. Reads are row-capped; the user may need to approve. Returns a summary (columns, row count, column stats), a result_id for query_result and an output handle (results.<handle>) to combine results of several connections with query_outputs. Raw rows are only returned if the connection allows it.",
+            "Execute SQL on the current connection, or on another one with `connection` (not for results.<name> outputs: use query_outputs). Write it in that connection's dialect. Reads are row-capped; the user may need to approve. A query still running after the user's time limit (default 10 minutes) is stopped: filter and limit large reads. Returns a summary (columns, row count, column stats), a result_id for query_result and an output handle (results.<handle>) to combine results of several connections with query_outputs. Or one query over several connections, as its only statement: a WITH list whose parts start with @\"Connection name\" and run on that connection in its dialect (read whole, each under its connection's rules), and DuckDB SQL around them that joins the parts by their CTE names. Raw rows are only returned if the connection allows it.",
             json!({"type": "object", "properties": {"sql": {"type": "string"}, "connection": {"type": "string", "description": "Optional: name or id of another connection (see list_connections); default the current one"}, "purpose": {"type": "string", "description": "One short sentence shown to the user when asking for approval"}}, "required": ["sql"]}),
         ),
         s(
@@ -103,6 +103,16 @@ pub fn specs(include_editor: bool) -> Vec<ToolSpec> {
             "List the user's connections the assistant may use (name, engine, environment, read-only, connected), including the Results (DuckDB) connection that combines outputs. Pass a name as `connection` to run_query, list_tables, search_schema and describe_table to work on it; use it to answer across databases and to plan jobs.",
             json!({"type": "object", "properties": {}}),
         ),
+        s(
+            "list_running_queries",
+            "List the queries DataBrain is running now (query tabs, notebooks, the assistant, MCP clients, terminals, job steps) on the connections the assistant may use: who started each, its connection, how long it has run, and whether you can stop it. SQL is shown only for queries an assistant started.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        s(
+            "stop_query",
+            "Stop a running query an assistant started (an id from list_running_queries marked as yours to stop), e.g. one left running after you gave up on it. Others' queries are stopped by the user in DataBrain.",
+            json!({"type": "object", "properties": {"id": {"type": "string", "description": "The query's id from list_running_queries"}}, "required": ["id"]}),
+        ),
         s("list_jobs", "List the user's jobs (steps, schedule, last run status).", json!({"type": "object", "properties": {"filter": {"type": "string"}}})),
         s(
             "get_job",
@@ -111,7 +121,7 @@ pub fn specs(include_editor: bool) -> Vec<ToolSpec> {
         ),
         s(
             "create_job",
-            "Create a job (asks the user to approve): SQL steps that run in order, by hand or on a schedule. Steps can run on different connections; a step on \"Results\" reads earlier steps' outputs as results.<step> with DuckDB SQL, to join data across databases. Then load steps write rows into a table of any connection and export steps save a file. Check table names with search_schema / describe_table (connection argument) first.",
+            "Create a job (asks the user to approve): SQL steps that run in order, by hand or on a schedule. Steps can run on different connections; a step on \"Results\" reads earlier steps' outputs as results.<step> with DuckDB SQL, to join data across databases. Then load steps write rows into a table of any connection and export steps save a file. Check table names with search_schema / describe_table (connection argument) first. For the day a run processes, use :run_date (the date the run is for, a date literal; :run_time with its time), e.g. where day = :run_date - 1, not current_date: a late, made-up or resumed run then still reads its own day.",
             crate::jobs::create_job_schema(),
         ),
         s(

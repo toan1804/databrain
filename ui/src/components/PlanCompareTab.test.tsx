@@ -48,11 +48,17 @@ describe("plan comparison tab", () => {
   it("compares bytes scanned on BigQuery, which has no plan", async () => {
     setup("bigquery");
     const explain = vi.spyOn(api, "explainPlan");
-    vi.spyOn(api, "estimateCost").mockImplementation(async (_c, _s, sql) => ({ method: "dry run", bytes: sql === BEFORE ? 4 * 1024 ** 3 : 1024 ** 3, cache_hit: false, notes: [] }));
+    const cost = vi.spyOn(api, "estimateCost").mockImplementation(async (_c, _s, sql) => ({ method: "dry run", bytes: sql === BEFORE ? 4 * 1024 ** 3 : 1024 ** 3, cache_hit: false, notes: [] }));
     render(<PlanCompareTab tabId="p1" visible />);
     const row = (await screen.findByText("Bytes scanned")).closest("tr")!;
     await waitFor(() => expect(row).toHaveTextContent("−75%"));
-    expect(row).toHaveTextContent("4.0 GiB");
+    // Before and after, each in its column.
+    expect([...row.querySelectorAll("td")].slice(1, 3).map((c) => c.textContent)).toEqual(["4.0 GiB", "1.0 GiB"]);
+    // Each asked on the source tab's session (costPreview.ts keeps the editor's estimate per tab; this tab asks itself).
+    expect(cost.mock.calls.map((c) => [c[0], c[1], c[2]])).toEqual([
+      ["c1", "q1", BEFORE],
+      ["c1", "q1", AFTER],
+    ]);
     expect(explain).not.toHaveBeenCalled();
   });
 

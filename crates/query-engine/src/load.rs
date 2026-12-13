@@ -28,13 +28,16 @@ use std::sync::Arc;
 
 use databrain_connector_core::arrow::array::RecordBatch;
 use databrain_connector_core::arrow::datatypes::{Field, Schema, SchemaRef};
-use databrain_connector_core::sql::{StatementKind, classify, split_statements};
+use databrain_connector_core::sql::{Checked, Statement, StatementKind, split_statements};
 use databrain_connector_core::traits::NameLevels;
-use databrain_connector_core::{CancellationToken, ConnectorKind, ErrorKind, ExecOptions, ObjectKind, Session, quote_ident, split_path};
+use databrain_connector_core::{
+    CancellationToken, ConnectorKind, ErrorKind, ExecOptions, ObjectKind, QueryStream, Session, StreamEvent, quote_ident, split_path,
+};
 use databrain_export::load as sqlgen;
 use databrain_workspace::LoadMode;
 use serde::Serialize;
 
+use crate::guard::{Hold, Intent};
 use crate::{EngineError, QueryEngine, Result};
 
 /// What a load step writes and how.
@@ -57,6 +60,17 @@ pub struct LoadSpec {
     /// step counts as agreed: the job was saved to do it). Unset, a load
     /// into a production connection fails with code `needs_confirmation`.
     pub confirmed: bool,
+    /// Rows go in INSERTs only: no bulk path (Postgres `COPY`).
+    pub insert_only: bool,
+    /// "No rows empties the table": with no rows, Delete rows then insert,
+    /// Replace table and Sync go ahead and leave the table empty. Off, they
+    /// are refused (no rows is almost always an upstream mistake).
+    pub empty_clears: bool,
+    /// A refusal for key values held by more than one row names those
+    /// values. Off, the error leaves them out (it is kept with the job's
+    /// run, which the assistant reads) and they go only to the run log's
+    /// info lines.
+    pub key_values_in_error: bool,
 }
 
 /// Outcome of a load.
@@ -73,6 +87,11 @@ pub struct LoadReport {
     pub created_table: bool,
     pub transaction: bool,
     pub notices: Vec<String>,
+    /// The rows went slower than they could: the target bulk loads, but a
+    /// column of the rows isn't the table's type, so they went by INSERTs
+    /// (what to change is in the text).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Where a load would write, checked against the database: which parts of
@@ -156,17 +175,42 @@ pub struct LoadDryRun {
 pub enum LoadEvent {
     /// Something to know (the plan, a created table, the transaction).
     Info(String),
+    /// Something the user should change: the target bulk loads, but a
+    /// column of the rows sends them by INSERTs.
+    Warning(String),
     /// One statement finished (before/after SQL, DDL, update/merge…).
     Statement { label: String, sql: String, rows: Option<u64>, duration_ms: u64, error: Option<String> },
-    /// Rows written so far by a group of INSERTs (sent after each statement).
-    Progress { phase: String, done: u64, total: u64 },
+    /// Rows written so far by a group of INSERTs (sent after each
+    /// statement), and the ms since the group started.
+    Progress { phase: String, done: u64, total: u64, elapsed_ms: u64 },
     /// A group of INSERTs finished (or failed: `error`, `sql` = the failing one).
     Inserted { label: String, table: String, rows: u64, statements: usize, sql: String, duration_ms: u64, error: Option<String> },
+    /// The load failed (sent once, by every failure of a load). `kept_nothing`:
+    /// it failed before it wrote anything, or it ran in one transaction that
+    /// was rolled back before any commit was sent and nothing in it commits
+    /// on its own ([`kept_nothing`]), so running it again can't write the
+    /// rows twice.
+    Failed { kept_nothing: bool },
 }
 
 /// Receives [`LoadEvent`]s while a load runs.
 pub trait LoadObserver: Send + Sync {
     fn event(&self, e: LoadEvent);
+}
+
+/// Passes events on, keeping the warnings for the load's report.
+struct Noting<'a> {
+    obs: &'a dyn LoadObserver,
+    warnings: parking_lot::Mutex<Vec<String>>,
+}
+
+impl LoadObserver for Noting<'_> {
+    fn event(&self, e: LoadEvent) {
+        if let LoadEvent::Warning(w) = &e {
+            self.warnings.lock().push(w.clone());
+        }
+        self.obs.event(e);
+    }
 }
 
 /// Observer that ignores everything.
@@ -189,8 +233,6 @@ impl LoadRows {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActKind {
-    /// Before/after SQL of the user.
-    User,
     /// DDL this step adds (create/drop the target).
     Ddl,
     /// Staging table create/drop (temporary on most engines).
@@ -201,33 +243,71 @@ enum ActKind {
     Remove,
     /// Other DML (delete all rows).
     Dml,
+    /// A session setting the load makes for its rows (MySQL's time zone).
+    Session,
 }
 
 #[derive(Debug, Clone)]
 enum Act {
-    Sql {
-        label: String,
-        sql: String,
-        kind: ActKind,
-    },
+    /// Before/after SQL of the user, classified.
+    User { label: String, sql: Checked },
+    /// SQL the load writes.
+    Sql { label: String, sql: String, kind: ActKind },
     /// Insert the rows into `table`; `target` = the step's table (not staging).
-    Insert {
-        label: String,
-        table: String,
-        target: bool,
-    },
+    Insert { label: String, table: String, target: bool },
     /// Can't be built (no rows to plan with).
-    Skip {
-        label: String,
-        reason: String,
-    },
+    Skip { label: String, reason: String },
+    /// A query on the staged rows that must return nothing: key values held
+    /// by more than one row (`keys`, the key columns), which `mode` would
+    /// write into `table` ambiguously.
+    DuplicateKeys { label: String, sql: String, keys: Vec<String>, mode: LoadMode, table: String },
 }
 
 impl Act {
     fn label(&self) -> &str {
         match self {
-            Act::Sql { label, .. } | Act::Insert { label, .. } | Act::Skip { label, .. } => label,
+            Act::User { label, .. } | Act::Sql { label, .. } | Act::Insert { label, .. } | Act::Skip { label, .. } | Act::DuplicateKeys { label, .. } => label,
         }
+    }
+}
+
+/// MySQL reads a TIMESTAMP's text in the session's time zone: the rows'
+/// UTC times ([`LoadTraits::utc_timestamps`]) go in with it set to UTC,
+/// between the `before` user statements that start `plan` and the `after`
+/// ones that end it, which keep the session's own (`NOW()` as the user
+/// expects). The zone is put back from a user variable, also when the
+/// before SQL changed it. Inside the load's transaction: no implicit commit.
+///
+/// [`LoadTraits::utc_timestamps`]: databrain_connector_core::traits::LoadTraits::utc_timestamps
+fn utc_session(plan: &mut Vec<Act>, before: usize, after: usize) {
+    plan.insert(
+        before,
+        Act::Sql {
+            label: "Session time zone UTC".into(),
+            sql: "SET @databrain_time_zone = @@session.time_zone, time_zone = '+00:00'".into(),
+            kind: ActKind::Session,
+        },
+    );
+    let at = plan.len() - after;
+    plan.insert(at, Act::Sql { label: "Session time zone back".into(), sql: "SET time_zone = @databrain_time_zone".into(), kind: ActKind::Session });
+}
+
+/// The load setting that lets a run with no rows empty the table.
+pub const EMPTY_CLEARS: &str = "No rows empties the table";
+
+/// No rows would empty the table (Sync: delete every row; Delete rows then
+/// insert; Replace table): almost always an upstream mistake, so refused
+/// unless the load says no rows empties it ([`LoadSpec::empty_clears`]).
+/// A missing table loses nothing. What the load would do, when refused.
+fn empty_refusal(spec: &LoadSpec, exists: bool, rows: Option<&LoadRows>) -> Option<&'static str> {
+    if spec.empty_clears || !exists || !rows.is_some_and(|r| r.count() == 0) {
+        return None;
+    }
+    match spec.mode {
+        LoadMode::Sync => Some("Sync would delete every row of"),
+        LoadMode::Truncate => Some("\"Delete rows, then insert\" would delete every row of"),
+        LoadMode::Replace => Some("Replace table would leave empty"),
+        _ => None,
     }
 }
 
@@ -243,12 +323,12 @@ fn mode_text(m: LoadMode) -> &'static str {
 }
 
 /// [`exec`], reported to `obs` as one statement.
-async fn timed(session: &Arc<dyn Session>, label: &str, sql: &str, cancel: &CancellationToken, obs: &dyn LoadObserver) -> Result<Option<u64>> {
+async fn timed(session: &Arc<dyn Session>, label: &str, stmt: Statement<'_>, cancel: &CancellationToken, obs: &dyn LoadObserver) -> Result<Option<u64>> {
     let t = std::time::Instant::now();
-    let r = exec(session, sql, cancel).await;
+    let r = exec(session, stmt, cancel).await;
     obs.event(LoadEvent::Statement {
         label: label.into(),
-        sql: sql.into(),
+        sql: stmt.sql().into(),
         rows: r.as_ref().ok().copied().flatten(),
         duration_ms: t.elapsed().as_millis() as u64,
         error: r.as_ref().err().map(|e| e.message.clone()),
@@ -277,19 +357,30 @@ struct Prepared {
     /// Staging table that is a real table (dropped after a failure too).
     permanent_stage: Option<String>,
     notices: Vec<String>,
+    /// What the user should know before it runs: decimal places the
+    /// created table's columns round off.
+    warnings: Vec<String>,
+    /// The schema the table is created from (Append/Truncate creating it, Replace).
+    created: Option<SchemaRef>,
     /// Before/after SQL calls something that may commit on its own (a
     /// procedure): a dry run doesn't run the plan, and a failure can't
     /// promise that nothing was kept.
     may_commit: bool,
+    /// [`LoadSpec::insert_only`].
+    insert_only: bool,
+    /// [`LoadSpec::key_values_in_error`].
+    key_values_in_error: bool,
+    /// The step set its own rows or KB per INSERT: they cap array calls too.
+    batch_from_step: bool,
 }
 
 /// The step's own before/after SQL, checked once: transaction control is
 /// refused (the load commits or rolls back its own work, and a dry run
 /// rolls back everything), and whether a statement may commit by itself.
-fn check_user_sql(stmts: &[String], dialect: ConnectorKind) -> Result<bool> {
+fn check_user_sql(stmts: &[Checked], dialect: ConnectorKind) -> Result<bool> {
     let mut may_commit = false;
-    for s in stmts {
-        let c = classify(s, dialect);
+    for checked in stmts {
+        let (s, c) = (checked.sql(), checked.classification());
         let lower = s.to_ascii_lowercase();
         let kw = databrain_connector_core::sql::leading_keyword(s);
         let words: Vec<String> = lower.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
@@ -343,8 +434,11 @@ fn engine_name(k: ConnectorKind) -> &'static str {
 }
 
 /// Statements of before/after SQL.
-fn user_statements(sql: Option<&str>, dialect: ConnectorKind) -> Vec<String> {
-    sql.map(|s| split_statements(s, dialect).into_iter().map(|st| st.sql.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+fn user_statements(sql: Option<&str>, dialect: ConnectorKind) -> Vec<Checked> {
+    sql.map(|s| {
+        split_statements(s, dialect).into_iter().map(|st| st.sql.trim().to_string()).filter(|s| !s.is_empty()).map(|s| Checked::new(s, dialect)).collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Transaction statements when the whole plan can run in one.
@@ -358,18 +452,64 @@ fn transaction(dialect: ConnectorKind, plan: &[Act]) -> Option<Tx> {
         let ddl = plan.iter().any(|a| match a {
             Act::Sql { kind: ActKind::Ddl, .. } => true,
             Act::Sql { kind: ActKind::Stage, .. } => any,
-            Act::Sql { kind: ActKind::User, sql, .. } => classify(sql, dialect).kind == StatementKind::Ddl,
+            Act::User { sql, .. } => sql.kind() == StatementKind::Ddl,
             _ => false,
         });
         if ddl {
             return None;
         }
     }
+    // MySQL also commits for statements that aren't DDL or transaction
+    // control (`SET PASSWORD`, `RESET …`, `LOAD INDEX INTO CACHE`, account
+    // statements): the before/after SQL may only read, change rows, or set
+    // harmless session values for the plan to run in one transaction.
+    if dialect == ConnectorKind::Mysql
+        && plan.iter().any(|a| match a {
+            Act::User { sql, .. } => {
+                // MySQL's implicit commits: DDL, account statements, admin
+                // statements (`ANALYZE TABLE`, `RESET`, `FLUSH`…), and of the
+                // ones classified otherwise `SET PASSWORD` (a session
+                // statement) and `LOAD INDEX INTO CACHE` (`LOAD` reads as
+                // DML for `LOAD DATA`).
+                // The words of its code, past comments (`/* x */ SET PASSWORD …`)
+                // and strings.
+                let code = databrain_connector_core::sql::code_text(sql.sql(), ConnectorKind::Mysql).to_ascii_uppercase();
+                let words: Vec<&str> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@')).filter(|w| !w.is_empty()).collect();
+                let two = (words.first().copied().unwrap_or_default(), words.get(1).copied().unwrap_or_default());
+                match sql.kind() {
+                    StatementKind::Read => false,
+                    StatementKind::Dml => two == ("LOAD", "INDEX"),
+                    // `SET autocommit = 1` commits what is open, as `SET PASSWORD` does.
+                    StatementKind::Session => two == ("SET", "PASSWORD") || words.iter().any(|w| matches!(*w, "AUTOCOMMIT" | "@@AUTOCOMMIT")),
+                    _ => true,
+                }
+            }
+            _ => false,
+        })
+    {
+        return None;
+    }
     Some(Tx { begin: t.begin, commit: t.commit, rollback: t.rollback })
 }
 
+/// A load failed before it wrote anything: say so (a retry can't write twice).
+fn before_writing(obs: &dyn LoadObserver, e: EngineError) -> EngineError {
+    obs.event(LoadEvent::Failed { kept_nothing: true });
+    e
+}
+
+/// Whether a load that failed once it started writing kept nothing: it ran
+/// in one transaction (`transaction`) that was rolled back before its commit
+/// was sent (`committing`: a lost connection may come after the server
+/// committed), and none of its before/after SQL may commit on its own
+/// (`may_commit`). A database without transactions keeps every statement
+/// that ended.
+fn kept_nothing(transaction: bool, may_commit: bool, committing: bool) -> bool {
+    transaction && !may_commit && !committing
+}
+
 /// Run one statement; rows affected when the driver reports them.
-async fn exec(session: &Arc<dyn Session>, sql: &str, cancel: &CancellationToken) -> Result<Option<u64>> {
+async fn exec(session: &Arc<dyn Session>, sql: Statement<'_>, cancel: &CancellationToken) -> Result<Option<u64>> {
     if cancel.is_cancelled() {
         return Err(EngineError::new("cancelled", "Cancelled"));
     }
@@ -391,19 +531,54 @@ fn match_column<'a>(name: &str, target: &'a [String]) -> Option<&'a String> {
 }
 
 impl QueryEngine {
-    /// Rows of an output (all of them), for a load.
+    /// Rows of an output, for a load: all of them in memory; for an output
+    /// on disk a sample (its first 65,536 rows). [`Self::write_output`]
+    /// streams every row of either.
     pub fn output_rows(&self, reference: &str) -> Result<LoadRows> {
         let o = self.outputs.ensure_loaded(reference)?;
         self.result_rows(&o.result_id)
     }
 
-    /// Rows of a result in the store.
+    /// Rows of a result in the store (for a result on disk, its first
+    /// 65,536 rows: a sample; [`Self::write_output`] streams them all).
     pub fn result_rows(&self, result_id: &str) -> Result<LoadRows> {
         let rs = self.results.get(result_id)?;
         let mut rs = rs.lock();
         let schema = rs.schema();
+        if rs.is_on_disk() {
+            let (b, _) = rs.view_slice(&databrain_result_store::ViewSpec::default(), 0, 65_536)?;
+            return Ok(LoadRows { schema, batches: vec![b] });
+        }
         let batches = rs.view_batches(&databrain_result_store::ViewSpec::default(), 65_536)?;
         Ok(LoadRows { schema, batches })
+    }
+
+    /// Every row of a result on disk as a stream, read on a blocking thread
+    /// (None when the result is in memory).
+    fn disk_stream(&self, result_id: &str) -> Result<Option<QueryStream>> {
+        let rs = self.results.get(result_id)?;
+        if !rs.lock().is_on_disk() {
+            return Ok(None);
+        }
+        let (tx, stream) = QueryStream::channel(4);
+        tokio::task::spawn_blocking(move || {
+            // The files are read without the result's lock: a load's
+            // before-SQL may read results.<this output> meanwhile.
+            let schema = rs.lock().schema();
+            if !tx.blocking_send(Ok(StreamEvent::Schema(schema))) {
+                return;
+            }
+            let r = databrain_result_store::for_each_batch(&rs, &databrain_result_store::ViewSpec::default(), 2000, &mut |b| {
+                // The load stopped reading: stop too.
+                if tx.blocking_send(Ok(StreamEvent::Batch(b))) { Ok(()) } else { Err(databrain_result_store::Error::Spill("stopped".into())) }
+            });
+            let end = match r {
+                Ok(()) => Ok(StreamEvent::Done(Default::default())),
+                Err(e) => Err(databrain_connector_core::ConnectorError::internal(e.to_string())),
+            };
+            tx.blocking_send(end);
+        });
+        Ok(Some(stream))
     }
 
     /// Copy the rows of an output into a table of another connection (job
@@ -417,7 +592,14 @@ impl QueryEngine {
         cancel: &CancellationToken,
         obs: &dyn LoadObserver,
     ) -> Result<LoadReport> {
-        let rows = self.output_rows(reference)?;
+        let unwritten = |e: EngineError| before_writing(obs, e);
+        // A result on disk is streamed: its rows are never all in memory.
+        let o = self.outputs.ensure_loaded(reference).map_err(unwritten)?;
+        if let Some(stream) = self.disk_stream(&o.result_id).map_err(unwritten)? {
+            // Its row count is known: the progress has a total.
+            return self.load_stream(stream, Some(o.rows as u64), connection_id, tab, spec, cancel, obs).await;
+        }
+        let rows = self.output_rows(reference).map_err(unwritten)?;
         self.load_rows(&rows, connection_id, tab, spec, cancel, obs).await
     }
 
@@ -431,10 +613,102 @@ impl QueryEngine {
         cancel: &CancellationToken,
         obs: &dyn LoadObserver,
     ) -> Result<LoadReport> {
-        let p = self.prepare_load(connection_id, tab, spec, Some(rows), false).await?;
+        self.load_with(rows, None, None, connection_id, tab, spec, cancel, obs).await
+    }
+
+    /// Run `sql` (one read) on the session `session` of connection `source`
+    /// and write every row it returns as `spec` says, a batch at a time as
+    /// they arrive: the rows are never all in memory, so neither the row
+    /// limit nor the memory a result may keep cuts them short.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_query(
+        &self,
+        source: &str,
+        session: &str,
+        sql: &str,
+        connection_id: &str,
+        tab: &str,
+        spec: &LoadSpec,
+        cancel: &CancellationToken,
+        obs: &dyn LoadObserver,
+    ) -> Result<LoadReport> {
+        let unwritten = |e: EngineError| before_writing(obs, e);
+        let kind = self.workspace.get_connection(source).map_err(|e| unwritten(e.into()))?.config.kind;
+        let sql = Checked::new(sql, kind);
+        if !sql.kind().is_read() {
+            return Err(unwritten(EngineError::new(
+                "invalid",
+                "Only a query that reads rows can run again for a load; load the rows the result holds instead.",
+            )));
+        }
+        // The query runs on the tab's session (its temp tables, settings):
+        // hold it, like a full export, so nothing else runs there meanwhile.
+        let hold = Hold::session(session, cancel.clone(), "A query is running in this tab: wait for it, then load every row");
+        let (_, _claim) = self.guarded_or_refuse(source, Some(hold), Intent::Inspect).map_err(unwritten)?;
+        let src = self.session_for(source, session, databrain_workspace::Origin::User).await.map_err(unwritten)?;
+        let opts = ExecOptions { batch_size: 2000, cancel: cancel.clone(), max_rows: None, output_masks: None };
+        let stream = src.execute(sql.statement(), opts).await.map_err(|e| unwritten(e.into()))?;
+        self.load_stream(stream, None, connection_id, tab, spec, cancel, obs).await
+    }
+
+    /// Write every row of `stream` as `spec` says, as they arrive.
+    /// `expected`: how many rows the stream has, when known (a result on
+    /// disk), for the progress.
+    #[allow(clippy::too_many_arguments)]
+    async fn load_stream(
+        &self,
+        mut stream: QueryStream,
+        expected: Option<u64>,
+        connection_id: &str,
+        tab: &str,
+        spec: &LoadSpec,
+        cancel: &CancellationToken,
+        obs: &dyn LoadObserver,
+    ) -> Result<LoadReport> {
+        // The schema, then the first batch (none when there are no rows).
+        let (mut schema, mut first) = (None, None);
+        while first.is_none() {
+            match stream.next().await {
+                Some(Ok(StreamEvent::Schema(s))) => schema = Some(s),
+                Some(Ok(StreamEvent::Batch(b))) if b.num_rows() > 0 => first = Some(b),
+                Some(Ok(StreamEvent::Done(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(before_writing(obs, e.into())),
+            }
+        }
+        let schema = schema
+            .or_else(|| first.as_ref().map(|b| b.schema()))
+            .ok_or_else(|| before_writing(obs, EngineError::new("invalid", "The query returns no rows to load")))?;
+        let more = first.is_some();
+        let rows = LoadRows { schema, batches: first.into_iter().collect() };
+        self.load_with(&rows, more.then_some(&mut stream), expected, connection_id, tab, spec, cancel, obs).await
+    }
+
+    /// Write `rows`, then the batches still to come from `rest` (`expected`
+    /// rows in all, when known).
+    #[allow(clippy::too_many_arguments)]
+    async fn load_with(
+        &self,
+        rows: &LoadRows,
+        mut rest: Option<&mut QueryStream>,
+        expected: Option<u64>,
+        connection_id: &str,
+        tab: &str,
+        spec: &LoadSpec,
+        cancel: &CancellationToken,
+        obs: &dyn LoadObserver,
+    ) -> Result<LoadReport> {
+        // Preparing only reads (the target, its columns); the before SQL runs in the plan.
+        let p = self.prepare_load(connection_id, tab, spec, Some(rows), false, rest.is_some()).await.map_err(|e| before_writing(obs, e))?;
+        // Rows read from its database before the load ends may be out of date.
+        let _written = self.write_mark(connection_id);
         obs.event(LoadEvent::Info(format!(
-            "Writing {} rows into {} on {} ({}, INSERTs of up to {} rows / {} KB): {}",
-            rows.count(),
+            "Writing {} rows into {} on {} ({}, in batches of up to {} rows / {} KB): {}",
+            match (&rest, expected) {
+                (None, _) => rows.count().to_string(),
+                (Some(_), Some(n)) => n.to_string(),
+                (Some(_), None) => "every".to_string(),
+            },
             p.table,
             p.connection,
             mode_text(spec.mode),
@@ -446,16 +720,33 @@ impl QueryEngine {
             obs.event(LoadEvent::Info(n.clone()));
         }
         if let Some(tx) = &p.tx {
-            timed(&p.session, "Start the transaction", tx.begin, cancel, obs).await.map_err(|e| labelled("Start the transaction", e))?;
+            timed(&p.session, "Start the transaction", Statement::internal(tx.begin), cancel, obs)
+                .await
+                .map_err(|e| before_writing(obs, labelled("Start the transaction", e)))?;
+        }
+        // Once the commit is sent, a failure (a lost connection) may come
+        // after the server committed.
+        let mut committing = false;
+        // Warnings go into the report too (the step, the dialog), not only the log.
+        let noting = Noting { obs, warnings: Default::default() };
+        let obs: &dyn LoadObserver = &noting;
+        for w in &p.warnings {
+            obs.event(LoadEvent::Warning(w.clone()));
         }
         let result = async {
-            let n = run_plan(&p, rows, cancel, None, obs).await?;
+            let n = run_plan(&p, rows, rest.as_deref_mut(), expected, cancel, None, obs).await?;
             if let Some(tx) = &p.tx {
-                timed(&p.session, "Commit", tx.commit, cancel, obs).await.map_err(|e| labelled("Commit", e))?;
+                committing = true;
+                timed(&p.session, "Commit", Statement::internal(tx.commit), cancel, obs).await.map_err(|e| labelled("Commit", e))?;
             }
             Ok::<(u64, u64), EngineError>(n)
         }
         .await;
+        // The target created or replaced, or the user's SQL run (whatever it
+        // did): its kept descriptions go, even after an error.
+        if p.plan.iter().any(|a| matches!(a, Act::Sql { kind: ActKind::Ddl, .. } | Act::User { .. })) {
+            self.tables_may_have_changed(connection_id);
+        }
         match result {
             Ok((n, deleted)) => {
                 let mut notices = p.notices.clone();
@@ -469,9 +760,10 @@ impl QueryEngine {
                     obs.event(LoadEvent::Info(d.clone()));
                     notices.push(d);
                 }
-                Ok(LoadReport { rows: n, deleted, created_table: p.creates, transaction: p.tx.is_some(), notices })
+                Ok(LoadReport { rows: n, deleted, created_table: p.creates, transaction: p.tx.is_some(), notices, warnings: noting.warnings.lock().clone() })
             }
             Err(e) => {
+                obs.event(LoadEvent::Failed { kept_nothing: kept_nothing(p.tx.is_some(), p.may_commit, committing) });
                 if p.tx.is_some() && e.kind != "cancelled" {
                     obs.event(LoadEvent::Info("Rolling back the transaction: nothing is kept".into()));
                 }
@@ -498,10 +790,10 @@ impl QueryEngine {
         let fresh = CancellationToken::new();
         let wait = std::time::Duration::from_secs(10);
         if let Some(tx) = &p.tx {
-            let _ = tokio::time::timeout(wait, exec(&p.session, tx.rollback, &fresh)).await;
+            let _ = tokio::time::timeout(wait, exec(&p.session, Statement::internal(tx.rollback), &fresh)).await;
         }
         if let Some(stage) = &p.permanent_stage {
-            let _ = tokio::time::timeout(wait, exec(&p.session, &sqlgen::drop_stage_sql(p.dialect, stage), &fresh)).await;
+            let _ = tokio::time::timeout(wait, exec(&p.session, Statement::internal(&sqlgen::drop_stage_sql(p.dialect, stage)), &fresh)).await;
         }
         self.drop_session(connection_id, tab);
     }
@@ -518,7 +810,7 @@ impl QueryEngine {
             ..Default::default()
         };
         let cancel = CancellationToken::new();
-        let p = match self.prepare_load(connection_id, tab, spec, rows, true).await {
+        let p = match self.prepare_load(connection_id, tab, spec, rows, true, false).await {
             Ok(p) => p,
             Err(e) => {
                 report.checks.push(LoadCheck { label: "Plan".into(), sql: String::new(), status: "error".into(), message: Some(e.message) });
@@ -530,6 +822,11 @@ impl QueryEngine {
         report.creates_table = p.creates;
         report.notices = p.notices.clone();
         report.batch = Some(p.batch);
+        let rounded: Vec<LoadCheck> = p
+            .warnings
+            .iter()
+            .map(|w| LoadCheck { label: "Decimal places".into(), sql: String::new(), status: "warning".into(), message: Some(w.clone()) })
+            .collect();
         let empty = LoadRows { schema: Arc::new(Schema::empty()), batches: vec![] };
         let data = rows.unwrap_or(&empty);
         let mut checks = Vec::new();
@@ -538,10 +835,12 @@ impl QueryEngine {
         match p.tx.as_ref().filter(|_| !p.may_commit) {
             Some(tx) => {
                 report.method = "transaction".into();
-                match exec(&p.session, tx.begin, &cancel).await {
+                // Rolled back, but some databases commit DDL on their own.
+                let _written = self.write_mark(connection_id);
+                match exec(&p.session, Statement::internal(tx.begin), &cancel).await {
                     Ok(_) => {
-                        let _ = run_plan(&p, data, &cancel, Some(&mut checks), &NoLoadObserver).await;
-                        if let Err(e) = exec(&p.session, tx.rollback, &cancel).await {
+                        let _ = run_plan(&p, data, None, None, &cancel, Some(&mut checks), &NoLoadObserver).await;
+                        if let Err(e) = exec(&p.session, Statement::internal(tx.rollback), &cancel).await {
                             checks.push(LoadCheck { label: "Roll back".into(), sql: tx.rollback.into(), status: "error".into(), message: Some(e.message) });
                         }
                     }
@@ -556,7 +855,7 @@ impl QueryEngine {
             }
         }
         report.ok = !checks.iter().any(|c| c.status == "error") && report.rows_error.is_none();
-        report.checks = checks;
+        report.checks = rounded.into_iter().chain(checks).collect();
         // Nothing of the check stays around (temporary tables, locks).
         self.drop_session(connection_id, tab);
         report
@@ -768,22 +1067,15 @@ impl QueryEngine {
     }
 
     /// Validate the spec, probe the table and build the statements.
-    async fn prepare_load(&self, connection_id: &str, tab: &str, spec: &LoadSpec, rows: Option<&LoadRows>, dry: bool) -> Result<Prepared> {
+    /// `streaming`: `rows` are a stream's first batch, more follow.
+    async fn prepare_load(&self, connection_id: &str, tab: &str, spec: &LoadSpec, rows: Option<&LoadRows>, dry: bool, streaming: bool) -> Result<Prepared> {
         let table = spec.table.trim().to_string();
         if table.is_empty() {
             return Err(EngineError::new("invalid", "Choose the table to write into"));
         }
-        let profile = self.workspace.get_connection(connection_id)?;
-        if profile.config.read_only {
-            return Err(EngineError::new("invalid", format!("Connection \"{}\" is read-only; nothing was written.", profile.name)));
-        }
-        // A dry run keeps nothing, so it doesn't ask.
-        if !dry && profile.env == databrain_workspace::EnvTag::Prod && !spec.confirmed {
-            return Err(EngineError {
-                code: Some("needs_confirmation".into()),
-                ..EngineError::new("invalid", format!("\"{}\" is a production connection: confirm writing rows into {table}.", profile.name))
-            });
-        }
+        // Read-only refuses; production asks (code `needs_confirmation`),
+        // except a dry run, which keeps nothing.
+        let (profile, _) = self.guarded_or_refuse(connection_id, None, Intent::Load { table: &table, confirmed: spec.confirmed, dry })?;
         let dialect = profile.config.kind;
         if !sqlgen::is_load_target(dialect) {
             return Err(EngineError::new(
@@ -802,6 +1094,9 @@ impl QueryEngine {
             return Err(EngineError::new("invalid", "Choose the key columns that identify a row (Update and Merge match rows by them)"));
         }
         let session = self.session_for(connection_id, tab, spec.origin).await?;
+        // Redshift has no COPY from the client (nor `to_regclass`, nor
+        // SAVEPOINT, which aborts the transaction there): INSERTs.
+        let insert_only = inserts_only(spec.insert_only, &profile.config, session.detected_flavor());
 
         // Does the table exist, and with which columns?
         let mut table = table;
@@ -896,9 +1191,22 @@ impl QueryEngine {
             vec![]
         };
 
+        // The rows at hand (all of them, or a stream's first batch): a new
+        // table's decimals get room for their digits.
+        let held: &[RecordBatch] = rows.map_or(&[], |r| &r.batches);
+        let create_from = |s: &SchemaRef| sqlgen::create_schema(dialect, s, held, streaming);
+        let mut created: Option<SchemaRef> = None;
         let mut plan = Vec::new();
         for (i, s) in before.iter().enumerate() {
-            plan.push(Act::Sql { label: format!("Before SQL {}", i + 1), sql: s.clone(), kind: ActKind::User });
+            plan.push(Act::User { label: format!("Before SQL {}", i + 1), sql: s.clone() });
+        }
+        if let Some(would) = empty_refusal(spec, exists, rows) {
+            return Err(EngineError::new(
+                "invalid",
+                format!(
+                    "The step has no rows: {would} {table} in {conn}. If no rows should empty the table, turn on \"{EMPTY_CLEARS}\" in the load's settings."
+                ),
+            ));
         }
         let mut creates = false;
         let mut permanent_stage = None;
@@ -920,7 +1228,10 @@ impl QueryEngine {
                             .push(format!("{table} doesn't exist in {conn}: {} creates it from the rows' columns.", if dry { "the run" } else { "this run" }));
                         plan.push(match &schema {
                             Some(s) => {
-                                Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_if_missing_sql(dialect, &table, s), kind: ActKind::Ddl }
+                                let c = create_from(s);
+                                let sql = sqlgen::create_table_if_missing_sql(dialect, &table, &c);
+                                created = Some(c);
+                                Act::Sql { label: "Create table".into(), sql, kind: ActKind::Ddl }
                             }
                             None => no_rows("Create table"),
                         });
@@ -938,7 +1249,9 @@ impl QueryEngine {
                 plan.push(Act::Sql { label: "Drop table".into(), sql: sqlgen::drop_table_sql(dialect, &table), kind: ActKind::Ddl });
                 match &schema {
                     Some(s) => {
-                        plan.push(Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_sql(dialect, &table, s), kind: ActKind::Ddl });
+                        let c = create_from(s);
+                        plan.push(Act::Sql { label: "Create table".into(), sql: sqlgen::create_table_sql(dialect, &table, &c), kind: ActKind::Ddl });
+                        created = Some(c);
                         plan.push(Act::Insert { label: "Insert rows".into(), table: table.clone(), target: true });
                     }
                     None => plan.push(no_rows("Create table and insert rows")),
@@ -950,15 +1263,6 @@ impl QueryEngine {
                     LoadMode::Merge => "Merge",
                     _ => "Sync",
                 };
-                // No rows would delete the whole table: almost always an upstream mistake.
-                if spec.mode == LoadMode::Sync && rows.is_some_and(|r| r.count() == 0) {
-                    return Err(EngineError::new(
-                        "invalid",
-                        format!(
-                            "The step has no rows: Sync would delete every row of {table} in {conn}. Use \"Delete rows, then insert\" to empty it on purpose."
-                        ),
-                    ));
-                }
                 if !exists {
                     if before.is_empty() {
                         return Err(EngineError::new("invalid", format!("{what} needs an existing table: {table} doesn't exist in {conn}{}.", reason())));
@@ -981,6 +1285,13 @@ impl QueryEngine {
                             kind: ActKind::Stage,
                         });
                         plan.push(Act::Insert { label: "Stage rows".into(), table: stage.clone(), target: false });
+                        plan.push(Act::DuplicateKeys {
+                            label: "Check the keys are unique".into(),
+                            sql: sqlgen::duplicate_keys_sql(dialect, &stage, &keys),
+                            keys: keys.clone(),
+                            mode: spec.mode,
+                            table: table.clone(),
+                        });
                         let nullable = if exists { self.nullable_keys(connection_id, &table, &keys).await } else { keys.clone() };
                         let keys = sqlgen::Keys { all: &keys, nullable: &nullable };
                         let writes = if spec.mode == LoadMode::Update {
@@ -1013,10 +1324,40 @@ impl QueryEngine {
             }
         }
         for (i, s) in after.iter().enumerate() {
-            plan.push(Act::Sql { label: format!("After SQL {}", i + 1), sql: s.clone(), kind: ActKind::User });
+            plan.push(Act::User { label: format!("After SQL {}", i + 1), sql: s.clone() });
         }
-        let (batch, lowered) = sqlgen::batch_limits(dialect).resolve(spec.batch_rows, spec.batch_kb);
+        if dialect.traits().load.is_some_and(|l| l.utc_timestamps)
+            && let Some(s) = &schema
+        {
+            let zoned: Vec<&str> = s
+                .fields()
+                .iter()
+                .filter(|f| matches!(f.data_type(), databrain_connector_core::arrow::datatypes::DataType::Timestamp(_, Some(_))))
+                .map(|f| f.name().as_str())
+                .collect();
+            if !zoned.is_empty() {
+                utc_session(&mut plan, before.len(), after.len());
+                notices.push(format!(
+                    "{} has no type that keeps a time zone: {} {} written as UTC times, with the session's time zone set to UTC while the rows are written (a TIMESTAMP column holds the same instants; a DATETIME column holds their UTC time, without the offset). The before and after SQL run in the session's own time zone.",
+                    engine_name(dialect),
+                    zoned.join(", "),
+                    if zoned.len() == 1 { "is" } else { "are" }
+                ));
+            }
+        }
+        let warnings = match (&schema, &created) {
+            (Some(s), Some(c)) => sqlgen::rounded_decimals(dialect, s, c, held),
+            _ => vec![],
+        };
+        let (mut batch, lowered) = sqlgen::batch_limits(dialect).resolve(spec.batch_rows, spec.batch_kb);
         notices.extend(lowered);
+        if dialect == ConnectorKind::Mysql {
+            let packet = databrain_connector_core::query_text(&*session, "SELECT @@max_allowed_packet")
+                .await
+                .ok()
+                .and_then(|r| r.first().and_then(|row| row.first().cloned().flatten()).and_then(|v| v.trim().parse::<usize>().ok()));
+            notices.extend(fit_packet(&mut batch, packet, spec.batch_kb.is_some_and(|k| k > 0)));
+        }
         let tx = transaction(dialect, &plan);
         if tx.is_none() {
             notices.push(match dialect.traits().transactions {
@@ -1027,13 +1368,56 @@ impl QueryEngine {
                 None => format!("{} doesn't run this step in a transaction: if it fails partway, what ran before stays.", engine_name(dialect)),
             });
         }
-        Ok(Prepared { dialect, connection: conn, table, session, exists: Some(exists), creates, plan, schema, tx, batch, permanent_stage, notices, may_commit })
+        Ok(Prepared {
+            dialect,
+            connection: conn,
+            table,
+            session,
+            exists: Some(exists),
+            creates,
+            plan,
+            schema,
+            tx,
+            batch,
+            permanent_stage,
+            notices,
+            warnings,
+            created,
+            may_commit,
+            insert_only,
+            key_values_in_error: spec.key_values_in_error,
+            batch_from_step: spec.batch_rows.is_some_and(|r| r > 0) || spec.batch_kb.is_some_and(|k| k > 0),
+        })
     }
 }
 
+/// MySQL refuses a statement past the server's `max_allowed_packet` and
+/// closes the connection (in a load's transaction, nothing can go on), so
+/// INSERTs stay under it, with room for the packet's own bytes: the
+/// default size quietly, a size the step set with a note. When the server
+/// doesn't say (`packet` is `None`), the default stays at 1 MB, under any
+/// server's setting.
+fn fit_packet(batch: &mut sqlgen::BatchSize, packet: Option<usize>, user_set: bool) -> Option<String> {
+    const KB: usize = 1024;
+    let Some(packet) = packet else {
+        if !user_set {
+            batch.bytes = batch.bytes.min(1024 * KB);
+        }
+        return None;
+    };
+    let room = packet.saturating_sub((packet / 10).max(16 * KB)).max(KB);
+    if batch.bytes <= room {
+        return None;
+    }
+    let was = batch.bytes;
+    batch.bytes = room;
+    user_set.then(|| format!("INSERT size lowered from {} KB to {} KB (the server's max_allowed_packet is {} KB)", was / KB, room / KB, packet / KB))
+}
+
 fn created_notice(p: &Prepared, rows: &LoadRows) -> String {
-    let cols: Vec<String> = rows.schema.fields().iter().take(12).map(|f| format!("{} {}", f.name(), sqlgen::column_type(p.dialect, f))).collect();
-    let more = rows.schema.fields().len().saturating_sub(12);
+    let schema = p.created.clone().unwrap_or_else(|| rows.schema.clone());
+    let cols: Vec<String> = schema.fields().iter().take(12).map(|f| format!("{} {}", f.name(), sqlgen::column_type(p.dialect, f))).collect();
+    let more = schema.fields().len().saturating_sub(12);
     format!(
         "Created table {} in {} from the rows' columns: {}{}",
         p.table,
@@ -1046,9 +1430,945 @@ fn created_notice(p: &Prepared, rows: &LoadRows) -> String {
 /// Run the plan; rows written. With `record`, each step is recorded and the
 /// run stops at the first error (dry run).
 /// Run the plan; returns the rows written and the rows Sync deleted.
+/// The next batch with rows of a query being loaded (None at its end).
+async fn next_batch(stream: &mut QueryStream) -> Result<Option<RecordBatch>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(StreamEvent::Batch(b))) if b.num_rows() > 0 => return Ok(Some(b)),
+            Some(Ok(StreamEvent::Done(_))) | None => return Ok(None),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(EngineError::from(e)),
+        }
+    }
+}
+
+/// What a group of INSERTs (or a COPY) wrote.
+struct Written {
+    rows: u64,
+    statements: usize,
+    /// An INSERT refused as too large was split: its rows, and the rows
+    /// per statement the load went on with.
+    split: Option<(usize, usize)>,
+    /// Several INSERTs ran at once: the rows written before a failure
+    /// aren't necessarily the first ones.
+    parallel: bool,
+    /// INSERTs running at once were refused for that; the rest went one at a time.
+    serialized: bool,
+    /// The first statement, or the one that failed.
+    sql: String,
+    result: Result<()>,
+}
+
+/// The rows of a load: those held, then those still streaming in.
+struct Feed<'a, 'b> {
+    held: std::slice::Iter<'a, RecordBatch>,
+    rest: Option<&'b mut QueryStream>,
+}
+
+impl Feed<'_, '_> {
+    async fn next(&mut self) -> Result<Option<RecordBatch>> {
+        if let Some(b) = self.held.next() {
+            return Ok(Some(b.clone()));
+        }
+        match self.rest.as_deref_mut() {
+            None => Ok(None),
+            Some(stream) => next_batch(stream).await,
+        }
+    }
+}
+
+/// Rows waiting for an INSERT: those an INSERT refused as too large (sent
+/// again first), then the feed's. A statement takes rows from as many
+/// incoming batches as its size needs (rows arrive 2,000 at a time from a
+/// query or a result on disk, which capped every INSERT at that).
+struct Pending<'f, 'a, 'b> {
+    feed: &'f mut Feed<'a, 'b>,
+    retry: std::collections::VecDeque<RecordBatch>,
+    rows: Option<RecordBatch>,
+    at: usize,
+    ended: bool,
+}
+
+impl Pending<'_, '_, '_> {
+    /// At least `rows` rows (all that are left at the end) in one batch, taken.
+    async fn gather(&mut self, rows: usize) -> Result<Option<RecordBatch>> {
+        let mut have: Vec<RecordBatch> = self.rows.take().map(|r| r.slice(self.at, r.num_rows() - self.at)).into_iter().filter(|r| r.num_rows() > 0).collect();
+        self.at = 0;
+        let mut n: usize = have.iter().map(RecordBatch::num_rows).sum();
+        while !self.ended && n < rows {
+            match self.feed.next().await? {
+                Some(batch) => {
+                    n += batch.num_rows();
+                    have.push(batch);
+                }
+                None => self.ended = true,
+            }
+        }
+        match have.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            many => databrain_connector_core::arrow::compute::concat_batches(&many[0].schema(), many)
+                .map(Some)
+                .map_err(|e| EngineError::new("internal", e.to_string())),
+        }
+    }
+
+    /// The next statement for at most `size` rows: its SQL and its rows.
+    async fn next(&mut self, b: &sqlgen::InsertSql, size: usize) -> Result<Option<(String, RecordBatch)>> {
+        fn internal(e: impl std::fmt::Display) -> EngineError {
+            EngineError::new("internal", e.to_string())
+        }
+        if let Some(chunk) = self.retry.pop_front() {
+            let Some((sql, k)) = b.next(&chunk, 0, Some(size)).map_err(internal)? else { return Ok(None) };
+            if k < chunk.num_rows() {
+                self.retry.push_front(chunk.slice(k, chunk.num_rows() - k));
+            }
+            return Ok(Some((sql, chunk.slice(0, k))));
+        }
+        // Rows enough for a full statement, or all that is left.
+        let Some(rows) = self.gather(size).await? else { return Ok(None) };
+        let Some((sql, k)) = b.next(&rows, 0, Some(size)).map_err(internal)? else { return Ok(None) };
+        self.at = k;
+        let taken = rows.slice(0, k);
+        self.rows = Some(rows);
+        Ok(Some((sql, taken)))
+    }
+}
+
+/// The rows by array INSERTs (Oracle array DML, Snowflake array binds):
+/// one INSERT run with up to `ai.rows_per_call(..)` rows bound at once,
+/// fewer past `ai.bytes_per_call()`, each call all or nothing.
+/// A session that turns the first call down (a thin helper older than
+/// array binding) gets INSERTs instead, the rows it held put back.
+#[allow(clippy::too_many_arguments)]
+async fn array_rows(
+    p: &Prepared,
+    table: &str,
+    schema: &SchemaRef,
+    ai: &sqlgen::ArrayInsert,
+    mut feed: Feed<'_, '_>,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64) + Sync),
+    note: &(dyn Fn(String) + Sync),
+) -> Written {
+    let mut w = Written { rows: 0, statements: 0, sql: ai.sql.clone(), result: Ok(()), split: None, parallel: false, serialized: false };
+    let mut rows = Pending { feed: &mut feed, retry: Default::default(), rows: None, at: 0, ended: false };
+    // A step's own rows and KB per INSERT cap the calls too.
+    let (rows_cap, bytes_cap) = (ai.rows_per_call(p.session.insert_array_values()), ai.bytes_per_call());
+    let types = ai.bind_types();
+    let (mut per_call, max_bytes) =
+        if p.batch_from_step { (rows_cap.min(p.batch.rows.max(1)), bytes_cap.min(p.batch.bytes.max(1))) } else { (rows_cap, bytes_cap) };
+    // Numbers are written with the session's decimal separator, so they
+    // convert as the INSERT's literals do; unknown, INSERTs.
+    let decimal = match decimal_separator(p).await {
+        Some(d) => d,
+        None => {
+            note("INSERT ALLs: the session's decimal separator couldn't be read for array INSERTs".into());
+            return insert_rows(p, table, schema, feed, cancel, progress).await;
+        }
+    };
+    loop {
+        let batch = match rows.gather(per_call).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return w,
+            Err(e) => {
+                w.result = Err(e);
+                return w;
+            }
+        };
+        let mut at = 0;
+        while at < batch.num_rows() {
+            let (columns, k) = match ai.next(&batch, at, per_call, max_bytes, decimal) {
+                Ok(Some(x)) => x,
+                Ok(None) => break,
+                Err(e) => {
+                    w.result = Err(EngineError::new("internal", e.to_string()));
+                    return w;
+                }
+            };
+            match p.session.insert_array(&ai.sql, columns, &types, cancel.clone()).await {
+                Ok(Some(n)) => {
+                    if w.statements == 0 {
+                        note(format!("array INSERTs, up to {} rows bound to one statement a call ({})", grouped(per_call), ai.sql));
+                    }
+                    // The rows the server says it inserted (said when they differ from those sent).
+                    if n != k as u64 {
+                        note(format!("{} said it inserted {} rows of the {} rows of a call", engine_name(p.dialect), grouped(n as usize), grouped(k)));
+                    }
+                    at += k;
+                    w.rows += n;
+                    w.statements += 1;
+                    progress(w.rows);
+                }
+                // Refused for its size: the call wrote nothing; half its rows go
+                // again, and the rest of the load uses that size.
+                Err(e) if k > 1 && rejected_as_too_large(&EngineError::from(e.clone())) => {
+                    per_call = k / 2;
+                    w.split.get_or_insert((k, per_call)).1 = per_call;
+                }
+                Ok(None) if w.statements == 0 => {
+                    note(match p.dialect {
+                        ConnectorKind::Oracle => "INSERT ALLs: this Oracle driver doesn't take array INSERTs (a helper older than 0.1.5)".into(),
+                        _ => format!("INSERTs: {} doesn't take array binds for this statement", engine_name(p.dialect)),
+                    });
+                    rows.retry.push_front(batch.slice(at, batch.num_rows() - at));
+                    return insert_pending(p, table, schema, rows, cancel, progress).await;
+                }
+                Ok(None) => {
+                    w.result = Err(EngineError::new("internal", "the session stopped taking array INSERTs part way"));
+                    return w;
+                }
+                Err(e) => {
+                    let mut e = EngineError::from(e);
+                    e.message = name_failing_row(&e.message, w.rows, k);
+                    w.result = Err(e);
+                    return w;
+                }
+            }
+        }
+    }
+}
+
+/// Rows per appender or bulk copy call ([`appended_rows`]).
+const APPEND_ROWS: usize = 100_000;
+
+/// What [`Session::append_rows`] is called in the run log.
+fn appender_word(d: ConnectorKind) -> &'static str {
+    match d {
+        ConnectorKind::Mssql => "bulk copy",
+        _ => "the appender",
+    }
+}
+
+/// Whether the rows' columns go through DuckDB's appender as they are:
+/// the types it takes without converting them (a `Date64` would lose its
+/// time, a nanosecond time zone timestamp its last digits, a decimal over
+/// 38 digits its exactness); `Err` says which column goes by INSERTs.
+fn appender_fits(schema: &SchemaRef) -> std::result::Result<(), String> {
+    use databrain_connector_core::arrow::datatypes::{DataType as D, TimeUnit};
+    for f in schema.fields() {
+        let ok = match f.data_type() {
+            D::Boolean | D::Int8 | D::Int16 | D::Int32 | D::Int64 | D::UInt8 | D::UInt16 | D::UInt32 | D::UInt64 => true,
+            D::Float32 | D::Float64 | D::Utf8 | D::LargeUtf8 | D::Utf8View | D::Binary | D::LargeBinary | D::Date32 => true,
+            D::Timestamp(_, None) => true,
+            D::Timestamp(u, Some(_)) => *u != TimeUnit::Nanosecond,
+            D::Decimal128(p, _) => *p <= 38,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("{} ({}) goes by INSERTs", f.name(), f.data_type()));
+        }
+    }
+    Ok(())
+}
+
+/// The rows by the database's appender (DuckDB: each call through a
+/// temporary table and one `INSERT … SELECT` that converts the values as
+/// INSERTs do) or bulk copy (SQL Server: the values converted as the
+/// INSERT literals are), up to [`APPEND_ROWS`] a call (see
+/// `Session::append_rows`). A session that turns the first call down gets
+/// INSERTs, the rows put back.
+async fn appended_rows(
+    p: &Prepared,
+    table: &str,
+    schema: &SchemaRef,
+    mut feed: Feed<'_, '_>,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64) + Sync),
+    note: &(dyn Fn(String) + Sync),
+) -> Written {
+    let mut w = Written {
+        rows: 0,
+        statements: 0,
+        sql: match p.dialect {
+            ConnectorKind::Mssql => format!("INSERT BULK {table} WITH (CHECK_CONSTRAINTS, KEEP_NULLS, FIRE_TRIGGERS)"),
+            _ => format!("INSERT INTO {table} SELECT … (appender)"),
+        },
+        result: Ok(()),
+        split: None,
+        parallel: false,
+        serialized: false,
+    };
+    let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let mut rows = Pending { feed: &mut feed, retry: Default::default(), rows: None, at: 0, ended: false };
+    loop {
+        let batch = match rows.gather(APPEND_ROWS).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return w,
+            Err(e) => {
+                w.result = Err(e);
+                return w;
+            }
+        };
+        let k = batch.num_rows();
+        match p.session.append_rows(table, &columns, batch.clone(), cancel.clone()).await {
+            Ok(Some(n)) => {
+                if w.statements == 0 {
+                    note(match p.dialect {
+                        ConnectorKind::Mssql => format!(
+                            "bulk copy (INSERT BULK, firing triggers and checking constraints as INSERTs do), up to {} rows a call",
+                            grouped(APPEND_ROWS)
+                        ),
+                        _ => format!("the appender, up to {} rows a call through a temporary table", grouped(APPEND_ROWS)),
+                    });
+                }
+                w.rows += n;
+                w.statements += 1;
+                progress(w.rows);
+            }
+            Ok(None) if w.statements == 0 => {
+                rows.retry.push_front(batch);
+                return insert_pending(p, table, schema, rows, cancel, progress).await;
+            }
+            Ok(None) => {
+                w.result = Err(EngineError::new("internal", "the session stopped taking appended rows part way"));
+                return w;
+            }
+            Err(e) => {
+                let mut e = EngineError::from(e);
+                e.message = name_failing_row(&e.message, w.rows, k);
+                w.result = Err(e);
+                return w;
+            }
+        }
+    }
+}
+
+/// The session's decimal separator (Oracle's `NLS_NUMERIC_CHARACTERS`);
+/// `.` where numbers don't depend on it. `None`: it couldn't be read.
+async fn decimal_separator(p: &Prepared) -> Option<char> {
+    if p.dialect != ConnectorKind::Oracle {
+        return Some('.');
+    }
+    let r =
+        databrain_connector_core::query_text(&*p.session, "SELECT value FROM nls_session_parameters WHERE parameter = 'NLS_NUMERIC_CHARACTERS'").await.ok()?;
+    r.first().and_then(|row| row.first().cloned().flatten()).and_then(|v| v.chars().next())
+}
+
+/// An array call's error with the rows it held among the step's rows
+/// (neither driver says which row failed without batch-error mode, whose
+/// call fails anyway past too many bad rows).
+fn name_failing_row(message: &str, written: u64, k: usize) -> String {
+    let at = |n: u64| grouped(written as usize + n as usize);
+    format!("{message} (in rows {} to {} of the step's rows)", at(1), at(k as u64))
+}
+
+/// `12345` as `12,345`.
+fn grouped(n: usize) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// One INSERT that ended: its SQL, rows and result, whether another was
+/// running when it started, and how many had started before it.
+type Ran = (String, RecordBatch, Result<Option<u64>>, bool, usize);
+
+/// Batched INSERTs, built while the rows are sent: one after the other, or
+/// outside a transaction up to the database's `parallel_inserts` at once
+/// (Databricks: each waits seconds for its Delta commit, and appends don't
+/// conflict). An INSERT the server refuses as too large
+/// ([`rejected_as_too_large`]) is sent again as INSERTs of half its rows,
+/// and the rest of the load uses that size; only outside a transaction,
+/// where a refused statement wrote nothing and the session goes on. After a
+/// failure, the INSERTs already running end before it is reported (their
+/// rows count as written).
+async fn insert_rows(
+    p: &Prepared,
+    table: &str,
+    schema: &SchemaRef,
+    mut feed: Feed<'_, '_>,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Written {
+    let rows = Pending { feed: &mut feed, retry: Default::default(), rows: None, at: 0, ended: false };
+    insert_pending(p, table, schema, rows, cancel, progress).await
+}
+
+/// [`insert_rows`] for rows partly read already (an array INSERT the
+/// session turned down put its rows back).
+async fn insert_pending(
+    p: &Prepared,
+    table: &str,
+    schema: &SchemaRef,
+    mut rows: Pending<'_, '_, '_>,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Written {
+    let b = sqlgen::InsertSql::new(p.dialect, table, schema, p.batch);
+    let mut at_once = if p.tx.is_none() { p.dialect.traits().load.map_or(1, |l| l.parallel_inserts).max(1) } else { 1 };
+    let mut w = Written { rows: 0, statements: 0, sql: String::new(), result: Ok(()), split: None, parallel: false, serialized: false };
+    let mut size = p.batch.rows.max(1);
+    let mut running: tokio::task::JoinSet<Ran> = tokio::task::JoinSet::new();
+    let mut started = 0usize;
+    let mut failed: Option<(String, EngineError)> = None;
+    let mut drained = false;
+    loop {
+        while failed.is_none() && !drained && running.len() < at_once {
+            match rows.next(&b, size).await {
+                Ok(Some((sql, chunk))) => {
+                    if w.sql.is_empty() {
+                        w.sql = sql.clone();
+                    }
+                    let (session, cancel, beside, seq) = (p.session.clone(), cancel.clone(), !running.is_empty(), started);
+                    // Rows written before a failure may now not be the first ones.
+                    w.parallel |= beside;
+                    started += 1;
+                    running.spawn(async move {
+                        let r = exec(&session, Statement::internal(&sql), &cancel).await;
+                        (sql, chunk, r, beside, seq)
+                    });
+                }
+                Ok(None) => drained = true,
+                Err(e) => failed = Some((String::new(), e)),
+            }
+        }
+        let Some(done) = running.join_next().await else { break };
+        let (sql, chunk, r, beside, seq) = match done {
+            Ok(x) => x,
+            Err(e) => {
+                failed.get_or_insert((String::new(), EngineError::new("internal", e.to_string())));
+                continue;
+            }
+        };
+        let k = chunk.num_rows();
+        // It ran beside another: one was running when it started, or one
+        // started before its result was taken.
+        let together = beside || started > seq + 1;
+        match r {
+            Ok(_) => {
+                w.rows += k as u64;
+                w.statements += 1;
+                progress(w.rows);
+            }
+            // Refused for running beside the others (a table with an identity
+            // column takes one writer at a time): the refused commit wrote
+            // nothing; its rows go again, and the rest one at a time.
+            Err(e) if together && failed.is_none() && concurrent_write_conflict(&e) => {
+                at_once = 1;
+                w.serialized = true;
+                rows.retry.push_back(chunk);
+                drained = false;
+            }
+            Err(e) if k > 1 && p.tx.is_none() && failed.is_none() && rejected_as_too_large(&e) => {
+                size = size.min(k / 2);
+                w.split.get_or_insert((k, size)).1 = size;
+                rows.retry.push_back(chunk);
+                drained = false;
+            }
+            Err(e) => {
+                failed.get_or_insert((sql, e));
+            }
+        }
+    }
+    if let Some((sql, e)) = failed {
+        if !sql.is_empty() {
+            w.sql = sql;
+        }
+        w.result = Err(e);
+    }
+    w
+}
+
+/// Delta refused a commit because another one changed the table at the
+/// same time (`ConcurrentAppendException`, `MetadataChangedException`, …:
+/// a table with an identity column takes one writer at a time). The
+/// refused statement wrote nothing.
+fn concurrent_write_conflict(e: &EngineError) -> bool {
+    let m = format!("{} {}", e.code.as_deref().unwrap_or_default(), e.message).to_ascii_lowercase();
+    [
+        "concurrentappendexception",
+        "metadatachangedexception",
+        "concurrenttransactionexception",
+        "delta_concurrent_append",
+        "delta_metadata_changed",
+        "delta_concurrent_transaction",
+        "concurrentwriteexception",
+        "delta_concurrent_write",
+    ]
+    .iter()
+    .any(|w| m.contains(w))
+}
+
+/// The server refused a statement for its size before running it: the
+/// request or statement is too large (Databricks' message size, MySQL's
+/// `max_allowed_packet`, an HTTP 413), not an error in its rows.
+fn rejected_as_too_large(e: &EngineError) -> bool {
+    if e.kind == "cancelled" {
+        return false;
+    }
+    let m = e.message.to_ascii_lowercase();
+    m.contains("(413")
+        || m.contains("request entity too large")
+        || m.contains("payload too large")
+        || m.contains("max_allowed_packet")
+        || m.contains("packet too large")
+        || m.contains("statement is too large")
+        || m.contains("statement too large")
+        || m.contains("query is too large")
+        || m.contains("message size")
+        || m.contains("message too large")
+        || ((m.contains("exceed") || m.contains("too long") || m.contains("too large")) && (m.contains("size") || m.contains("length") || m.contains("bytes")))
+}
+
+/// Rows go in INSERTs only: the step says so, or the connection is Amazon
+/// Redshift, however it was recognised (the flavor setting in any case,
+/// the host name, or found at connect time).
+fn inserts_only(step: bool, config: &databrain_connector_core::ConnectionConfig, session_flavor: Option<&str>) -> bool {
+    step || config.is_redshift() || session_flavor.is_some_and(|f| f.eq_ignore_ascii_case("redshift"))
+}
+
+/// Why a load doesn't use COPY: the rows go in INSERTs instead
+/// ([`CopyCheck::Inserts`]), or the check left the transaction unusable
+/// and the load must stop ([`CopyCheck::Fatal`]).
+enum CopyCheck {
+    Inserts(String),
+    Fatal(EngineError),
+}
+
+/// A bulk load instead of INSERTs: Postgres `COPY`, or Databricks files
+/// staged in a volume and read by one `INSERT … SELECT`.
+enum Bulk {
+    Copy(sqlgen::PgCopy),
+    Staged(sqlgen::DbxStage),
+    /// BigQuery: one load job of newline-delimited JSON.
+    Json(sqlgen::BqJson),
+    /// ClickHouse: `INSERT … FORMAT TabSeparated`, the rows as the body.
+    Tsv(sqlgen::ChTsv),
+}
+
+impl Bulk {
+    /// What the run log shows.
+    fn sql(&self) -> &str {
+        match self {
+            Bulk::Copy(c) => &c.sql,
+            Bulk::Staged(s) => &s.sql,
+            Bulk::Json(j) => &j.sql,
+            Bulk::Tsv(t) => &t.sql,
+        }
+    }
+
+    /// What `Session::bulk_load` is given: the statement, or the table a
+    /// load job writes.
+    fn spec(&self) -> &str {
+        match self {
+            Bulk::Json(j) => &j.table,
+            b => b.sql(),
+        }
+    }
+
+    /// The next chunk of rows `start..` of `batch`, up to about `max_bytes`,
+    /// for a writer that takes chunks ([`staged_rows`]).
+    fn chunk(&self, batch: &RecordBatch, start: usize, max_bytes: usize) -> std::result::Result<Option<(Vec<u8>, usize)>, String> {
+        match self {
+            Bulk::Staged(s) => s.next(batch, start, max_bytes).map_err(|e| e.to_string()),
+            Bulk::Json(j) => j.next(batch, start, max_bytes).map_err(|e| e.to_string()),
+            Bulk::Copy(_) => Err("COPY data goes by copy_rows".into()),
+            Bulk::Tsv(_) => Err("TabSeparated data goes by tsv_rows".into()),
+        }
+    }
+}
+
+/// After a warning that a column sends the rows by INSERTs: what to change.
+const MISFIT_HINT: &str = " To load in bulk, give that column of the rows the table's type in the SQL that selects them (a cast)";
+
+/// The bulk load these rows may use (`Ok(None)`: INSERTs), as [`bulk_copy`]
+/// and [`bulk_staged`] decide.
+async fn bulk_plan(p: &Prepared, table: &str, schema: &SchemaRef, cancel: &CancellationToken) -> std::result::Result<Option<Bulk>, CopyCheck> {
+    if p.insert_only {
+        return Ok(None);
+    }
+    if !p.session.bulk_load_possible() {
+        return Err(CopyCheck::Inserts(match p.dialect {
+            ConnectorKind::Databricks => "no staging volume is set in the connection's settings".into(),
+            ConnectorKind::Bigquery => "load jobs are off in the connection's settings (beta)".into(),
+            _ => "this connection has no bulk load".into(),
+        }));
+    }
+    match p.dialect {
+        ConnectorKind::Postgres => Ok(bulk_copy(p, table, schema, cancel).await?.map(Bulk::Copy)),
+        ConnectorKind::Databricks => Ok(bulk_staged(p, table, schema, cancel).await?.map(Bulk::Staged)),
+        ConnectorKind::Bigquery => Ok(bulk_json(p, table, schema, cancel).await?.map(Bulk::Json)),
+        ConnectorKind::Clickhouse => Ok(bulk_tsv(p, table, schema, cancel).await?.map(Bulk::Tsv)),
+        _ => Ok(None),
+    }
+}
+
+/// A Databricks bulk load for these rows into `table`, when it writes what
+/// the INSERTs would: every column's rows go into its column's type with
+/// the same result ([`sqlgen::dbx_fits`]), read with `DESCRIBE TABLE`.
+/// Whether the connection has a staging volume is the session's to say.
+async fn bulk_staged(p: &Prepared, table: &str, schema: &SchemaRef, cancel: &CancellationToken) -> std::result::Result<Option<sqlgen::DbxStage>, CopyCheck> {
+    let columns = described_columns(p, table, cancel).await?;
+    let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
+    let mut types = Vec::with_capacity(schema.fields().len());
+    for f in schema.fields() {
+        let Some(name) = match_column(f.name(), &names) else { return Err(CopyCheck::Inserts(format!("no column {}", f.name()))) };
+        let ty = columns.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()).unwrap_or_default();
+        sqlgen::dbx_fits(f, &ty).map_err(CopyCheck::Inserts)?;
+        types.push(ty);
+    }
+    Ok(Some(sqlgen::DbxStage::new(table, schema, &types)))
+}
+
+/// A table's columns and types as `DESCRIBE TABLE` lists them (Databricks,
+/// ClickHouse): rows of `name, type, …`, up to an empty or `#` row.
+async fn described_columns(p: &Prepared, table: &str, cancel: &CancellationToken) -> std::result::Result<Vec<(String, String)>, CopyCheck> {
+    let sql = format!("DESCRIBE TABLE {}", databrain_connector_core::quote_path(p.dialect, table));
+    let opts = ExecOptions { cancel: cancel.clone(), ..Default::default() };
+    let got = match p.session.execute(Statement::internal(&sql), opts).await {
+        Ok(s) => s.collect().await,
+        Err(e) => Err(e),
+    };
+    let c = match got {
+        Ok(c) => c,
+        Err(e) if e.is_cancelled() => return Err(CopyCheck::Fatal(EngineError::new("cancelled", "Cancelled"))),
+        Err(e) => return Err(CopyCheck::Inserts(format!("the table's column types couldn't be read: {}", e.message))),
+    };
+    let mut columns: Vec<(String, String)> = Vec::new();
+    'rows: for b in &c.batches {
+        let cell = |col: usize, row: usize| databrain_connector_core::arrow::util::display::array_value_to_string(b.column(col), row).unwrap_or_default();
+        for r in 0..b.num_rows() {
+            let name = cell(0, r);
+            if name.trim().is_empty() || name.starts_with('#') {
+                break 'rows;
+            }
+            columns.push((name, cell(1, r)));
+        }
+    }
+    Ok(columns)
+}
+
+/// ClickHouse rows as the body of `INSERT … FORMAT TabSeparated`, when it
+/// writes what the VALUES INSERTs would: every column's rows parse as its
+/// literal into the table's type ([`sqlgen::ch_fits`]).
+async fn bulk_tsv(p: &Prepared, table: &str, schema: &SchemaRef, cancel: &CancellationToken) -> std::result::Result<Option<sqlgen::ChTsv>, CopyCheck> {
+    let columns = described_columns(p, table, cancel).await?;
+    let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
+    for f in schema.fields() {
+        let Some(name) = match_column(f.name(), &names) else { return Err(CopyCheck::Inserts(format!("no column {}", f.name()))) };
+        let ty = columns.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()).unwrap_or_default();
+        sqlgen::ch_fits(f, &ty).map_err(CopyCheck::Inserts)?;
+    }
+    Ok(Some(sqlgen::ChTsv::new(table, schema)))
+}
+
+/// The rows as TabSeparated INSERTs (ClickHouse): chunks of the step's
+/// rows and bytes per INSERT, each one INSERT (a part), taken from as many
+/// incoming batches as a chunk needs. Like INSERTs, the chunks sent before
+/// a failure stay.
+async fn tsv_rows(
+    p: &Prepared,
+    t: &sqlgen::ChTsv,
+    mut writer: Box<dyn databrain_connector_core::BulkWriter>,
+    mut feed: Feed<'_, '_>,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Written {
+    let mut w = Written { rows: 0, statements: 0, sql: t.sql.clone(), result: Ok(()), split: None, parallel: false, serialized: false };
+    let mut rows = Pending { feed: &mut feed, retry: Default::default(), rows: None, at: 0, ended: false };
+    loop {
+        let batch = match rows.gather(p.batch.rows.max(1)).await {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                w.result = Err(e);
+                return w;
+            }
+        };
+        let mut at = 0;
+        while let Some(chunk) = t.next(&batch, at, p.batch.rows.max(1), p.batch.bytes).transpose() {
+            let (data, k) = match chunk {
+                Ok(x) => x,
+                Err(e) => {
+                    w.result = Err(EngineError::new("internal", e.to_string()));
+                    return w;
+                }
+            };
+            if let Err(e) = writer.write(data).await {
+                w.result = Err(EngineError::from(e));
+                return w;
+            }
+            at += k;
+            w.rows += k as u64;
+            w.statements += 1;
+            progress(w.rows);
+        }
+    }
+    if let Err(e) = writer.finish().await {
+        w.result = Err(EngineError::from(e));
+    }
+    w
+}
+
+/// A BigQuery load job for these rows into `table`, when it writes what the
+/// INSERTs would: every column's rows parse from JSON into its column's
+/// type as its literal is coerced ([`sqlgen::bq_fits`]), the types read by
+/// the session (`tables.get`, no query).
+async fn bulk_json(p: &Prepared, table: &str, schema: &SchemaRef, cancel: &CancellationToken) -> std::result::Result<Option<sqlgen::BqJson>, CopyCheck> {
+    let columns = tokio::select! {
+        r = p.session.column_types(table) => r,
+        _ = cancel.cancelled() => return Err(CopyCheck::Fatal(EngineError::new("cancelled", "Cancelled"))),
+    };
+    let columns = match columns {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(CopyCheck::Inserts(format!("the table's column types couldn't be read: {}", e.message))),
+    };
+    let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
+    let mut target = Vec::with_capacity(schema.fields().len());
+    for f in schema.fields() {
+        let Some(name) = match_column(f.name(), &names) else { return Err(CopyCheck::Inserts(format!("no column {}", f.name()))) };
+        let ty = columns.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()).unwrap_or_default();
+        sqlgen::bq_fits(f, &ty).map_err(CopyCheck::Inserts)?;
+        target.push((name.clone(), ty));
+    }
+    Ok(Some(sqlgen::BqJson::new(table, schema, &target)))
+}
+
+/// Postgres `COPY … FROM STDIN` for these rows into `table`, when it writes
+/// what the INSERTs would (`Ok(None)` when the session has no COPY, `Err`
+/// says why not): every column's rows fit the table's column type
+/// ([`sqlgen::pg_copy_fits`]), and the table is a plain or partitioned table
+/// without rules (COPY doesn't apply rules) or row-level security (COPY
+/// refuses a table whose policies apply to the user).
+async fn bulk_copy(p: &Prepared, table: &str, schema: &SchemaRef, cancel: &CancellationToken) -> std::result::Result<Option<sqlgen::PgCopy>, CopyCheck> {
+    if p.dialect != ConnectorKind::Postgres {
+        return Ok(None);
+    }
+    let path = databrain_connector_core::quote_path(p.dialect, table);
+    let sql = format!(
+        "SELECT c.relkind::text, c.relhasrules::text, a.attname::text, format_type(a.atttypid, NULL), c.relrowsecurity::text, \
+         a.attidentity::text, a.attgenerated::text \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+         WHERE c.oid = to_regclass({})",
+        databrain_connector_core::quote_literal(&path)
+    );
+    // A failure of the savepoint itself (or of going back to it) leaves the
+    // transaction aborted: the load stops with that error, not with the
+    // INSERT's "current transaction is aborted" that would follow.
+    let fatal =
+        |what: &str, e: EngineError| CopyCheck::Fatal(if e.kind == "cancelled" { e } else { EngineError { message: format!("{what}: {}", e.message), ..e } });
+    // In the load's transaction, a failed lookup would abort it (and the
+    // INSERTs after it): it runs behind a savepoint, given up on failure.
+    let savepoint = p.tx.is_some();
+    if savepoint && let Err(e) = exec(&p.session, Statement::internal("SAVEPOINT databrain_copy_check"), cancel).await {
+        return Err(fatal("Checking whether COPY can be used (SAVEPOINT)", e));
+    }
+    let opts = ExecOptions { cancel: cancel.clone(), ..Default::default() };
+    let got = match p.session.execute(Statement::internal(&sql), opts).await {
+        Ok(s) => s.collect().await,
+        Err(e) => Err(e),
+    };
+    if savepoint {
+        let end = if got.is_ok() { "RELEASE SAVEPOINT databrain_copy_check" } else { "ROLLBACK TO SAVEPOINT databrain_copy_check" };
+        if let Err(e) = exec(&p.session, Statement::internal(end), cancel).await {
+            return Err(fatal(&format!("Checking whether COPY can be used ({})", end.split(" SAVEPOINT").next().unwrap_or(end)), e));
+        }
+    }
+    let c = match got {
+        Ok(c) => c,
+        Err(e) if e.is_cancelled() => return Err(CopyCheck::Fatal(EngineError::new("cancelled", "Cancelled"))),
+        Err(e) => return Err(CopyCheck::Inserts(format!("the table's column types couldn't be read: {}", e.message))),
+    };
+    let columns: Vec<CopyColumn> = c
+        .batches
+        .iter()
+        .flat_map(|b| {
+            let cell =
+                move |col: usize, row: usize| databrain_connector_core::arrow::util::display::array_value_to_string(b.column(col), row).unwrap_or_default();
+            (0..b.num_rows()).map(move |r| CopyColumn {
+                relkind: cell(0, r),
+                rules: cell(1, r) == "true",
+                name: cell(2, r),
+                ty: cell(3, r),
+                rls: cell(4, r) == "true",
+                identity: cell(5, r),
+                generated: cell(6, r),
+            })
+        })
+        .collect();
+    copy_fits(&columns, schema).map_err(CopyCheck::Inserts)?;
+    Ok(Some(sqlgen::PgCopy::new(table, schema)))
+}
+
+/// One column of the target, as the COPY check reads it.
+struct CopyColumn {
+    relkind: String,
+    rules: bool,
+    name: String,
+    ty: String,
+    rls: bool,
+    /// `attidentity`: `a` GENERATED ALWAYS, `d` BY DEFAULT, empty otherwise.
+    identity: String,
+    /// `attgenerated`: `s` a stored generated column, empty otherwise.
+    generated: String,
+}
+
+/// Whether COPY writes into the table what the INSERTs would; `Err` says
+/// why not. COPY skips what an INSERT is refused or rewritten by: rules,
+/// row-level security (COPY refuses it), and it writes a value into a
+/// GENERATED ALWAYS identity column, which an INSERT refuses.
+fn copy_fits(columns: &[CopyColumn], schema: &SchemaRef) -> std::result::Result<(), String> {
+    let Some(first) = columns.first() else { return Err("the table's column types couldn't be read".into()) };
+    if !matches!(first.relkind.as_str(), "r" | "p") {
+        return Err("not a plain table".into());
+    }
+    if first.rules {
+        return Err("the table has rules, which COPY doesn't apply".into());
+    }
+    if first.rls {
+        return Err("the table has row-level security, which COPY refuses".into());
+    }
+    for f in schema.fields() {
+        let Some(c) = columns.iter().find(|c| &c.name == f.name()) else { return Err(format!("no column {}", f.name())) };
+        if c.identity == "a" {
+            return Err(format!("{} is GENERATED ALWAYS AS IDENTITY: COPY would write it, an INSERT refuses it", c.name));
+        }
+        if !c.generated.is_empty() {
+            return Err(format!("{} is a generated column", c.name));
+        }
+        sqlgen::pg_copy_fits(f, &c.ty)?;
+    }
+    Ok(())
+}
+
+/// The rows by COPY: one COPY for all of them, sent in chunks of about the
+/// batch's byte size. Stopped or failed, the COPY is abandoned (nothing of
+/// it is kept).
+async fn copy_rows(
+    p: &Prepared,
+    c: &sqlgen::PgCopy,
+    mut writer: Box<dyn databrain_connector_core::BulkWriter>,
+    mut feed: Feed<'_, '_>,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Written {
+    let mut w = Written { rows: 0, statements: 1, sql: c.sql.clone(), result: Ok(()), split: None, parallel: false, serialized: false };
+    'rows: loop {
+        let batch = match feed.next().await {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                w.result = Err(e);
+                break;
+            }
+        };
+        let mut at = 0;
+        loop {
+            let (data, k) = match c.next(&batch, at, p.batch.bytes) {
+                Ok(Some(x)) => x,
+                Ok(None) => break,
+                Err(e) => {
+                    w.result = Err(EngineError::new("internal", e.to_string()));
+                    break 'rows;
+                }
+            };
+            // The writer watches `cancel` itself and asks the server to stop
+            // the COPY: not raced here, which would drop it before it asked.
+            let sent = writer.write(data).await.map_err(EngineError::from);
+            if let Err(e) = sent {
+                w.result = Err(e);
+                break 'rows;
+            }
+            at += k;
+            w.rows += k as u64;
+            progress(w.rows);
+        }
+    }
+    if w.result.is_err() {
+        // Dropped unfinished: the server aborts the COPY, nothing of it is kept.
+        drop(writer);
+        w.rows = 0;
+        return w;
+    }
+    let done = writer.finish().await.map_err(EngineError::from);
+    match done {
+        Ok(Some(n)) => w.rows = n,
+        Ok(None) => {}
+        // A bad row is reported here, at the end: none of the COPY is kept.
+        Err(e) => {
+            w.rows = 0;
+            w.result = Err(e);
+        }
+    }
+    w
+}
+
+/// Rows per staged file (fewer when they pass [`STAGED_FILE_BYTES`]).
+const STAGED_FILE_ROWS: usize = 250_000;
+/// Text per staged file, before compression.
+const STAGED_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The rows as staged chunks for one statement or job ([`Bulk::Staged`]:
+/// files of up to [`STAGED_FILE_ROWS`] rows, then the statement that reads
+/// them all; [`Bulk::Json`]: the upload of one load job), one commit.
+/// Stopped or failed, nothing is inserted (Databricks deletes the files; a
+/// load job is only made once its upload is complete).
+async fn staged_rows(
+    stage: &Bulk,
+    mut writer: Box<dyn databrain_connector_core::BulkWriter>,
+    mut feed: Feed<'_, '_>,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Written {
+    let mut w = Written { rows: 0, statements: 1, sql: stage.sql().to_string(), result: Ok(()), split: None, parallel: false, serialized: false };
+    let mut rows = Pending { feed: &mut feed, retry: Default::default(), rows: None, at: 0, ended: false };
+    let failed = loop {
+        let batch = match rows.gather(STAGED_FILE_ROWS).await {
+            Ok(Some(b)) => b,
+            Ok(None) => break None,
+            Err(e) => break Some(e),
+        };
+        let mut at = 0;
+        let mut err = None;
+        while let Some(file) = stage.chunk(&batch, at, STAGED_FILE_BYTES).transpose() {
+            let (data, k) = match file {
+                Ok(x) => x,
+                Err(e) => {
+                    err = Some(EngineError::new("internal", e));
+                    break;
+                }
+            };
+            if let Err(e) = writer.write(data).await {
+                err = Some(EngineError::from(e));
+                break;
+            }
+            at += k;
+            w.rows += k as u64;
+            progress(w.rows);
+        }
+        if err.is_some() {
+            break err;
+        }
+    };
+    if let Some(e) = failed {
+        // Dropped unfinished: its files are deleted, nothing is inserted.
+        drop(writer);
+        w.rows = 0;
+        w.result = Err(e);
+        return w;
+    }
+    match writer.finish().await.map_err(EngineError::from) {
+        Ok(Some(n)) => w.rows = n,
+        Ok(None) => {}
+        Err(e) => {
+            w.rows = 0;
+            w.result = Err(e);
+        }
+    }
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_plan(
     p: &Prepared,
     rows: &LoadRows,
+    mut rest: Option<&mut QueryStream>,
+    expected: Option<u64>,
     cancel: &CancellationToken,
     mut record: Option<&mut Vec<LoadCheck>>,
     obs: &dyn LoadObserver,
@@ -1072,8 +2392,13 @@ async fn run_plan(
     };
     for act in &p.plan {
         match act {
+            Act::User { label, sql } => {
+                let r = timed(&p.session, label, sql.statement(), cancel, obs).await.map(|_| ());
+                push(&mut record, label, sql.sql(), &r, None);
+                r.map_err(|e| labelled(label, e))?;
+            }
             Act::Sql { label, sql, kind } => {
-                let r = timed(&p.session, label, sql, cancel, obs).await;
+                let r = timed(&p.session, label, Statement::internal(sql), cancel, obs).await;
                 match (&r, kind) {
                     (Ok(Some(n)), ActKind::Write) => affected = Some(affected.unwrap_or(0) + n),
                     (Ok(Some(n)), ActKind::Remove) => removed += n,
@@ -1085,38 +2410,154 @@ async fn run_plan(
             }
             Act::Insert { label, table, target } => {
                 let schema = p.schema.clone().unwrap_or_else(|| rows.schema.clone());
-                let b = sqlgen::InsertSql::new(p.dialect, table, &schema, p.batch);
-                let (mut n, mut statements, mut first) = (0u64, 0usize, String::new());
-                let mut r: Result<()> = Ok(());
-                let total = rows.count();
+                // Rows still streaming in: the total is known for a result
+                // on disk, not for a query read as it runs (0).
+                let total = if rest.is_some() { expected.unwrap_or(0) } else { rows.count() };
                 let started = std::time::Instant::now();
                 let phase = if *target { "Inserting rows" } else { "Staging rows" };
-                obs.event(LoadEvent::Progress { phase: phase.into(), done: 0, total });
-                'rows: for batch in &rows.batches {
-                    // Batches carry the rows' names; the statement uses the target's.
-                    let mut at = 0;
-                    loop {
-                        let next = match b.next(batch, at, None) {
-                            Ok(x) => x,
-                            Err(e) => {
-                                r = Err(EngineError::new("internal", e.to_string()));
-                                break 'rows;
-                            }
-                        };
-                        let Some((sql, k)) = next else { break };
-                        if first.is_empty() {
-                            first = sql.clone();
-                        }
-                        if let Err(e) = exec(&p.session, &sql, cancel).await {
-                            first = sql;
-                            r = Err(e);
-                            break 'rows;
-                        }
-                        at += k;
-                        n += k as u64;
-                        statements += 1;
-                        obs.event(LoadEvent::Progress { phase: phase.into(), done: n, total });
+                let mut why_not = None;
+                // A column of the rows the bulk load won't take (the connection
+                // has one): the user's to change, so a warning; a setting (no
+                // staging volume, load jobs off) stays a note.
+                let bulk_on = !p.insert_only && p.session.bulk_load_possible();
+                let mut column_misfit = false;
+                if p.insert_only {
+                    obs.event(LoadEvent::Info(format!("{label}: INSERTs (the step is set to INSERTs only)")));
+                }
+                let copy = match bulk_plan(p, table, &schema, cancel).await {
+                    Ok(c) => c,
+                    Err(CopyCheck::Inserts(why)) => {
+                        column_misfit = bulk_on;
+                        why_not = Some(why);
+                        None
                     }
+                    Err(CopyCheck::Fatal(e)) => {
+                        push(&mut record, label, "", &Err(e.clone()), None);
+                        return Err(labelled(label, e));
+                    }
+                };
+                // The COPY starts here (it waits for the table's lock); a
+                // session without one sends INSERTs.
+                let writer = match &copy {
+                    Some(c) => match p.session.bulk_load(c.spec(), cancel.clone()).await {
+                        Ok(Some(w)) => Some((c, w)),
+                        Ok(None) => {
+                            column_misfit = false;
+                            why_not = Some(match c {
+                                Bulk::Copy(_) => "this connection has no COPY".into(),
+                                Bulk::Staged(_) => "no staging volume is set in the connection's settings".into(),
+                                Bulk::Json(_) => "load jobs are off in the connection's settings (beta)".into(),
+                                Bulk::Tsv(_) => "this connection is read-only".into(),
+                            });
+                            None
+                        }
+                        Err(e) => {
+                            let e = EngineError::from(e);
+                            push(&mut record, label, c.sql(), &Err(e.clone()), None);
+                            return Err(labelled(label, e));
+                        }
+                    },
+                    None => None,
+                };
+                // No bulk load: array INSERTs where the session binds arrays (Oracle).
+                let array_insert = (writer.is_none() && !p.insert_only && p.session.insert_array_possible())
+                    .then(|| sqlgen::ArrayInsert::new(p.dialect, table, &schema))
+                    .flatten();
+                // No bulk load or array INSERTs: the appender (DuckDB) or bulk
+                // copy (SQL Server) where the session has one and takes the columns.
+                let appender = if writer.is_none() && array_insert.is_none() && !p.insert_only && p.session.append_rows_possible() {
+                    let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+                    let fits = match p.dialect {
+                        ConnectorKind::Duckdb => appender_fits(&schema),
+                        _ => Ok(()),
+                    };
+                    let fits = match fits {
+                        Ok(()) => match p.session.append_rows_refused(table, &columns, &schema).await {
+                            Ok(None) => Ok(()),
+                            Ok(Some(why)) => Err(why),
+                            Err(e) if e.is_cancelled() => return Err(labelled(label, EngineError::from(e))),
+                            Err(e) => Err(format!("the table's columns couldn't be read: {}", e.message)),
+                        },
+                        e => e,
+                    };
+                    match fits {
+                        Ok(()) => Some(()),
+                        // Not read: a note (nothing for the user to cast).
+                        Err(why) if why.starts_with("the table's columns couldn't be read") => {
+                            obs.event(LoadEvent::Info(format!("{label}: INSERTs, not {} ({why})", appender_word(p.dialect))));
+                            None
+                        }
+                        Err(why) => {
+                            let w = format!("{label}: INSERTs, not {} ({why}).{MISFIT_HINT}", appender_word(p.dialect));
+                            obs.event(LoadEvent::Warning(w.clone()));
+                            push(&mut record, &format!("{label}: how"), "", &Ok(()), Some(w));
+                            if let Some(last) = record.as_deref_mut().and_then(|r| r.last_mut()) {
+                                last.status = "warning".into();
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let bulk_word = match p.dialect {
+                    ConnectorKind::Databricks => "a bulk load",
+                    ConnectorKind::Bigquery => "a load job",
+                    ConnectorKind::Clickhouse => "TabSeparated",
+                    _ => "COPY",
+                };
+                let how = match (&writer, &why_not) {
+                    // Array INSERTs say so once a call went in (`array_rows`).
+                    (None, _) if array_insert.is_some() => String::new(),
+                    (Some((Bulk::Copy(c), _)), _) => format!("bulk load ({})", c.sql),
+                    (Some((Bulk::Staged(s), _)), _) => format!("bulk load: Parquet files in the staging volume, then {}", s.sql),
+                    (Some((Bulk::Json(j), _)), _) => format!("bulk load: {} (one job: all rows or none)", j.sql),
+                    (Some((Bulk::Tsv(t), _)), _) => format!("rows as TabSeparated, up to {} rows an INSERT ({})", grouped(p.batch.rows), t.sql),
+                    (None, Some(why)) => format!("INSERTs, not {bulk_word} ({why})"),
+                    (None, None) => String::new(),
+                };
+                if !how.is_empty() {
+                    let misfit = column_misfit && writer.is_none();
+                    obs.event(if misfit { LoadEvent::Warning(format!("{label}: {how}.{MISFIT_HINT}")) } else { LoadEvent::Info(format!("{label}: {how}")) });
+                    // The dry run says which one the load would use (a misfit as a warning).
+                    push(&mut record, &format!("{label}: how"), "", &Ok(()), Some(if misfit { format!("{how}.{MISFIT_HINT}") } else { how }));
+                    if misfit && let Some(last) = record.as_deref_mut().and_then(|r| r.last_mut()) {
+                        last.status = "warning".into();
+                    }
+                }
+                obs.event(LoadEvent::Progress { phase: phase.into(), done: 0, total, elapsed_ms: 0 });
+                let feed = Feed { held: rows.batches.iter(), rest: rest.as_deref_mut() };
+                let progress =
+                    |done: u64| obs.event(LoadEvent::Progress { phase: phase.into(), done, total, elapsed_ms: started.elapsed().as_millis() as u64 });
+                let w = match writer {
+                    Some((Bulk::Copy(c), writer)) => copy_rows(p, c, writer, feed, &progress).await,
+                    Some((b @ (Bulk::Staged(_) | Bulk::Json(_)), writer)) => staged_rows(b, writer, feed, &progress).await,
+                    Some((Bulk::Tsv(t), writer)) => tsv_rows(p, t, writer, feed, &progress).await,
+                    None => match array_insert.as_ref() {
+                        Some(ai) => {
+                            // Said once a call went in (or why not), not before.
+                            let note = |m: String| obs.event(LoadEvent::Info(format!("{label}: {m}")));
+                            array_rows(p, table, &schema, ai, feed, cancel, &progress, &note).await
+                        }
+                        None if appender.is_some() => {
+                            let note = |m: String| obs.event(LoadEvent::Info(format!("{label}: {m}")));
+                            appended_rows(p, table, &schema, feed, cancel, &progress, &note).await
+                        }
+                        None => insert_rows(p, table, &schema, feed, cancel, &progress).await,
+                    },
+                };
+                let Written { rows: n, statements, sql: first, result: r, split, parallel, serialized } = w;
+                if serialized {
+                    obs.event(LoadEvent::Info(format!(
+                        "{label}: {} refused INSERTs running at the same time into {table} (a table with an identity column takes one writer at a time); they were sent again, and the rest went one at a time",
+                        engine_name(p.dialect)
+                    )));
+                }
+                if let Some((refused, rows)) = split {
+                    obs.event(LoadEvent::Info(format!(
+                        "{label}: {} refused an INSERT of {refused} rows as too large; it was split, and the rest went in INSERTs of up to {rows} rows (lower the step's rows or KB per INSERT to start there)",
+                        engine_name(p.dialect)
+                    )));
                 }
                 obs.event(LoadEvent::Inserted {
                     label: label.clone(),
@@ -1129,7 +2570,12 @@ async fn run_plan(
                 });
                 let note = Some(format!("{n} rows in {statements} statement{}", if statements == 1 { "" } else { "s" }));
                 push(&mut record, label, &first, &r, if r.is_ok() { note } else { None });
-                r.map_err(|e| labelled(&format!("{label} (after {n} rows)"), e))?;
+                let after = if parallel && n > 0 {
+                    format!("{label} ({n} rows written by INSERTs that ran at the same time: not necessarily the first {n} rows)")
+                } else {
+                    format!("{label} (after {n} rows)")
+                };
+                r.map_err(|e| labelled(&after, e))?;
                 if *target {
                     inserted += n;
                 } else {
@@ -1140,6 +2586,30 @@ async fn run_plan(
                 if let Some(rec) = record.as_deref_mut() {
                     rec.push(LoadCheck { label: label.clone(), sql: String::new(), status: "unchecked".into(), message: Some(reason.clone()) });
                 }
+            }
+            Act::DuplicateKeys { label, sql, keys, mode, table } => {
+                let started = std::time::Instant::now();
+                let r = first_rows(&p.session, sql, 6, cancel).await.and_then(|dups| match dups.is_empty() {
+                    true => Ok(()),
+                    false => {
+                        // The values go to the run log's info lines, which
+                        // the assistant doesn't read; the error names them
+                        // only where it isn't kept with a job's run.
+                        let values = duplicate_key_values(&dups, keys);
+                        obs.event(LoadEvent::Info(format!("{label}: key values held by more than one row: {values}")));
+                        let shown = p.key_values_in_error.then_some(values.as_str());
+                        Err(EngineError::new("invalid", duplicate_keys_message(shown, keys, *mode, table)))
+                    }
+                });
+                obs.event(LoadEvent::Statement {
+                    label: label.clone(),
+                    sql: sql.clone(),
+                    rows: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: r.as_ref().err().map(|e| e.message.clone()),
+                });
+                push(&mut record, label, sql, &r, None);
+                r?;
             }
         }
     }
@@ -1159,7 +2629,10 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
                 checks.push(LoadCheck { label: label.clone(), sql: String::new(), status: "unchecked".into(), message: Some(reason.clone()) });
                 continue;
             }
-            Act::Sql { label, sql, kind } => (label.clone(), sql.clone(), *kind != ActKind::User && created_before && *kind != ActKind::Ddl),
+            Act::User { label, sql } => (label.clone(), sql.sql().to_string(), false),
+            Act::Sql { label, sql, kind } => (label.clone(), sql.clone(), created_before && *kind != ActKind::Ddl),
+            // It reads the staging table, which the plan creates.
+            Act::DuplicateKeys { label, sql, .. } => (label.clone(), sql.clone(), true),
             Act::Insert { label, table, target } => {
                 let schema = p.schema.clone().unwrap_or_else(|| rows.schema.clone());
                 let b = sqlgen::InsertSql::new(p.dialect, table, &schema, p.batch);
@@ -1171,7 +2644,13 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
                 (label.clone(), sql, created_before || (!*target) || p.creates)
             }
         };
-        let kind = classify(&sql, p.dialect).kind;
+        // The user's SQL as it was classified; the load's own, classified here
+        // (`check_sql` takes what a session may be asked to check).
+        let checked = match act {
+            Act::User { sql, .. } => sql.clone(),
+            _ => Checked::new(sql.clone(), p.dialect),
+        };
+        let kind = checked.kind();
         let is_ddl = kind == StatementKind::Ddl || matches!(act, Act::Sql { kind: ActKind::Ddl | ActKind::Stage, .. });
         let mut c = LoadCheck { label, sql: short(&sql), status: "unchecked".into(), message: None };
         if is_ddl {
@@ -1182,7 +2661,7 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
         } else if !matches!(kind, StatementKind::Read | StatementKind::Dml) {
             c.message = Some("Not checked (only queries and DML can be checked without running)".into());
         } else {
-            match p.session.check_sql(&sql).await {
+            match p.session.check_sql(&checked).await {
                 Ok(true) => c.status = "ok".into(),
                 Ok(false) => c.message = Some(format!("{engine} has no way to check a statement without running it")),
                 Err(e) => {
@@ -1199,9 +2678,87 @@ async fn explain_plan(p: &Prepared, rows: &LoadRows, checks: &mut Vec<LoadCheck>
     }
 }
 
+/// The first `n` rows of `sql` as text (NULL as `None`); the rest isn't read.
+async fn first_rows(session: &Arc<dyn Session>, sql: &str, n: usize, cancel: &CancellationToken) -> Result<Vec<Vec<Option<String>>>> {
+    use databrain_connector_core::arrow::array::Array;
+    use databrain_connector_core::arrow::util::display::{ArrayFormatter, FormatOptions};
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("cancelled", "Cancelled"));
+    }
+    // Dropped once `n` rows are read: the stream ends.
+    let opts = ExecOptions { cancel: cancel.clone(), max_rows: Some(n), ..Default::default() };
+    let mut stream = session.execute(Statement::internal(sql), opts).await?;
+    let mut out = Vec::new();
+    while out.len() < n {
+        match stream.next().await {
+            Some(Ok(StreamEvent::Batch(b))) => {
+                let fmts = b
+                    .columns()
+                    .iter()
+                    .map(|a| ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| EngineError::new("internal", e.to_string()))?;
+                for i in 0..b.num_rows().min(n - out.len()) {
+                    out.push(b.columns().iter().zip(&fmts).map(|(a, f)| (!a.is_null(i)).then(|| f.value(i).to_string())).collect());
+                }
+            }
+            Some(Ok(StreamEvent::Done(_))) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(EngineError::new("cancelled", "Cancelled"));
+    }
+    Ok(out)
+}
+
+/// The key values `dups` (key columns, then the count of rows) as text: at
+/// most 5, and "and more" for a sixth.
+fn duplicate_key_values(dups: &[Vec<Option<String>>], keys: &[String]) -> String {
+    let shown: Vec<String> = dups
+        .iter()
+        .take(5)
+        .map(|row| {
+            let key = keys
+                .iter()
+                .zip(row)
+                .map(|(k, v)| match v.as_deref() {
+                    None => format!("{k} NULL"),
+                    Some(v) if v.parse::<f64>().is_ok() => format!("{k} = {v}"),
+                    Some(v) => format!("{k} = '{v}'"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = row.get(keys.len()).cloned().flatten().unwrap_or_default();
+            format!("{key} ({n} rows)")
+        })
+        .collect();
+    let more = if dups.len() > 5 { "; and more" } else { "" };
+    format!("{}{more}", shown.join("; "))
+}
+
+/// Why a load by key on `keys` is refused: more than one row has the same
+/// key. `values` ([`duplicate_key_values`]) are named when given, else the
+/// message says where they are listed.
+fn duplicate_keys_message(values: Option<&str>, keys: &[String], mode: LoadMode, table: &str) -> String {
+    let what = match mode {
+        LoadMode::Update => format!("Update would set each matching row of {table} from one of them, picked at random"),
+        LoadMode::Sync => format!("Sync would insert them all into {table}, or set a row of it from one of them picked at random"),
+        _ => format!("Merge would insert them all into {table}, or set a row of it from one of them picked at random"),
+    };
+    let which = match values {
+        Some(v) => format!(": {v}"),
+        None => format!(" ({}; the run log lists the values)", keys.join(", ")),
+    };
+    format!(
+        "More than one of the rows has the same key{which}. {what}. Remove the duplicates in the rows (DISTINCT, GROUP BY) or choose key columns that identify one row; nothing was written into {table}."
+    )
+}
+
 /// `SELECT … WHERE 1 = 0` on `table`: (exists, its columns, why not).
 async fn probe(session: &Arc<dyn Session>, dialect: ConnectorKind, table: &str) -> Result<(bool, Option<Vec<String>>, Option<String>)> {
-    Ok(match session.execute(&sqlgen::probe_sql(dialect, table), ExecOptions::default()).await {
+    Ok(match session.execute(Statement::internal(&sqlgen::probe_sql(dialect, table)), ExecOptions::default()).await {
         Ok(s) => match s.collect().await {
             Ok(c) => (true, c.schema.map(|s| s.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()), None),
             Err(e) if matches!(e.kind, ErrorKind::Connection | ErrorKind::Auth | ErrorKind::Cancelled) => return Err(e.into()),
@@ -1266,10 +2823,748 @@ fn create_schema_sql(kind: ConnectorKind, path: &str, name: &str) -> Option<Stri
 mod tests {
     use super::*;
 
+    /// A warehouse that refuses an INSERT of more than `limit` rows as too
+    /// large, and records the rows of each INSERT it takes.
+    #[derive(Default)]
+    struct Warehouse {
+        limit: usize,
+        taken: parking_lot::Mutex<Vec<usize>>,
+        /// INSERTs running now, and the most at once.
+        now: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        /// Refuse an INSERT that runs beside another (a table with an identity column).
+        one_writer: bool,
+    }
+
+    impl Warehouse {
+        fn refusing_over(limit: usize) -> Arc<Self> {
+            Arc::new(Warehouse { limit, ..Default::default() })
+        }
+        fn taken(&self) -> Vec<usize> {
+            let mut t = self.taken.lock().clone();
+            t.sort_unstable();
+            t
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Session for Warehouse {
+        fn kind(&self) -> ConnectorKind {
+            ConnectorKind::Databricks
+        }
+        async fn server_version(&self) -> databrain_connector_core::Result<String> {
+            Ok("test".into())
+        }
+        async fn ping(&self) -> databrain_connector_core::Result<()> {
+            Ok(())
+        }
+        async fn execute(&self, stmt: Statement<'_>, _: ExecOptions) -> databrain_connector_core::Result<QueryStream> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let rows = stmt.sql().matches("), (").count() + 1;
+            let n = self.now.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(n, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let beside = self.now.load(SeqCst) > 1;
+            self.now.fetch_sub(1, SeqCst);
+            if self.one_writer && (n > 1 || beside) {
+                return Err(databrain_connector_core::ConnectorError::query(
+                    "[DELTA_METADATA_CHANGED] MetadataChangedException: The metadata of the Delta table has been changed by a concurrent update.",
+                ));
+            }
+            if rows > self.limit {
+                return Err(databrain_connector_core::ConnectorError::query("Databricks (413 Payload Too Large): request too large"));
+            }
+            self.taken.lock().push(rows);
+            let (tx, stream) = QueryStream::channel(1);
+            tx.send(StreamEvent::Done(Default::default())).await;
+            Ok(stream)
+        }
+        async fn list_schemas(&self) -> databrain_connector_core::Result<Vec<databrain_connector_core::SchemaInfo>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: &str) -> databrain_connector_core::Result<Vec<databrain_connector_core::DbObject>> {
+            Ok(vec![])
+        }
+        async fn describe(&self, _: &str, _: &str) -> databrain_connector_core::Result<databrain_connector_core::ObjectDetail> {
+            Err(databrain_connector_core::ConnectorError::query("no"))
+        }
+    }
+
+    /// The `at`th INSERT fails (a row the table refuses); the others go to `inner`.
+    struct Failing {
+        inner: Arc<Warehouse>,
+        at: usize,
+        n: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for Failing {
+        fn kind(&self) -> ConnectorKind {
+            ConnectorKind::Databricks
+        }
+        async fn server_version(&self) -> databrain_connector_core::Result<String> {
+            Ok("test".into())
+        }
+        async fn ping(&self) -> databrain_connector_core::Result<()> {
+            Ok(())
+        }
+        async fn execute(&self, stmt: Statement<'_>, opts: ExecOptions) -> databrain_connector_core::Result<QueryStream> {
+            if self.n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.at {
+                return Err(databrain_connector_core::ConnectorError::query("bad row: cannot cast 'x' to INT"));
+            }
+            self.inner.execute(stmt, opts).await
+        }
+        async fn list_schemas(&self) -> databrain_connector_core::Result<Vec<databrain_connector_core::SchemaInfo>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: &str) -> databrain_connector_core::Result<Vec<databrain_connector_core::DbObject>> {
+            Ok(vec![])
+        }
+        async fn describe(&self, _: &str, _: &str) -> databrain_connector_core::Result<databrain_connector_core::ObjectDetail> {
+            Err(databrain_connector_core::ConnectorError::query("no"))
+        }
+    }
+
+    fn prepared(w: Arc<dyn Session>, rows: usize, tx: Option<Tx>) -> Prepared {
+        Prepared {
+            dialect: ConnectorKind::Databricks,
+            connection: "dbx".into(),
+            table: "t".into(),
+            session: w,
+            exists: Some(true),
+            creates: false,
+            plan: vec![],
+            schema: None,
+            tx,
+            batch: sqlgen::BatchSize { rows, bytes: 16 * 1024 * 1024 },
+            permanent_stage: None,
+            notices: vec![],
+            warnings: vec![],
+            created: None,
+            may_commit: false,
+            insert_only: false,
+            key_values_in_error: false,
+            batch_from_step: false,
+        }
+    }
+
+    /// `n` rows of one column, in batches of `per` (as a query or a result
+    /// on disk sends them).
+    fn batches(n: i64, per: i64) -> (SchemaRef, Vec<RecordBatch>) {
+        use databrain_connector_core::arrow::array::Int64Array;
+        use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let out = (0..n)
+            .step_by(per as usize)
+            .map(|from| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from((from..(from + per).min(n)).collect::<Vec<_>>()))]).unwrap())
+            .collect();
+        (schema, out)
+    }
+
+    /// An INSERT takes as many rows as the step says, from as many incoming
+    /// batches as that needs (they come 2,000 at a time, which capped every
+    /// INSERT at 2,000 rows); the last one takes what is left.
+    #[tokio::test]
+    async fn inserts_fill_up_across_incoming_batches() {
+        let w = Warehouse::refusing_over(usize::MAX);
+        let p = prepared(w.clone(), 10, None);
+        let (schema, held) = batches(33, 3);
+        let written = insert_rows(&p, "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_ok());
+        assert_eq!((written.rows, written.statements, written.split), (33, 4, None));
+        assert_eq!(w.taken(), vec![3, 10, 10, 10]);
+    }
+
+    /// Outside a transaction, Databricks gets up to `parallel_inserts` (4)
+    /// INSERTs at once; in a transaction, one after the other.
+    #[tokio::test]
+    async fn databricks_inserts_run_four_at_once_outside_a_transaction() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (schema, held) = batches(100, 2000);
+        let w = Warehouse::refusing_over(usize::MAX);
+        let written =
+            insert_rows(&prepared(w.clone(), 5, None), "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_ok());
+        assert_eq!((written.rows, written.statements), (100, 20));
+        assert_eq!(w.peak.load(SeqCst), 4);
+        assert_eq!(w.taken(), vec![5; 20], "every row once");
+
+        let one = Warehouse::refusing_over(usize::MAX);
+        let tx = Tx { begin: "BEGIN", commit: "COMMIT", rollback: "ROLLBACK" };
+        let written =
+            insert_rows(&prepared(one.clone(), 5, Some(tx)), "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert_eq!(written.rows, 100);
+        assert_eq!(one.peak.load(SeqCst), 1);
+    }
+
+    /// A failed INSERT stops the load: no new INSERT starts, those already
+    /// running end, and their rows count as written.
+    #[tokio::test]
+    async fn a_failed_insert_lets_the_running_ones_end() {
+        let w = Warehouse::refusing_over(usize::MAX);
+        let (schema, held) = batches(1000, 2000);
+        let p = prepared(w.clone(), 10, None);
+        // The fourth INSERT fails: a row the table refuses.
+        let failing = Arc::new(Failing { inner: w.clone(), at: 4, n: Default::default() });
+        let p = Prepared { session: failing, ..p };
+        let written = insert_rows(&p, "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.as_ref().is_err_and(|e| e.message.contains("bad row")));
+        let taken = w.taken();
+        assert_eq!(written.rows as usize, taken.iter().sum::<usize>(), "what was written is counted");
+        // The 3 started with it, and at most a few that ended before it was seen: none started after.
+        assert!(taken.len() <= 3 + 4, "no new INSERT after the failure: {}", taken.len());
+        assert!(written.parallel, "the message says the rows written may not be the first ones");
+    }
+
+    /// A table that takes one writer at a time (an identity column) refuses
+    /// INSERTs running at once: theirs go again, the rest one at a time;
+    /// every row once, and the run log says so.
+    #[tokio::test]
+    async fn concurrent_insert_conflicts_go_one_at_a_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let w = Arc::new(Warehouse { limit: usize::MAX, one_writer: true, ..Default::default() });
+        let (schema, held) = batches(100, 2000);
+        let written =
+            insert_rows(&prepared(w.clone(), 10, None), "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_ok(), "{:?}", written.result.err());
+        assert!(written.serialized);
+        assert_eq!(written.rows, 100);
+        assert_eq!(w.taken().iter().sum::<usize>(), 100, "every row once");
+        // A conflict on an INSERT that ran alone (another writer), outside a
+        // transaction: it fails as before, and the rows aren't said to be out of order.
+        let alone = Arc::new(Warehouse { limit: usize::MAX, one_writer: true, ..Default::default() });
+        alone.now.store(1, SeqCst);
+        let (schema, one) = batches(5, 2000);
+        let written = insert_rows(&prepared(alone, 10, None), "t", &schema, Feed { held: one.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_err_and(|e| e.message.contains("MetadataChangedException")));
+        assert!(!written.parallel && !written.serialized);
+    }
+
+    /// A load whose only INSERT fails, or whose first one does, ran nothing
+    /// beside it: its error keeps "after 0 rows", not the parallel wording.
+    #[tokio::test]
+    async fn a_load_that_ran_one_insert_isnt_called_parallel() {
+        let w = Warehouse::refusing_over(usize::MAX);
+        let (schema, one) = batches(5, 2000);
+        let p = Prepared { session: Arc::new(Failing { inner: w, at: 1, n: Default::default() }), ..prepared(Warehouse::refusing_over(1), 10, None) };
+        let written = insert_rows(&p, "t", &schema, Feed { held: one.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_err());
+        assert!(!written.parallel);
+    }
+
+    #[test]
+    fn delta_conflicts_are_recognised() {
+        let e = |m: &str| EngineError::new("query", m);
+        assert!(concurrent_write_conflict(&e("[DELTA_CONCURRENT_APPEND] ConcurrentAppendException: Files were added")));
+        assert!(concurrent_write_conflict(&e("MetadataChangedException: The metadata of the Delta table has been changed")));
+        assert!(concurrent_write_conflict(&e("[DELTA_CONCURRENT_WRITE] ConcurrentWriteException: A concurrent transaction has written new data")));
+        assert!(!concurrent_write_conflict(&e("[TABLE_OR_VIEW_NOT_FOUND] t")));
+        assert!(!concurrent_write_conflict(&e("[CAST_INVALID_INPUT] 'x' cannot be cast to INT")));
+    }
+
+    /// An INSERT refused as too large is sent again as two of half its rows,
+    /// and the rest of the load goes in INSERTs of that size; every row once.
+    /// Not in a transaction, where the refused statement may have spoilt it,
+    /// and not when a single row is refused.
+    #[tokio::test]
+    async fn an_insert_refused_as_too_large_is_split() {
+        let w = Warehouse::refusing_over(4);
+        let p = prepared(w.clone(), 10, None);
+        let (schema, held) = batches(25, 2000);
+        let written = insert_rows(&p, "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_ok(), "{:?}", written.result.err());
+        assert_eq!(written.rows, 25);
+        assert_eq!(written.split.map(|s| s.1), Some(2), "10 refused, then 5 refused: the load went on with 2");
+        assert_eq!(w.taken().iter().sum::<usize>(), 25, "every row once");
+        assert!(w.taken().iter().all(|n| *n <= 4));
+
+        let one = Warehouse::refusing_over(0);
+        let written = insert_rows(&prepared(one, 10, None), "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_err_and(|e| e.message.contains("413")));
+
+        let in_tx = Warehouse::refusing_over(4);
+        let tx = Tx { begin: "BEGIN", commit: "COMMIT", rollback: "ROLLBACK" };
+        let written =
+            insert_rows(&prepared(in_tx.clone(), 10, Some(tx)), "t", &schema, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}).await;
+        assert!(written.result.is_err() && written.split.is_none());
+        assert!(in_tx.taken.lock().is_empty());
+    }
+
+    /// A Databricks table as `DESCRIBE TABLE` shows it, for the bulk check.
+    struct Described(Vec<(&'static str, &'static str)>);
+
+    #[async_trait::async_trait]
+    impl Session for Described {
+        fn kind(&self) -> ConnectorKind {
+            ConnectorKind::Databricks
+        }
+        async fn server_version(&self) -> databrain_connector_core::Result<String> {
+            Ok("test".into())
+        }
+        async fn ping(&self) -> databrain_connector_core::Result<()> {
+            Ok(())
+        }
+        async fn execute(&self, stmt: Statement<'_>, _: ExecOptions) -> databrain_connector_core::Result<QueryStream> {
+            use databrain_connector_core::arrow::array::StringArray;
+            use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+            assert!(stmt.sql().starts_with("DESCRIBE TABLE `main`.`s`.`t`"), "{}", stmt.sql());
+            let schema = Arc::new(Schema::new(vec![Field::new("col_name", DataType::Utf8, true), Field::new("data_type", DataType::Utf8, true)]));
+            let rows = self.0.iter().copied().chain([("", ""), ("# Partition Information", ""), ("id", "string")]);
+            let (n, t): (Vec<&str>, Vec<&str>) = rows.unzip();
+            let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(n)), Arc::new(StringArray::from(t))]).unwrap();
+            let (tx, stream) = QueryStream::channel(4);
+            tx.send(StreamEvent::Schema(schema)).await;
+            tx.send(StreamEvent::Batch(b)).await;
+            tx.send(StreamEvent::Done(Default::default())).await;
+            Ok(stream)
+        }
+        async fn list_schemas(&self) -> databrain_connector_core::Result<Vec<databrain_connector_core::SchemaInfo>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: &str) -> databrain_connector_core::Result<Vec<databrain_connector_core::DbObject>> {
+            Ok(vec![])
+        }
+        async fn describe(&self, _: &str, _: &str) -> databrain_connector_core::Result<databrain_connector_core::ObjectDetail> {
+            Err(databrain_connector_core::ConnectorError::query("no"))
+        }
+    }
+
+    /// Databricks takes the rows in bulk when every column goes into its
+    /// table's type as its INSERT literal would (names matched as INSERTs
+    /// match them; the partition section isn't a column); otherwise INSERTs, saying why.
+    #[tokio::test]
+    async fn databricks_bulk_needs_columns_that_cast_as_inserts_do() {
+        let (schema, _) = batches(1, 1);
+        let p = |cols| Prepared { session: Arc::new(Described(cols)), table: "main.s.t".into(), ..prepared(Warehouse::refusing_over(1), 10, None) };
+        let ok = bulk_plan(&p(vec![("ID", "bigint"), ("other", "string")]), "main.s.t", &schema, &CancellationToken::new()).await;
+        match ok {
+            Ok(Some(Bulk::Staged(s))) => assert!(s.sql.contains("CAST(CAST(c0 AS DECIMAL(38, 10)) AS bigint)"), "{}", s.sql),
+            _ => panic!("a bulk load"),
+        }
+        let no = bulk_plan(&p(vec![("id", "string")]), "main.s.t", &schema, &CancellationToken::new()).await;
+        assert!(matches!(no, Err(CopyCheck::Inserts(why)) if why.contains("into a string column")));
+        let missing = bulk_plan(&p(vec![("other", "bigint")]), "main.s.t", &schema, &CancellationToken::new()).await;
+        assert!(matches!(missing, Err(CopyCheck::Inserts(why)) if why.contains("no column id")));
+        // A step that asks for INSERTs gets them.
+        let only = Prepared { insert_only: true, ..p(vec![("id", "bigint")]) };
+        assert!(matches!(bulk_plan(&only, "main.s.t", &schema, &CancellationToken::new()).await, Ok(None)));
+    }
+
+    /// The files a bulk load stages, and what it finishes with.
+    #[derive(Default)]
+    struct Staging {
+        files: parking_lot::Mutex<Vec<usize>>,
+        finished: std::sync::atomic::AtomicBool,
+        fail_at: Option<usize>,
+    }
+
+    struct StagingWriter(Arc<Staging>);
+
+    #[async_trait::async_trait]
+    impl databrain_connector_core::BulkWriter for StagingWriter {
+        async fn write(&mut self, data: Vec<u8>) -> databrain_connector_core::Result<()> {
+            let mut f = self.0.files.lock();
+            if self.0.fail_at == Some(f.len()) {
+                return Err(databrain_connector_core::ConnectorError::query("Databricks Files API (403): no WRITE VOLUME"));
+            }
+            assert!(data.starts_with(b"PAR1"), "a Parquet file");
+            f.push(data.len());
+            Ok(())
+        }
+        async fn finish(self: Box<Self>) -> databrain_connector_core::Result<Option<u64>> {
+            self.0.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    /// Rows arriving 2,000 at a time go into files of 250,000 rows, then one
+    /// statement; a failed upload inserts nothing (the writer is dropped,
+    /// which deletes its files).
+    #[tokio::test]
+    async fn staged_rows_go_in_large_files_then_one_statement() {
+        let (schema, held) = batches(600_000, 2000);
+        let stage = Bulk::Staged(sqlgen::DbxStage::new("t", &schema, &["bigint".to_string()]));
+        let st = Arc::new(Staging::default());
+        let w = staged_rows(&stage, Box::new(StagingWriter(st.clone())), Feed { held: held.iter(), rest: None }, &|_| {}).await;
+        assert!(w.result.is_ok());
+        assert_eq!((w.rows, w.statements), (600_000, 1), "the rows sent, when the server doesn't say");
+        assert_eq!(st.files.lock().len(), 3, "250,000 + 250,000 + 100,000 rows");
+        assert!(st.finished.load(std::sync::atomic::Ordering::SeqCst));
+
+        let st = Arc::new(Staging { fail_at: Some(1), ..Default::default() });
+        let w = staged_rows(&stage, Box::new(StagingWriter(st.clone())), Feed { held: held.iter(), rest: None }, &|_| {}).await;
+        assert!(w.result.is_err_and(|e| e.message.contains("WRITE VOLUME")));
+        assert_eq!(w.rows, 0, "nothing inserted");
+        assert!(!st.finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    struct JsonWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl databrain_connector_core::BulkWriter for JsonWriter {
+        async fn write(&mut self, data: Vec<u8>) -> databrain_connector_core::Result<()> {
+            self.0.lock().extend_from_slice(&data);
+            Ok(())
+        }
+        async fn finish(self: Box<Self>) -> databrain_connector_core::Result<Option<u64>> {
+            Ok(Some(self.0.lock().iter().filter(|b| **b == b'\n').count() as u64))
+        }
+    }
+
+    /// A BigQuery load job gets every row as one JSON line keyed by the
+    /// table's column name, then one finish (the job), whose count is the
+    /// load's.
+    #[tokio::test]
+    async fn load_job_rows_go_as_json_lines_then_one_job() {
+        let (schema, held) = batches(5_000, 2000);
+        let target = vec![(schema.field(0).name().to_uppercase(), "INT64".to_string())];
+        let stage = Bulk::Json(sqlgen::BqJson::new("ds.t", &schema, &target));
+        assert_eq!(stage.spec(), "ds.t", "the session gets the table");
+        let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let w = staged_rows(&stage, Box::new(JsonWriter(got.clone())), Feed { held: held.iter(), rest: None }, &|_| {}).await;
+        assert!(w.result.is_ok());
+        assert_eq!((w.rows, w.statements), (5_000, 1));
+        let text = String::from_utf8(got.lock().clone()).unwrap();
+        let key = format!("{{\"{}\":", target[0].0);
+        assert!(text.lines().all(|l| l.starts_with(&key)), "{}", &text[..80]);
+    }
+
+    /// MySQL INSERTs stay under the server's max_allowed_packet: the
+    /// default quietly, a size the step set with a note; unknown, 1 MB.
+    #[test]
+    fn mysql_inserts_fit_the_servers_packet() {
+        const MB: usize = 1024 * 1024;
+        let size = |bytes| sqlgen::BatchSize { rows: 5000, bytes };
+        // 64 MB (MySQL 8.0): the 3 MB default fits.
+        let mut b = size(3 * MB);
+        assert_eq!(fit_packet(&mut b, Some(64 * MB), false), None);
+        assert_eq!(b.bytes, 3 * MB);
+        // A hosted server at 1 MB: under it, quietly.
+        let mut b = size(3 * MB);
+        assert_eq!(fit_packet(&mut b, Some(MB), false), None);
+        assert!(b.bytes < MB && b.bytes > MB / 2, "{}", b.bytes);
+        // 4 MB (5.7) and the step's own 16 MB: lowered, with a note.
+        let mut b = size(16 * MB);
+        let note = fit_packet(&mut b, Some(4 * MB), true).unwrap();
+        assert!(b.bytes < 4 * MB && note.contains("max_allowed_packet is 4096 KB"), "{note}");
+        // The server didn't say: 1 MB, or the step's own size.
+        let mut b = size(3 * MB);
+        assert_eq!(fit_packet(&mut b, None, false), None);
+        assert_eq!(b.bytes, MB);
+        let mut b = size(8 * MB);
+        fit_packet(&mut b, None, true);
+        assert_eq!(b.bytes, 8 * MB);
+    }
+
+    /// An Oracle session: array INSERTs (unless `arrays` is off, as an old
+    /// thin helper), and INSERT ALLs; records the rows of each, and fails
+    /// the array call `fail_at` (1-based).
+    #[derive(Default)]
+    struct OracleLike {
+        /// `NLS_NUMERIC_CHARACTERS` (None: the query fails).
+        nls: Option<&'static str>,
+        /// Each array call's columns.
+        calls: parking_lot::Mutex<Vec<Vec<Vec<Option<String>>>>>,
+        no_arrays: bool,
+        fail_at: Option<usize>,
+        /// Refuse a call of more rows as too large (as an HTTP 413).
+        too_large_over: Option<usize>,
+        /// The rows the server says each call inserted (else the rows sent).
+        says: Option<u64>,
+        arrays: parking_lot::Mutex<Vec<usize>>,
+        inserts: parking_lot::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for OracleLike {
+        fn kind(&self) -> ConnectorKind {
+            ConnectorKind::Oracle
+        }
+        async fn server_version(&self) -> databrain_connector_core::Result<String> {
+            Ok("test".into())
+        }
+        async fn ping(&self) -> databrain_connector_core::Result<()> {
+            Ok(())
+        }
+        async fn execute(&self, stmt: Statement<'_>, _: ExecOptions) -> databrain_connector_core::Result<QueryStream> {
+            if stmt.sql().contains("nls_session_parameters") {
+                use databrain_connector_core::arrow::array::StringArray;
+                use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+                let Some(v) = self.nls else { return Err(databrain_connector_core::ConnectorError::query("ORA-00942")) };
+                let schema = Arc::new(Schema::new(vec![Field::new("VALUE", DataType::Utf8, true)]));
+                let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![v]))]).unwrap();
+                let (tx, stream) = QueryStream::channel(4);
+                tx.send(StreamEvent::Schema(schema)).await;
+                tx.send(StreamEvent::Batch(b)).await;
+                tx.send(StreamEvent::Done(Default::default())).await;
+                return Ok(stream);
+            }
+            assert!(stmt.sql().starts_with("INSERT ALL"), "{}", stmt.sql());
+            self.inserts.lock().push(stmt.sql().matches(" INTO ").count());
+            let (tx, stream) = QueryStream::channel(1);
+            tx.send(StreamEvent::Done(Default::default())).await;
+            Ok(stream)
+        }
+        async fn insert_array(
+            &self,
+            sql: &str,
+            columns: Vec<Vec<Option<String>>>,
+            _: &[&str],
+            _: CancellationToken,
+        ) -> databrain_connector_core::Result<Option<u64>> {
+            if self.no_arrays {
+                return Ok(None);
+            }
+            assert!(sql.starts_with("INSERT INTO") && sql.contains("VALUES (:1)"), "{sql}");
+            if self.too_large_over.is_some_and(|m| columns[0].len() > m) {
+                return Err(databrain_connector_core::ConnectorError::query("Snowflake (413 Payload Too Large): request too large"));
+            }
+            let mut a = self.arrays.lock();
+            if self.fail_at == Some(a.len() + 1) {
+                return Err(databrain_connector_core::ConnectorError::query("ORA-01722: invalid number"));
+            }
+            a.push(columns[0].len());
+            let n = columns[0].len();
+            self.calls.lock().push(columns);
+            Ok(Some(self.says.unwrap_or(n as u64)))
+        }
+        fn insert_array_possible(&self) -> bool {
+            true
+        }
+        async fn list_schemas(&self) -> databrain_connector_core::Result<Vec<databrain_connector_core::SchemaInfo>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: &str) -> databrain_connector_core::Result<Vec<databrain_connector_core::DbObject>> {
+            Ok(vec![])
+        }
+        async fn describe(&self, _: &str, _: &str) -> databrain_connector_core::Result<databrain_connector_core::ObjectDetail> {
+            Err(databrain_connector_core::ConnectorError::query("no"))
+        }
+    }
+
+    fn oracle(s: Arc<OracleLike>) -> Prepared {
+        Prepared { dialect: ConnectorKind::Oracle, session: s, ..prepared(Warehouse::refusing_over(1), 100, None) }
+    }
+
+    /// Oracle loads go in array INSERTs of up to 10,000 rows, taken from as
+    /// many incoming batches as that needs; every row once.
+    #[tokio::test]
+    async fn oracle_loads_bind_arrays_of_rows() {
+        let s = Arc::new(OracleLike { nls: Some(".,"), ..Default::default() });
+        let (schema, held) = batches(25_000, 2000);
+        let ai = sqlgen::ArrayInsert::new(ConnectorKind::Oracle, "t", &schema).unwrap();
+        let w = array_rows(&oracle(s.clone()), "t", &schema, &ai, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}, &|_| {}).await;
+        assert!(w.result.is_ok(), "{:?}", w.result.err());
+        assert_eq!((w.rows, w.statements), (25_000, 3));
+        assert_eq!(*s.arrays.lock(), vec![10_000, 10_000, 5_000]);
+        assert!(s.inserts.lock().is_empty());
+    }
+
+    /// A session that turns array INSERTs down (a thin helper older than
+    /// them) gets INSERT ALLs instead, every row once.
+    #[tokio::test]
+    async fn oracle_without_arrays_gets_inserts() {
+        let s = Arc::new(OracleLike { nls: Some(".,"), no_arrays: true, ..Default::default() });
+        let (schema, held) = batches(2_500, 2000);
+        let ai = sqlgen::ArrayInsert::new(ConnectorKind::Oracle, "t", &schema).unwrap();
+        let w = array_rows(&oracle(s.clone()), "t", &schema, &ai, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}, &|_| {}).await;
+        assert!(w.result.is_ok(), "{:?}", w.result.err());
+        assert_eq!(w.rows, 2_500);
+        assert_eq!(s.inserts.lock().iter().sum::<usize>(), 2_500);
+        assert!(s.arrays.lock().is_empty());
+    }
+
+    /// A failed array INSERT ends the load with its error; the calls before
+    /// it count as written.
+    #[tokio::test]
+    async fn a_failed_array_insert_stops_the_load() {
+        let s = Arc::new(OracleLike { nls: Some(".,"), fail_at: Some(2), ..Default::default() });
+        let (schema, held) = batches(25_000, 2000);
+        let ai = sqlgen::ArrayInsert::new(ConnectorKind::Oracle, "t", &schema).unwrap();
+        let w = array_rows(&oracle(s.clone()), "t", &schema, &ai, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}, &|_| {}).await;
+        assert!(w.result.is_err_and(|e| e.message.contains("ORA-01722") && e.message.contains("(in rows 10,001 to 20,000 of the step's rows)")));
+        assert_eq!(w.rows, 10_000);
+        assert_eq!(*s.arrays.lock(), vec![10_000]);
+    }
+
+    /// Numbers go with the session's decimal separator; a step's own size
+    /// caps the calls; the run log says "array INSERTs" once one went in, or
+    /// why not; a separator that can't be read gets INSERT ALLs.
+    #[tokio::test]
+    async fn oracle_array_calls_follow_the_session_and_the_step() {
+        use databrain_connector_core::arrow::array::Float64Array;
+        use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Float64Array::from(vec![2.5, 1.0, 0.125]))]).unwrap();
+        let ai = sqlgen::ArrayInsert::new(ConnectorKind::Oracle, "t", &schema).unwrap();
+        let notes = parking_lot::Mutex::new(Vec::<String>::new());
+        let note = |m: String| notes.lock().push(m);
+        // A German session.
+        let s = Arc::new(OracleLike { nls: Some(",."), ..Default::default() });
+        let w = array_rows(&oracle(s.clone()), "t", &schema, &ai, Feed { held: [batch.clone()].iter(), rest: None }, &CancellationToken::new(), &|_| {}, &note)
+            .await;
+        assert!(w.result.is_ok());
+        assert_eq!(s.calls.lock()[0][0], vec![Some("2,5".into()), Some("1,0".into()), Some("0,125".into())]);
+        assert!(notes.lock()[0].starts_with("array INSERTs, up to 10,000 rows"), "{:?}", notes.lock());
+        // The step's own 2 rows per INSERT: calls of 2 rows.
+        let s = Arc::new(OracleLike { nls: Some(".,"), ..Default::default() });
+        let p = Prepared { batch_from_step: true, batch: sqlgen::BatchSize { rows: 2, bytes: 1 << 20 }, ..oracle(s.clone()) };
+        array_rows(&p, "t", &schema, &ai, Feed { held: [batch.clone()].iter(), rest: None }, &CancellationToken::new(), &|_| {}, &|_| {}).await;
+        assert_eq!(*s.arrays.lock(), vec![2, 1]);
+        // The separator can't be read: INSERT ALLs, and the log says why.
+        notes.lock().clear();
+        let s = Arc::new(OracleLike::default());
+        let w = array_rows(&oracle(s.clone()), "t", &schema, &ai, Feed { held: [batch].iter(), rest: None }, &CancellationToken::new(), &|_| {}, &note).await;
+        assert_eq!(w.rows, 3);
+        assert!(s.arrays.lock().is_empty() && s.inserts.lock().iter().sum::<usize>() == 3);
+        assert!(notes.lock()[0].contains("decimal separator couldn't be read"), "{:?}", notes.lock());
+    }
+
+    /// A call refused as too large wrote nothing: half its rows go again
+    /// and the rest of the load uses that size; every row once. The rows
+    /// the server says it inserted count, and the run log says when they
+    /// differ from those sent.
+    #[tokio::test]
+    async fn array_calls_refused_as_too_large_are_halved() {
+        let s = Arc::new(OracleLike { nls: Some(".,"), too_large_over: Some(3_000), ..Default::default() });
+        let (schema, held) = batches(25_000, 2000);
+        let ai = sqlgen::ArrayInsert::new(ConnectorKind::Oracle, "t", &schema).unwrap();
+        let w = array_rows(&oracle(s.clone()), "t", &schema, &ai, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}, &|_| {}).await;
+        assert!(w.result.is_ok(), "{:?}", w.result.err());
+        assert_eq!(w.rows, 25_000);
+        assert_eq!(s.arrays.lock().iter().sum::<usize>(), 25_000, "every row once");
+        assert!(s.arrays.lock().iter().all(|n| *n <= 3_000));
+        assert_eq!(w.split.map(|x| x.1), Some(2_500));
+
+        let notes = parking_lot::Mutex::new(Vec::<String>::new());
+        let s = Arc::new(OracleLike { nls: Some(".,"), says: Some(7), ..Default::default() });
+        let (schema, held) = batches(10, 2000);
+        let w =
+            array_rows(&oracle(s), "t", &schema, &ai, Feed { held: held.iter(), rest: None }, &CancellationToken::new(), &|_| {}, &|m| notes.lock().push(m))
+                .await;
+        assert_eq!(w.rows, 7, "the server's count");
+        assert!(notes.lock().iter().any(|n| n.contains("said it inserted 7 rows of the 10")), "{:?}", notes.lock());
+    }
+
+    /// The appender takes columns whose types it keeps as they are; others
+    /// (a time it would drop, digits it would cut) send the rows by INSERTs.
+    #[test]
+    fn the_appender_takes_types_it_keeps() {
+        use databrain_connector_core::arrow::datatypes::{DataType as D, Field, Schema, TimeUnit};
+        let schema = |t: D| Arc::new(Schema::new(vec![Field::new("c", t, true)]));
+        for t in [
+            D::Int64,
+            D::UInt8,
+            D::Float64,
+            D::Utf8,
+            D::LargeUtf8,
+            D::Binary,
+            D::Boolean,
+            D::Date32,
+            D::Timestamp(TimeUnit::Nanosecond, None),
+            D::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            D::Decimal128(38, 10),
+        ] {
+            assert!(appender_fits(&schema(t.clone())).is_ok(), "{t:?}");
+        }
+        for t in [D::Date64, D::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), D::Decimal256(50, 2), D::Time32(TimeUnit::Second), D::Float16] {
+            assert!(appender_fits(&schema(t.clone())).is_err_and(|w| w.contains("goes by INSERTs")), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn failing_rows_are_named_among_the_steps_rows() {
+        assert_eq!(name_failing_row("ORA-01722: invalid number", 20_000, 10_000), "ORA-01722: invalid number (in rows 20,001 to 30,000 of the step's rows)");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(grouped(999), "999");
+    }
+
+    /// What counts as refused for its size (sent again smaller), and what doesn't.
+    #[test]
+    fn too_large_is_a_refusal_for_size_only() {
+        let e = |m: &str| EngineError::new("query", m);
+        for m in [
+            "Databricks (413 Payload Too Large): request too large",
+            "Got a packet bigger than 'max_allowed_packet' bytes",
+            "The statement exceeds the maximum size of 16 MiB",
+            "[REQUEST_LIMIT_EXCEEDED] message size 17000000 exceeds the limit",
+            "Query is too large",
+        ] {
+            assert!(rejected_as_too_large(&e(m)), "{m}");
+        }
+        for m in [
+            "[TABLE_OR_VIEW_NOT_FOUND] The table t cannot be found",
+            "value too long for type character varying(10)",
+            "Numeric value out of range",
+            "duplicate key value violates unique constraint",
+            "connection reset",
+        ] {
+            assert!(!rejected_as_too_large(&e(m)), "{m}");
+        }
+        assert!(!rejected_as_too_large(&EngineError::new("cancelled", "request too large")));
+    }
+
+    /// Redshift loads go in INSERTs (no COPY, and no SAVEPOINT for its
+    /// check, which aborts a Redshift transaction), however the connection
+    /// is recognised as Redshift; plain Postgres may use COPY.
+    #[test]
+    fn redshift_loads_never_use_copy() {
+        use databrain_auth::AuthMethod;
+        use databrain_connector_core::ConnectionConfig;
+        let cfg = |host: &str, flavor: Option<&str>| {
+            let mut c = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "u".into() });
+            c.host = Some(host.into());
+            if let Some(f) = flavor {
+                c.options.insert("flavor".into(), f.into());
+            }
+            c
+        };
+        // Refused: the host alone, the flavor in any case, found at connect time, or the step's choice.
+        assert!(inserts_only(false, &cfg("x.abc.us-east-1.redshift.amazonaws.com", None), None));
+        assert!(inserts_only(false, &cfg("wg.123.eu-west-1.redshift-serverless.amazonaws.com", None), None));
+        assert!(inserts_only(false, &cfg("db.internal", Some("Redshift")), None));
+        assert!(inserts_only(false, &cfg("db.internal", Some("redshift")), None));
+        assert!(inserts_only(false, &cfg("tunnel.local", None), Some("redshift")));
+        assert!(inserts_only(true, &cfg("db.internal", None), None));
+        // Allowed: plain Postgres.
+        assert!(!inserts_only(false, &cfg("db.internal", None), None));
+        assert!(!inserts_only(false, &cfg("db.internal", Some("postgres")), None));
+    }
+
+    /// COPY only where it writes what the INSERTs would: not into a
+    /// GENERATED ALWAYS identity column (an INSERT refuses it, COPY would
+    /// write it) or a generated column; a BY DEFAULT identity takes the
+    /// value either way.
+    #[test]
+    fn copy_skips_identity_always_and_generated_columns() {
+        use databrain_connector_core::arrow::datatypes::DataType;
+        let col = |name: &str, identity: &str, generated: &str| CopyColumn {
+            relkind: "r".into(),
+            rules: false,
+            name: name.into(),
+            ty: "bigint".into(),
+            rls: false,
+            identity: identity.into(),
+            generated: generated.into(),
+        };
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        assert!(copy_fits(&[col("id", "", ""), col("v", "", "")], &schema).is_ok());
+        assert!(copy_fits(&[col("id", "d", ""), col("v", "", "")], &schema).is_ok());
+        assert!(copy_fits(&[col("id", "a", ""), col("v", "", "")], &schema).unwrap_err().contains("GENERATED ALWAYS AS IDENTITY"));
+        assert!(copy_fits(&[col("id", "", ""), col("v", "", "s")], &schema).unwrap_err().contains("generated column"));
+        // A table column the rows don't have isn't checked.
+        let only_v: SchemaRef = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        assert!(copy_fits(&[col("id", "a", ""), col("v", "", "")], &only_v).is_ok());
+        // No columns read, rules, RLS: INSERTs.
+        assert!(copy_fits(&[], &schema).is_err());
+        let rls = CopyColumn { rls: true, ..col("id", "", "") };
+        assert!(copy_fits(&[rls, col("v", "", "")], &schema).unwrap_err().contains("row-level security"));
+    }
+
     #[test]
     fn load_sql_is_checked_for_transaction_control() {
         use ConnectorKind::*;
-        let check = |sql: &str, k: ConnectorKind| check_user_sql(&[sql.to_string()], k);
+        let check = |sql: &str, k: ConnectorKind| check_user_sql(&[Checked::new(sql, k)], k);
         for (sql, k) in [
             ("COMMIT", Postgres),
             ("rollback", Mysql),
@@ -1304,21 +3599,140 @@ mod tests {
         }
     }
 
+    /// Only a load that ran in one transaction, rolled back before its
+    /// commit was sent, with no before/after SQL that may commit on its own,
+    /// kept nothing.
+    #[test]
+    fn kept_nothing_only_when_rolled_back_as_a_whole() {
+        assert!(kept_nothing(true, false, false), "rolled back");
+        assert!(!kept_nothing(false, false, false), "no transaction: each statement that ended was kept");
+        assert!(!kept_nothing(true, true, false), "before/after SQL that may commit");
+        assert!(!kept_nothing(true, false, true), "the commit was sent: the server may have committed");
+    }
+
     #[test]
     fn transactions_per_engine() {
         let ins = Act::Insert { label: String::new(), table: "t".into(), target: true };
         let ddl = Act::Sql { label: String::new(), sql: "CREATE TABLE t (a int)".into(), kind: ActKind::Ddl };
-        let user_ddl = Act::Sql { label: String::new(), sql: "alter table t add b int".into(), kind: ActKind::User };
+        let user_ddl = Act::User { label: String::new(), sql: Checked::new("alter table t add b int", ConnectorKind::Mysql) };
         let stage = Act::Sql { label: String::new(), sql: "CREATE TEMPORARY TABLE s AS SELECT * FROM t WHERE 1 = 0".into(), kind: ActKind::Stage };
         assert!(transaction(ConnectorKind::Postgres, &[ddl.clone(), ins.clone()]).is_some());
         assert!(transaction(ConnectorKind::Mssql, std::slice::from_ref(&ddl)).is_some());
         assert!(transaction(ConnectorKind::Mysql, &[stage.clone(), ins.clone()]).is_some(), "temporary tables don't commit");
         assert!(transaction(ConnectorKind::Mysql, &[ddl, ins.clone()]).is_none());
         assert!(transaction(ConnectorKind::Mysql, &[user_ddl]).is_none());
+        // MySQL statements that commit without being DDL: no transaction
+        // (a dry run checks the plan instead of running it); reads, row
+        // changes and harmless session values keep it.
+        let user = |sql: &str| Act::User { label: String::new(), sql: Checked::new(sql, ConnectorKind::Mysql) };
+        for sql in [
+            "SET PASSWORD = 'x'",
+            "/* rotate */ SET PASSWORD = 'x'",
+            "SET -- now\n PASSWORD FOR u = 'x'",
+            "SET autocommit = 1",
+            "SET @@autocommit = 1",
+            "SET SESSION autocommit = 1",
+            "RESET QUERY CACHE",
+            "LOAD INDEX INTO CACHE t",
+            "/* warm */ LOAD INDEX INTO CACHE t",
+            "CREATE USER u",
+            "GRANT SELECT ON t TO u",
+            "ANALYZE TABLE t",
+        ] {
+            assert!(transaction(ConnectorKind::Mysql, &[user(sql), ins.clone()]).is_none(), "{sql}");
+        }
+        for sql in [
+            "update t set a = 1 where id = 2",
+            "select 1",
+            "SET @batch = 1",
+            "SET NAMES utf8mb4",
+            "SET @note = 'autocommit'",
+            "/* x */ SET @batch = 2",
+            "LOAD DATA LOCAL INFILE 'f' INTO TABLE t",
+        ] {
+            assert!(transaction(ConnectorKind::Mysql, &[user(sql), ins.clone()]).is_some(), "{sql}");
+        }
+        // Elsewhere those don't commit: the transaction stays.
+        assert!(transaction(ConnectorKind::Postgres, &[user("RESET search_path"), ins.clone()]).is_some());
         assert!(transaction(ConnectorKind::Oracle, std::slice::from_ref(&ins)).is_none());
         // Snowflake: an append runs in one; any DDL, a staging table too, commits.
         assert!(transaction(ConnectorKind::Snowflake, std::slice::from_ref(&ins)).is_some());
         assert!(transaction(ConnectorKind::Snowflake, &[stage, ins]).is_none());
+    }
+
+    /// MySQL: the rows go in with the session's time zone at UTC (a
+    /// TIMESTAMP reads the UTC text as the same instant whatever the zone),
+    /// set after the before SQL and put back before the after SQL, within
+    /// the load's transaction.
+    #[test]
+    fn mysql_rows_go_in_with_the_session_in_utc() {
+        let user = |sql: &str| Act::User { label: sql.into(), sql: Checked::new(sql, ConnectorKind::Mysql) };
+        let ins = Act::Insert { label: "Insert rows".into(), table: "t".into(), target: true };
+        let mut plan = vec![user("SET time_zone = '+05:00'"), user("delete from t where id = 1"), ins, user("update t set seen = now()")];
+        utc_session(&mut plan, 2, 1);
+        let sql: Vec<String> = plan
+            .iter()
+            .map(|a| match a {
+                Act::User { sql, .. } => sql.sql().to_string(),
+                Act::Sql { sql, kind, .. } => {
+                    assert_eq!(*kind, ActKind::Session);
+                    sql.clone()
+                }
+                Act::Insert { .. } => "INSERT".into(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                "SET time_zone = '+05:00'",
+                "delete from t where id = 1",
+                "SET @databrain_time_zone = @@session.time_zone, time_zone = '+00:00'",
+                "INSERT",
+                "SET time_zone = @databrain_time_zone",
+                "update t set seen = now()",
+            ]
+        );
+        assert!(transaction(ConnectorKind::Mysql, &plan).is_some(), "setting the time zone doesn't commit");
+        // Without before or after SQL: around the rows.
+        let mut plan = vec![Act::Insert { label: String::new(), table: "t".into(), target: true }];
+        utc_session(&mut plan, 0, 0);
+        assert!(matches!(&plan[..], [Act::Sql { .. }, Act::Insert { .. }, Act::Sql { .. }]));
+    }
+
+    /// No rows into an existing table: Delete rows then insert, Replace
+    /// table and Sync are refused unless "No rows empties the table" is on;
+    /// Insert, Update and Merge lose nothing, nor does a missing table.
+    #[test]
+    fn no_rows_is_refused_where_it_would_empty_the_table() {
+        let empty = LoadRows { schema: Arc::new(Schema::empty()), batches: vec![] };
+        let spec = |mode, empty_clears| LoadSpec { table: "t".into(), mode, empty_clears, ..Default::default() };
+        for mode in [LoadMode::Truncate, LoadMode::Replace, LoadMode::Sync] {
+            assert!(empty_refusal(&spec(mode, false), true, Some(&empty)).is_some(), "{mode:?}");
+            assert!(empty_refusal(&spec(mode, true), true, Some(&empty)).is_none(), "{mode:?} with the setting");
+            assert!(empty_refusal(&spec(mode, false), false, Some(&empty)).is_none(), "{mode:?} into a missing table");
+            assert!(empty_refusal(&spec(mode, false), true, None).is_none(), "{mode:?}: rows not known (dry run)");
+        }
+        for mode in [LoadMode::Append, LoadMode::Update, LoadMode::Merge] {
+            assert!(empty_refusal(&spec(mode, false), true, Some(&empty)).is_none(), "{mode:?}");
+        }
+    }
+
+    /// The refusal of two rows with one key names the values only when
+    /// asked to (a grid load), else the key columns and where the values are.
+    #[test]
+    fn duplicate_key_values_are_named_only_when_asked() {
+        let keys = vec!["id".to_string(), "email".to_string()];
+        let dups: Vec<Vec<Option<String>>> = (0..6).map(|i| vec![Some(i.to_string()), Some(format!("u{i}@x.org")), Some("2".into())]).collect();
+        let values = duplicate_key_values(&dups, &keys);
+        assert!(values.starts_with("id = 0, email = 'u0@x.org' (2 rows); id = 1") && values.ends_with("; and more"), "{values}");
+        assert!(!values.contains("u5@"), "five at most: {values}");
+        let shown = duplicate_keys_message(Some(&values), &keys, LoadMode::Merge, "people");
+        assert!(shown.starts_with("More than one of the rows has the same key: id = 0, email = 'u0@x.org' (2 rows)"), "{shown}");
+        assert!(shown.ends_with("nothing was written into people."), "{shown}");
+        let hidden = duplicate_keys_message(None, &keys, LoadMode::Update, "people");
+        assert!(hidden.starts_with("More than one of the rows has the same key (id, email; the run log lists the values). Update would"), "{hidden}");
+        assert!(!hidden.contains("@x.org") && hidden.ends_with("nothing was written into people."), "{hidden}");
     }
 
     #[test]
@@ -1328,7 +3742,7 @@ mod tests {
         assert_eq!(match_column("name", &t).unwrap(), "name", "exact first");
         assert!(match_column("x", &t).is_none());
         assert_eq!(
-            user_statements(Some("delete from t where d = 1;\n\n update s set x = 1;"), ConnectorKind::Postgres),
+            user_statements(Some("delete from t where d = 1;\n\n update s set x = 1;"), ConnectorKind::Postgres).iter().map(Checked::sql).collect::<Vec<_>>(),
             vec!["delete from t where d = 1", "update s set x = 1"]
         );
         assert!(user_statements(Some("  "), ConnectorKind::Postgres).is_empty());

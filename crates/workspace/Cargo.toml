@@ -11,8 +11,10 @@ workspace = true
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-databrain-auth = { version = "0.4.1", path = "../auth" }
-databrain-connector-core = { version = "0.4.1", path = "../connector-core" }
+# Already built for arrow (connector-core): no new crate or size.
+chrono-tz = "0.10.4"
+databrain-auth = { version = "0.5.7", path = "../auth" }
+databrain-connector-core = { version = "0.5.7", path = "../connector-core" }
 parking_lot = "0.12.5"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -21,3 +23,6 @@ thiserror = "2.0.21"
 tracing = "0.1"
 ts-rs = { version = "11.1", features = ["serde-json-impl", "no-serde-warnings"] }
 uuid = { version = "1.26.1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

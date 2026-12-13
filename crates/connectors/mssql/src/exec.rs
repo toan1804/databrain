@@ -2,9 +2,12 @@
 
 use crate::config::Conn;
 use crate::error::map_err;
+use crate::types::MONEY_NOTICE;
 use crate::types::col_type;
-use crate::types::convert;
+use crate::types::convert_typed;
+use crate::types::money_exact;
 use databrain_connector_core::BatchBuilder;
+use databrain_connector_core::ConnState;
 use databrain_connector_core::ConnectorKind;
 use databrain_connector_core::ExecOptions;
 use databrain_connector_core::ExecSummary;
@@ -43,18 +46,47 @@ pub(crate) enum Ended {
 /// statements stop reading at the limit: `replaceable` (the connection
 /// carries no session state) at once, otherwise after reading the rest so
 /// the connection, and its transaction or settings, stay usable.
-pub(crate) async fn run(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &StreamSender, replaceable: bool, user_rowcount: bool) -> Result<Ended> {
+/// The open transactions as the server counts them (`@@TRANCOUNT`), when
+/// the batch may have changed them ([`ConnState::may_change_depth`]): text
+/// can't follow a batch's branches (`IF … COMMIT`), a one-batch
+/// `begin tran … commit`, or an error that ended the transaction. Done
+/// before the batch's end is reported, so its state is right by then.
+pub(crate) async fn sync_depth(conn: &mut Conn, state: &ConnState, sql: &str, failed: bool) {
+    if !state.may_change_depth(sql, failed) {
+        return;
+    }
+    let Ok(stream) = conn.simple_query("SELECT @@TRANCOUNT").await else { return };
+    if let Ok(Some(row)) = stream.into_row().await
+        && let Ok(Some(n)) = row.try_get::<i32, _>(0)
+    {
+        state.set_depth(n.max(0) as u32);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run(
+    conn: &mut Conn,
+    sql: &str,
+    opts: &ExecOptions,
+    tx: &StreamSender,
+    replaceable: bool,
+    user_rowcount: bool,
+    state: &ConnState,
+) -> Result<Ended> {
     if is_dml(sql) {
         let r = conn.execute(sql, &[]).await.map_err(map_err)?;
+        sync_depth(conn, state, sql, false).await;
         tx.send(StreamEvent::Done(ExecSummary { rows_affected: Some(r.rows_affected().iter().sum()) })).await;
         return Ok(Ended::Complete);
     }
-    let server_cap = opts.max_rows.filter(|_| !user_rowcount && databrain_connector_core::sql::classify(sql, ConnectorKind::Mssql).kind.is_read());
+    let limit = Limit::of(sql, replaceable);
+    let server_cap = opts.max_rows.filter(|_| !user_rowcount && limit.is_read);
     let Some(n) = server_cap else {
-        return read(conn, sql, opts, tx, replaceable).await;
+        return read(conn, sql, opts, tx, limit, state).await;
     };
-    // Same line: error line numbers stay those of the user's SQL.
-    let r = read(conn, &format!("set rowcount {n}; {sql}"), opts, tx, false).await;
+    // Same line: error line numbers stay those of the user's SQL. The
+    // server stops at the limit, so reading the rest costs nothing.
+    let r = read(conn, &format!("set rowcount {n}; {sql}"), opts, tx, Limit { abandon: false, ..limit }, state).await;
     let reset = match conn.simple_query("set rowcount 0").await {
         Ok(s) => s.into_results().await.map(|_| ()).map_err(map_err),
         Err(e) => Err(map_err(e)),
@@ -65,9 +97,36 @@ pub(crate) async fn run(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &Str
     Ok(ended)
 }
 
-pub(crate) async fn read(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &StreamSender, replaceable: bool) -> Result<Ended> {
+/// What [`read`] does at the row limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Limit {
+    /// Stop without reading the rest (the connection is closed); otherwise
+    /// the rest is read and dropped.
+    pub abandon: bool,
+    /// The statement is a classified read (else a notice says it ran to its end).
+    pub is_read: bool,
+}
+
+impl Limit {
+    /// Only a classified read on a connection that carries no session
+    /// state may be abandoned at the row limit. Anything else (`EXEC p`, a
+    /// batch that writes after its SELECT) is read to its end: closing the
+    /// connection would stop the procedure half-way while the run looked
+    /// finished.
+    pub(crate) fn of(sql: &str, replaceable: bool) -> Limit {
+        let is_read = databrain_connector_core::sql::classify(sql, ConnectorKind::Mssql).kind.is_read();
+        Limit { abandon: replaceable && is_read, is_read }
+    }
+}
+
+/// Read `sql`'s results.
+pub(crate) async fn read(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &StreamSender, limit: Limit, state: &ConnState) -> Result<Ended> {
     let mut stream = conn.simple_query(sql).await.map_err(map_err)?;
     let mut builder: Option<BatchBuilder> = None;
+    // Per column: money (the driver's float is turned back into exact text).
+    let mut money: Vec<bool> = Vec::new();
+    // A money value too large to come through the driver exactly: said once.
+    let mut money_inexact = false;
     let mut extra_sets = 0usize;
     let mut rows = 0usize;
     let max = opts.max_rows.unwrap_or(usize::MAX);
@@ -79,6 +138,7 @@ pub(crate) async fn read(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &St
                     extra_sets += 1;
                     continue;
                 }
+                money = meta.columns().iter().map(|c| matches!(c.column_type(), tiberius::ColumnType::Money | tiberius::ColumnType::Money4)).collect();
                 let cols: Vec<Column> = meta
                     .columns()
                     .iter()
@@ -98,7 +158,13 @@ pub(crate) async fn read(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &St
                     continue;
                 }
                 let Some(b) = builder.as_mut() else { continue };
-                b.push_row(row.into_iter().map(convert));
+                b.push_row(row.into_iter().enumerate().map(|(i, v)| {
+                    let m = money.get(i).copied().unwrap_or(false);
+                    if m && matches!(&v, tiberius::ColumnData::F64(Some(f)) if !money_exact(*f)) {
+                        money_inexact = true;
+                    }
+                    convert_typed(v, m)
+                }));
                 rows += 1;
                 if rows >= max {
                     // The caller keeps no more rows.
@@ -106,11 +172,20 @@ pub(crate) async fn read(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &St
                     for n in b.notices(None) {
                         tx.send(StreamEvent::Notice(n)).await;
                     }
-                    if replaceable {
+                    if money_inexact {
+                        tx.send(StreamEvent::Notice(MONEY_NOTICE.into())).await;
+                    }
+                    if limit.abandon {
                         return Ok(Ended::Stopped { last, unread: true });
                     }
+                    // Read to its end (a procedure finishes its work, and an
+                    // error after the limit is still reported); the rows
+                    // past the limit are dropped.
                     while let Some(item) = stream.next().await {
                         item.map_err(map_err)?;
+                    }
+                    if !limit.is_read {
+                        tx.send(StreamEvent::Notice(format!("The statement ran to its end; only its first {max} rows are kept."))).await;
                     }
                     return Ok(Ended::Stopped { last, unread: false });
                 }
@@ -129,9 +204,14 @@ pub(crate) async fn read(conn: &mut Conn, sql: &str, opts: &ExecOptions, tx: &St
     for n in builder.as_ref().map(|b| b.notices(None)).unwrap_or_default() {
         tx.send(StreamEvent::Notice(n)).await;
     }
+    if money_inexact {
+        tx.send(StreamEvent::Notice(MONEY_NOTICE.into())).await;
+    }
     if extra_sets > 0 {
         tx.send(StreamEvent::Notice(format!("{extra_sets} additional result set(s) not shown"))).await;
     }
+    drop(stream);
+    sync_depth(conn, state, sql, false).await;
     tx.send(StreamEvent::Done(ExecSummary::default())).await;
     Ok(Ended::Complete)
 }
@@ -147,5 +227,26 @@ mod tests {
         assert!(!is_dml("select 1"));
         assert!(!is_dml("exec sp_who"));
         assert!(!is_dml("create procedure p as select 1"), "DDL runs as a batch");
+    }
+
+    /// Only a plain read may be cut off at the row limit; a procedure or a
+    /// batch that writes runs to its end.
+    #[test]
+    fn only_reads_are_abandoned_at_the_row_limit() {
+        for sql in ["select * from t", "with x as (select 1 as a) select * from x", "SELECT TOP 10 * FROM sys.objects"] {
+            assert_eq!(Limit::of(sql, true), Limit { abandon: true, is_read: true }, "{sql}");
+            assert_eq!(Limit::of(sql, false), Limit { abandon: false, is_read: true }, "{sql}: the connection's state is kept");
+        }
+        for sql in [
+            "exec p",
+            "EXECUTE dbo.load_orders @day = '2026-01-01'",
+            "p",
+            "select * from t; insert into t values (1)",
+            "select * from t\nupdate t set a = 1",
+            "insert into t output inserted.id select id from s",
+            "declare @x int; select @x = 1; select * from t",
+        ] {
+            assert_eq!(Limit::of(sql, true), Limit { abandon: false, is_read: false }, "{sql}");
+        }
     }
 }

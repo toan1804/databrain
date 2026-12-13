@@ -150,7 +150,68 @@ pub struct ConnectionConfig {
     pub ssh: Option<SshConfig>,
 }
 
+/// Options that never change where a connection's secrets go or how they
+/// travel (which schema or warehouse is used, how results come back,
+/// session timeouts). Every other option counts, so an option a connector
+/// adds later is taken as part of the destination until listed here.
+const SECRET_SAFE_OPTIONS: &[&str] = &[
+    "catalog",
+    "schema",
+    "dataset",
+    "database",
+    "warehouse_id",
+    "cluster_id",
+    "http_path",
+    "role",
+    "location",
+    "workgroup",
+    "fetch_parallel",
+    "result_transfer",
+    "maximum_bytes_billed",
+    "files",
+    "excel_sheets",
+    "connect_timeout_secs",
+    "idle_disconnect_minutes",
+];
+
+/// Oracle's `driver` (thin or Instant Client) leaves the password's
+/// destination when switching it can't change where or how it goes: no
+/// `driver_options` (TLS, a wallet, encryption: only the thin driver reads
+/// them) and no TNS alias (each driver looks one up in its own places, so
+/// it may name another host). An explicit address (a descriptor in
+/// parentheses, Easy Connect `host:port/service`) or the host fields reach
+/// the same server either way.
+fn oracle_driver_is_safe(c: &ConnectionConfig) -> bool {
+    let empty = |k: &str| c.opt(k).is_none_or(|v| v.trim().is_empty());
+    let explicit = c.opt("connect_string").map(str::trim).is_none_or(|s| s.is_empty() || s.starts_with('(') || s.contains('/') || s.contains(':'));
+    c.kind == ConnectorKind::Oracle && empty("driver_options") && explicit
+}
+
 impl ConnectionConfig {
+    /// Where this connection's saved secrets go and how: the type, server,
+    /// port and file, the sign-in method and user, the encryption setting,
+    /// the SSH tunnel's server and user, and every option but those that
+    /// can't send a secret elsewhere ([`SECRET_SAFE_OPTIONS`]: a connection
+    /// string, an account, a TLS switch all count). Two configs with a
+    /// different destination must not share a saved password.
+    pub fn secret_destination(&self) -> String {
+        let driver_safe = oracle_driver_is_safe(self);
+        let options: Vec<(&String, &String)> =
+            self.options.iter().filter(|(k, _)| !SECRET_SAFE_OPTIONS.contains(&k.as_str()) && !(driver_safe && k.as_str() == "driver")).collect();
+        let ssh = self.ssh.as_ref().map(|s| (s.host.as_str(), s.port, s.user.as_str()));
+        serde_json::json!({
+            "kind": self.kind,
+            "host": self.host,
+            "port": self.port,
+            "file": self.file_path,
+            "auth": self.auth,
+            "ssl": self.ssl_mode,
+            "ssh": ssh,
+            "options": options,
+        })
+        .to_string()
+    }
+
     /// The settings with stray whitespace removed from what is never meant
     /// to have it: host, database, file path, user names, option values,
     /// the SSH host and user (pasted values often end with a space or
@@ -203,6 +264,16 @@ impl ConnectionConfig {
         }
         let h = self.host_or_default().trim().trim_end_matches('.').to_ascii_lowercase();
         h.ends_with(".redshift.amazonaws.com") || h.ends_with(".redshift-serverless.amazonaws.com")
+    }
+
+    /// The server keeps this connection, when set to read-only, from
+    /// writing ([`ConnectorKind::server_read_only`]), as far as DataBrain can
+    /// tell. Not Redshift: its read-only session rests on `SET SESSION
+    /// CHARACTERISTICS AS TRANSACTION READ ONLY`, which AWS documents as
+    /// deprecated, so DataBrain's classifier is what refuses writes there,
+    /// and a function call is treated as a possible write.
+    pub fn server_read_only(&self) -> bool {
+        self.kind.server_read_only() && !self.is_redshift()
     }
 
     /// The port to use: the configured one, else `default` (Redshift: 5439).
@@ -258,7 +329,6 @@ pub struct ConnectorInfo {
     pub auth_methods: Vec<AuthMethodKind>,
     pub capabilities: Capabilities,
     /// What the source type is like (quoting, levels, language, loads…).
-    #[ts(type = "import(\"../sourceTraits\").SourceTraits")]
     pub traits: &'static crate::traits::SourceTraits,
     /// Connection form fields (beyond auth) the UI should show.
     pub fields: Vec<FieldSpec>,
@@ -485,7 +555,8 @@ pub struct ObjectDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ddl: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always sent (empty when none): the UI reads it as a list.
+    #[serde(default)]
     pub foreign_keys: Vec<ForeignKey>,
 }
 
@@ -577,6 +648,34 @@ pub struct CostEstimate {
     /// What to know about the estimate.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// A combined query's parts, each estimated on its connection (`bytes`
+    /// above is their sum); empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<PartEstimate>>", optional)]
+    pub parts: Vec<PartEstimate>,
+}
+
+/// One part of a combined query's cost preview.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, ts_rs::TS)]
+#[ts(export)]
+#[ts(optional_fields = nullable)]
+pub struct PartEstimate {
+    /// The part's name (its CTE) and connection.
+    pub name: String,
+    pub connection: String,
+    /// What the part as written would read (before pushdown: at most).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>")]
+    pub bytes: Option<u64>,
+    /// Its connection's byte cap, when over it (the run would fail).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>")]
+    pub over_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Why it wasn't estimated, or what to know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl TableLayout {
@@ -650,6 +749,10 @@ pub struct SchemaMetadata {
     pub objects: Vec<DbObject>,
     pub columns: Vec<TableColumns>,
     pub error: Option<String>,
+    /// The read covered foreign keys: a table with none has none. `false`
+    /// when the engine's bulk read leaves them out (keys known from a
+    /// describe are kept then).
+    pub foreign_keys_read: bool,
 }
 
 /// Column metadata for a whole schema (bulk introspection for knowledge, ER diagrams).
@@ -659,7 +762,8 @@ pub struct SchemaMetadata {
 pub struct TableColumns {
     pub table: String,
     pub columns: Vec<ColumnInfo>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always sent (empty when none): the UI reads it as a list.
+    #[serde(default)]
     pub foreign_keys: Vec<ForeignKey>,
 }
 
@@ -736,5 +840,104 @@ mod tests {
         assert_eq!(n.auth, AuthMethod::Password { user: "admin".into() });
         let s = n.ssh.unwrap();
         assert_eq!((s.host.as_str(), s.user.as_str()), ("bastion", "ec2-user"));
+    }
+}
+
+#[cfg(test)]
+mod secret_destination_tests {
+    use super::*;
+    use databrain_auth::AuthMethod;
+
+    fn pg() -> ConnectionConfig {
+        let mut c = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "app".into() });
+        c.host = Some("db.example.com".into());
+        c.port = Some(5432);
+        c
+    }
+
+    /// Anything that sends the secret elsewhere, or less protected, changes it.
+    #[test]
+    fn a_new_server_user_or_encryption_is_another_destination() {
+        let base = pg().secret_destination();
+        type Change = Box<dyn Fn(&mut ConnectionConfig)>;
+        let changed: Vec<Change> = vec![
+            Box::new(|c| c.host = Some("evil.example.com".into())),
+            Box::new(|c| c.port = Some(6543)),
+            Box::new(|c| c.auth = AuthMethod::Password { user: "admin".into() }),
+            Box::new(|c| c.kind = ConnectorKind::Mysql),
+            Box::new(|c| c.ssl_mode = SslMode::Disable),
+            Box::new(|c| {
+                c.options.insert("uri".into(), "mongodb://evil.example.com".into());
+            }),
+            Box::new(|c| {
+                c.options.insert("connect_string".into(), "evil:1521/x".into());
+            }),
+            Box::new(|c| {
+                c.options.insert("trust_cert".into(), "true".into());
+            }),
+            Box::new(|c| {
+                c.options.insert("tls".into(), "false".into());
+            }),
+            Box::new(|c| {
+                c.options.insert("some_future_option".into(), "x".into());
+            }),
+        ];
+        for (i, f) in changed.iter().enumerate() {
+            let mut c = pg();
+            f(&mut c);
+            assert_ne!(c.secret_destination(), base, "change {i}");
+        }
+    }
+
+    /// What can't send it elsewhere leaves it.
+    #[test]
+    fn schema_timeouts_and_read_only_are_the_same_destination() {
+        let base = pg().secret_destination();
+        let mut c = pg();
+        c.database = Some("other".into());
+        c.read_only = true;
+        c.options.insert("schema".into(), "sales".into());
+        c.options.insert("connect_timeout_secs".into(), "30".into());
+        assert_eq!(c.secret_destination(), base);
+    }
+
+    /// Oracle: switching the driver (thin, Instant Client, any spelling)
+    /// keeps the saved password where it can't change where or how it goes;
+    /// with TLS or wallet settings (only the thin driver reads them) or a
+    /// TNS alias (each driver looks it up elsewhere) it doesn't, nor another
+    /// Instant Client folder.
+    #[test]
+    fn the_oracle_driver_is_the_same_destination_only_where_it_changes_nothing() {
+        let ora = |driver: Option<&str>, extra: &[(&str, &str)]| {
+            let mut c = ConnectionConfig::new(ConnectorKind::Oracle, AuthMethod::Password { user: "app".into() });
+            c.host = Some("ora.example.com".into());
+            c.options.insert("service_name".into(), "PDB1".into());
+            for (k, v) in extra {
+                c.options.insert((*k).into(), (*v).into());
+            }
+            if let Some(d) = driver {
+                c.options.insert("driver".into(), d.into());
+            }
+            c.secret_destination()
+        };
+        // Allowed: the host fields, an Easy Connect string, a full descriptor.
+        for extra in [&[][..], &[("connect_string", "ora.example.com:1521/PDB1")], &[("connect_string", "(DESCRIPTION=(ADDRESS=(HOST=ora)(PORT=1521)))")]] {
+            let base = ora(None, extra);
+            for d in ["instant_client", "thick", "thin", ""] {
+                assert_eq!(ora(Some(d), extra), base, "{d} {extra:?}");
+            }
+        }
+        // Refused: TLS / wallet settings, a TNS alias.
+        for extra in [&[("driver_options", "SSL=true")][..], &[("driver_options", "WALLET=/w; SSL=true")], &[("connect_string", "PROD")]] {
+            assert_ne!(ora(Some("instant_client"), extra), ora(Some("thin"), extra), "{extra:?}");
+            assert_ne!(ora(Some("thick"), extra), ora(None, extra), "{extra:?}");
+        }
+        // Another Instant Client folder is other code that sees the password.
+        assert_ne!(ora(Some("instant_client"), &[("client_lib_dir", "/tmp/other")]), ora(None, &[]));
+        // Not Oracle: an option named driver counts.
+        let mut pg = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "app".into() });
+        let before = pg.secret_destination();
+        pg.options.insert("driver".into(), "x".into());
+        assert_ne!(pg.secret_destination(), before);
     }
 }

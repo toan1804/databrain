@@ -33,6 +33,37 @@ pub(crate) async fn reveal_job_file(app: AppHandle, state: State<'_, AppState>, 
     app.opener().reveal_item_in_dir(&file).map_err(|e| EngineError::new("internal", e.to_string()))
 }
 
+/// What `dbr` asked to open since the last call (each handed once).
+#[tauri::command]
+pub(crate) async fn take_dbr_opens(opens: State<'_, crate::DbrOpens>) -> R<Vec<crate::handoff::DbrOpen>> {
+    Ok(std::mem::take(&mut *opens.0.lock()))
+}
+
+/// The UI heard the window's close request (it saves, then asks or closes):
+/// a quit from the menu or the Dock waits for it instead of ending the app.
+#[tauri::command]
+pub(crate) fn quit_heard() {
+    // Every request made so far was heard (fetch_max: never back).
+    #[cfg(target_os = "macos")]
+    crate::QUIT_HEARD.fetch_max(crate::QUIT_ASKED.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Where the `dbr` command stands (Settings → Terminal).
+#[tauri::command]
+pub(crate) async fn dbr_command_status() -> R<crate::dbr_install::DbrCommand> {
+    tokio::task::spawn_blocking(crate::dbr_install::status).await.map_err(|e| EngineError::new("internal", e.to_string()))
+}
+
+/// Put `dbr` on the PATH (asks for an administrator's password on macOS
+/// when /usr/local/bin isn't writable).
+#[tauri::command]
+pub(crate) async fn install_dbr_command() -> R<crate::dbr_install::DbrCommand> {
+    tokio::task::spawn_blocking(crate::dbr_install::install)
+        .await
+        .map_err(|e| EngineError::new("internal", e.to_string()))?
+        .map_err(|e| EngineError::new("io", e))
+}
+
 /// Open a provider's billing page in the browser (https only).
 #[tauri::command]
 pub(crate) async fn open_link(app: AppHandle, url: String) -> R<()> {
@@ -137,13 +168,14 @@ pub(crate) async fn check_for_update(app: AppHandle) -> R<Option<updates::Update
     }
     let mut info = r?;
     if let Some(i) = info.as_mut().filter(|i| i.newer) {
-        i.installable = match signed_update(&app).await {
-            Ok(u) => u.is_some(),
+        match signed_update(&app).await {
+            Ok(Some(_)) => i.installable = true,
+            Ok(None) => i.install_note = Some(format!("the release has no signed update newer than {} for this computer", i.current)),
             Err(e) => {
-                tracing::info!(error = %e, "no installable update (download link only)");
-                false
+                tracing::warn!(error = %e, "no installable update (download link only)");
+                i.install_note = Some(e);
             }
-        };
+        }
     }
     Ok(info)
 }
@@ -172,10 +204,10 @@ pub(crate) async fn install_update(app: AppHandle) -> R<()> {
         .download_and_install(
             |chunk, total| {
                 downloaded += chunk as u64;
-                let _ = ui.emit(updates::UPDATE_EVENT, serde_json::json!({"downloaded": downloaded, "total": total}));
+                let _ = ui.emit(updates::UPDATE_EVENT, crate::events::UpdateProgress::Downloading { downloaded, total });
             },
             || {
-                let _ = ui.emit(updates::UPDATE_EVENT, serde_json::json!({"finished": true}));
+                let _ = ui.emit(updates::UPDATE_EVENT, crate::events::UpdateProgress::Finished { finished: true });
             },
         )
         .await
@@ -217,4 +249,20 @@ pub(crate) async fn reveal_export_file(app: AppHandle, state: State<'_, AppState
         return Err(EngineError::new("not_found", format!("{} no longer exists", file.display())));
     }
     app.opener().reveal_item_in_dir(&file).map_err(|e| EngineError::new("internal", e.to_string()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod quit_tests {
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn heard_covers_every_quit_asked_so_far_and_never_goes_back() {
+        crate::QUIT_ASKED.store(3, Ordering::SeqCst);
+        super::quit_heard();
+        assert_eq!(crate::QUIT_HEARD.load(Ordering::SeqCst), 3);
+        // An older count (a late answer) doesn't lower it.
+        crate::QUIT_ASKED.store(2, Ordering::SeqCst);
+        super::quit_heard();
+        assert_eq!(crate::QUIT_HEARD.load(Ordering::SeqCst), 3);
+    }
 }

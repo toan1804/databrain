@@ -18,6 +18,10 @@ vi.mock("./lib/api", () => ({
         }
         if (name === "runJob") return { id: 1, job_id: "job1", trigger: "manual", started_at: 0, status: "running", nodes: [] };
         if (name === "listJobs") return { jobs: [], running: [] };
+        if (name === "cancelJobStep") {
+          if (arg === "boom") throw "the job store is busy";
+          return arg === "ended" ? false : true;
+        }
       },
     },
   ),
@@ -80,19 +84,15 @@ describe("jobs store", () => {
 });
 
 describe("scheduled runs", () => {
-  it("announces a scheduled run once, and not manual or finished ones", async () => {
-    const { announceScheduled } = await import("./jobsStore");
-    const toasts: string[] = [];
-    const orig = useStore.getState().toast;
-    useStore.setState({ toast: (m: string) => void toasts.push(m) });
+  it("toast a failure only when the jobs tray has no card for it (never seen running here)", async () => {
+    const { failureToast } = await import("./jobsStore");
     const jobs = [{ id: "j1", name: "Nightly", node_count: 1, step_names: [], schedule: { enabled: true, mode: "interval" as const, minutes: 60, at: "08:00", weekdays: [] }, updated_at: 0 }];
-    const run = { id: 7, job_id: "j1", trigger: "schedule" as const, started_at: 0, status: "running" as const, nodes: [] };
-    announceScheduled(jobs, run);
-    announceScheduled(jobs, { ...run, nodes: [] });
-    announceScheduled(jobs, { ...run, id: 8, trigger: "manual" });
-    announceScheduled(jobs, { ...run, id: 9, status: "success" });
-    expect(toasts).toEqual(['Starting scheduled job "Nightly"…']);
-    useStore.setState({ toast: orig });
+    const run = { id: 7, job_id: "j1", trigger: "schedule" as const, started_at: 0, status: "error" as const, nodes: [], error: "can't connect" };
+    expect(failureToast(jobs, run, false)).toBe('Scheduled job "Nightly" failed: can\'t connect');
+    expect(failureToast(jobs, { ...run, trigger: "after:Load" }, false)).toBe('"Nightly" (run after "Load" succeeded) failed: can\'t connect');
+    expect(failureToast(jobs, run, true)).toBeNull();
+    expect(failureToast(jobs, { ...run, trigger: "manual" }, false)).toBeNull();
+    expect(failureToast(jobs, { ...run, status: "success" }, false)).toBeNull();
   });
 });
 
@@ -112,5 +112,22 @@ describe("live run logs", () => {
     const ids = Object.keys(logs).map(Number);
     expect(ids).toHaveLength(LIVE_LOG_RUNS);
     expect(Math.min(...ids)).toBe(4);
+  });
+});
+
+describe("stopping a step", () => {
+  it("says when it couldn't, and asks the background runner to stop its run's step", async () => {
+    const toast = vi.spyOn(useStore.getState(), "toast");
+    await useJobs.getState().cancelStep("ok", "n1");
+    expect(toast).not.toHaveBeenCalled();
+    await useJobs.getState().cancelStep("ended", "n1");
+    expect(toast).toHaveBeenLastCalledWith("The step wasn't stopped: it had already ended", "info");
+    await useJobs.getState().cancelStep("boom", "n1");
+    expect(toast).toHaveBeenLastCalledWith("The step couldn't be stopped: the job store is busy", "error");
+    useJobs.setState({ elsewhere: { bg: true, ended: true }, running: {} });
+    await useJobs.getState().cancelStep("bg", "n1");
+    expect(toast).toHaveBeenLastCalledWith("Asked the background runner to stop this step: it stops within a few seconds", "info");
+    await useJobs.getState().cancelStep("ended", "n1");
+    expect(toast).toHaveBeenLastCalledWith("The step isn't running (it ended, or hasn't started)", "info");
   });
 });

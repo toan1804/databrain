@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::api::AppState;
+use crate::events::{AuthEvent, KnowledgeEvent, payload};
 
 /// Events pushed to the UI.
 pub trait UiBridge: Send + Sync {
@@ -39,13 +40,17 @@ pub const KNOWLEDGE_EVENT: &str = "knowledge-event";
 #[derive(Default, Clone)]
 pub struct AiState {
     /// Pending UI requests (approval / editor proposal / editor state).
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pub(crate) pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     /// Running agent turns, cancellable by run id.
-    runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub(crate) runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// Cancels the in-progress interactive sign-in.
     pub sign_in_cancel: Arc<Mutex<CancellationToken>>,
     /// Knowledge index runs, cancellable by connection id.
     indexing: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    /// Conversations closed (left) while a turn may still run: a statement
+    /// of a cancelled turn can finish after the leave and make its outputs
+    /// active again, so each is left again when a turn ends.
+    pub(crate) left: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl AiState {
@@ -86,16 +91,16 @@ impl AppInteraction {
 impl Interaction for AppInteraction {
     async fn open_url(&self, url: &str) -> std::result::Result<(), AuthError> {
         *self.cancel.lock() = CancellationToken::new();
-        self.ui.emit(AUTH_EVENT, json!({"type": "browser_opened", "url": url}));
+        self.ui.emit(AUTH_EVENT, payload(AuthEvent::BrowserOpened { url: url.to_string() }));
         self.ui.open_url(url).map_err(AuthError::Flow)
     }
     async fn device_code(&self, prompt: &DeviceCodePrompt) {
         *self.cancel.lock() = CancellationToken::new();
         let _ = self.ui.open_url(prompt.verification_uri_complete.as_deref().unwrap_or(&prompt.verification_uri));
-        self.ui.emit(AUTH_EVENT, json!({"type": "device_code", "prompt": prompt}));
+        self.ui.emit(AUTH_EVENT, payload(AuthEvent::DeviceCode { prompt: prompt.clone() }));
     }
     async fn finished(&self) {
-        self.ui.emit(AUTH_EVENT, json!({"type": "finished"}));
+        self.ui.emit(AUTH_EVENT, payload(AuthEvent::Finished));
     }
     fn cancel_token(&self) -> CancellationToken {
         self.cancel.lock().clone()
@@ -202,6 +207,11 @@ pub struct ProviderUsage {
     pub tokens_today: (i64, i64),
     #[ts(as = "(f64, f64)")]
     pub tokens_month: (i64, i64),
+    /// The provider bills credits, not tokens (Kiro): shown instead of tokens.
+    pub bills_credits: bool,
+    /// Credits it reported for DataBrain's conversations and other calls.
+    pub credits_today: f64,
+    pub credits_month: f64,
 }
 
 /// `since_day` / `since_month`: local midnight of today and of the 1st (ms).
@@ -226,6 +236,9 @@ pub async fn provider_usage(state: &AppState, id: &str, since_day: i64, since_mo
         budget_supported,
         tokens_today: state.workspace.ai_token_totals(id, since_day)?,
         tokens_month: state.workspace.ai_token_totals(id, since_month)?,
+        bills_credits: kind == Some(ProviderKind::Kiro),
+        credits_today: state.workspace.ai_credit_total(id, since_day)?,
+        credits_month: state.workspace.ai_credit_total(id, since_month)?,
     })
 }
 
@@ -264,7 +277,7 @@ pub async fn provider_sign_in(state: &AppState, id: &str) -> Result<()> {
             let ui = state.ui.clone();
             let terminal = terminal_setting(state);
             kiro.sign_in_browser(cancel, &terminal, |l| ui.emit(AUTH_EVENT, launch_event(l, "kiro-cli login"))).await.map_err(ai_err)?;
-            state.ui.emit(AUTH_EVENT, json!({"type": "finished"}));
+            state.ui.emit(AUTH_EVENT, payload(AuthEvent::Finished));
             cfg.auth = ProviderAuth::KiroBrowser;
         }
         _ => return Err(EngineError::new("invalid", "browser sign-in is available for OpenRouter and Kiro; other providers use API keys")),
@@ -282,8 +295,8 @@ pub fn terminal_setting(state: &AppState) -> TerminalSetting {
 /// Sign-in dialog event: a terminal runs `command`, or the user must run it.
 fn launch_event(l: &Launch, short: &str) -> Value {
     match l {
-        Launch::Opened { terminal } => json!({"type": "terminal_opened", "command": short, "terminal": terminal}),
-        Launch::Manual { command, reason } => json!({"type": "run_command", "command": command, "reason": reason}),
+        Launch::Opened { terminal } => payload(AuthEvent::TerminalOpened { command: short.to_string(), terminal: terminal.clone() }),
+        Launch::Manual { command, reason } => payload(AuthEvent::RunCommand { command: command.clone(), reason: reason.clone() }),
     }
 }
 
@@ -324,13 +337,19 @@ impl AgentSink for UiSink {
     }
 }
 
-struct UiHost {
-    ui: Arc<dyn UiBridge>,
-    ai: AiState,
-    run_id: String,
-    result_id: Option<String>,
-    tab_id: Option<String>,
-    jobs: crate::jobs::JobCtx,
+/// How long an approval or an edit proposal waits for the user's answer
+/// before it counts as declined.
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(600);
+
+pub(crate) struct UiHost {
+    pub(crate) ui: Arc<dyn UiBridge>,
+    pub(crate) ai: AiState,
+    pub(crate) run_id: String,
+    pub(crate) result_id: Option<String>,
+    pub(crate) tab_id: Option<String>,
+    pub(crate) jobs: crate::jobs::JobCtx,
+    /// [`ANSWER_WAIT`] (shorter in tests).
+    pub(crate) wait: Duration,
 }
 
 #[async_trait]
@@ -338,24 +357,31 @@ impl ToolHost for UiHost {
     async fn start_job(&self, job_id: &str, only: Option<Vec<String>>) -> std::result::Result<i64, String> {
         crate::jobs::start(&self.jobs, job_id, "ai", only).map(|r| r.id).map_err(|e| e.message)
     }
+    async fn stop_job(&self, job_id: &str) {
+        self.jobs.jobs.cancel(job_id);
+    }
     async fn approve(&self, tool: &str, summary: &str, detail: &Value) -> Option<Value> {
         let r = self
             .ai
-            .ask(
-                self.ui.as_ref(),
-                "approval_request",
-                json!({"run_id": self.run_id, "tool": tool, "summary": summary, "detail": detail}),
-                Duration::from_secs(600),
-            )
+            .ask(self.ui.as_ref(), "approval_request", json!({"run_id": self.run_id, "tool": tool, "summary": summary, "detail": detail}), self.wait)
             .await?;
-        r.get("approved").and_then(|a| a.as_bool()).filter(|a| *a).map(|_| r.get("detail").cloned().unwrap_or_else(|| detail.clone()))
+        // Only `"approved": true` approves (not "true", not a missing key).
+        let approved = r.get("approved").and_then(|a| a.as_bool()).filter(|a| *a).map(|_| r.get("detail").cloned().unwrap_or_else(|| detail.clone()));
+        // Auto-approve answered: said to the gate for the trace (it takes the key off).
+        match approved {
+            Some(Value::Object(mut m)) if r.get("auto").and_then(Value::as_bool) == Some(true) => {
+                m.insert("__auto".into(), Value::Bool(true));
+                Some(Value::Object(m))
+            }
+            a => a,
+        }
     }
     async fn editor_state(&self) -> Option<Value> {
         self.ai.ask(self.ui.as_ref(), "editor_request", json!({"run_id": self.run_id, "tab_id": self.tab_id}), Duration::from_secs(10)).await
     }
     async fn propose_edit(&self, proposal: &Value) -> bool {
         self.ai
-            .ask(self.ui.as_ref(), "edit_proposal", json!({"run_id": self.run_id, "tab_id": self.tab_id, "proposal": proposal}), Duration::from_secs(600))
+            .ask(self.ui.as_ref(), "edit_proposal", json!({"run_id": self.run_id, "tab_id": self.tab_id, "proposal": proposal}), self.wait)
             .await
             .and_then(|r| r.get("accepted").and_then(|a| a.as_bool()))
             .unwrap_or(false)
@@ -388,16 +414,21 @@ pub fn ai_send(state: &AppState, args: AiSendArgs) -> Result<String> {
         result_id: args.request.context.result_id.clone(),
         tab_id: args.tab_id.clone(),
         jobs: state.job_ctx(),
+        wait: ANSWER_WAIT,
     });
     let sink = Arc::new(UiSink(state.ui.clone()));
     let runs = state.ai.runs.clone();
     let rid = run_id.clone();
     let session_id = args.request.session_id.clone().unwrap_or_default();
+    // Continued: no longer left.
+    state.ai.left.lock().remove(&session_id);
+    let (engine, left) = (state.engine.clone(), state.ai.left.clone());
     tokio::spawn(async move {
         if let Err(error) = agent.run(args.request, rid.clone(), host, sink.clone(), cancel).await {
             sink.emit(AgentEvent::Failed { session_id, run_id: rid.clone(), error });
         }
         runs.lock().remove(&rid);
+        release_left(&engine, &left, &runs);
     });
     Ok(run_id)
 }
@@ -477,10 +508,43 @@ pub fn session_messages(state: &AppState, session_id: &str) -> Result<Vec<AiMess
     Ok(state.workspace.list_ai_messages(session_id)?)
 }
 
+/// A chat closed in the panel (still in history): its outputs stop being
+/// active, so the memory budget can free them; they stay listed.
+pub fn leave_session(state: &AppState, id: &str) {
+    leave_tabs(&state.engine, id);
+    // A turn still running (cancelled, finishing a statement) leaves it again when it ends.
+    if !state.ai.runs.lock().is_empty() {
+        state.ai.left.lock().insert(id.to_string());
+    }
+}
+
+fn leave_tabs(engine: &databrain_query_engine::QueryEngine, id: &str) {
+    for part in databrain_workspace::AiPart::ALL {
+        engine.leave_tab(&databrain_workspace::SessionRole::Ai { chat: id.to_string(), part }.key());
+    }
+}
+
+/// A turn ended: the conversations left meanwhile are left again (outputs
+/// of a statement that finished after the leave stop being active); once no
+/// turn runs, none needs it any more.
+pub(crate) fn release_left(
+    engine: &databrain_query_engine::QueryEngine,
+    left: &Mutex<std::collections::HashSet<String>>,
+    runs: &Mutex<HashMap<String, CancellationToken>>,
+) {
+    let ids: Vec<String> = left.lock().iter().cloned().collect();
+    for id in &ids {
+        leave_tabs(engine, id);
+    }
+    if runs.lock().is_empty() {
+        left.lock().clear();
+    }
+}
+
 pub fn delete_session(state: &AppState, id: &str) -> Result<()> {
     // The chat's query tabs: their sessions and the outputs they kept active.
-    for tab in ["ai", "ai-outputs", "ai-sample"] {
-        state.engine.close_tab(&format!("{tab}:{id}"));
+    for part in databrain_workspace::AiPart::ALL {
+        state.engine.close_tab(&databrain_workspace::SessionRole::Ai { chat: id.to_string(), part }.key());
     }
     Ok(state.workspace.delete_ai_session(id)?)
 }
@@ -508,19 +572,88 @@ pub fn knowledge(state: &AppState, connection_id: &str) -> Result<KnowledgeView>
     Ok(KnowledgeView { state: st, notes: state.workspace.kn_notes(connection_id)? })
 }
 
+/// A note about a table, and the column it is about when it names one.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct TableNote {
+    #[serde(flatten)]
+    pub note: databrain_workspace::KnNote,
+    /// The column (as the target writes it), for a note on `table.column`.
+    pub column: Option<String>,
+}
+
+/// The table explorer's notes: the target a new note about the table gets
+/// (a path the matching reads back, whatever the database: BigQuery
+/// projects, DuckDB results and files), and the notes about it.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct TableNotes {
+    pub target: String,
+    pub notes: Vec<TableNote>,
+}
+
+/// The notes about one table (or its columns), approved and proposed, as
+/// the AI matches them to it (`target_mentions`).
+pub fn table_notes(state: &AppState, connection_id: &str, schema: &str, name: &str) -> Result<TableNotes> {
+    use databrain_workspace::{path_parts, split_target, table_path, target_mentions};
+    let full: Vec<String> = schema.split('.').filter(|s| !s.is_empty()).chain([name]).map(str::to_lowercase).collect();
+    // The column a target names: the table's whole path, then one more part.
+    let column_of = |target: &str| {
+        split_target(target).into_iter().find_map(|(_, p)| {
+            let parts = path_parts(&p);
+            let lower: Vec<String> = parts.iter().map(|x| x.to_lowercase()).collect();
+            (lower.len() == full.len() + 1 && lower.starts_with(&full)).then(|| parts.last().cloned()).flatten()
+        })
+    };
+    let notes = state
+        .workspace
+        .kn_notes(connection_id)?
+        .into_iter()
+        .filter(|n| n.target.as_deref().is_some_and(|t| target_mentions(t, schema, name)))
+        .map(|n| TableNote { column: n.target.as_deref().and_then(column_of), note: n })
+        .collect();
+    Ok(TableNotes { target: table_path(schema, name, None), notes })
+}
+
+/// SQL the table explorer runs for its sample rows (the `where` condition
+/// typed in): one statement, a read, and no `:name` parameter (the tab has
+/// no parameter bar). Refused otherwise, before anything runs: a `;` in the
+/// condition would start another statement.
+pub fn check_sample_sql(state: &AppState, connection_id: &str, sql: &str) -> Result<()> {
+    let profile = state.workspace.get_connection(connection_id)?;
+    let kind = profile.config.kind;
+    let plan = state.engine.plan(&profile, sql);
+    if plan.len() != 1 {
+        return Err(EngineError::new("invalid", "The condition must be one condition: it can't end the statement (`;`) and start another"));
+    }
+    if !plan[0].checked.kind().is_read() {
+        return Err(EngineError::new("invalid", "The condition must only read: this would change data"));
+    }
+    if !databrain_connector_core::sql::find_parameters(sql, kind).is_empty() {
+        return Err(EngineError::new("invalid", "Parameters (:name) aren't available here: write the value"));
+    }
+    Ok(())
+}
+
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct KnObjectPage {
     pub objects: Vec<KnObject>,
     /// Objects matching the filter (all pages).
     pub total: usize,
+    /// Tables of this page kept from before the explorer cache lost them,
+    /// by `schema.name`: when they were last seen (ms).
+    #[ts(type = "Record<string, number>")]
+    pub kept: std::collections::BTreeMap<String, i64>,
 }
 
 /// The tables the AI may use (Knowledge → Index), a page at a time.
 pub fn knowledge_objects(state: &AppState, connection_id: &str, filter: &str, offset: usize, limit: usize) -> Result<KnObjectPage> {
     let tables = databrain_ai::catalog::AiTables::new(&state.workspace, connection_id).map_err(ai_err)?;
     let (objects, total) = tables.page(filter, offset, limit.clamp(1, 1000)).map_err(ai_err)?;
-    Ok(KnObjectPage { objects, total })
+    let all_kept = tables.kept().map_err(ai_err)?;
+    let kept = objects.iter().filter_map(|o| all_kept.get(&o.full_name()).map(|t| (o.full_name(), *t))).collect();
+    Ok(KnObjectPage { objects, total, kept })
 }
 
 /// What indexing would cover (schemas, catalogs, table counts) so the UI
@@ -536,6 +669,9 @@ pub async fn knowledge_plan(state: &AppState, connection_id: &str) -> Result<dat
 /// Index in the background. Only schemas whose definitions changed since the
 /// last run are re-read, unless `full`.
 pub fn index_knowledge(state: &AppState, connection_id: &str, scope: Option<Vec<String>>, batch: Option<u32>, full: bool) -> Result<()> {
+    if scope.is_none() && state.workspace.ai_index_must_choose(connection_id) {
+        return Err(EngineError::new("invalid", databrain_ai::knowledge::MUST_CHOOSE));
+    }
     if scope.is_some() || batch.is_some() {
         let mut p = state.workspace.get_connection(connection_id)?;
         if let Some(sc) = &scope {
@@ -551,6 +687,7 @@ pub fn index_knowledge(state: &AppState, connection_id: &str, scope: Option<Vec<
                 let named: Vec<String> = sc.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                 state.workspace.ai_set_schema_rules(connection_id, &named).map_err(EngineError::from)?;
             }
+            state.workspace.ai_index_chosen(connection_id).map_err(EngineError::from)?;
         }
         if let Some(b) = batch {
             p.ai_policy.index_batch = b.clamp(1, databrain_ai::knowledge::MAX_BATCH as u32);
@@ -575,7 +712,7 @@ pub fn index_knowledge(state: &AppState, connection_id: &str, scope: Option<Vec<
         let ui2 = ui.clone();
         let c2 = cid.clone();
         let progress = move |schema: &str, done: usize, total: usize| {
-            ui2.emit(KNOWLEDGE_EVENT, json!({"type": "progress", "connection_id": c2, "schema": schema, "done": done, "total": total}));
+            ui2.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Progress { connection_id: c2.clone(), schema: schema.to_string(), done, total }));
         };
         let r = databrain_ai::knowledge::index_connection_with(&engine, &cid, None, full, &progress, &cancel).await;
         {
@@ -595,15 +732,15 @@ pub fn index_knowledge(state: &AppState, connection_id: &str, scope: Option<Vec<
             })
             .await;
             if let Ok(Ok(report)) = learned {
-                ui.emit(KNOWLEDGE_EVENT, json!({"type": "learned", "connection_id": cid, "report": report}));
+                ui.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Learned { connection_id: cid.clone(), report }));
             }
         }
         ui.emit(
             KNOWLEDGE_EVENT,
             match r {
-                Ok(report) => json!({"type": "finished", "connection_id": cid, "report": report}),
-                Err(databrain_ai::AiError::Cancelled) => json!({"type": "cancelled", "connection_id": cid}),
-                Err(e) => json!({"type": "failed", "connection_id": cid, "error": e.to_string()}),
+                Ok(report) => payload(KnowledgeEvent::Finished { connection_id: cid, report }),
+                Err(databrain_ai::AiError::Cancelled) => payload(KnowledgeEvent::Cancelled { connection_id: cid }),
+                Err(e) => payload(KnowledgeEvent::Failed { connection_id: cid, error: e.to_string() }),
             },
         );
     });
@@ -663,6 +800,66 @@ pub async fn hint_layouts(state: &AppState, connection_id: &str, tables: Vec<Str
         out.push(h);
     }
     Ok(out)
+}
+
+/// How long a live lookup for [`type_hints`] (an Oracle table not in the
+/// explorer cache) may take: the hints are best effort.
+const TYPE_HINT_LOOKUP: Duration = Duration::from_secs(10);
+
+/// Column-type hints for a statement that ran past the slow-query
+/// threshold (`databrain_connector_core::sql::type_hints`): slow types in
+/// its select list (Oracle) and filters that convert the column (Oracle,
+/// MySQL, SQL Server). `written` is the statement as in the editor, `bound`
+/// as it ran; `result` the result's columns when its first rows arrived.
+/// Column types come from the explorer cache; an Oracle table that isn't
+/// cached is described on the metadata session (not the busy one), which
+/// also caches it.
+pub async fn type_hints(
+    state: &AppState,
+    connection_id: &str,
+    written: &str,
+    bound: Option<&str>,
+    result: Vec<databrain_connector_core::sql::TypedColumn>,
+) -> Result<databrain_connector_core::sql::TypeHints> {
+    use databrain_connector_core::sql::{TypedColumn, table_key, tables_read, type_hints_supported};
+    let kind = state.workspace.get_connection(connection_id)?.config.kind;
+    if !type_hints_supported(kind) {
+        return Ok(Default::default());
+    }
+    let mut refs = tables_read(written, kind);
+    if let Some(b) = bound {
+        for t in tables_read(b, kind) {
+            if !refs.iter().any(|r| table_key(r) == table_key(&t)) {
+                refs.push(t);
+            }
+        }
+    }
+    let ws = state.engine.workspace();
+    let mut tables: HashMap<String, Vec<TypedColumn>> = HashMap::new();
+    for parts in refs.into_iter().take(20) {
+        let written_name = parts.join(".");
+        let cached = ws
+            .meta_find_named(connection_id, &written_name)
+            .ok()
+            .and_then(|hits| hits.into_iter().find_map(|(s, n)| ws.meta_columns(connection_id, &s, &n).ok().flatten()))
+            .map(|c| c.columns)
+            .filter(|c| !c.is_empty());
+        let columns = match cached {
+            Some(c) => Some(c),
+            None if kind == databrain_connector_core::ConnectorKind::Oracle => {
+                let live = async {
+                    let (schema, name) = databrain_ai::knowledge::resolve_table(&state.engine, connection_id, &written_name).await.ok().flatten()?;
+                    crate::api::describe(state, connection_id, &schema, &name).await.ok().map(|d| d.columns)
+                };
+                tokio::time::timeout(TYPE_HINT_LOOKUP, live).await.ok().flatten()
+            }
+            None => None,
+        };
+        if let Some(c) = columns {
+            tables.insert(table_key(&parts), c.into_iter().map(|c| TypedColumn { name: c.name, data_type: c.data_type }).collect());
+        }
+    }
+    Ok(databrain_connector_core::sql::type_hints(written, bound, kind, &tables, &result))
 }
 
 #[derive(Debug, Serialize)]
@@ -788,7 +985,7 @@ pub async fn learn_loop(ws: Arc<databrain_workspace::Workspace>, ui: Arc<dyn UiB
         let w = ws.clone();
         if let Ok(reports) = tokio::task::spawn_blocking(move || learn_new_history(&w)).await {
             for (id, r) in reports.into_iter().filter(|(_, r)| r.joins > 0 || r.tables > 0) {
-                ui.emit(KNOWLEDGE_EVENT, json!({"type": "learned", "connection_id": id, "report": r}));
+                ui.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Learned { connection_id: id.clone(), report: r }));
             }
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -814,7 +1011,7 @@ pub async fn relearn(state: &AppState, connection_id: &str) -> Result<LearnRepor
     .await
     .map_err(|e| EngineError::new("internal", e.to_string()))?
     .map_err(ai_err)?;
-    state.ui.emit(KNOWLEDGE_EVENT, json!({"type": "learned", "connection_id": connection_id, "report": r}));
+    state.ui.emit(KNOWLEDGE_EVENT, payload(KnowledgeEvent::Learned { connection_id: connection_id.to_string(), report: r.clone() }));
     Ok(r)
 }
 
@@ -868,9 +1065,9 @@ pub fn learned(state: &AppState, connection_id: &str) -> Result<LearnedView> {
                     "A declared foreign key: the AI sees it as FK".into()
                 } else if !learn::surfaced(&j) {
                     if j.queries == 0 {
-                        "Only the AI's own queries used it: it counts once you or a job run it".into()
+                        "Only the AI's own queries used it: approve it, or it counts once you or a job run it".into()
                     } else {
-                        "Seen in one query on one day: given to the AI after another query or another day".into()
+                        "Seen in one query on one day: approve it, or it is given to the AI after another query or another day".into()
                     }
                 } else if !readable(&j.left_table) || !readable(&j.right_table) {
                     "Joins a table the AI may not read (table access rules)".into()
@@ -905,10 +1102,6 @@ pub fn join_evidence(state: &AppState, join_id: i64) -> Result<Vec<databrain_wor
 /// not learned from again.
 pub fn forget_learned(state: &AppState, connection_id: &str) -> Result<()> {
     Ok(state.workspace.forget_learned(Some(connection_id))?)
-}
-
-pub fn clear_knowledge(state: &AppState, connection_id: &str) -> Result<()> {
-    Ok(state.workspace.kn_clear(connection_id)?)
 }
 
 /// Snippet for configuring external MCP clients (Kiro CLI, Claude Code...).

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ChevronLeft, ChevronRight, List, Pin, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, List, Lock, Pin, X } from "lucide-react";
 import { outputLabel } from "../../outputs";
-import { formatCount, sqlPreview } from "../../lib/util";
+import { formatCount, relativeTime, sqlPreview } from "../../lib/util";
 import type { StatementRun } from "../../store";
 import { Popover } from "../ui";
 import { StatusIcon } from "./RunStatus";
@@ -14,7 +14,7 @@ function statusLabel(s: StatementRun) {
 }
 
 /** A result kept from an earlier run (its `plan.index` is negative). */
-export const isCarried = (s: StatementRun) => s.plan.index < 0;
+export const isCarried = (s: StatementRun) => s.plan.index < 0 && !s.part;
 
 /**
  * The run's results as tabs: a strip that scrolls sideways (wheel, the
@@ -40,7 +40,7 @@ export function ResultTabs({
   const goal = useRef<number | null>(null);
   const [edges, setEdges] = useState({ left: false, right: false });
   const [list, setList] = useState<{ x: number; y: number; height: number } | null>(null);
-  const many = statements.filter((s) => !isCarried(s)).length > 1;
+  const many = statements.filter((s) => !isCarried(s) && !s.part).length > 1;
 
   const measure = () => {
     const el = strip.current;
@@ -138,13 +138,42 @@ export function ResultTabs({
               aria-selected={isActive}
               tabIndex={isActive || (active === null && s === statements[0]) ? 0 : -1}
               onClick={() => select(s.plan.index)}
-              title={carried ? `Kept from an earlier run:\n${s.plan.sql}` : s.plan.sql}
+              title={
+                s.part
+                  ? s.part.reused
+                    ? `Part ${s.part.name}: not read again, ${s.result ? `${formatCount(s.result.total_rows)} rows ` : ""}${s.output ? `read on ${s.part.connection} ${relativeTime(s.output.started_at || s.output.created_at)}` : `from ${s.part.connection}`} by this tab (nothing DataBrain ran has written there since; changes made outside DataBrain aren't seen). Read with:\n${s.plan.sql}`
+                    : `Part ${s.part.name}: read ${s.result ? `${formatCount(s.result.total_rows)} rows` : "its rows"} on ${s.part.connection}, ${s.part.pushed.length ? `asked there for less: ${s.part.pushed.join("; ")}` : "nothing pushed (asked as written)"}. Sent:\n${s.plan.sql}`
+                  : s.output?.part_of
+                    ? `Part ${s.output.part_of} run alone on ${s.output.connection_name} (read whole, as written):\n${s.output.sql}`
+                    : s.added && s.output
+                      ? `Added from ${s.output.connection_name} (read-only):\n${s.plan.sql}`
+                      : carried
+                        ? `Kept from an earlier run:\n${s.plan.sql}`
+                        : s.plan.sql
+              }
               className={`flex h-7 max-w-[220px] shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] ${
                 isActive ? "bg-hover text-fg" : "text-muted hover:text-fg"
               }`}
             >
-              {carried || s.output?.kept ? <Pin size={11} className="shrink-0 text-accent" aria-label="Kept" /> : <StatusIcon s={s} />}
-              <span className="truncate">{carried ? sqlPreview(s.plan.sql, 28) : `${many ? `${s.plan.index + 1}. ` : ""}${statusLabel(s)}`}</span>
+              {s.added ? (
+                <Lock size={11} className="shrink-0 text-muted" aria-label="Added, read-only" />
+              ) : carried || s.output?.kept ? (
+                <Pin size={11} className="shrink-0 text-accent" aria-label="Kept" />
+              ) : (
+                <StatusIcon s={s} />
+              )}
+              <span className="truncate">
+                {s.part
+                  ? `${s.part.name} · ${s.part.connection}`
+                  : s.output?.part_of
+                    ? `${many ? `${s.plan.index + 1}. ` : ""}${s.output.part_of} · ${s.output.connection_name}`
+                    : s.added && s.output
+                      ? s.output.connection_name
+                      : carried
+                        ? sqlPreview(s.plan.sql, 28)
+                        : `${many ? `${s.plan.index + 1}. ` : ""}${statusLabel(s)}`}
+              </span>
+              {s.part && <span className="text-[10.5px] text-muted">{s.part.reused ? "reused" : s.part.pushed.length ? "pushed" : "as written"}</span>}
               {s.result && <span className="text-[11px] text-muted">{formatCount(s.result.total_rows)}</span>}
               {s.output && <span className="font-mono text-[10.5px] text-muted">{outputLabel(s.output)}</span>}
             </button>
@@ -157,8 +186,8 @@ export function ResultTabs({
               {onRelease && (
                 <button
                   className="icon-btn h-5 w-5 shrink-0 text-muted"
-                  aria-label={`Stop keeping ${s.output ? outputLabel(s.output) : "this result"}`}
-                  title="Stop keeping this result (it leaves the tab)"
+                  aria-label={`${s.added ? "Close" : "Stop keeping"} ${s.output ? outputLabel(s.output) : "this result"}`}
+                  title={s.added ? "Close this added result (its own tab keeps it)" : "Stop keeping this result (it leaves the tab)"}
                   onClick={() => onRelease(s)}
                 >
                   <X size={11} />
@@ -287,8 +316,8 @@ function ResultList({
             }`}
           >
             <StatusIcon s={s} />
-            <span className="w-8 shrink-0 text-right tabular-nums">{isCarried(s) ? <Pin size={11} className="ml-auto text-accent" aria-label="Kept" /> : `${s.plan.index + 1}.`}</span>
-            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">{sqlPreview(s.plan.sql, 90)}</span>
+            <span className="w-8 shrink-0 text-right tabular-nums">{isCarried(s) ? <Pin size={11} className="ml-auto text-accent" aria-label="Kept" /> : s.part ? "" : `${s.plan.index + 1}.`}</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg">{s.part ? `${s.part.name} · ${s.part.connection}: ` : ""}{sqlPreview(s.plan.sql, 90)}</span>
             {s.result && <span className="shrink-0 text-[11px]">{formatCount(s.result.total_rows)} rows</span>}
             {!s.result && <span className="shrink-0 text-[11px]">{statusLabel(s)}</span>}
             {s.output && <span className="shrink-0 font-mono text-[10.5px]">{outputLabel(s.output)}</span>}

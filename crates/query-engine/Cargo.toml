@@ -10,12 +10,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-databrain-auth = { version = "0.4.1", path = "../auth" }
-databrain-connector-core = { version = "0.4.1", path = "../connector-core" }
-databrain-export = { version = "0.4.1", path = "../export" }
-databrain-result-store = { version = "0.4.1", path = "../result-store" }
-databrain-ssh-tunnel = { version = "0.4.1", path = "../ssh-tunnel" }
-databrain-workspace = { version = "0.4.1", path = "../workspace" }
+sqlparser = { version = "0.63.0", default-features = false, features = ["std", "visitor"] }
+databrain-auth = { version = "0.5.7", path = "../auth" }
+databrain-connector-core = { version = "0.5.7", path = "../connector-core" }
+databrain-export = { version = "0.5.7", path = "../export" }
+databrain-result-store = { version = "0.5.7", path = "../result-store" }
+databrain-ssh-tunnel = { version = "0.5.7", path = "../ssh-tunnel" }
+databrain-workspace = { version = "0.5.7", path = "../workspace" }
 parking_lot = "0.12.5"
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,6 +28,7 @@ ts-rs = { version = "11.1", features = ["serde-json-impl", "no-serde-warnings"] 
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
+async-trait = "0.1.92"
 databrain-connector-sqlite = { path = "../connectors/sqlite" }
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time"] }

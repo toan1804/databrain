@@ -12,9 +12,14 @@ import { useJobs } from "../../jobsStore";
 import { openOutput } from "../../outputs";
 import { CellEditor } from "../Notebook";
 import { ExportFields } from "./ExportFields";
+import { IncrementalFields } from "./IncrementalFields";
 import { LoadFields } from "./LoadFields";
+import { StepLimitFields } from "./LimitFields";
 import { RunLog } from "./RunLog";
-import { EDITOR_KEY, NodeList, ProgressBar, StatusIcon, actionIcon, field, isResults, label, latestTab, statusText } from "./shared";
+import { RunDateFields } from "./RunDateFields";
+import { RUN_DATE, wallClockUse } from "./runDate";
+import { EDITOR_KEY, NodeList, ProgressBar, StatusIcon, Warnings, actionIcon, field, isResults, label, latestTab, statusText, type Patch } from "./shared";
+import { outputNames } from "../../lib/sqlText";
 
 export function NodePanel({
   job,
@@ -35,7 +40,7 @@ export function NodePanel({
   /** The job's current or last run in this session. */
   run?: JobRun;
   running: boolean;
-  onChange: (patch: Partial<JobNode>) => void;
+  onChange: (patch: Patch<JobNode>) => void;
   onRun: () => void;
   onSelect: (id: string) => void;
   onDelete: () => void;
@@ -45,7 +50,19 @@ export function NodePanel({
   const queryTabs = useMemo(() => allTabs.filter(isQueryTab), [allTabs]);
   const output = useStore((s) => s.outputs.find((x) => x.tab_id === EDITOR_KEY(job.id, node.id) && x.active && x.state !== "evicted"));
   const [name, setName] = useState(node.name);
-  const rename = useEvent((name: string) => onChange({ name }));
+  /** The last name this panel gave the step. */
+  const [sent, setSent] = useState(node.name);
+  const rename = useEvent((name: string) => {
+    setSent(name);
+    onChange({ name });
+  });
+  // Renamed elsewhere (the assistant's version shown): the field shows that
+  // name, or the name typed here would be checked and saved over it.
+  const [seen, setSeen] = useState(node.name);
+  if (seen !== node.name) {
+    setSeen(node.name);
+    if (node.name !== sent) setName(node.name);
+  }
   const ups = upstreamOf(job, node.id).map((id) => job.nodes.find((n) => n.id === id)!).filter(Boolean);
   const downs = job.edges.filter((e) => e.from === node.id).map((e) => job.nodes.find((n) => n.id === e.to)!).filter(Boolean);
   // Known at once: format, this job's steps, other jobs' steps and named outputs.
@@ -79,8 +96,10 @@ export function NodePanel({
   const nameProblem = localProblem ?? (remote?.name === name && remote.user ? `results.${name} is already used by ${remote.user}` : null);
   const results = connections.find(isResults);
   const runsOn = node.kind !== "query" || !node.connection_id ? results : connections.find((c) => c.id === node.connection_id);
+  // Set to a connection that was deleted since: said so, not shown as Results (where it doesn't run).
+  const connGone = node.kind === "query" && !!node.connection_id && connections.length > 0 && !runsOn;
   const others = connections.filter((c) => !isResults(c));
-  const mentions = (u: JobNode) => new RegExp(`\\bresults\\s*\\.\\s*"?${u.name}"?\\b`, "i").test(node.sql);
+  const mentions = (u: JobNode) => outputNames(node.sql).some((n) => n.toLowerCase() === u.name.toLowerCase());
 
   return (
     <div className="space-y-3 p-3">
@@ -94,7 +113,17 @@ export function NodePanel({
             className={`${field} font-mono ${nameProblem ? "border-danger" : ""}`}
             value={name}
             onChange={(e) => setName(e.target.value)}
-            onBlur={() => nameProblem && setName(node.name)}
+            onBlur={() => {
+              if (nameProblem) return setName(node.name);
+              // Leaving the field (another step clicked): the new name is kept
+              // now, not only after the check's pause, which leaving would cancel.
+              if (!localProblem && name !== node.name) {
+                void api
+                  .outputNameUser(name, job.id)
+                  .then((user) => !user && rename(name))
+                  .catch(() => {});
+              }
+            }}
           />
           {nameProblem ? (
             <div className="mt-0.5 text-[11px] text-danger">{nameProblem}. Kept: {node.name}</div>
@@ -104,7 +133,7 @@ export function NodePanel({
             </div>
           )}
         </div>
-        {status?.status === "running" ? (
+        {status?.status === "running" || status?.status === "waiting" ? (
           <button className="btn-ghost mt-4 py-1 text-danger" onClick={() => void useJobs.getState().cancelStep(job.id, node.id)}>
             <Square size={12} /> Stop this step
           </button>
@@ -159,6 +188,7 @@ export function NodePanel({
             <ProgressBar p={status.progress} />
           </div>
         )}
+        <Warnings warnings={status?.warnings} className="mt-1.5" />
         {status?.notices?.map((n, i) => (
           <div key={i} className="mt-1 flex items-start gap-1 text-[11.5px] text-accent">
             <Info size={12} className="mt-0.5 shrink-0" /> <span className="min-w-0 break-words">{n}</span>
@@ -180,7 +210,17 @@ export function NodePanel({
             <label className={label} htmlFor={`conn-${node.id}`}>
               Connection
             </label>
-            <select id={`conn-${node.id}`} className={field} value={runsOn && runsOn !== results ? runsOn.id : ""} onChange={(e) => onChange({ connection_id: e.target.value || null })}>
+            <select
+              id={`conn-${node.id}`}
+              className={`${field} ${connGone ? "border-danger" : ""}`}
+              value={connGone ? "__gone" : runsOn && runsOn !== results ? runsOn.id : ""}
+              onChange={(e) => e.target.value !== "__gone" && onChange({ connection_id: e.target.value || null })}
+            >
+              {connGone && (
+                <option value="__gone" disabled>
+                  Deleted connection: choose one
+                </option>
+              )}
               <option value="">Results (DuckDB) · reads other steps</option>
               {others.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -249,6 +289,7 @@ export function NodePanel({
             editorKey={EDITOR_KEY(job.id, node.id)}
             source={node.sql}
             connectionId={node.kind !== "query" ? (results?.id ?? null) : (node.connection_id ?? results?.id ?? null)}
+            parts={node.kind === "query"}
             height={240}
             onResize={() => {}}
             onChange={(sql) => onChange({ sql })}
@@ -256,15 +297,21 @@ export function NodePanel({
             onRunAdvance={onRun}
             onFocus={() => {}}
           />
+          <WallClockHint sql={[node.sql, node.load_before_sql, node.load_after_sql].filter(Boolean).join("\n")} />
         </div>
         </>
       ) : (
         <RowsSection job={job} node={node} ups={ups} onChange={onChange} onSelect={onSelect} />
       )}
 
+      <RunDateFields job={job} node={node} />
+
       {node.kind === "export" && <ExportFields job={job} node={node} onChange={onChange} />}
 
       {node.kind === "load" && <LoadFields job={job} node={node} onChange={onChange} />}
+
+      <StepLimitFields job={job} node={node} onChange={onChange} />
+      <IncrementalFields key={node.id} jobId={job.id} node={node} onChange={onChange} />
 
       {(ups.length > 0 || downs.length > 0) && (
         <div className="grid grid-cols-2 gap-2 text-[11.5px]">
@@ -272,6 +319,21 @@ export function NodePanel({
           <NodeList title="Downstream" nodes={downs} onSelect={onSelect} empty="none" />
         </div>
       )}
+    </div>
+  );
+}
+
+/** SQL that reads today's date: a run late, made up or resumed later reads another day; `:run_date` doesn't. */
+function WallClockHint({ sql }: { sql: string }) {
+  const fn = wallClockUse(sql);
+  if (!fn) return null;
+  return (
+    <div className="mt-1 flex items-start gap-1 rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-[11.5px]" role="note">
+      <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warning" />
+      <span>
+        Uses <code>{fn}</code>: a run that starts late, a missed run made up later or a Resume the next day reads the day it runs, not the day it is for. Use{" "}
+        <code>:{RUN_DATE}</code> (the date the run is for): the box below shows what it is where this SQL runs.
+      </span>
     </div>
   );
 }

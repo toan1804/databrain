@@ -1,4 +1,4 @@
-use sqlparser::ast::{Expr, Ident, Join, JoinConstraint, JoinOperator, TableAlias, TableFactor, TableWithJoins, Visit};
+use sqlparser::ast::{Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, TableAlias, TableFactor, TableWithJoins, Visit};
 use sqlparser::tokenizer::Span;
 
 use super::*;
@@ -82,13 +82,21 @@ impl<'a> Builder<'a> {
         // What a lateral item (and any table function) may read: the items before it, then the enclosing queries'.
         let before: Vec<Source> = sources.iter().cloned().chain(env.outer.iter().cloned()).collect();
         match tf {
-            TableFactor::Table { name, alias, args: Some(args), .. } => {
+            TableFactor::Table { name, alias, args: Some(args), .. }
+                if databrain_connector_core::tables::identifier_call(name, &args.args, self.kind).is_none() =>
+            {
                 // `FROM generate_series(…)`, `FROM flatten(input => u.email)`.
                 let label = name_parts(name).join(".");
                 let m = self.function_node(label, &args.args, alias, &before, env, self.range(tf.span()));
                 sources.push(Source { alias: alias_of(alias).unwrap_or_else(|| name_parts(name).last().cloned().unwrap_or_default().to_lowercase()), node: m });
             }
-            TableFactor::Table { name, alias, .. } => {
+            TableFactor::Table { name, alias, args, .. } => {
+                // Databricks' `IDENTIFIER('hr.pay')`: that table.
+                let named = args
+                    .as_ref()
+                    .and_then(|a| databrain_connector_core::tables::identifier_call(name, &a.args, self.kind))
+                    .map(|p| ObjectName::from(p.into_iter().map(Ident::new).collect::<Vec<_>>()));
+                let name = named.as_ref().unwrap_or(name);
                 let parts = name_parts(name);
                 let node = if let Some(c) = (parts.len() == 1).then(|| env.cte(&self.fold_name(name)[0])).flatten() {
                     c
@@ -137,6 +145,15 @@ impl<'a> Builder<'a> {
             TableFactor::Function { name, args, alias, .. } => {
                 let m = self.function_node(name_parts(name).join("."), args, alias, &before, env, self.range(tf.span()));
                 sources.push(Source { alias: alias_of(alias).unwrap_or_else(|| name_parts(name).last().cloned().unwrap_or_default().to_lowercase()), node: m });
+            }
+            // Snowflake's `TABLE('hr.pay')`: that table.
+            TableFactor::TableFunction { expr, alias } if databrain_connector_core::tables::table_literal(expr, self.kind).is_some() => {
+                let parts = databrain_connector_core::tables::table_literal(expr, self.kind).unwrap_or_default();
+                let name = ObjectName::from(parts.iter().cloned().map(Ident::new).collect::<Vec<_>>());
+                let t = self.table_node(&name);
+                self.expand_view(t, &parts);
+                let a = alias_of(alias).unwrap_or_else(|| parts.last().cloned().unwrap_or_default().to_lowercase());
+                sources.push(Source { alias: a, node: t });
             }
             TableFactor::TableFunction { expr, alias } => {
                 let m = self.function_node("TABLE".into(), expr, alias, &before, env, self.range(tf.span()));

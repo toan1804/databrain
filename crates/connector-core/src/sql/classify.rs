@@ -1,8 +1,9 @@
 use serde::Serialize;
 use sqlparser::ast::{Query, SetExpr, Statement};
-use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
 
-use super::{dialect_for, leading_keyword, words};
+use super::parsed::Parse;
+use super::{leading_keyword, words};
 use crate::types::ConnectorKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ts_rs::TS)]
@@ -41,11 +42,20 @@ pub struct Classification {
 /// Classify one statement. Uses the SQL parser when possible and falls back
 /// to keyword heuristics (conservatively) when parsing fails.
 pub fn classify(sql: &str, kind: ConnectorKind) -> Classification {
+    classify_with(sql, kind, None)
+}
+
+/// [`classify`] with the parser's reading of `sql` when the caller has one
+/// ([`super::ParsedStatement`]); read here otherwise.
+pub(crate) fn classify_with(sql: &str, kind: ConnectorKind, parse: Option<&Parse>) -> Classification {
     let language = kind.traits().language;
     if !language.is_sql() {
         return crate::language::classify(sql, language);
     }
-    let c = classify_sql(sql, kind);
+    let c = match parse {
+        Some(p) => classify_sql(sql, kind, p),
+        None => classify_text(sql, kind),
+    };
     // MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`
     // (MariaDB only), which the parser takes for a comment or reads only in
     // part: `select * from t /*M! into outfile '/tmp/x' */` writes a file.
@@ -53,13 +63,24 @@ pub fn classify(sql: &str, kind: ConnectorKind) -> Classification {
     if kind == ConnectorKind::Mysql && (sql.contains("/*!") || sql.contains("/*M!") || sql.contains("/*m!")) {
         return Classification { kind: c.kind.max(StatementKind::Unknown), ..c };
     }
+    // MySQL takes `--` for a comment only before an ASCII space or control
+    // character; the parser also before any other whitespace (a no-break
+    // space), and then reads code that runs as a comment:
+    // `select 1 --\u{a0}c into outfile '/tmp/x'` writes a file. Asked about.
+    if kind == ConnectorKind::Mysql && sql.contains("--") {
+        let code = super::code_text(sql, kind);
+        let hidden = code.match_indices("--").any(|(at, _)| code[at + 2..].chars().next().is_some_and(|c| c.is_whitespace() && !c.is_ascii()));
+        if hidden {
+            return Classification { kind: c.kind.max(StatementKind::Unknown), ..c };
+        }
+    }
     // BigQuery and ClickHouse read ``\` `` inside a quoted name as an
     // escaped backtick; the parser ends the name there. The text as the
     // server splits it decides: ``select 1 `a\`, `; drop table t`` is two.
     if kind.traits().syntax.backslash_in_backticks && sql.contains("\\`") {
         let pieces = super::split_statements(sql, kind);
         if pieces.len() > 1 {
-            let worst = pieces.iter().map(|p| classify_sql(&p.sql, kind).kind).max().unwrap_or(StatementKind::Read);
+            let worst = pieces.iter().map(|p| classify_text(&p.sql, kind).kind).max().unwrap_or(StatementKind::Read);
             return Classification { kind: c.kind.max(worst).max(StatementKind::Unknown), ..c };
         }
     }
@@ -69,11 +90,25 @@ pub fn classify(sql: &str, kind: ConnectorKind) -> Classification {
     // `\'` and writes a file, and `select 'a\'; drop table t; -- '` runs a
     // DROP. Such a server reads `'a\'` as the parser reads `'a\\'`, so the
     // text is also classified with every backslash doubled, and the
-    // stricter reading wins.
+    // stricter reading wins. The statements as DataBrain splits the text
+    // still count (below).
+    let mut c = c;
     if kind == ConnectorKind::Mysql && sql.contains('\\') {
         // Each statement as DataBrain splits the text, read the other way.
         let other = super::split_statements(sql, kind).iter().map(|p| no_backslash_kind(&p.sql, kind)).max().unwrap_or(StatementKind::Read);
-        return Classification { kind: c.kind.max(other), ..c };
+        c.kind = c.kind.max(other);
+    }
+    // Several statements as DataBrain splits the text (it reads strings as
+    // the server does): the worst of them counts, whatever the parser saw.
+    // The parser may read a string differently and see one statement:
+    // DuckDB's `e'\''` is one quote to the server, the end of `e'\'` and a
+    // new string to the parser, so `select e'\''; drop table t` was a read.
+    if sql.contains(';') {
+        let pieces = super::split_statements(sql, kind);
+        if pieces.len() > 1 {
+            let worst = pieces.iter().map(|p| classify_text(&p.sql, kind).kind).max().unwrap_or(StatementKind::Read);
+            return Classification { kind: c.kind.max(worst), ..c };
+        }
     }
     c
 }
@@ -92,26 +127,32 @@ fn no_backslash_kind(sql: &str, kind: ConnectorKind) -> StatementKind {
     }
     // One statement whose string never ends that way (`'O\'Brien'`): the
     // server rejects it and runs nothing.
-    if sqlparser::tokenizer::Tokenizer::new(dialect_for(kind).as_ref(), &doubled).tokenize().is_err() {
+    let parse = Parse::of(&doubled, kind);
+    if parse.tokens.is_none() {
         return StatementKind::Read;
     }
-    classify_sql(&doubled, kind).kind
+    classify_sql(&doubled, kind, &parse).kind
 }
 
-fn classify_sql(sql: &str, kind: ConnectorKind) -> Classification {
+/// [`classify_sql`] of a text read here.
+fn classify_text(sql: &str, kind: ConnectorKind) -> Classification {
+    classify_sql(sql, kind, &Parse::of(sql, kind))
+}
+
+fn classify_sql(sql: &str, kind: ConnectorKind, parse: &Parse) -> Classification {
     let keyword = leading_keyword(sql);
-    let dialect = dialect_for(kind);
-    match Parser::parse_sql(dialect.as_ref(), sql) {
+    let tokens = parse.tokens.as_deref();
+    match &parse.statements {
         Ok(stmts) if !stmts.is_empty() => {
             let mut out = Classification { kind: StatementKind::Read, missing_where: false, keyword: keyword.clone() };
-            for s in &stmts {
+            for s in stmts {
                 let (k, mw) = classify_ast(s);
                 out.kind = out.kind.max(k);
                 out.missing_where |= mw;
             }
             out.kind = check_control(out.kind, &keyword, sql);
             // `select pg_terminate_backend(…)` acts like `KILL`.
-            if out.kind < StatementKind::Dml && (stmts.iter().any(calls_acting_function) || next_value_for(sql, dialect.as_ref())) {
+            if out.kind < StatementKind::Dml && (stmts.iter().any(|s| calls_acting_function(s, kind)) || next_value_for(sql, tokens)) {
                 out.kind = StatementKind::Other;
             }
             // What the parser accepted may not be what the server runs:
@@ -123,7 +164,7 @@ fn classify_sql(sql: &str, kind: ConnectorKind) -> Classification {
             if snowflake_table_call(sql, kind) {
                 out.kind = out.kind.max(StatementKind::Unknown);
             }
-            if out.kind.is_read() && (hides_statement(&stmts, kind) || chains_statements(sql, kind) || escaped_identifier(sql)) {
+            if out.kind.is_read() && (hides_statement(stmts, kind) || chains_statements(sql, kind, tokens) || escaped_identifier(sql)) {
                 out.kind = StatementKind::Unknown;
             }
             out
@@ -291,14 +332,13 @@ fn hides_statement(stmts: &[Statement], kind: ConnectorKind) -> bool {
 /// result of the one before (`select 1 ->> delete from t`); sqlparser reads
 /// it as the JSON operator. Any `->>` token there means more than one
 /// statement.
-fn chains_statements(sql: &str, kind: ConnectorKind) -> bool {
-    use sqlparser::tokenizer::{Token, Tokenizer};
+fn chains_statements(sql: &str, kind: ConnectorKind, tokens: Option<&[Token]>) -> bool {
     if kind != ConnectorKind::Snowflake {
         return false;
     }
-    match Tokenizer::new(dialect_for(kind).as_ref(), sql).tokenize() {
-        Ok(tokens) => tokens.iter().any(|t| matches!(t, Token::LongArrow)),
-        Err(_) => sql.contains("->>"),
+    match tokens {
+        Some(tokens) => tokens.iter().any(|t| matches!(t, Token::LongArrow)),
+        None => sql.contains("->>"),
     }
 }
 
@@ -506,6 +546,76 @@ fn check_control(kind: StatementKind, keyword: &str, sql: &str) -> StatementKind
     if !transaction_form || acts { StatementKind::Unknown } else { kind }
 }
 
+/// Databricks' `DESCRIBE HISTORY <table> [LIMIT n]` and `DESCRIBE DETAIL
+/// <table>`, which the parser doesn't read: they read the Delta log only.
+/// Exactly that form: a name of up to three parts, plain or in backticks,
+/// and nothing else (no comment, string or second statement). Not a read
+/// for [`classify`]: the history holds users' names and past writes'
+/// conditions with their values, which PII masking can't see in it, so
+/// the AI and MCP are asked; the table explorer reads it
+/// ([`super::Checked::explorer_read`]).
+pub fn delta_describe(sql: &str) -> bool {
+    let s = sql.trim_ascii();
+    let mut rest = s;
+    let mut word = |want: &str| -> bool {
+        let t = rest.trim_ascii_start();
+        let n = t.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        let ok = n > 0 && t[..n].eq_ignore_ascii_case(want) && t.len() > n && t[n..].starts_with(|c: char| c.is_ascii_whitespace());
+        if ok {
+            rest = &t[n..];
+        }
+        ok
+    };
+    if !word("DESCRIBE") {
+        return false;
+    }
+    let history = word("HISTORY");
+    if !history && !word("DETAIL") {
+        return false;
+    }
+    // The name: up to three parts.
+    let mut t = rest.trim_ascii_start();
+    for part in 0..3 {
+        if let Some(q) = t.strip_prefix('`') {
+            // `` inside backticks is one backtick.
+            let mut end = None;
+            let b = q.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'`' {
+                    if b.get(i + 1) == Some(&b'`') {
+                        i += 2;
+                        continue;
+                    }
+                    end = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(e) = end.filter(|&e| e > 0) else { return false };
+            t = &q[e + 1..];
+        } else {
+            let n = t.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+            if n == 0 {
+                return false;
+            }
+            t = &t[n..];
+        }
+        match t.strip_prefix('.') {
+            Some(r) if part < 2 => t = r,
+            Some(_) => return false,
+            None => break,
+        }
+    }
+    let t = t.trim_ascii_start();
+    if t.is_empty() {
+        return true;
+    }
+    // HISTORY takes a LIMIT of digits, and nothing follows it.
+    let Some(n) = t.get(..5).filter(|w| history && w.eq_ignore_ascii_case("LIMIT")).map(|_| t[5..].trim_ascii_start()) else { return false };
+    t.len() > 5 && t.as_bytes()[5].is_ascii_whitespace() && !n.is_empty() && n.len() <= 9 && n.bytes().all(|c| c.is_ascii_digit())
+}
+
 /// Unparsed transaction control that is only that: every word after the
 /// first is transaction grammar (`START TRANSACTION WITH CONSISTENT
 /// SNAPSHOT`, `BEGIN DISTRIBUTED TRANSACTION`), except a transaction name as
@@ -659,6 +769,35 @@ const ACTING_FUNCTIONS: &[&str] = &[
     "pg_stat_reset_slru",
     "pg_stat_reset_replication_slot",
     "pg_stat_statements_reset",
+    "pg_stat_reset_subscription_stats",
+    "pg_sync_replication_slots",
+    "pg_replication_origin_session_reset",
+    // Postgres: index maintenance callable from a SELECT.
+    "brin_summarize_new_values",
+    "brin_summarize_range",
+    "brin_desummarize_range",
+    "gin_clean_pending_list",
+    // DuckDB: attaching a SQLite file (writable by default).
+    "sqlite_attach",
+    // Databricks: HTTP requests to other services, SQL on other databases.
+    "http_request",
+    "remote_query",
+    // Advisory and named locks, held past the statement (to the session's
+    // or the transaction's end): Postgres, MySQL.
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_unlock_all",
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
     "pg_import_system_collations",
     "pg_notify",
     "set_config",
@@ -751,42 +890,114 @@ fn is_acting_function(name: &str) -> bool {
     ACTING_FUNCTIONS.contains(&name.as_str())
 }
 
-fn calls_acting_function(s: &Statement) -> bool {
-    use sqlparser::ast::{Expr, ObjectName, TableFactor, Visit, Visitor};
+/// ClickHouse table functions that reach other servers, services or the
+/// server's files (`url()`, `remote()`, `s3()`…): not reads of this
+/// database. Only there: the names are common words elsewhere.
+const CLICKHOUSE_EXTERNAL: &[&str] = &[
+    "url",
+    "urlcluster",
+    "remote",
+    "remotesecure",
+    "cluster",
+    "clusterallreplicas",
+    "mysql",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "sqlite",
+    "jdbc",
+    "odbc",
+    "s3",
+    "s3cluster",
+    "gcs",
+    "hdfs",
+    "hdfscluster",
+    "azureblobstorage",
+    "azureblobstoragecluster",
+    "file",
+    "filecluster",
+    "executable",
+    "oss",
+    "cosn",
+    // Data lakes (files in object storage or on the server).
+    "iceberg",
+    "icebergs3",
+    "icebergazure",
+    "iceberghdfs",
+    "iceberglocal",
+    "icebergcluster",
+    "icebergs3cluster",
+    "icebergazurecluster",
+    "iceberghdfscluster",
+    "deltalake",
+    "deltalakes3",
+    "deltalakeazure",
+    "deltalakelocal",
+    "deltalakecluster",
+    "deltalakes3cluster",
+    "deltalakeazurecluster",
+    "hudi",
+    "hudicluster",
+    "arrowflight",
+];
+
+/// [`is_acting_function`] on `kind` (ClickHouse's external table functions too).
+fn acts_on(name: &str, kind: ConnectorKind) -> bool {
+    is_acting_function(name)
+        || (kind == ConnectorKind::Clickhouse && CLICKHOUSE_EXTERNAL.contains(&name.trim_matches(['"', '`']).to_ascii_lowercase().as_str()))
+}
+
+/// The statement calls a function that acts (see [`ACTING_FUNCTIONS`]), or
+/// locks the rows it reads (`SELECT … FOR UPDATE / FOR SHARE`: a lock held
+/// until the transaction ends, which Oracle allows on a read-only connection).
+fn calls_acting_function(s: &Statement, kind: ConnectorKind) -> bool {
+    use sqlparser::ast::{Expr, ObjectName, Query, TableFactor, Visit, Visitor};
     use std::ops::ControlFlow;
-    struct V;
-    fn acts(name: &ObjectName) -> ControlFlow<()> {
+    struct V(ConnectorKind);
+    fn acts(name: &ObjectName, kind: ConnectorKind) -> ControlFlow<()> {
         // The function's own name: `pg_catalog.pg_terminate_backend` too.
         match name.0.last() {
-            Some(part) if is_acting_function(&part.to_string()) => ControlFlow::Break(()),
+            Some(part) if acts_on(&part.to_string(), kind) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
     }
     impl Visitor for V {
         type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if q.locks.is_empty() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+        }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
-                Expr::Function(f) => acts(&f.name),
+                Expr::Function(f) => acts(&f.name, self.0),
                 // Oracle `orders_seq.nextval` advances the sequence.
                 Expr::CompoundIdentifier(parts) if parts.last().is_some_and(|p| p.value.eq_ignore_ascii_case("nextval")) => ControlFlow::Break(()),
                 _ => ControlFlow::Continue(()),
             }
         }
         fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+            // SQL Server lock hints that hold locks until the transaction
+            // ends (or take exclusive ones), as `FOR UPDATE` does elsewhere.
+            if let TableFactor::Table { with_hints, .. } = t
+                && with_hints.iter().any(|h| {
+                    let h = h.to_string().to_ascii_uppercase();
+                    ["UPDLOCK", "XLOCK", "HOLDLOCK", "TABLOCKX", "SERIALIZABLE", "REPEATABLEREAD"].iter().any(|l| h.contains(l))
+                })
+            {
+                return ControlFlow::Break(());
+            }
             match t {
-                TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => acts(name),
+                TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => acts(name, self.0),
                 _ => ControlFlow::Continue(()),
             }
         }
     }
-    s.visit(&mut V).is_break()
+    s.visit(&mut V(kind)).is_break()
 }
 
 /// SQL Server / standard `NEXT VALUE FOR seq`, which advances the sequence
 /// (sqlparser reads it as columns and aliases). Also inside a string: a
 /// read is never claimed when unsure.
-fn next_value_for(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> bool {
-    use sqlparser::tokenizer::{Token, Tokenizer};
+fn next_value_for(sql: &str, tokens: Option<&[Token]>) -> bool {
     let is = |w: &&str, k: &str| w.eq_ignore_ascii_case(k);
     let three = |w: &[&str]| w.windows(3).any(|w| is(&w[0], "next") && is(&w[1], "value") && is(&w[2], "for"));
     // The words as written, comments and strings included: never a miss
@@ -797,8 +1008,8 @@ fn next_value_for(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> bool 
     // The dialect's tokens without whitespace and comments
     // (`next /* c */ value for s`); strings and quoted names stay whole, and
     // block comments nest only where the dialect's do.
-    match Tokenizer::new(dialect, sql).tokenize() {
-        Ok(tokens) => {
+    match tokens {
+        Some(tokens) => {
             let w: Vec<&str> = tokens
                 .iter()
                 .filter(|t| !matches!(t, Token::Whitespace(_)))
@@ -811,7 +1022,7 @@ fn next_value_for(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> bool 
         }
         // Not tokenizable: any comment could hide the gap, so the three words
         // anywhere in order are enough.
-        Err(_) => {
+        None => {
             let w: Vec<&str> = words(sql).collect();
             let at = |k: &str, from: usize| w.iter().skip(from).position(|x| is(x, k)).map(|i| i + from + 1);
             at("next", 0).and_then(|i| at("value", i)).and_then(|i| at("for", i)).is_some()
@@ -827,6 +1038,39 @@ fn contains_dml_word(sql: &str) -> bool {
 mod tests {
     use super::*;
     use ConnectorKind::*;
+
+    /// The explorer's History and Statistics on Databricks: these forms are
+    /// its reads; anything more isn't.
+    #[test]
+    fn delta_describe_forms() {
+        let c = |s: &str| if delta_describe(s) { StatementKind::Read } else { StatementKind::Unknown };
+        for read in [
+            "DESCRIBE HISTORY `main`.`sales`.`orders` LIMIT 50",
+            "describe history sales.orders",
+            "DESCRIBE HISTORY `we``ird` limit 5",
+            "DESCRIBE DETAIL `main`.`sales`.`orders`",
+        ] {
+            assert_eq!(c(read), StatementKind::Read, "{read}");
+        }
+        for not_read in [
+            "DESCRIBE HISTORY t LIMIT 5; DROP TABLE t",
+            "DESCRIBE HISTORY t LIMIT 5 DROP TABLE t",
+            "DESCRIBE HISTORY t /* x */ LIMIT 5",
+            "DESCRIBE HISTORY a.b.c.d",
+            "DESCRIBE HISTORY `t LIMIT 5",
+            "DESCRIBE HISTORY `` LIMIT 5",
+            "DESCRIBE HISTORY t LIMIT x",
+            "DESCRIBE DETAIL t LIMIT 5",
+            "DESCRIBE HISTORY t LIMIT 5 6",
+            "DESCRIBE HISTORY 't' LIMIT 5",
+            "DESCRIBE HISTORY t\u{a0}LIMIT 5",
+            "DESCRIBE HISTORY t\u{2028}LIMIT 5",
+        ] {
+            assert!(!c(not_read).is_read(), "{not_read}");
+        }
+        // For the AI and MCP (and the editor) it isn't a read: asked.
+        assert!(!classify("DESCRIBE HISTORY t LIMIT 50", Databricks).kind.is_read());
+    }
 
     #[test]
     fn classify_statements() {
@@ -956,6 +1200,91 @@ mod tests {
         assert_eq!(classify("select pg_terminate_backend(1) ))) (((", Postgres).kind, StatementKind::Unknown);
     }
 
+    /// Functions with side effects found in the final review, ClickHouse's
+    /// external table functions (only there), and row locks.
+    #[test]
+    fn more_acting_functions_and_row_locks_are_not_reads() {
+        for (kind, sql) in [
+            (Postgres, "select brin_summarize_new_values('orders_brin')"),
+            (Postgres, "select brin_summarize_range('i', 0)"),
+            (Postgres, "select gin_clean_pending_list('gin_idx')"),
+            (Postgres, "select pg_stat_reset_subscription_stats(null)"),
+            (Postgres, "select pg_sync_replication_slots()"),
+            (Postgres, "select pg_replication_origin_session_reset()"),
+            (Duckdb, "select * from sqlite_attach('/tmp/x.db')"),
+            (Duckdb, "call sqlite_attach('/tmp/x.db')"),
+            (Databricks, "select http_request(conn => 'c', method => 'POST', path => '/x')"),
+            (Clickhouse, "select * from url('http://x/y.csv', CSV)"),
+            (Clickhouse, "select count() from remote('other:9000', db.t)"),
+            (Clickhouse, "select * from mysql('h:3306', 'db', 't', 'u', 'p')"),
+            (Clickhouse, "select * from s3('https://b.s3.amazonaws.com/x.parquet')"),
+            (Clickhouse, "select * from iceberg('https://b.s3.amazonaws.com/t/', 'k', 's')"),
+            (Clickhouse, "select * from icebergS3Cluster('c', 'https://b.s3.amazonaws.com/t/')"),
+            (Clickhouse, "select * from icebergLocal('/var/lib/t')"),
+            (Clickhouse, "select count() from deltaLake('https://b.s3.amazonaws.com/t/')"),
+            (Clickhouse, "select * from hudi('https://b.s3.amazonaws.com/t/')"),
+            (Clickhouse, "select * from arrowFlight('h:8815', 'ds')"),
+            // Row locks: held until the transaction ends.
+            (Postgres, "select * from accounts where id = 1 for update"),
+            (Postgres, "select * from accounts for share skip locked"),
+            (Mysql, "select * from t where id = 1 for update"),
+            (Oracle, "select * from t where id = 1 for update nowait"),
+            // SQL Server lock hints that hold locks to the transaction's end.
+            (Mssql, "select * from t with (updlock) where id = 1"),
+            (Mssql, "select * from t with (xlock, holdlock)"),
+            (Mssql, "select * from t with (tablockx)"),
+            (Mssql, "select * from t with (serializable)"),
+            (Mssql, "select * from t a join u with (repeatableread) on a.id = u.id"),
+        ] {
+            let c = classify(sql, kind);
+            assert!(!c.kind.is_read(), "{kind:?}: {sql} is {:?}", c.kind);
+            assert!(!crate::sql::read_only_allows(sql, &c), "{kind:?}: {sql}");
+        }
+        // The same words are reads where they don't act: ClickHouse's
+        // names elsewhere, a column called url, and plain selects.
+        for (kind, sql) in [
+            (Postgres, "select url(path) from pages"),
+            (Postgres, "select * from remote"),
+            (Mysql, "select s3 from buckets"),
+            (Clickhouse, "select url from pages"),
+            (Clickhouse, "select * from system.tables"),
+            (Postgres, "select * from accounts where note = 'for update'"),
+            // Hints that don't hold locks past the statement.
+            (Mssql, "select * from t with (nolock)"),
+            (Mssql, "select * from t with (readpast, index(ix_a))"),
+        ] {
+            assert_eq!(classify(sql, kind).kind, StatementKind::Read, "{kind:?}: {sql}");
+        }
+    }
+
+    /// Advisory and named locks are held past the statement (to the session's
+    /// or transaction's end), and Databricks' `remote_query` runs SQL on
+    /// another database: not reads. Lock checks that only look stay reads.
+    #[test]
+    fn locks_and_remote_queries_are_not_reads() {
+        for (kind, sql) in [
+            (Postgres, "select pg_advisory_lock(1)"),
+            (Postgres, "select pg_advisory_lock_shared(1, 2)"),
+            (Postgres, "select pg_advisory_xact_lock(1)"),
+            (Postgres, "select pg_try_advisory_lock(1)"),
+            (Postgres, "select pg_try_advisory_xact_lock_shared(1)"),
+            (Postgres, "select pg_advisory_unlock(1)"),
+            (Postgres, "select pg_catalog.pg_advisory_unlock_all()"),
+            (Mysql, "select get_lock('x', 10)"),
+            (Mysql, "select release_lock('x')"),
+            (Mysql, "select release_all_locks()"),
+            (Databricks, "select * from remote_query('pg', database => 'd', query => 'delete from t')"),
+            (Databricks, "select remote_query('pg', query => 'select 1')"),
+        ] {
+            let c = classify(sql, kind);
+            assert!(!c.kind.is_read(), "{kind:?}: {sql} is {:?}", c.kind);
+            assert!(!crate::sql::read_only_allows(sql, &c), "{kind:?}: {sql}");
+        }
+        for (kind, sql) in [(Mysql, "select is_free_lock('x'), is_used_lock('x')"), (Postgres, "select * from pg_locks where locktype = 'advisory'")] {
+            assert_eq!(classify(sql, kind).kind, StatementKind::Read, "{kind:?}: {sql}");
+        }
+    }
+
     #[test]
     fn selects_calling_ordinary_functions_stay_reads() {
         for (kind, sql) in [
@@ -979,6 +1308,43 @@ mod tests {
         ] {
             assert_eq!(classify(sql, kind).kind, StatementKind::Read, "{sql}");
         }
+    }
+
+    /// Several statements as the server reads the text: the worst counts,
+    /// though the parser reads a string differently and sees one.
+    #[test]
+    fn the_worst_statement_counts_where_the_parser_reads_a_string_differently() {
+        // DuckDB `e'\''` is a quote (the server); the parser ends the string early.
+        for sql in ["select e'\\''; drop table t", "select E'\\'' as q; delete from t where 1=1", "select e'a\\'b'; update t set a = 1 where id = 2"] {
+            let k = classify(sql, Duckdb).kind;
+            assert!(k.is_write() || k == StatementKind::Unknown, "{sql}: {k:?}");
+        }
+        // Reads stay reads, one statement or several; one the parser can't
+        // read is asked about (never a read).
+        for sql in ["select ';' as semi", "select 1; select 'a;b'"] {
+            assert_eq!(classify(sql, Duckdb).kind, StatementKind::Read, "{sql}");
+        }
+        for sql in ["select e'\\''", "select 1; select e'\\''"] {
+            assert_eq!(classify(sql, Duckdb).kind, StatementKind::Unknown, "{sql}");
+        }
+        assert_eq!(classify("select 1; select 2", Postgres).kind, StatementKind::Read);
+        assert!(classify("select 1; drop table t", Postgres).kind.is_write());
+        // MySQL text with a backslash is also read the NO_BACKSLASH_ESCAPES
+        // way; the statements as DataBrain splits it still count.
+        for sql in [
+            "select 1 `a\\`; drop table t; -- `",
+            "select '\\\\'; drop table t",
+            "select \"a\\\\\"; drop table t",
+            "select 'a\\'b'; drop table t",
+            "select 1 /* \\ */; drop table t",
+            "select '\\n' as x; drop table t",
+        ] {
+            let pieces = crate::sql::split_statements(sql, Mysql);
+            assert!(pieces.len() > 1, "{sql}");
+            let k = classify(sql, Mysql).kind;
+            assert!(!k.is_read(), "{sql}: {k:?}");
+        }
+        assert_eq!(classify("select 'a\\'b'; select 'c\\\\'", Mysql).kind, StatementKind::Read);
     }
 
     #[test]
@@ -1008,6 +1374,21 @@ mod tests {
             let c = classify(sql, k);
             assert_eq!(c.kind, StatementKind::Session, "{k:?}: {sql}");
             assert!(crate::sql::read_only_allows(sql, &c), "{k:?}: {sql}");
+        }
+    }
+
+    /// MySQL: `--` is a comment only before an ASCII space or control
+    /// character. Before a no-break space MySQL reads code the parser takes
+    /// for a comment, so it is asked about; a real comment stays a read.
+    #[test]
+    fn mysql_dashes_before_other_spaces_are_asked_about() {
+        let k = ConnectorKind::Mysql;
+        let hidden = "select * from (select 1 x, 2 `\u{a0}c`) t where x = 1 --\u{a0}c into outfile '/tmp/x'";
+        let c = classify(hidden, k);
+        assert!(c.kind >= StatementKind::Unknown, "{c:?}");
+        assert!(!crate::sql::read_only_allows(hidden, &c));
+        for read in ["select 1 -- a comment", "select 1 --\tx", "select '--\u{a0}' as s", "select 1 -- \u{a0}x"] {
+            assert_eq!(classify(read, k).kind, StatementKind::Read, "{read}");
         }
     }
 }

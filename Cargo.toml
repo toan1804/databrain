@@ -22,10 +22,11 @@ members = [
     "crates/lineage",
     "crates/ai",
     "crates/app",
+    "crates/bench",
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -46,3 +47,13 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Drivers with one opt-in addition each, so an expired password can be changed:
+# mysql_async 0.36.1, CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS (vendor/mysql_async/DATABRAIN.md);
+# tiberius 0.13.0, LOGIN7 ChangePassword (vendor/tiberius/DATABRAIN.md).
+# And oracledb 26.0.0-beta.6 (the thin Oracle driver): a cancel handle, a
+# time limit on the whole connect, errors instead of panics (vendor/oracledb/DATABRAIN.md).
+[patch.crates-io]
+mysql_async = { path = "vendor/mysql_async" }
+oracledb = { path = "vendor/oracledb" }
+tiberius = { path = "vendor/tiberius" }

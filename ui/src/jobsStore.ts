@@ -1,10 +1,12 @@
 // Jobs list, running jobs and their live runs (from "job-run" events).
 import { create } from "zustand";
-import { api, isTauri, onJobRun, onJobRunLog, toError } from "./lib/api";
+import { api, isTauri, onJobRun, onJobRunLog, onJobRunOpen, toError } from "./lib/api";
 import type { RunParams, Job, JobRun, JobSummary, RunLogEntry } from "./lib/types";
 import { useStore } from "./store";
 import { uid } from "./lib/util";
 import { cellStepBase, stepsFromCells, uniqueName, type CellSource } from "./lib/jobGraph";
+import { runLine } from "./components/job/shared";
+import { useActivity } from "./activityStore";
 
 /**
  * A step name no other job's step or named output uses (`step`, `step_2`…).
@@ -32,9 +34,21 @@ interface JobsState {
   elsewhere: Record<string, boolean>;
   /** Log lines of runs seen live in this session, by run id. */
   logs: Record<number, RunLogEntry[]>;
+  /** Runs seen running in this window (the activity bar follows them; their end is told). */
+  seen: Record<number, true>;
+  /** Finished runs whose outcome left the bar (dismissed, or shown a while). */
+  barDismissed: Record<number, true>;
+  /** A finished run's outcome leaves the bar. */
+  dismissRun: (id: number) => void;
   refresh: () => Promise<void>;
   init: () => Promise<void>;
   open: (id: string, name: string) => void;
+  /** A run to show in full in its job's tab (its notification was clicked), by job id, until the tab shows it. */
+  shownRun: Record<string, number>;
+  /** Open a job's tab on one of its runs (a click on its notification). */
+  openRun: (jobId: string, runId: number) => Promise<void>;
+  /** The job's tab shows the run asked for in {@link JobsState.shownRun}. */
+  runShown: (jobId: string) => void;
   create: () => Promise<void>;
   /** A job with one step per SQL cell of a notebook, top to bottom. */
   /** `paramsKey`: the notebook's parameter boxes, whose values the job takes. */
@@ -49,16 +63,62 @@ interface JobsState {
 }
 
 let started = false;
-/** Scheduled runs already announced ("Starting job …"). */
-const announced = new Set<number>();
 /** Finished runs whose notices were shown. */
 const noticed = new Set<number>();
+/** Finished runs whose end was told on the desktop. */
+const told = new Set<number>();
 
-export function announceScheduled(jobs: JobSummary[], run: JobRun) {
-  if (run.trigger !== "schedule" || run.status !== "running" || announced.has(run.id)) return;
-  announced.add(run.id);
-  const name = jobs.find((j) => j.id === run.job_id)?.name ?? "a scheduled job";
-  useStore.getState().toast(`Starting scheduled job "${name}"…`, "info");
+/** Notification text past this is cut (a server's error can be pages long). */
+export const NOTIFY_MAX = 200;
+
+/**
+ * Tell on the desktop that a run ended, when the window isn't focused (the
+ * user went to another app during a long run). The jobs tray says it in the
+ * window.
+ */
+export function notifyIfAway(jobs: JobSummary[], run: JobRun, focused: boolean) {
+  if (focused) return;
+  const name = jobs.find((j) => j.id === run.job_id)?.name ?? "A job";
+  const how = run.status === "success" ? "finished" : run.status === "cancelled" ? "stopped" : "failed";
+  const line = runLine(run, Date.now());
+  // By code points: a cut through an emoji's surrogate pair would be text
+  // the app refuses (the notification lost without a sign).
+  const chars = Array.from(line);
+  const body = chars.length > NOTIFY_MAX ? `${chars.slice(0, NOTIFY_MAX - 1).join("")}…` : line;
+  void api.notifyJobRun(`Job "${name}" ${how}`, body, run.status === "error", { job_id: run.job_id, run_id: run.id }).catch(() => {});
+}
+
+let openingRuns: Promise<void> = Promise.resolve();
+
+/** Open the job runs whose notification was clicked (one batch at a time, in order). */
+function takeRunOpens() {
+  openingRuns = openingRuns.then(async () => {
+    const opens = await api.takeJobRunOpens().catch(() => null);
+    for (const o of opens ?? []) await useJobs.getState().openRun(o.job_id, o.run_id);
+  });
+  return openingRuns;
+}
+
+/**
+ * Listen for clicks on job run notifications (after the jobs are read),
+ * then open the run whose click started the app.
+ */
+export async function startJobRunOpens() {
+  if (!isTauri()) return;
+  await onJobRunOpen(() => void takeRunOpens());
+  await takeRunOpens();
+}
+
+/**
+ * The toast for a failed scheduled or "run after" run, when the jobs tray
+ * has no card for it (it never was seen running here). A run seen running
+ * has its card (or its tab shown), which says it already.
+ */
+export function failureToast(jobs: JobSummary[], run: JobRun, seen: boolean): string | null {
+  if (seen || run.status !== "error" || !(run.trigger === "schedule" || run.trigger.startsWith("after:"))) return null;
+  const name = jobs.find((j) => j.id === run.job_id)?.name ?? "A job";
+  const what = run.trigger === "schedule" ? `Scheduled job "${name}" failed` : `"${name}" (run after "${run.trigger.slice(6)}" succeeded) failed`;
+  return `${what}: ${run.error ?? "see its runs"}`;
 }
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -91,6 +151,10 @@ export const useJobs = create<JobsState>((set, get) => ({
   running: {},
   elsewhere: {},
   logs: {},
+  seen: {},
+  barDismissed: {},
+  shownRun: {},
+  dismissRun: (id) => set((s) => (s.barDismissed[id] ? {} : { barDismissed: { ...s.barDismissed, [id]: true as const } })),
   refresh: async () => {
     if (!isTauri()) return;
     const { jobs, running, elsewhere } = await api.listJobs();
@@ -126,32 +190,25 @@ export const useJobs = create<JobsState>((set, get) => ({
         return logs === s.logs ? {} : { logs };
       }),
     );
-    await onJobRun(({ job_id, run }) => {
-      set((s) => ({ runs: { ...s.runs, [job_id]: run }, running: { ...s.running, [job_id]: run.status === "running" } }));
-      announceScheduled(get().jobs, run);
-      if (run.status !== "running") {
-        // Tell what a step did that the user didn't set up by hand (a created table).
-        if (!noticed.has(run.id)) {
-          noticed.add(run.id);
-          for (const n of run.nodes) for (const msg of n.notices ?? []) if (msg.startsWith("Created table")) useStore.getState().toast(`${n.name}: ${msg}`, "info");
-        }
-        // Next run time and last status in the list.
-        clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(() => void get().refresh().catch(() => {}), 200);
-        if (run.trigger === "schedule" && run.status === "error") {
-          const name = get().jobs.find((j) => j.id === job_id)?.name ?? "A job";
-          useStore.getState().toast(`Scheduled job "${name}" failed: ${run.error ?? "see its runs"}`, "error");
-        }
-      }
-    });
-    await get().refresh();
-    // Runs of the background runner (another process) send no events: look again now and then.
+    await onJobRun(runEvent);
+    // Runs of the background runner (another process) send no events: look
+    // again now and then. Set up before the first look, which may fail (and
+    // is then tried again by these).
     if (typeof window !== "undefined") {
       setInterval(() => void get().refresh().catch(() => {}), 30_000);
       window.addEventListener("focus", () => void get().refresh().catch(() => {}));
     }
-    // Scheduled runs started at launch, before this listener existed.
-    for (const j of get().jobs) if (j.last_run && get().running[j.id]) announceScheduled(get().jobs, j.last_run);
+    await get().refresh();
+    // Runs started at launch (a scheduled one), before this listener
+    // existed: the jobs tray follows them too.
+    set((s) => {
+      const started = get().jobs.flatMap((j) => (j.last_run?.status === "running" && s.running[j.id] && !s.runs[j.id] ? [j.last_run] : []));
+      if (!started.length) return {};
+      return {
+        runs: { ...s.runs, ...Object.fromEntries(started.map((r) => [r.job_id, r])) },
+        seen: { ...s.seen, ...Object.fromEntries(started.map((r) => [r.id, true as const])) },
+      };
+    });
   },
   open: (id, name) => {
     const st = useStore.getState();
@@ -159,6 +216,25 @@ export const useJobs = create<JobsState>((set, get) => ({
     if (existing) return st.setActiveTab(existing.id);
     st.newTab({ title: name, sql: "", connection_id: null, job_id: id });
   },
+  openRun: async (jobId, runId) => {
+    if (!get().jobs.some((j) => j.id === jobId)) {
+      try {
+        await get().refresh();
+      } catch (e) {
+        return useStore.getState().toast(`The job run couldn't be opened: ${toError(e).message}`, "error");
+      }
+    }
+    const job = get().jobs.find((j) => j.id === jobId);
+    if (!job) return useStore.getState().toast("The job of that notification was deleted", "info");
+    set((s) => ({ shownRun: { ...s.shownRun, [jobId]: runId } }));
+    get().open(jobId, job.name);
+  },
+  runShown: (jobId) =>
+    set((s) => {
+      if (!(jobId in s.shownRun)) return {};
+      const { [jobId]: _, ...rest } = s.shownRun;
+      return { shownRun: rest };
+    }),
   create: async () => {
     const st = useStore.getState();
     try {
@@ -270,9 +346,70 @@ export const useJobs = create<JobsState>((set, get) => ({
     }
   },
   cancel: async (id) => {
-    await api.cancelJob(id).catch(() => false);
+    // The background runner's run (another process) is asked to stop: it does on its next heartbeat.
+    const away = get().elsewhere[id] && !get().running[id];
+    const ok = await api.cancelJob(id).catch(() => false);
+    if (away) useStore.getState().toast(ok ? "Asked the background runner to stop this run: it stops within a few seconds" : "The run had already ended", "info");
+    // The runner stops within a few seconds: look again then, so Stop goes away without waiting for the 30 s refresh.
+    if (away && ok) for (const ms of [3_000, 8_000]) setTimeout(() => void get().refresh().catch(() => {}), ms);
   },
   cancelStep: async (id, nodeId) => {
-    await api.cancelJobStep(id, nodeId).catch(() => false);
+    const toast = useStore.getState().toast;
+    // The background runner's run (another process) is asked to stop the step: it does on its next heartbeat.
+    const away = get().elsewhere[id] && !get().running[id];
+    try {
+      const ok = await api.cancelJobStep(id, nodeId);
+      if (away) {
+        toast(ok ? "Asked the background runner to stop this step: it stops within a few seconds" : "The step isn't running (it ended, or hasn't started)", "info");
+        if (ok) for (const ms of [3_000, 8_000]) setTimeout(() => void get().refresh().catch(() => {}), ms);
+      } else if (!ok) toast("The step wasn't stopped: it had already ended", "info");
+    } catch (e) {
+      toast(`The step couldn't be stopped: ${toError(e).message}`, "error");
+    }
   },
 }));
+
+/**
+ * A "job-run" event: the run's latest state. Keeps the runs seen running
+ * (the activity bar follows them), brings the bar back for new work and
+ * for a hidden run that fails, tells on the desktop when one ends while
+ * the window isn't focused, and toasts what the bar doesn't show.
+ */
+export function runEvent({ job_id, run }: { job_id: string; run: JobRun }) {
+  const key = `run:${run.id}`;
+  const before = useJobs.getState();
+  const isNew = run.status === "running" && !before.seen[run.id];
+  // Ended: its key leaves the hidden ones (the outcome is kept or dismissed below).
+  const wasHidden = run.status !== "running" ? useActivity.getState().ended(key) : !!useActivity.getState().hidden[key];
+  // Its job's tab is shown: the tab tells how it ended, the bar needn't.
+  const st = useStore.getState();
+  const inView = st.tabs.find((t) => t.id === st.activeTabId)?.job_id === job_id;
+  useJobs.setState((s) => ({
+    runs: { ...s.runs, [job_id]: run },
+    running: { ...s.running, [job_id]: run.status === "running" },
+    ...(isNew ? { seen: { ...s.seen, [run.id]: true as const } } : {}),
+    ...(run.status !== "running" && (inView || (wasHidden && run.status !== "error")) ? { barDismissed: { ...s.barDismissed, [run.id]: true as const } } : {}),
+  }));
+  const seen = !!useJobs.getState().seen[run.id];
+  // Hidden and done without a failure: a short toast, not the bar again.
+  if (wasHidden && !inView && (run.status === "success" || run.status === "cancelled")) {
+    const name = useJobs.getState().jobs.find((j) => j.id === job_id)?.name ?? "A job";
+    useStore.getState().toast(`Job "${name}": ${runLine(run, Date.now())}`, run.status === "success" ? "success" : "info");
+  }
+  if (run.status !== "running" && seen && !told.has(run.id)) {
+    told.add(run.id);
+    notifyIfAway(useJobs.getState().jobs, run, typeof document === "undefined" || document.hasFocus());
+  }
+  if (run.status !== "running") {
+    // Tell what a step did that the user didn't set up by hand (a created table).
+    if (!noticed.has(run.id)) {
+      noticed.add(run.id);
+      for (const n of run.nodes) for (const msg of n.notices ?? []) if (msg.startsWith("Created table")) useStore.getState().toast(`${n.name}: ${msg}`, "info");
+    }
+    // Next run time and last status in the list.
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => void useJobs.getState().refresh().catch(() => {}), 200);
+    const failed = failureToast(useJobs.getState().jobs, run, seen);
+    if (failed) useStore.getState().toast(failed, "error");
+  }
+}

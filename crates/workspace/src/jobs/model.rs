@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
-use super::{JobEdge, JobNode, JobSchedule, NodeRunSummary};
+use super::{JobEdge, JobNode, JobSchedule, NodeRunSummary, RunLimits};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
@@ -29,6 +29,10 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub param_set: Option<String>,
+    /// Time limits, retries and steps at once of its runs.
+    #[serde(default, skip_serializing_if = "RunLimits::is_default")]
+    #[ts(as = "Option<RunLimits>", optional)]
+    pub limits: RunLimits,
     #[serde(default)]
     #[ts(as = "f64")]
     pub created_at: i64,
@@ -40,8 +44,16 @@ pub struct Job {
 impl Job {
     /// Time the next scheduled run is counted from: the last scheduled
     /// start, or the last edit (turning a schedule on doesn't run at once).
+    /// Never later than now: a mark made while the computer's clock was
+    /// ahead (then corrected) would hold the schedule until real time
+    /// caught up, possibly years.
     pub fn schedule_base(&self) -> i64 {
-        self.last_scheduled_at.unwrap_or(self.updated_at).max(self.updated_at)
+        self.schedule_base_at(crate::now_ms())
+    }
+
+    /// [`Self::schedule_base`] as of `now` (ms).
+    pub fn schedule_base_at(&self, now: i64) -> i64 {
+        self.last_scheduled_at.unwrap_or(self.updated_at).max(self.updated_at).min(now)
     }
 }
 
@@ -78,8 +90,9 @@ pub struct JobRun {
     #[ts(as = "f64")]
     pub id: i64,
     pub job_id: String,
-    /// "manual", "schedule" or "ai" (the assistant, after approval).
-    #[ts(type = "\"manual\" | \"schedule\" | \"ai\" | \"resume\" | \"background\" | \"cli\"")]
+    /// "manual", "schedule" or "ai" (the assistant, after approval), …, or
+    /// "after:<job name>" (started when that job succeeded).
+    #[ts(type = "\"manual\" | \"schedule\" | \"ai\" | \"resume\" | \"background\" | \"cli\" | `after:${string}`")]
     pub trigger: String,
     #[ts(as = "f64")]
     pub started_at: i64,
@@ -94,6 +107,12 @@ pub struct JobRun {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[ts(as = "Option<BTreeMap<String, databrain_connector_core::sql::ParamValue>>", optional)]
     pub params: BTreeMap<String, databrain_connector_core::sql::ParamValue>,
+    /// Every step runs under the AI rules (`Origin::Ai`) though the trigger
+    /// isn't `ai`: a "run after" start from a run the assistant started
+    /// (or from such a run, in turn).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub ai: bool,
 }
 
 /// Output names are SQL identifiers (`results.<name>`), same rules as
@@ -119,7 +138,7 @@ pub struct StepOwner {
 impl StepOwner {
     /// Run key of the step (`RunRequest.tab_id` of its runs).
     pub fn tab(&self) -> String {
-        format!("job:{}:{}", self.job_id, self.node_id)
+        crate::SessionRole::JobStep { job: self.job_id.clone(), node: self.node_id.clone() }.key()
     }
     pub fn describe(&self) -> String {
         format!("step \"{}\" of job \"{}\"", self.step, self.job_name)
@@ -151,4 +170,40 @@ pub fn topo_order(job: &Job) -> std::result::Result<Vec<String>, Vec<String>> {
         }
     }
     if out.len() == ids.len() { Ok(out) } else { Err(ids.iter().filter(|i| !out.iter().any(|o| o == *i)).map(|s| s.to_string()).collect()) }
+}
+
+/// An incremental step's mark ([`JobNode::incremental_column`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct Watermark {
+    /// The column it was taken from.
+    pub column: String,
+    /// Its largest value then, as the grid shows it.
+    pub value: String,
+    /// The column's type, which the value is written back into SQL as
+    /// (`text`, `integer`, `timestamptz`…: see
+    /// `databrain_connector_core::sql::MarkType`); `None` for marks without
+    /// one (written as a parameter is).
+    #[serde(default)]
+    #[ts(optional)]
+    pub value_type: Option<String>,
+    /// The run that set it.
+    #[ts(as = "Option<f64>")]
+    pub run_id: Option<i64>,
+    #[ts(as = "f64")]
+    pub updated_at: i64,
+}
+
+/// A mark an incremental step took while a step after it didn't succeed
+/// ([`crate::Workspace::job_watermark_pending`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingMark {
+    pub column: String,
+    pub value: String,
+    pub value_type: Option<String>,
+    /// The run that took it.
+    pub run_id: Option<i64>,
+    /// When the step took it (its rows were read then): a step after it
+    /// that succeeded since has those rows.
+    pub taken_at: i64,
 }

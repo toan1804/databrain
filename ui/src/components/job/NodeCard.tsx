@@ -1,6 +1,6 @@
 // A step on the job canvas: name, action, connection, status, link handle.
 import { type PointerEvent as ReactPointerEvent } from "react";
-import { FileDown, ArrowDownToLine, Database, Square } from "lucide-react";
+import { AlertTriangle, FileDown, ArrowDownToLine, Database, Square } from "lucide-react";
 import type { JobNode, NodeRunSummary } from "../../lib/types";
 import { NODE_H, NODE_W } from "../../lib/jobGraph";
 import { useStore } from "../../store";
@@ -32,6 +32,8 @@ export function NodeCard({
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
   const conn = useStore((s) => s.connections.find((c) => c.id === node.connection_id));
+  // A connection set on the step and no longer saved (once the list is known).
+  const connGone = useStore((s) => s.connections.length > 0 && !!node.connection_id && !s.connections.some((c) => c.id === node.connection_id));
   const target = useStore((s) => s.connections.find((c) => c.id === node.target_connection_id));
   const tone =
     status?.status === "error" ? "border-danger/70" : status?.status === "running" ? "border-accent" : status?.status === "success" ? "border-success/60" : "border-line";
@@ -68,6 +70,8 @@ export function NodeCard({
             DuckDB → {target?.name ?? "choose a connection"}
             {node.target_table ? `.${node.target_table}` : ""}
           </span>
+        ) : node.kind === "query" && connGone ? (
+          <span className="truncate text-danger">Connection deleted: choose one</span>
         ) : conn && !isResults(conn) ? (
           <>
             <ConnDot color={conn.color} />
@@ -85,7 +89,13 @@ export function NodeCard({
       <div className={`mt-auto flex min-w-0 items-center gap-1 text-[10.5px] ${status?.status === "error" ? "text-danger" : "text-muted"}`} title={status?.error ?? undefined}>
         <StatusIcon status={status?.status} />
         <span className="min-w-0 flex-1 truncate">{node.sql.trim() || node.kind !== "query" ? statusText(status) : "No SQL yet"}</span>
-        {status?.status === "running" && (
+        {/* Loaded, but by INSERTs where a bulk load could have: why is in the step's panel. */}
+        {!!status?.warnings?.length && status.status !== "running" && (
+          <span title={status.warnings.join("\n")} aria-label="Loaded by INSERTs, not in bulk" className="shrink-0 text-warning">
+            <AlertTriangle size={11} />
+          </span>
+        )}
+        {(status?.status === "running" || status?.status === "waiting") && (
           <button
             type="button"
             className="shrink-0 rounded px-1 text-danger hover:bg-danger/10"

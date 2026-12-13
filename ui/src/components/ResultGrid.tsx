@@ -18,11 +18,11 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ArrowDown, ArrowDownLeft, ArrowUp, ArrowUpRight, Ban, Braces, Copy, Filter, FilterX, Rows3, Trash2, Undo2, X } from "lucide-react";
 import { api, toError } from "../lib/api";
 import type { ColumnMeta, EditTarget, ExportFormat, ResultInfo, ResultLink, ViewSpec } from "../lib/types";
-import { addRow, removeNewRow, revertRows, setCell, setNewCell, toggleDelete, type PendingEdits } from "../lib/gridEdits";
+import { addRow, editCount, removeNewRow, revertRows, setCell, setNewCell, toggleDelete, type PendingEdits } from "../lib/gridEdits";
 import { pageRange, toggleSort, upsertFilter } from "../lib/util";
 import { columnTypeInfo, engineName } from "../lib/columnType";
 import { useStore } from "../store";
-import { MenuItem, MenuSeparator, Popover } from "./ui";
+import { MenuItem, MenuSeparator, Popover, SubMenu } from "./ui";
 import type { FocusedCell } from "./ValuePanel";
 import { kbd } from "../lib/platform";
 
@@ -100,7 +100,7 @@ const PREVIEW_CHARS = 1000;
  * CLOBs, which are cut first so huge texts stay cheap to draw). The full
  * value stays in the cell's data: double-click / Enter or copy shows it.
  */
-function cellPreview(v: string): string {
+export function cellPreview(v: string): string {
   const head = v.length > PREVIEW_CHARS ? v.slice(0, PREVIEW_CHARS) + "…" : v;
   return head.replace(/\r\n|\r|\n/g, "↵");
 }
@@ -110,6 +110,18 @@ function estimateWidth(name: string, sample: (string | null)[]): number {
   for (const v of sample) if (v) chars = Math.max(chars, Math.min(v.length, 60));
   return Math.max(70, Math.min(420, Math.round(chars * 7.6 + 24)));
 }
+
+/**
+ * Whether a copy is one value (copied as it is) or several cells (copied
+ * spreadsheet-safe). No columns listed means all of them, a whole row:
+ * one value only when the result has a single column.
+ */
+export function isOneCell(rows: number, cols: number[], columnCount: number): boolean {
+  return rows === 1 && (cols.length === 1 || (cols.length === 0 && columnCount === 1));
+}
+
+/** Rows the backend copies at most (`MAX_COPY_ROWS` in crates/app/src/api/mod.rs). */
+const MAX_COPY_ROWS = 100_000;
 
 export interface GridHandle {
   scrollToCell: (col: number, row: number) => void;
@@ -123,7 +135,10 @@ interface Props {
   view: ViewSpec;
   onViewChange: (v: ViewSpec) => void;
   onHeaderMenu: (col: number, x: number, y: number) => void;
-  onViewRows: (n: number) => void;
+  /** Rows in the view, and for a sort or filter of a result on disk the first rows it applies to. */
+  onViewRows: (n: number, windowRows: number | null) => void;
+  /** Rows of the plain result loaded so far (the furthest page read). */
+  onLoadedRows?: (n: number) => void;
   findMatches: { row: number; col: number }[];
   findCurrent: number;
   dialect: string | undefined;
@@ -146,7 +161,7 @@ const DELETED_BG = "rgba(239, 68, 68, 0.14)";
 const NEW_BG = "rgba(34, 197, 94, 0.12)";
 
 export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
-  { info, view, onViewChange, onHeaderMenu, onViewRows, findMatches, findCurrent, dialect, onSelectionRange, onTranspose, edit, onOpenRelated, onFocusCell, onViewValue },
+  { info, view, onViewChange, onHeaderMenu, onViewRows, onLoadedRows, findMatches, findCurrent, dialect, onSelectionRange, onTranspose, edit, onOpenRelated, onFocusCell, onViewValue },
   ref,
 ) {
   const theme = useGridTheme();
@@ -160,6 +175,8 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
   const visible = useRef<Rectangle>({ x: 0, y: 0, width: 10, height: 40 });
   const [version, setVersion] = useState(0);
   const [rows, setRows] = useState(0);
+  /** A page could not be read: shown over the grid with Retry (nothing else asks again: with no rows yet, nothing scrolls). */
+  const [pageError, setPageError] = useState<string | null>(null);
   const [widths, setWidths] = useState<Record<number, number>>({});
   const [selection, setSelection] = useState<GridSelection>({
     columns: CompactSelection.empty(),
@@ -194,7 +211,8 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
         pages.current.set(p, page.rows);
         pageIds.current.set(p, page.row_ids);
         setRows(page.view_rows);
-        onViewRows(page.view_rows);
+        onViewRows(page.view_rows, page.window_rows);
+        if (!view.sort.length && !view.filters.length && !view.quick_filter) onLoadedRows?.(p * PAGE + page.rows.length);
         if (!autoSized.current && p === 0) {
           autoSized.current = true;
           const w: Record<number, number> = {};
@@ -204,14 +222,23 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
           setWidths((old) => ({ ...w, ...old }));
         }
         setVersion((v) => v + 1);
+        setPageError(null);
       } catch (e) {
-        if (gen === generation.current) toast(toError(e).message, "error");
+        if (gen === generation.current) setPageError(toError(e).message);
       } finally {
         inflight.current.delete(p);
       }
     },
-    [info.id, info.columns, view, onViewRows, toast],
+    [info.id, info.columns, view, onViewRows, onLoadedRows],
   );
+
+  /** Read again what failed: the first page and the pages in view. */
+  const retryPages = () => {
+    setPageError(null);
+    const r = visible.current;
+    void fetchPage(0);
+    for (const p of pageRange(r.y, r.height, PAGE, Math.max(rows, storedTotal()))) if (p !== 0) void fetchPage(p);
+  };
 
   // Read when the view changes; a growing total must not reset the cache.
   const storedTotal = useEvent(() => info.total_rows);
@@ -221,6 +248,7 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
     pages.current.clear();
     pageIds.current.clear();
     inflight.current.clear();
+    setPageError(null);
     const r = visible.current;
     void fetchPage(0);
     // Row count of the new view is unknown until page 0 arrives; clamp to the stored total.
@@ -340,11 +368,54 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
     edit.onEdits(setCell(edit.edits, who.id, who.key, col, original, value));
   };
 
-  /** View rows of the selection (or the focused cell's row). */
+  /**
+   * View rows of the selection (or the focused cell's row): exactly the
+   * rows picked, not what lies between them (Cmd-click picks rows apart).
+   */
   const selectedRows = (): number[] => {
+    if (selection.rows.length > 0) return selection.rows.toArray();
+    const cur = selection.current;
+    // Every block selected (Cmd/Ctrl-drag adds blocks), not only the last one.
+    if (cur && cur.rangeStack.length > 0 && selection.columns.length === 0) {
+      const all = new Set<number>();
+      for (const b of [cur.range, ...cur.rangeStack]) for (let i = 0; i < b.height; i++) all.add(b.y + i);
+      return [...all].sort((a, b) => a - b);
+    }
     const r = selectedRange();
     if (!r) return [];
-    return Array.from({ length: Math.min(r.limit, 10_000) }, (_, i) => r.offset + i);
+    return Array.from({ length: r.limit }, (_, i) => r.offset + i);
+  };
+
+  /**
+   * What one range can't say: rows picked apart from each other, or several
+   * blocks of cells. Copy and Transpose take one block; acting on only the
+   * last block, or on what lies between, would not be what was selected.
+   */
+  const rowsApart = useCallback((): boolean => {
+    const n = selection.rows.length;
+    if (n > 1 && selection.rows.last()! - selection.rows.first()! + 1 !== n) return true;
+    return n === 0 && selection.columns.length === 0 && (selection.current?.rangeStack.length ?? 0) > 0;
+  }, [selection]);
+
+  /**
+   * The selected rows for an action that changes them, or null (with the
+   * reason shown) when it can't act on all of them: a row whose page was
+   * never loaded has no key here, and silently leaving it out would look
+   * as if the whole selection was done.
+   */
+  const rowsToChange = (what: string): { id: number; key: (string | null)[] }[] | null => {
+    const picked = selectedRows().filter((r) => r < rows);
+    if (picked.length > 10_000) {
+      toast(`${picked.length.toLocaleString()} rows are selected: ${what} at most 10,000 at a time`, "error");
+      return null;
+    }
+    const who = picked.map(rowIdentity);
+    const missing = who.filter((x) => !x).length;
+    if (missing > 0) {
+      toast(`${missing.toLocaleString()} of the selected rows aren't loaded yet (scroll through them first): nothing was changed`, "error");
+      return null;
+    }
+    return who as { id: number; key: (string | null)[] }[];
   };
 
   const highlights = useMemo<Highlight[]>(() => {
@@ -390,23 +461,40 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
   const copy = useCallback(
     async (format: ExportFormat, header: boolean, range = selectedRange()) => {
       if (!range) return;
+      // A range is first-to-last: rows picked apart would copy what lies between them too.
+      if (rowsApart()) {
+        toast("The selection is not one block (rows apart, or several blocks): select one block to copy", "error");
+        return;
+      }
       try {
-        const text = await api.copyRows(info.id, view, range.offset, range.limit, {
+        // What is really copied: the rows there are, up to the clipboard cap.
+        const n = Math.max(0, Math.min(range.limit, rows - range.offset, MAX_COPY_ROWS));
+        const oneCell = isOneCell(n, range.cols, info.columns.length);
+        const text = await api.copyRows(info.id, view, range.offset, n, {
           format,
           header,
           columns: range.cols,
           table_name: "result",
           dialect: (dialect as never) ?? null,
+          // Several cells go to a spreadsheet: a value like `=HYPERLINK(…)` must
+          // paste as text, not run as a formula. One cell is copied as it is.
+          excel_safe: (format === "tsv" || format === "csv") && !oneCell,
         });
         // Single value without header: copy the raw value without a newline.
         await writeText(!header && format === "tsv" ? text.replace(/\n$/, "") : text);
-        const n = range.limit;
-        toast(`Copied ${n.toLocaleString()} row${n === 1 ? "" : "s"}`, "success");
+        const capped = Math.min(range.limit, rows - range.offset) > n;
+        const pending = edit && editCount(edit.edits) > 0 ? " (as saved: changes not saved yet are not in it)" : "";
+        toast(
+          capped
+            ? `Copied the first ${n.toLocaleString()} of ${Math.min(range.limit, rows - range.offset).toLocaleString()} rows (the clipboard limit); export the result for all of them${pending}`
+            : `Copied ${n.toLocaleString()} row${n === 1 ? "" : "s"}${pending}`,
+          capped || pending ? "info" : "success",
+        );
       } catch (e) {
         toast(toError(e).message, "error");
       }
     },
-    [info.id, view, dialect, selectedRange, toast],
+    [info.id, info.columns.length, view, dialect, selectedRange, rowsApart, toast, rows, edit],
   );
 
   const editCellNow = useEvent((col: number, row: number, value: string | null) => editCell(col, row, value));
@@ -478,6 +566,14 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
         }
       }}
     >
+      {pageError && (
+        <div role="alert" className="absolute inset-x-0 top-9 z-10 mx-auto flex w-fit max-w-[90%] items-center gap-2 rounded-md border border-danger/50 bg-panel px-3 py-1.5 text-[12px] shadow">
+          <span className="text-danger">Rows could not be read: {pageError}</span>
+          <button className="btn-ghost py-0.5" onClick={retryPages}>
+            Retry
+          </button>
+        </div>
+      )}
       <DataEditor
         ref={gridRef}
         width="100%"
@@ -486,6 +582,10 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
         columns={columns}
         rows={rows + (edit ? edit.edits.inserts.length : 0)}
         getCellContent={getCellContent}
+        // Delete/Backspace on a selection would write '' into every editable
+        // cell of it (glide's default): an edit is typed into a cell, and a
+        // row is deleted from its menu.
+        onDelete={() => false}
         onCellEdited={
           edit
             ? ([col, row], v) => {
@@ -529,13 +629,11 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
         }}
         onCellContextMenu={(cell, e) => {
           e.preventDefault();
-          const inSel =
-            selection.current &&
-            cell[0] >= selection.current.range.x &&
-            cell[0] < selection.current.range.x + selection.current.range.width &&
-            cell[1] >= selection.current.range.y &&
-            cell[1] < selection.current.range.y + selection.current.range.height;
-          if (!inSel && !selection.rows.hasIndex(cell[1])) {
+          // In any block of the selection (Cmd/Ctrl-drag adds blocks), a selected row or a selected column: kept.
+          const inside = (r: Rectangle) => cell[0] >= r.x && cell[0] < r.x + r.width && cell[1] >= r.y && cell[1] < r.y + r.height;
+          const cur = selection.current;
+          const inSel = !!cur && (inside(cur.range) || cur.rangeStack.some(inside));
+          if (!inSel && !selection.rows.hasIndex(cell[1]) && !selection.columns.hasIndex(cell[0])) {
             setSelection({
               columns: CompactSelection.empty(),
               rows: CompactSelection.empty(),
@@ -572,131 +670,138 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
       )}
       {menu && (
         <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-60">
-          <MenuItem
-            icon={<Copy size={13} />}
-            label="Copy"
-            hint={kbd("⌘C")}
-            onClick={() => {
-              setMenu(null);
-              void copy("tsv", false);
-            }}
-          />
-          <MenuItem
-            icon={<Copy size={13} />}
-            label="Copy with headers"
-            hint={kbd("⇧⌘C")}
-            onClick={() => {
-              setMenu(null);
-              void copy("tsv", true);
-            }}
-          />
-          <MenuItem icon={<Copy size={13} />} label="Copy as CSV" onClick={() => { setMenu(null); void copy("csv", true); }} />
-          <MenuItem icon={<Copy size={13} />} label="Copy as JSON" onClick={() => { setMenu(null); void copy("json", false); }} />
-          <MenuItem icon={<Copy size={13} />} label="Copy as Markdown" onClick={() => { setMenu(null); void copy("markdown", true); }} />
-          <MenuItem icon={<Copy size={13} />} label="Copy as SQL INSERT" onClick={() => { setMenu(null); void copy("sql_insert", false); }} />
-          {onViewValue && (
-            <MenuItem icon={<Braces size={13} />} label="View value" hint={kbd("⇧Space")} onClick={() => { setMenu(null); onViewValue(); }} />
-          )}
-          {onTranspose && (
+          <div role="group" aria-label="Cell actions">
             <MenuItem
-              icon={<Rows3 size={13} />}
-              label="Transpose selected rows"
+              icon={<Copy size={13} />}
+              label="Copy"
+              hint={kbd("⌘C")}
               onClick={() => {
                 setMenu(null);
-                const r = selectedRange();
-                if (r) onTranspose({ cols: r.cols, offset: r.offset, limit: r.limit });
+                void copy("tsv", false);
               }}
             />
-          )}
-          {edit && (
-            <>
-              <MenuSeparator />
-              {edit.target.columns[menu.cell[0]] != null && (
-                <MenuItem
-                  icon={<Ban size={13} />}
-                  label="Set to NULL"
-                  onClick={() => {
-                    setMenu(null);
-                    editCell(menu.cell[0], menu.cell[1], null);
-                  }}
-                />
-              )}
-              {menu.cell[1] >= rows ? (
-                <MenuItem
-                  icon={<Trash2 size={13} />}
-                  label="Remove new row"
-                  onClick={() => {
-                    setMenu(null);
-                    edit.onEdits(removeNewRow(edit.edits, menu.cell[1] - rows));
-                  }}
-                />
-              ) : (
-                <>
+            <MenuItem
+              icon={<Copy size={13} />}
+              label="Copy with headers"
+              hint={kbd("⇧⌘C")}
+              onClick={() => {
+                setMenu(null);
+                void copy("tsv", true);
+              }}
+            />
+            <SubMenu icon={<Copy size={13} />} label="Copy as">
+              <MenuItem label="CSV" onClick={() => { setMenu(null); void copy("csv", true); }} />
+              <MenuItem label="JSON" onClick={() => { setMenu(null); void copy("json", false); }} />
+              <MenuItem label="Markdown" onClick={() => { setMenu(null); void copy("markdown", true); }} />
+              <MenuItem label="SQL INSERT" onClick={() => { setMenu(null); void copy("sql_insert", false); }} />
+            </SubMenu>
+            {onViewValue && (
+              <MenuItem icon={<Braces size={13} />} label="View value" hint={kbd("⇧Space")} onClick={() => { setMenu(null); onViewValue(); }} />
+            )}
+            {onTranspose && (
+              <MenuItem
+                icon={<Rows3 size={13} />}
+                label="Transpose selected rows"
+                onClick={() => {
+                  setMenu(null);
+                  const r = selectedRange();
+                  if (rowsApart()) toast("The selection is not one block (rows apart, or several blocks): select one block to transpose", "error");
+                  else if (r) onTranspose({ cols: r.cols, offset: r.offset, limit: r.limit });
+                }}
+              />
+            )}
+            {edit && (
+              <>
+                <MenuSeparator />
+                {edit.target.columns[menu.cell[0]] != null && (
+                  <MenuItem
+                    icon={<Ban size={13} />}
+                    label="Set to NULL"
+                    onClick={() => {
+                      setMenu(null);
+                      editCell(menu.cell[0], menu.cell[1], null);
+                    }}
+                  />
+                )}
+                {menu.cell[1] >= rows ? (
                   <MenuItem
                     icon={<Trash2 size={13} />}
-                    label="Delete / undelete row(s)"
+                    label="Remove new row"
                     onClick={() => {
                       setMenu(null);
-                      const who = selectedRows().filter((r) => r < rows).map(rowIdentity).filter((x): x is { id: number; key: (string | null)[] } => !!x);
-                      edit.onEdits(toggleDelete(edit.edits, who));
+                      edit.onEdits(removeNewRow(edit.edits, menu.cell[1] - rows));
                     }}
                   />
-                  <MenuItem
-                    icon={<Undo2 size={13} />}
-                    label="Revert row changes"
-                    onClick={() => {
-                      setMenu(null);
-                      const ids = selectedRows().map((r) => rowIdentity(r)?.id).filter((x): x is number => x !== undefined);
-                      edit.onEdits(revertRows(edit.edits, ids));
-                    }}
-                  />
-                </>
-              )}
-            </>
-          )}
-          {onOpenRelated && links && links.length > 0 && (
-            <>
-              <MenuSeparator />
-              {[...links]
-                // Keys through the clicked column first.
-                .sort((a, b) => Number(b.columns.includes(menu.cell[0])) - Number(a.columns.includes(menu.cell[0])))
-                .slice(0, 10)
-                .map((l, i) => (
-                  <MenuItem
-                    key={i}
-                    icon={l.direction === "parent" ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
-                    label={l.direction === "parent" ? `Open referenced ${l.table}` : `Rows in ${l.table} referencing this`}
-                    hint={l.direction === "parent" ? info.columns.filter((_, c) => l.columns.includes(c)).map((c) => c.name).join(", ") : l.target_columns.join(", ")}
-                    onClick={() => {
-                      setMenu(null);
-                      const vals = selectedRows()
-                        .filter((r) => r < rows)
-                        .map((r) => pages.current.get(Math.floor(r / PAGE))?.[r % PAGE])
-                        .filter((r): r is (string | null)[] => !!r)
-                        .map((r) => l.columns.map((c) => r[c] ?? null));
-                      onOpenRelated(l, vals);
-                    }}
-                  />
-                ))}
-            </>
-          )}
-          <MenuSeparator />
-          <MenuItem icon={<Filter size={13} />} label="Filter: equals this value" onClick={() => { setMenu(null); filterBy(menu.cell, "equals"); }} />
-          <MenuItem icon={<FilterX size={13} />} label="Filter: not this value" onClick={() => { setMenu(null); filterBy(menu.cell, "not_equals"); }} />
-          <MenuItem icon={<Ban size={13} />} label="Filter: is NULL" onClick={() => { setMenu(null); filterBy(menu.cell, "is_null"); }} />
-          <MenuSeparator />
-          <MenuItem icon={<ArrowUp size={13} />} label="Sort ascending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: false }] }); }} />
-          <MenuItem icon={<ArrowDown size={13} />} label="Sort descending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: true }] }); }} />
-          {(view.sort.length > 0 || view.filters.length > 0) && (
-            <MenuItem
-              icon={<X size={13} />}
-              label="Clear sort & filters"
-              onClick={() => {
-                setMenu(null);
-                onViewChange({ ...view, sort: [], filters: [] });
-              }}
-            />
-          )}
+                ) : (
+                  <>
+                    <MenuItem
+                      icon={<Trash2 size={13} />}
+                      label="Delete / undelete row(s)"
+                      onClick={() => {
+                        setMenu(null);
+                        const who = rowsToChange("delete");
+                        if (who) edit.onEdits(toggleDelete(edit.edits, who));
+                      }}
+                    />
+                    <MenuItem
+                      icon={<Undo2 size={13} />}
+                      label="Revert row changes"
+                      onClick={() => {
+                        setMenu(null);
+                        const who = rowsToChange("revert");
+                        if (who) edit.onEdits(revertRows(edit.edits, who.map((x) => x.id)));
+                      }}
+                    />
+                  </>
+                )}
+              </>
+            )}
+            {onOpenRelated && links && links.length > 0 && (
+              <>
+                <MenuSeparator />
+                <SubMenu icon={<ArrowUpRight size={13} />} label="Related rows">
+                  {[...links]
+                    // Keys through the clicked column first.
+                    .sort((a, b) => Number(b.columns.includes(menu.cell[0])) - Number(a.columns.includes(menu.cell[0])))
+                    .slice(0, 10)
+                    .map((l, i) => (
+                      <MenuItem
+                        key={i}
+                        icon={l.direction === "parent" ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
+                        label={l.direction === "parent" ? `Open referenced ${l.table}` : `Rows in ${l.table} referencing this`}
+                        hint={l.direction === "parent" ? info.columns.filter((_, c) => l.columns.includes(c)).map((c) => c.name).join(", ") : l.target_columns.join(", ")}
+                        onClick={() => {
+                          setMenu(null);
+                          const vals = selectedRows()
+                            .filter((r) => r < rows)
+                            .map((r) => pages.current.get(Math.floor(r / PAGE))?.[r % PAGE])
+                            .filter((r): r is (string | null)[] => !!r)
+                            .map((r) => l.columns.map((c) => r[c] ?? null));
+                          onOpenRelated(l, vals);
+                        }}
+                      />
+                    ))}
+                </SubMenu>
+              </>
+            )}
+            <MenuSeparator />
+            <MenuItem icon={<Filter size={13} />} label="Filter: equals this value" onClick={() => { setMenu(null); filterBy(menu.cell, "equals"); }} />
+            <MenuItem icon={<FilterX size={13} />} label="Filter: not this value" onClick={() => { setMenu(null); filterBy(menu.cell, "not_equals"); }} />
+            <MenuItem icon={<Ban size={13} />} label="Filter: is NULL" onClick={() => { setMenu(null); filterBy(menu.cell, "is_null"); }} />
+            <MenuSeparator />
+            <MenuItem icon={<ArrowUp size={13} />} label="Sort ascending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: false }] }); }} />
+            <MenuItem icon={<ArrowDown size={13} />} label="Sort descending" onClick={() => { setMenu(null); onViewChange({ ...view, sort: [{ column: menu.cell[0], descending: true }] }); }} />
+            {(view.sort.length > 0 || view.filters.length > 0) && (
+              <MenuItem
+                icon={<X size={13} />}
+                label="Clear sort & filters"
+                onClick={() => {
+                  setMenu(null);
+                  onViewChange({ ...view, sort: [], filters: [] });
+                }}
+              />
+            )}
+          </div>
         </Popover>
       )}
     </div>

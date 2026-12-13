@@ -2,7 +2,7 @@ use databrain_connector_core::{ConnectionConfig, ConnectorError, ConnectorKind, 
 
 use crate::engine::load_extension;
 use crate::error::map_err;
-use crate::excel::{excel_scan, excel_sources_with};
+use crate::excel::{ExcelSource, excel_scan, excel_sources_with};
 
 /// How a file is read, from its extension (or directory layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +51,24 @@ fn delimiter_of(path: &str) -> Option<&'static str> {
     }
 }
 
+/// DuckDB's `compression` option for a compressed file whose extension it
+/// won't see (it knows `.gz` and `.zst` in lower case only: `A.CSV.GZ`).
+fn compression_of(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    let c = if lower.ends_with(".gz") {
+        "gzip"
+    } else if lower.ends_with(".zst") {
+        "zstd"
+    } else {
+        return None;
+    };
+    (!path.ends_with(".gz") && !path.ends_with(".zst")).then_some(c)
+}
+
 /// SQL expression that reads the file (used in views and suggestions).
 pub fn scan_expr(path: &str, format: FileFormat) -> String {
     let lit = quote_literal(path);
+    let comp = compression_of(path).map(|c| format!(", compression = '{c}'")).unwrap_or_default();
     let dir_glob = || {
         let base = path.trim_end_matches(['/', '\\']);
         quote_literal(&format!("{base}/**/*.parquet"))
@@ -62,12 +77,12 @@ pub fn scan_expr(path: &str, format: FileFormat) -> String {
         // DuckDB's sniffer guesses the delimiter, and picks `,` for a TSV
         // whose values contain commas: the extension says which it is.
         FileFormat::Csv => match delimiter_of(path) {
-            Some(d) => format!("read_csv({lit}, delim = '{d}')"),
-            None => format!("read_csv({lit})"),
+            Some(d) => format!("read_csv({lit}, delim = '{d}'{comp})"),
+            None => format!("read_csv({lit}{comp})"),
         },
         FileFormat::Parquet if std::path::Path::new(path).is_dir() => format!("read_parquet({}, hive_partitioning = true)", dir_glob()),
         FileFormat::Parquet => format!("read_parquet({lit})"),
-        FileFormat::Json => format!("read_json_auto({lit})"),
+        FileFormat::Json => format!("read_json_auto({lit}{comp})"),
         FileFormat::Excel => format!("read_xlsx({lit})"),
         FileFormat::Delta => format!("delta_scan({lit})"),
         FileFormat::Iceberg => format!("iceberg_scan({lit}, allow_moved_paths = true)"),
@@ -104,13 +119,57 @@ pub(crate) fn files_of(cfg: &ConnectionConfig) -> Vec<String> {
     cfg.opt("files").map(|f| f.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default()
 }
 
-/// Create `files.<name>` views over attached files. Unreadable files are
-/// skipped with a comment on the view list rather than failing the connection.
+/// The catalog the attached files' views live in: an in-memory database
+/// attached to the instance, so they are never written into the user's
+/// database (a read-only file can't take them; a writable one would keep
+/// them). Named `files`, so `files.<name>` reads them, unless the user's
+/// database has a `files` schema of its own (then `attached_files`).
+pub const FILES_CATALOG: &str = "files";
+const FILES_CATALOG_ALT: &str = "attached_files";
+
+/// Drop the `files.<name>` views earlier versions created in the user's
+/// database (each commented `File: …`), and the schema once it is empty. A
+/// read-only file keeps them (nothing is written).
+fn drop_old_file_views(conn: &duckdb::Connection) {
+    let old: Vec<String> = conn
+        .prepare(
+            "select view_name from duckdb_views() where database_name = current_database() and schema_name = 'files' \
+             and not internal and starts_with(coalesce(comment, ''), 'File: ')",
+        )
+        .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0))?.collect())
+        .unwrap_or_default();
+    for v in old {
+        let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS files.{}", quote_ident(ConnectorKind::Duckdb, &v)));
+    }
+    if !old_files_schema_has_objects(conn) {
+        let _ = conn.execute_batch("DROP SCHEMA IF EXISTS files");
+    }
+}
+
+fn old_files_schema_has_objects(conn: &duckdb::Connection) -> bool {
+    conn.query_row(
+        "select count(*) > 0 from (select 1 from duckdb_tables() where database_name = current_database() and schema_name = 'files' \
+         union all select 1 from duckdb_views() where database_name = current_database() and schema_name = 'files' and not internal)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(true)
+}
+
+/// Whether the user's database has a `files` schema (which `files.x` would also name).
+fn has_files_schema(conn: &duckdb::Connection) -> bool {
+    conn.query_row("select count(*) > 0 from duckdb_schemas() where database_name = current_database() and schema_name = 'files'", [], |r| r.get(0))
+        .unwrap_or(false)
+}
+
+/// Create `files.<name>` views over attached files, in [`FILES_CATALOG`].
 pub(crate) fn attach_files(conn: &duckdb::Connection, files: &[String], all_sheets: bool) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    conn.execute_batch("CREATE SCHEMA IF NOT EXISTS files").map_err(map_err)?;
+    drop_old_file_views(conn);
+    let catalog = if has_files_schema(conn) { FILES_CATALOG_ALT } else { FILES_CATALOG };
+    conn.execute_batch(&format!("ATTACH IF NOT EXISTS ':memory:' AS {catalog} (READ_WRITE)")).map_err(map_err)?;
     let mut taken = Vec::new();
     for f in files {
         let Some(fmt) = detect_format(f) else { continue };
@@ -120,15 +179,19 @@ pub(crate) fn attach_files(conn: &duckdb::Connection, files: &[String], all_shee
         // (view name, source, comment): one per sheet for Excel with all sheets.
         let mut views: Vec<(String, String, String)> = Vec::new();
         if fmt == FileFormat::Excel {
-            let srcs = excel_sources_with(conn, f, all_sheets).unwrap_or_else(|_| vec![(String::new(), excel_scan(conn, f, None))]);
+            let srcs = excel_sources_with(conn, f, all_sheets)
+                .unwrap_or_else(|_| vec![ExcelSource { sheet: String::new(), sql: excel_scan(conn, f, None), left_out: None }]);
             let many = srcs.len() > 1;
-            for (i, (sheet, src)) in srcs.into_iter().enumerate() {
+            for (i, ExcelSource { sheet, sql: src, left_out }) in srcs.into_iter().enumerate() {
                 // First sheet keeps the file's name; others are <file>_<sheet>.
                 let safe: String = sheet.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                 let base = if many && i > 0 { format!("{}_{safe}", f.trim_end_matches(".xlsx").trim_end_matches(".XLSX")) } else { f.clone() };
                 let name = view_name(&base, &taken);
                 taken.push(name.clone());
-                let note = if sheet.is_empty() { format!("File: {f}") } else { format!("File: {f} · sheet {sheet}") };
+                let mut note = if sheet.is_empty() { format!("File: {f}") } else { format!("File: {f} · sheet {sheet}") };
+                if let Some(l) = left_out {
+                    note.push_str(&format!(" · {l}"));
+                }
                 views.push((name, src, note));
             }
         } else {
@@ -137,11 +200,12 @@ pub(crate) fn attach_files(conn: &duckdb::Connection, files: &[String], all_shee
             views.push((name, scan_expr(f, fmt), format!("File: {f}")));
         }
         for (name, src, note) in views {
-            let sql = format!("CREATE OR REPLACE VIEW files.{} AS SELECT * FROM {src}", quote_ident(ConnectorKind::Duckdb, &name));
+            let view = format!("{catalog}.main.{}", quote_ident(ConnectorKind::Duckdb, &name));
+            let sql = format!("CREATE OR REPLACE VIEW {view} AS SELECT * FROM {src}");
             if let Err(e) = conn.execute_batch(&sql) {
                 return Err(ConnectorError::new(ErrorKind::Config, format!("cannot read {f}: {e}")));
             }
-            let _ = conn.execute_batch(&format!("COMMENT ON VIEW files.{} IS {}", quote_ident(ConnectorKind::Duckdb, &name), quote_literal(&note)));
+            let _ = conn.execute_batch(&format!("COMMENT ON VIEW {view} IS {}", quote_literal(&note)));
         }
     }
     Ok(())
@@ -171,6 +235,11 @@ mod tests {
         assert_eq!(scan_expr("/x/a.TSV", FileFormat::Csv), "read_csv('/x/a.TSV', delim = '\\t')");
         assert_eq!(scan_expr("/x/a.tsv.gz", FileFormat::Csv), "read_csv('/x/a.tsv.gz', delim = '\\t')");
         assert_eq!(scan_expr("/x/a.psv", FileFormat::Csv), "read_csv('/x/a.psv', delim = '|')");
+        // Compressed in upper case: DuckDB is told (it only sees `.gz`/`.zst`).
+        assert_eq!(scan_expr("/x/A.TSV.GZ", FileFormat::Csv), "read_csv('/x/A.TSV.GZ', delim = '\\t', compression = 'gzip')");
+        assert_eq!(scan_expr("/x/A.CSV.ZST", FileFormat::Csv), "read_csv('/x/A.CSV.ZST', compression = 'zstd')");
+        assert_eq!(scan_expr("/x/a.json.Gz", FileFormat::Json), "read_json_auto('/x/a.json.Gz', compression = 'gzip')");
+        assert_eq!(scan_expr("/x/a.csv.gz", FileFormat::Csv), "read_csv('/x/a.csv.gz')");
         assert_eq!(scan_expr("/x/a.txt", FileFormat::Csv), "read_csv('/x/a.txt')");
     }
 
@@ -187,12 +256,11 @@ mod tests {
         cfg.options.insert("files".into(), format!("{}\n{}", csv.display(), json.display()));
         let s = session(cfg).await;
 
-        // Attached files appear in the explorer as views.
+        // Attached files appear in the explorer as views, in their own catalog.
         let schemas = s.list_schemas().await.unwrap();
-        let files = schemas.iter().find(|x| x.name.ends_with(".files")).unwrap();
+        let files = schemas.iter().find(|x| x.name == "files.main").unwrap();
         let files_schema = files.name.clone();
-        // Three-level names: database (catalog) → schema.
-        assert_eq!(files.name, format!("{}.files", files.catalog.as_deref().unwrap()));
+        assert_eq!(files.catalog.as_deref(), Some("files"));
         let hits = s.search_objects("ale", 10).await.unwrap();
         assert_eq!(hits.iter().map(|o| (o.schema.as_str(), o.name.as_str())).collect::<Vec<_>>(), vec![(files_schema.as_str(), "sales")]);
         assert_eq!(s.search_objects("files.ev", 10).await.unwrap()[0].name, "events");
@@ -241,6 +309,67 @@ mod tests {
             assert_eq!(names, cols, "{name}");
             assert_eq!(r.num_rows(), rows, "{name}");
         }
+    }
+
+    /// The views over attached files are never written into the database
+    /// file: a read-only file takes them, a writable one doesn't keep them,
+    /// and the views an earlier version kept there are dropped (a schema
+    /// `files` of the user's own stays, and the views move aside).
+    #[tokio::test]
+    async fn attached_files_stay_out_of_the_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("sales.csv");
+        std::fs::write(&csv, "region,amount\nEU,10\nUS,5\n").unwrap();
+        let db = dir.path().join("lake.duckdb").to_string_lossy().into_owned();
+        let plain = || {
+            let mut c = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+            c.file_path = Some(db.clone());
+            c
+        };
+        let with_files = |read_only: bool| {
+            let mut c = plain();
+            c.read_only = read_only;
+            c.options.insert("files".into(), csv.display().to_string());
+            c
+        };
+        let files_schema_in_file = || async {
+            let s = session(plain()).await;
+            let r = q(s.as_ref(), "select count(*) from duckdb_schemas() where database_name = current_database() and schema_name = 'files'").await;
+            r.batches[0].column(0).as_primitive::<Int64Type>().value(0)
+        };
+
+        // An earlier version's views, kept in the file.
+        {
+            let s = session(plain()).await;
+            q(s.as_ref(), "create schema files").await;
+            q(s.as_ref(), &format!("create view files.sales as select * from read_csv('{}')", csv.display())).await;
+            q(s.as_ref(), "comment on view files.sales is 'File: old'").await;
+        }
+        // Writable: they go, and the new ones aren't written.
+        {
+            let s = session(with_files(false)).await;
+            assert_eq!(q(s.as_ref(), "select sum(amount) from files.sales").await.num_rows(), 1);
+        }
+        assert_eq!(files_schema_in_file().await, 0, "nothing of `files` kept in the database");
+
+        // Read-only: attaching files works.
+        {
+            let s = session(with_files(true)).await;
+            assert_eq!(q(s.as_ref(), "select * from files.sales").await.num_rows(), 2);
+        }
+
+        // A `files` schema of the user's own stays; the views move aside.
+        {
+            let s = session(plain()).await;
+            q(s.as_ref(), "create schema files").await;
+            q(s.as_ref(), "create table files.mine as select 1 as x").await;
+        }
+        {
+            let s = session(with_files(false)).await;
+            assert_eq!(q(s.as_ref(), "select * from files.mine").await.num_rows(), 1);
+            assert_eq!(q(s.as_ref(), "select * from attached_files.sales").await.num_rows(), 2);
+        }
+        assert_eq!(files_schema_in_file().await, 1);
     }
 
     #[tokio::test]

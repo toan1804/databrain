@@ -3,6 +3,7 @@ import type { FileFormat } from "./FileFormat";
 import type { JobNodeKind } from "./JobNodeKind";
 import type { LoadMode } from "./LoadMode";
 import type { NodeRunSummary } from "./NodeRunSummary";
+import type { StepLimits } from "./StepLimits";
 
 export type JobNode = { id: string, 
 /**
@@ -40,6 +41,17 @@ batch_rows?: number | null,
  */
 batch_kb?: number | null, 
 /**
+ * Load: rows go in INSERTs only. Off (the default), a load uses the
+ * database's bulk path where it writes the same (Postgres `COPY`).
+ */
+load_insert_only?: boolean, 
+/**
+ * Load (Delete rows then insert, Replace table, Sync): a run with no
+ * rows empties the table. Off (the default), such a run is refused, as
+ * no rows is almost always an upstream mistake.
+ */
+load_empty_clears?: boolean, 
+/**
  * Export: folder of the file (empty = Downloads).
  */
 export_folder?: string | null, 
@@ -56,4 +68,20 @@ export_file?: string | null, export_format?: FileFormat,
  * step; a step the user changes becomes the user's, and the user can
  * clear it ("Trust this SQL"), never set it.
  */
-ai_sql?: boolean, last_run?: NodeRunSummary | null, };
+ai_sql?: boolean, 
+/**
+ * Its own time limit and retries (over the job's).
+ */
+limits?: StepLimits, 
+/**
+ * Incremental: a column of the step's rows whose largest value the
+ * job remembers (the step's mark, [`crate::Workspace::job_watermark`])
+ * once the step and the loads after it succeed; the step's SQL gets it
+ * as `:watermark` on the next run (e.g. `where updated_at > :watermark`).
+ */
+incremental_column?: string, 
+/**
+ * Incremental: `:watermark` while the step has no mark (its first run,
+ * after a reset).
+ */
+incremental_start?: string, last_run?: NodeRunSummary | null, };

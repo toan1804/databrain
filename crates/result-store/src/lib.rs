@@ -3,7 +3,10 @@
 
 pub mod chart;
 mod decimal;
+mod disk_view;
+pub use disk_view::{WINDOW_BYTES, column_stats, find, for_each_batch, prepare_view, with_view, with_window};
 pub mod display;
+pub mod spill;
 pub mod view;
 mod wide;
 
@@ -32,6 +35,12 @@ pub enum Error {
     InvalidFilterValue(String),
     #[error("arrow: {0}")]
     Arrow(#[from] ArrowError),
+    /// Writing or reading the result's files on disk failed.
+    #[error("result on disk: {0}")]
+    Spill(String),
+    /// Needs every row in memory, and the result is on disk.
+    #[error("{0} isn't available yet for a result kept on disk (larger than memory)")]
+    OnDisk(&'static str),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -44,6 +53,9 @@ pub struct Page {
     pub view_rows: usize,
     /// Rows stored in the result (before filters).
     pub total_rows: usize,
+    /// A sort or filter of a result on disk applies to its first rows only:
+    /// this many (None: to every row).
+    pub window_rows: Option<usize>,
     pub offset: usize,
     /// 0-based index of each row in the original result.
     pub row_ids: Vec<u32>,
@@ -142,13 +154,50 @@ pub struct ResultInfo {
     pub complete: bool,
     /// Stopped at the row limit; more rows exist on the server.
     pub truncated: bool,
+    /// Bytes in memory.
     pub bytes: usize,
+    /// Rows past the memory a result may keep are on disk (read as they're
+    /// shown); `disk_bytes` of files.
+    pub on_disk: bool,
+    #[ts(type = "number")]
+    pub disk_bytes: u64,
 }
 
 struct ViewCache {
     spec: ViewSpec,
     rows: usize,
     indices: Arc<UInt32Array>,
+}
+
+/// A result's rows so far, to write to disk outside its lock
+/// ([`ResultSet::spill_start`]).
+pub struct SpillStart {
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+    rows: usize,
+}
+
+impl SpillStart {
+    /// Write the rows to `dir`. `sample` (the next rows) is tried first:
+    /// when these rows can't be written as Parquet, or a write fails, the
+    /// folder is removed and the error returned.
+    pub fn write(self, dir: std::path::PathBuf, sample: &RecordBatch) -> Result<SpillReady> {
+        let probe = self.batches.first().unwrap_or(sample);
+        if !spill::can_write(probe) || !spill::can_write(sample) {
+            return Err(Error::Spill("these column types can't be written to disk".into()));
+        }
+        let mut sp = spill::Spill::create(dir, self.schema)?;
+        for b in self.batches {
+            sp.push(b)?;
+        }
+        Ok(SpillReady { spill: sp, rows: self.rows })
+    }
+}
+
+/// Rows written by [`SpillStart::write`], for [`ResultSet::spill_adopt`].
+pub struct SpillReady {
+    spill: spill::Spill,
+    rows: usize,
 }
 
 /// One query's result. Batches are appended while the query streams.
@@ -164,6 +213,15 @@ pub struct ResultSet {
     display_cache: DisplayCache,
     /// Bytes per text/binary column before 64-bit offsets are used (tests lower it).
     wide_limit: usize,
+    /// Set once the result outgrew its memory: every row is there (the
+    /// in-memory batches moved in), `batches` stays empty.
+    spill: Option<spill::Spill>,
+    /// Writing to disk failed: no rows were added after it.
+    spill_error: Option<String>,
+    /// The first rows a sort or filter of a result on disk applies to.
+    window: Option<disk_view::Window>,
+    /// One window read at a time (outside the lock: see [`prepare_view`]).
+    view_build: Arc<Mutex<()>>,
 }
 
 impl ResultSet {
@@ -179,6 +237,10 @@ impl ResultSet {
             view_cache: None,
             display_cache: DisplayCache::default(),
             wide_limit: display::MAX_SMALL_BYTES,
+            spill: None,
+            spill_error: None,
+            window: None,
+            view_build: Arc::new(Mutex::new(())),
         }
     }
 
@@ -191,7 +253,16 @@ impl ResultSet {
     }
 
     pub fn push(&mut self, batch: RecordBatch) {
-        if batch.num_rows() == 0 {
+        if batch.num_rows() == 0 || self.spill_error.is_some() {
+            return;
+        }
+        if let Some(sp) = &mut self.spill {
+            // A failed write drops the rows waiting for a file: the count
+            // follows, so every reader sees the same rows.
+            if let Err(e) = sp.push(batch) {
+                self.spill_error = Some(e.to_string());
+            }
+            self.total_rows = sp.rows();
             return;
         }
         self.total_rows += batch.num_rows();
@@ -199,16 +270,159 @@ impl ResultSet {
         self.combined = None;
     }
 
+    /// [`Self::push`] for a result on disk, without writing a file under
+    /// the result's lock: a file due is returned, to write with
+    /// [`spill::FileJob::write`] after letting the lock go and hand to
+    /// [`Self::adopt_file`] (which returns the next one due). In memory, or
+    /// after a failed write, it is [`Self::push`] and returns None.
+    pub fn push_deferred(&mut self, batch: RecordBatch) -> Option<spill::FileJob> {
+        if batch.num_rows() == 0 || self.spill_error.is_some() {
+            return None;
+        }
+        let Some(sp) = &mut self.spill else {
+            self.push(batch);
+            return None;
+        };
+        sp.add(batch);
+        self.total_rows = sp.rows();
+        self.next_file(false)
+    }
+
+    /// The rows still waiting for a file, to write outside the lock before
+    /// [`Self::finish`] (which then writes nothing); None in memory.
+    pub fn flush_deferred(&mut self) -> Option<spill::FileJob> {
+        if self.spill_error.is_some() {
+            return None;
+        }
+        self.next_file(true)
+    }
+
+    /// Take a file written outside the lock; the next one due, if any.
+    pub fn adopt_file(&mut self, done: Result<spill::FileWritten>, all: bool) -> Option<spill::FileJob> {
+        let sp = self.spill.as_mut()?;
+        // A failed write drops the rows waiting for a file: the count
+        // follows, so every reader sees the same rows.
+        let r = sp.adopt_file(done);
+        self.total_rows = sp.rows();
+        if let Err(e) = r {
+            self.spill_error = Some(e.to_string());
+            return None;
+        }
+        self.next_file(all)
+    }
+
+    fn next_file(&mut self, all: bool) -> Option<spill::FileJob> {
+        let sp = self.spill.as_mut()?;
+        match sp.next_file(all) {
+            Ok(job) => job,
+            Err(e) => {
+                sp.discard_pending();
+                self.total_rows = sp.rows();
+                self.spill_error = Some(e.to_string());
+                None
+            }
+        }
+    }
+
     pub fn finish(&mut self, truncated: bool) {
+        if let Some(sp) = &mut self.spill {
+            if let Err(e) = sp.finish() {
+                self.spill_error = Some(e.to_string());
+            }
+            self.total_rows = sp.rows();
+        }
         self.complete = true;
         self.truncated = truncated;
     }
 
-    pub fn memory_bytes(&self) -> usize {
-        match &self.combined {
-            Some(c) => c.get_array_memory_size(),
-            None => self.batches.iter().map(|b| b.get_array_memory_size()).sum(),
+    /// Keep the rows on disk in `dir` from now on: the rows so far move
+    /// there, and memory holds only a few pages. `sample` (the next rows)
+    /// is tried first: when these rows can't be written as Parquet, or a
+    /// write fails, nothing changes (the rows stay in memory) and the error
+    /// is returned. [`Self::spill_start`], [`SpillStart::write`] and
+    /// [`Self::spill_adopt`] do the same with the writing outside the lock.
+    pub fn spill_to(&mut self, dir: std::path::PathBuf, sample: &RecordBatch) -> Result<()> {
+        let Some(start) = self.spill_start()? else { return Ok(()) };
+        let ready = start.write(dir, sample)?;
+        self.spill_adopt(ready)
+    }
+
+    /// The rows so far, to write to disk without holding the result's lock
+    /// (None: already on disk). The batches are shared, not copied.
+    pub fn spill_start(&mut self) -> Result<Option<SpillStart>> {
+        if self.spill.is_some() {
+            return Ok(None);
         }
+        // The narrow batches, not a combined one with 64-bit offsets.
+        let batches =
+            if self.combined.is_some() && self.batches.len() == 1 { self.view_batches(&ViewSpec::default(), spill::CHUNK_ROWS)? } else { self.batches.clone() };
+        Ok(Some(SpillStart { schema: self.schema.clone(), batches, rows: self.total_rows }))
+    }
+
+    /// Move to the files [`SpillStart::write`] wrote: the in-memory rows are
+    /// let go. Refused (the files deleted, the rows kept in memory) when
+    /// rows were added in between or the result already moved.
+    pub fn spill_adopt(&mut self, ready: SpillReady) -> Result<()> {
+        if self.spill.is_some() || self.total_rows != ready.rows {
+            return Err(Error::Spill("the result changed while it was written to disk".into()));
+        }
+        let sp = ready.spill;
+        self.batches.clear();
+        self.combined = None;
+        self.view_cache = None;
+        self.display_cache = DisplayCache::default();
+        self.total_rows = sp.rows();
+        self.spill = Some(sp);
+        Ok(())
+    }
+
+    pub fn is_on_disk(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    /// Why rows stopped being added (writing to disk failed).
+    pub fn spill_error(&self) -> Option<&str> {
+        self.spill_error.as_deref()
+    }
+
+    /// The schema SQL sees for a result on disk (see [`spill::Spill::sql_schema`]).
+    pub fn disk_sql_schema(&self) -> Option<SchemaRef> {
+        self.spill.as_ref().map(spill::Spill::sql_schema)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// The result's files on disk (complete files only), in row order.
+    pub fn spill_files(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.spill.as_ref().map(spill::Spill::files)
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        if let Some(sp) = &self.spill {
+            return sp.memory_bytes() + self.window.as_ref().map_or(0, |w| w.set.memory_bytes());
+        }
+        match &self.combined {
+            Some(c) => databrain_connector_core::memory_size([c]),
+            None => databrain_connector_core::memory_size(&self.batches),
+        }
+    }
+
+    /// Every row of the view, a batch at a time (at most `chunk` rows, the
+    /// result's own types), without keeping them all: for exports and loads
+    /// of results on disk too (a sort or filter of one: of its window).
+    pub fn for_each_batch(&mut self, spec: &ViewSpec, chunk: usize, f: &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()> {
+        if self.spill.is_some() {
+            if spec.is_identity() {
+                return self.disk_for_each(chunk, f);
+            }
+            return self.window(spec)?.for_each_batch(spec, chunk, f);
+        }
+        for b in self.view_batches(spec, chunk)? {
+            f(b)?;
+        }
+        Ok(())
     }
 
     pub fn info(&self) -> ResultInfo {
@@ -219,6 +433,8 @@ impl ResultSet {
             complete: self.complete,
             truncated: self.truncated,
             bytes: self.memory_bytes(),
+            on_disk: self.spill.is_some(),
+            disk_bytes: self.spill.as_ref().map_or(0, spill::Spill::disk_bytes),
         }
     }
 
@@ -227,6 +443,9 @@ impl ResultSet {
     /// (`LargeUtf8`/`LargeBinary`); use [`ResultSet::view_batches`] for
     /// batches with the result's own types.
     pub fn combined(&mut self) -> Result<RecordBatch> {
+        if self.spill.is_some() {
+            return Err(Error::OnDisk("This"));
+        }
         if let Some(c) = &self.combined {
             return Ok(c.clone());
         }
@@ -244,6 +463,9 @@ impl ResultSet {
         if spec.is_identity() {
             return Ok(None);
         }
+        if self.spill.is_some() {
+            return self.window(spec)?.view_indices(spec);
+        }
         if let Some(c) = &self.view_cache
             && &c.spec == spec
             && c.rows == self.total_rows
@@ -257,6 +479,9 @@ impl ResultSet {
     }
 
     pub fn view_len(&mut self, spec: &ViewSpec) -> Result<usize> {
+        if self.spill.is_some() && !spec.is_identity() {
+            return self.window(spec)?.view_len(spec);
+        }
         Ok(match self.view_indices(spec)? {
             Some(i) => i.len(),
             None => self.total_rows,
@@ -331,6 +556,14 @@ impl ResultSet {
 
     /// Rows `[offset, offset+limit)` of the view as a batch plus original ids.
     pub fn view_slice(&mut self, spec: &ViewSpec, offset: usize, limit: usize) -> Result<(RecordBatch, Vec<u32>)> {
+        if self.spill.is_some() && !spec.is_identity() {
+            return self.window(spec)?.view_slice(spec, offset, limit);
+        }
+        if let Some(sp) = &mut self.spill {
+            let b = sp.slice(offset, limit)?;
+            let start = offset.min(sp.rows());
+            return Ok((b.clone(), (start as u32..(start + b.num_rows()) as u32).collect()));
+        }
         let batch = self.combined()?;
         let (b, ids) = match self.view_indices(spec)? {
             None => {
@@ -356,12 +589,18 @@ impl ResultSet {
     }
 
     pub fn page(&mut self, spec: &ViewSpec, offset: usize, limit: usize) -> Result<Page> {
+        if self.spill.is_some() && !spec.is_identity() {
+            let total_rows = self.total_rows;
+            let w = self.window(spec)?;
+            let window_rows = Some(w.total_rows);
+            return Ok(Page { total_rows, window_rows, ..w.page(spec, offset, limit)? });
+        }
         let view_rows = self.view_len(spec)?;
         let (batch, row_ids) = self.view_slice(spec, offset, limit)?;
         let opts = display::format_options();
         let formatters: Vec<ArrayFormatter<'_>> = batch.columns().iter().map(|c| ArrayFormatter::try_new(c.as_ref(), &opts)).collect::<Result<_, _>>()?;
         let rows = (0..batch.num_rows()).map(|r| formatters.iter().zip(batch.columns()).map(|(f, a)| display::cell(f, a, r)).collect()).collect();
-        Ok(Page { view_rows, total_rows: self.total_rows, offset, row_ids, rows })
+        Ok(Page { view_rows, total_rows: self.total_rows, window_rows: None, offset, row_ids, rows })
     }
 
     /// Find cells containing `query` (case-insensitive) within the view.
@@ -381,6 +620,12 @@ impl ResultSet {
         let mut matches = Vec::new();
         if query.is_empty() || self.total_rows == 0 {
             return Ok(FindResult { matches, truncated: false });
+        }
+        if self.spill.is_some() {
+            if spec.is_identity() {
+                return self.disk_find(query, columns, limit, whole_word);
+            }
+            return self.window(spec)?.find_with(spec, query, columns, limit, whole_word);
         }
         let batch = self.combined()?;
         let idx = self.view_indices(spec)?;
@@ -425,10 +670,58 @@ impl ResultSet {
         Ok(FindResult { matches, truncated: false })
     }
 
+    /// The largest non-NULL value of `column` over every row (those on disk
+    /// too), as the grid shows it; None when it has no non-NULL value. Exact
+    /// decimals compare by value. A job's incremental mark.
+    pub fn column_max(&mut self, column: usize) -> Result<Option<String>> {
+        if column >= self.schema.fields().len() {
+            return Err(Error::InvalidColumn(column));
+        }
+        let decimal_text = display::is_decimal_text(self.schema.field(column));
+        // NaN sorts above every number: as a mark nothing would be greater.
+        let no_nan = |col: &ArrayRef| -> ArrayRef {
+            use databrain_connector_core::arrow::array::{Float32Array, Float64Array};
+            if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+                return Arc::new(a.iter().map(|v| v.filter(|x| !x.is_nan())).collect::<Float64Array>());
+            }
+            if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                return Arc::new(a.iter().map(|v| v.filter(|x| !x.is_nan())).collect::<Float32Array>());
+            }
+            col.clone()
+        };
+        let largest = |col: &ArrayRef| -> Result<Option<usize>> {
+            if col.null_count() == col.len() {
+                return Ok(None);
+            }
+            let sortable = if decimal_text { Arc::new(decimal::keys(col.as_ref())?) as ArrayRef } else { col.clone() };
+            let order = compute::sort_to_indices(sortable.as_ref(), Some(compute::SortOptions { descending: true, nulls_first: false }), Some(1))?;
+            Ok(order.values().first().map(|i| *i as usize).filter(|i| !col.is_null(*i)))
+        };
+        // Each batch's largest, then the largest of those.
+        let mut best: Vec<ArrayRef> = Vec::new();
+        self.for_each_batch(&ViewSpec::default(), 65_536, &mut |b| {
+            let col = no_nan(b.column(column));
+            if let Some(i) = largest(&col)? {
+                best.push(col.slice(i, 1));
+            }
+            Ok(())
+        })?;
+        if best.is_empty() {
+            return Ok(None);
+        }
+        let all = compute::concat(&best.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?;
+        let Some(i) = largest(&all)? else { return Ok(None) };
+        Ok(Some(display::to_display(all.as_ref())?.value(i).to_string()))
+    }
+
     /// Statistics of one column over the current view.
     pub fn column_stats(&mut self, spec: &ViewSpec, column: usize) -> Result<ColumnStats> {
         if column >= self.schema.fields().len() {
             return Err(Error::InvalidColumn(column));
+        }
+        if self.spill.is_some() {
+            // The rows in memory only (the window), never the files.
+            return self.window(spec)?.column_stats(spec, column);
         }
         let n = self.view_len(spec)?;
         let (batch, _) = self.view_slice(spec, 0, n)?;
@@ -478,6 +771,13 @@ impl ResultSet {
     /// `chunk` rows each, always with the result's own column types: a chunk
     /// whose text passes 2 GiB is split further.
     pub fn view_batches(&mut self, spec: &ViewSpec, chunk: usize) -> Result<Vec<RecordBatch>> {
+        if self.spill.is_some() {
+            if !spec.is_identity() {
+                return self.window(spec)?.view_batches(spec, chunk);
+            }
+            // Every row in memory is what spilling avoids: use for_each_batch.
+            return Err(Error::OnDisk("Reading every row at once"));
+        }
         let n = self.view_len(spec)?;
         let chunk = chunk.max(1);
         let mut out = Vec::with_capacity(n.div_ceil(chunk));
@@ -512,11 +812,50 @@ impl ResultSet {
 #[derive(Default)]
 pub struct ResultStore {
     results: Mutex<HashMap<String, Arc<Mutex<ResultSet>>>>,
+    /// Folder for results kept on disk (None: results never spill).
+    spill_root: Mutex<Option<std::path::PathBuf>>,
+    /// Held while this process uses its spill folder (see [`Self::set_spill_root`]).
+    spill_lock: Mutex<Option<databrain_connector_core::spill_dir::ProcessDir>>,
 }
 
 impl ResultStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep results that outgrow memory under `base`, in a folder of this
+    /// process's own (the app, the jobs runner and the MCP server can run at
+    /// once). Each process holds a lock on its folder; folders nobody holds
+    /// (left by a process that quit or crashed) are deleted: results on disk
+    /// don't outlive their process.
+    pub fn set_spill_root(&self, base: std::path::PathBuf) {
+        match databrain_connector_core::spill_dir::ProcessDir::claim(&base) {
+            Ok(d) => {
+                *self.spill_root.lock() = Some(d.path().to_path_buf());
+                *self.spill_lock.lock() = Some(d);
+            }
+            // No folder of our own: results don't spill (they stop at memory).
+            Err(_) => *self.spill_root.lock() = None,
+        }
+    }
+
+    pub fn spill_root(&self) -> Option<std::path::PathBuf> {
+        self.spill_root.lock().clone()
+    }
+
+    /// Delete this process's spill folder and every result's files in it
+    /// (the process is quitting); results no longer spill after this.
+    pub fn remove_spill_root(&self) {
+        *self.spill_root.lock() = None;
+        if let Some(d) = self.spill_lock.lock().take() {
+            d.remove();
+        }
+    }
+
+    /// The folder for result `id`'s files (None when results don't spill).
+    pub fn spill_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        self.spill_root.lock().as_ref().map(|r| r.join(safe))
     }
 
     /// Insert a complete result (e.g. restored from a snapshot).
@@ -536,8 +875,41 @@ impl ResultStore {
         self.results.lock().contains_key(id)
     }
 
+    /// Bytes `id` keeps in memory. The store's map isn't held while the
+    /// result's lock is waited for (a long export or sort holds it).
     pub fn bytes_of(&self, id: &str) -> usize {
-        self.results.lock().get(id).map(|r| r.lock().memory_bytes()).unwrap_or(0)
+        self.size_of(id).0
+    }
+
+    /// Bytes in memory of a run's results before statement `index`: its
+    /// statements' (`{job}:{i}`) and their parts' (`{job}/{i}/…`), in one pass.
+    pub fn bytes_before(&self, job: &str, index: usize) -> usize {
+        if index == 0 {
+            return 0;
+        }
+        let rs: Vec<_> = self
+            .results
+            .lock()
+            .iter()
+            .filter(|(k, _)| {
+                k.strip_prefix(job).is_some_and(|rest| {
+                    let n = rest.strip_prefix(':').or_else(|| rest.strip_prefix('/')).map(|r| r.split(['/', ':']).next().unwrap_or(""));
+                    n.and_then(|n| n.parse::<usize>().ok()).is_some_and(|i| i < index)
+                })
+            })
+            .map(|(_, r)| r.clone())
+            .collect();
+        rs.iter().map(|r| r.lock().memory_bytes()).sum()
+    }
+
+    /// Bytes `id` keeps in memory, and whether its rows are on disk.
+    pub fn size_of(&self, id: &str) -> (usize, bool) {
+        let rs = self.results.lock().get(id).cloned();
+        rs.map(|r| {
+            let g = r.lock();
+            (g.memory_bytes(), g.is_on_disk())
+        })
+        .unwrap_or((0, false))
     }
 
     pub fn create(&self, id: impl Into<String>, schema: SchemaRef) -> Arc<Mutex<ResultSet>> {
@@ -551,12 +923,255 @@ impl ResultStore {
         self.results.lock().get(id).cloned().ok_or_else(|| Error::NotFound(id.to_string()))
     }
 
+    /// Forget a result's rows. For the query engine's `OutputRegistry`
+    /// only (and a statement's unfinished result): everything else calls
+    /// `OutputRegistry::release_result` or `drop_history_result`, so no
+    /// output is left listed whose rows are gone.
+    #[doc(hidden)]
     pub fn remove(&self, id: &str) -> bool {
         self.results.lock().remove(id).is_some()
     }
 
     pub fn total_bytes(&self) -> usize {
-        self.results.lock().values().map(|r| r.lock().memory_bytes()).sum()
+        let all: Vec<_> = self.results.lock().values().cloned().collect();
+        all.iter().map(|r| r.lock().memory_bytes()).sum()
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+    use databrain_connector_core::arrow::array::{Int64Array, IntervalMonthDayNanoArray};
+    use databrain_connector_core::arrow::datatypes::{Field, IntervalMonthDayNano, IntervalUnit, Schema};
+
+    /// Rows whose types have no Parquet form (intervals) stay in memory:
+    /// moving to disk is refused before anything moves, and every row is kept.
+    #[test]
+    fn rows_that_cant_be_written_stay_in_memory() {
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false), Field::new("age", DataType::Interval(IntervalUnit::MonthDayNano), true)]));
+        let b = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..40_000)),
+                Arc::new(IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(1, 2, 3)); 40_000])),
+            ],
+        )
+        .unwrap();
+        let mut rs = ResultSet::new("r", schema);
+        rs.push(b.clone());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(rs.spill_to(dir.path().join("r"), &b).is_err());
+        assert!(!rs.is_on_disk());
+        assert_eq!(rs.total_rows(), 40_000);
+        assert_eq!(rs.view_slice(&ViewSpec::default(), 39_999, 5).unwrap().0.num_rows(), 1, "every row still there");
+    }
+
+    /// The largest value of a result on disk is read from every file: with
+    /// it in the last of four files, and with exact decimals kept as text
+    /// (compared by value, 100 > 99.5) and NULLs among the rows.
+    #[test]
+    fn column_max_reads_every_file_on_disk() {
+        use databrain_connector_core::arrow::array::StringArray;
+        use databrain_connector_core::value::META_DB_TYPE;
+        let md = HashMap::from([(META_DB_TYPE.to_string(), "numeric".to_string())]);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true), Field::new("d", DataType::Utf8, true).with_metadata(md)]));
+        let n = spill::CHUNK_ROWS as i64 * 3 + 100;
+        // Small everywhere but in the last file: n 5,000,000 and d 100 near the end.
+        let big = n - 50;
+        let b = |from: i64, len: i64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter((from..from + len).map(|i| {
+                        if i == big {
+                            Some(5_000_000)
+                        } else if i % 10 == 0 {
+                            None
+                        } else {
+                            Some(i)
+                        }
+                    }))),
+                    Arc::new(StringArray::from_iter((from..from + len).map(|i| match i {
+                        _ if i == big => Some("100".to_string()),
+                        _ if i % 7 == 0 => None,
+                        _ => Some(format!("{}.5", i % 100)),
+                    }))),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut rs = ResultSet::new("r", schema.clone());
+        rs.push(b(0, 1000));
+        rs.spill_to(dir.path().join("r"), &b(0, 1)).unwrap();
+        let mut at = 1000;
+        while at < n {
+            let len = 10_000.min(n - at);
+            rs.push(b(at, len));
+            at += len;
+        }
+        rs.finish(false);
+        assert!(rs.is_on_disk());
+        let files = rs.spill_files().unwrap();
+        assert!(files.len() >= 4, "{} files", files.len());
+        assert!(big as usize >= spill::CHUNK_ROWS * 3, "the largest is in the last file");
+        assert_eq!(rs.column_max(0).unwrap().as_deref(), Some("5000000"));
+        assert_eq!(rs.column_max(1).unwrap().as_deref(), Some("100"), "by value, not as text (99.5 > 100)");
+    }
+
+    /// The first move to disk writes without the result's lock: readers see
+    /// the rows in memory until the files are in place; rows added in
+    /// between make the move refused (the files go, the rows stay).
+    #[test]
+    fn the_first_move_to_disk_writes_outside_the_lock() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..50_000))]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rs = Arc::new(Mutex::new(ResultSet::new("r", schema)));
+        rs.lock().push(b.clone());
+        let start = rs.lock().spill_start().unwrap().unwrap();
+        let ready = std::thread::scope(|s| {
+            let writer = s.spawn(|| start.write(dir.path().join("r"), &b).unwrap());
+            // Meanwhile the result answers (its lock is free).
+            let g = rs.lock();
+            assert!(!g.is_on_disk() && g.total_rows() == 50_000);
+            drop(g);
+            writer.join().unwrap()
+        });
+        rs.lock().spill_adopt(ready).unwrap();
+        assert!(rs.lock().is_on_disk());
+        assert_eq!(rs.lock().total_rows(), 50_000);
+        assert_eq!(rs.lock().view_slice(&ViewSpec::default(), 49_999, 1).unwrap().0.num_rows(), 1);
+
+        // Rows added while it was written: refused, nothing lost.
+        let other = Arc::new(Mutex::new(ResultSet::new("o", b.schema())));
+        other.lock().push(b.slice(0, 1000));
+        let start = other.lock().spill_start().unwrap().unwrap();
+        let ready = start.write(dir.path().join("o"), &b).unwrap();
+        other.lock().push(b.slice(1000, 1000));
+        assert!(other.lock().spill_adopt(ready).is_err());
+        assert!(!other.lock().is_on_disk() && other.lock().total_rows() == 2000);
+        assert!(!dir.path().join("o").exists(), "its files are deleted");
+    }
+
+    /// Later files of a result on disk are written without its lock too:
+    /// while one is written the result answers, with its rows (still in
+    /// memory) counted and readable; a failed write drops the rows waiting
+    /// for a file, as a write under the lock did.
+    #[test]
+    fn later_files_are_written_outside_the_lock() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let b = |from: i64, n: i64| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + n))]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rs = Arc::new(Mutex::new(ResultSet::new("r", schema.clone())));
+        rs.lock().push(b(0, 1000));
+        rs.lock().spill_to(dir.path().join("r"), &b(1000, 1)).unwrap();
+        let files = || std::fs::read_dir(dir.path().join("r")).unwrap().count();
+        let before = files();
+
+        // A file's worth of rows: due, not written yet.
+        let job = rs.lock().push_deferred(b(1000, spill::CHUNK_ROWS as i64)).expect("a file is due");
+        assert_eq!(files(), before, "nothing written under the lock");
+        let done = std::thread::scope(|s| {
+            let writer = s.spawn(|| job.write());
+            let mut g = rs.lock();
+            assert_eq!(g.total_rows(), 1000 + spill::CHUNK_ROWS);
+            let last = g.view_slice(&ViewSpec::default(), 1000 + spill::CHUNK_ROWS - 1, 1).unwrap().0;
+            assert_eq!(last.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1000 + spill::CHUNK_ROWS as i64 - 1);
+            drop(g);
+            writer.join().unwrap()
+        });
+        assert!(rs.lock().adopt_file(done, false).is_none());
+        assert_eq!(files(), before + 1);
+        assert_eq!(rs.lock().total_rows(), 1000 + spill::CHUNK_ROWS);
+
+        // The rest at the end, outside the lock too; finish then writes nothing.
+        rs.lock().push_deferred(b(50_000, 10));
+        let last = rs.lock().flush_deferred().expect("rows wait");
+        let done = last.write();
+        assert!(rs.lock().adopt_file(done, true).is_none());
+        rs.lock().finish(false);
+        assert_eq!(rs.lock().total_rows(), 1000 + spill::CHUNK_ROWS + 10);
+        assert!(rs.lock().spill_error().is_none());
+
+        // A failed write: the waiting rows go, the count follows, and nothing more is taken.
+        let other = Arc::new(Mutex::new(ResultSet::new("o", schema.clone())));
+        other.lock().push(b(0, spill::CHUNK_ROWS as i64));
+        other.lock().spill_to(dir.path().join("o"), &b(0, 1)).unwrap();
+        let written = other.lock().total_rows();
+        let job = other.lock().push_deferred(b(0, spill::CHUNK_ROWS as i64)).unwrap();
+        std::fs::remove_dir_all(dir.path().join("o")).unwrap();
+        assert!(other.lock().adopt_file(job.write(), false).is_none());
+        let g = other.lock();
+        assert!(g.spill_error().is_some());
+        assert_eq!(g.total_rows(), written, "only the rows in files");
+        drop(g);
+        assert!(other.lock().push_deferred(b(0, 5)).is_none());
+    }
+
+    /// A sort or filter of a result on disk applies to its first rows only
+    /// (the rows the grid has loaded); the plain result, find and statistics
+    /// without a filter, and every-row reads see every row.
+    #[test]
+    fn sorts_and_filters_on_disk_apply_to_the_first_rows() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let n = 100_000i64;
+        let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..n))]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rs = Arc::new(Mutex::new(ResultSet::new("r", schema)));
+        {
+            let mut g = rs.lock();
+            g.push(b.slice(0, 1000));
+            g.spill_to(dir.path().join("r"), &b).unwrap();
+            g.push(b.slice(1000, n as usize - 1000));
+            g.finish(false);
+            assert!(g.is_on_disk());
+        }
+        let first = |p: &Page| p.rows.iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>();
+        let desc = |first_rows| ViewSpec { sort: vec![SortKey { column: 0, descending: true }], first_rows, ..Default::default() };
+
+        // The first 1,000 rows, sorted: 999 first; rows past them aren't in the view.
+        let p = with_view(&rs, &desc(Some(1000)), |g| g.page(&desc(Some(1000)), 0, 3)).unwrap();
+        assert_eq!((p.view_rows, p.total_rows, p.window_rows), (1000, n as usize, Some(1000)));
+        assert_eq!(first(&p), vec!["999", "998", "997"]);
+        assert_eq!(p.row_ids, vec![999, 998, 997]);
+        let past =
+            ViewSpec { filters: vec![ColumnFilter { column: 0, op: FilterOp::Gte, value: "1000".into() }], first_rows: Some(1000), ..Default::default() };
+        assert_eq!(with_view(&rs, &past, |g| g.view_len(&past)).unwrap(), 0, "a filter sees only the first rows");
+        assert_eq!(find(&rs, &past, "5", None, 10_000, false).unwrap().matches.len(), 0);
+        let stats = column_stats(&rs, &desc(Some(1000)), 0).unwrap();
+        assert_eq!((stats.count, stats.max.as_deref()), (1000, Some("999")));
+        let mut rows = 0;
+        for_each_batch(&rs, &desc(Some(1000)), 300, &mut |b| {
+            rows += b.num_rows();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rows, 1000, "export of a sorted view: its rows");
+
+        // More rows loaded: a larger window; none given: every row that fits.
+        assert_eq!(with_view(&rs, &desc(Some(5000)), |g| g.page(&desc(Some(5000)), 0, 1)).map(|p| first(&p)).unwrap(), vec!["4999"]);
+        let all = with_view(&rs, &desc(None), |g| g.page(&desc(None), 0, 1)).unwrap();
+        assert_eq!((first(&all), all.window_rows), (vec![(n - 1).to_string()], Some(n as usize)));
+
+        // The plain result and find in it: every row, from disk.
+        let plain = with_view(&rs, &ViewSpec::default(), |g| g.page(&ViewSpec::default(), 99_999, 1)).unwrap();
+        assert_eq!((first(&plain), plain.window_rows), (vec!["99999".to_string()], None));
+        // Statistics: of the rows in memory (the window), never the files.
+        let loaded = ViewSpec { first_rows: Some(500), ..Default::default() };
+        let s = column_stats(&rs, &loaded, 0).unwrap();
+        assert_eq!((s.count, s.distinct, s.max.as_deref()), (500, 500, Some("499")));
+        assert_eq!(find(&rs, &ViewSpec::default(), "99999", None, 10, false).unwrap().matches.len(), 1);
+        // A chart: of the window too, even of the plain result.
+        let count = ChartSpec { x: 0, y: vec![], agg: Agg::Count, series: None, limit: 5 };
+        let plain = ViewSpec { first_rows: Some(200), ..Default::default() };
+        let d = with_window(&rs, &plain, |g| g.chart(&plain, &count)).unwrap();
+        assert_eq!((d.rows, d.window_rows), (200, Some(200)));
+        let d = with_window(&rs, &desc(None), |g| g.chart(&desc(None), &count)).unwrap();
+        assert_eq!((d.rows, d.window_rows), (n as usize, Some(n as usize)));
+        // The window (the last one read: every row) counts as the result's memory.
+        assert!(rs.lock().memory_bytes() >= n as usize * 8);
     }
 }
 
@@ -566,6 +1181,33 @@ mod tests {
     use databrain_connector_core::arrow::array::{Float64Array, Int64Array, StringArray};
     use databrain_connector_core::arrow::datatypes::{DataType, Field, Schema};
     use databrain_connector_core::value::META_DB_TYPE;
+
+    /// The largest value over every batch: numbers, text, decimals by value
+    /// (100 > 10.5), NULLs skipped; None for an out-of-range column's error.
+    #[test]
+    fn column_max_over_all_batches() {
+        let mut rs = sample();
+        assert_eq!(rs.column_max(0).unwrap().as_deref(), Some("5"));
+        assert_eq!(rs.column_max(1).unwrap().as_deref(), Some("bob"));
+        assert_eq!(rs.column_max(2).unwrap().as_deref(), Some("9.5"));
+        assert_eq!(rs.column_max(3).unwrap().as_deref(), Some("100"));
+        assert!(rs.column_max(9).is_err());
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let mut empty = ResultSet::new("r2", schema.clone());
+        empty.push(RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![None, None]))]).unwrap());
+        empty.finish(false);
+        assert_eq!(empty.column_max(0).unwrap(), None);
+        // NaN isn't a largest value; only NaN is none.
+        let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+        let mut nan = ResultSet::new("r3", schema.clone());
+        nan.push(RecordBatch::try_new(schema.clone(), vec![Arc::new(Float64Array::from(vec![Some(1.5), Some(f64::NAN), Some(2.5)]))]).unwrap());
+        nan.finish(false);
+        assert_eq!(nan.column_max(0).unwrap().as_deref(), Some("2.5"));
+        let mut only = ResultSet::new("r4", schema.clone());
+        only.push(RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(vec![Some(f64::NAN)]))]).unwrap());
+        only.finish(false);
+        assert_eq!(only.column_max(0).unwrap(), None);
+    }
 
     fn sample() -> ResultSet {
         let mut md = HashMap::new();

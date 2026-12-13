@@ -24,6 +24,25 @@ use std::sync::Arc;
 
 pub struct ChSession(pub(crate) Arc<Inner>);
 
+/// [`Session::bulk_load`]: each chunk one INSERT with the rows as its body.
+struct TsvWriter {
+    inner: Arc<Inner>,
+    sql: String,
+    cancel: databrain_connector_core::CancellationToken,
+}
+
+#[async_trait]
+impl databrain_connector_core::BulkWriter for TsvWriter {
+    async fn write(&mut self, data: Vec<u8>) -> Result<()> {
+        self.inner.insert_data(&self.sql, data, &self.cancel).await
+    }
+
+    /// Each chunk was its own INSERT: nothing left to end; the rows sent count.
+    async fn finish(self: Box<Self>) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl Session for ChSession {
     fn kind(&self) -> ConnectorKind {
@@ -44,7 +63,17 @@ impl Session for ChSession {
         self.0.rows("SELECT 1", false).await.map(|_| ())
     }
 
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream> {
+    /// Rows sent as the body of `INSERT … FORMAT TabSeparated` (`sql`), one
+    /// INSERT per chunk written (each a part, as each INSERT of VALUES is).
+    async fn bulk_load(&self, sql: &str, cancel: databrain_connector_core::CancellationToken) -> Result<Option<Box<dyn databrain_connector_core::BulkWriter>>> {
+        if self.0.read_only {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(TsvWriter { inner: self.0.clone(), sql: sql.to_string(), cancel })))
+    }
+
+    async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
+        let sql = stmt.sql();
         let (tx, stream) = QueryStream::channel(4);
         let inner = self.0.clone();
         let sql = sql.to_string();
@@ -240,7 +269,13 @@ mod tests {
             cfg.port = Some(port);
             let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "default".into() }, Some(secrecy::SecretString::from("pw"))));
             let s = ClickhouseConnector.connect(&cfg, creds).await.unwrap();
-            let e = s.execute("SELECT throwIf(number = 100)", ExecOptions::default()).await.unwrap().collect().await.unwrap_err();
+            let e = s
+                .execute(databrain_connector_core::Statement::internal("SELECT throwIf(number = 100)"), ExecOptions::default())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap_err();
             if with_error {
                 assert!(e.message.contains("boom") && !e.message.contains("abcdefghijklmnop"), "{e:?}");
             } else {
@@ -248,6 +283,205 @@ mod tests {
                 assert!(e.message.contains("after 2 rows") && e.message.contains("system.query_log (query_id = '"), "{e:?}");
             }
         }
+    }
+
+    /// A fake server that answers every query with `body` (after the
+    /// sign-in check), ending the response normally: as ClickHouse before
+    /// 24.11 writes an exception into a result it already started.
+    fn whole_body_server(body: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    let n = c.read(&mut b).unwrap();
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).to_lowercase();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                    if n == 0 || req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                let body = if String::from_utf8_lossy(&req).contains("currentDatabase()") { "currentDatabase()\nString\ndefault\n" } else { body };
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    /// One column: the exception line has as many fields as a row. It is
+    /// the error when the result ends after it; a value that only reads
+    /// like one (more rows follow) stays a row.
+    #[tokio::test]
+    async fn an_exception_in_a_one_column_result_is_an_error() {
+        use databrain_auth::InlineCredentialSource;
+        let run = |body: &'static str| async move {
+            let port = whole_body_server(body);
+            let mut cfg = ConnectionConfig::new(ConnectorKind::Clickhouse, AuthMethod::Password { user: "default".into() });
+            cfg.host = Some("127.0.0.1".into());
+            cfg.port = Some(port);
+            let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "default".into() }, Some(secrecy::SecretString::from("pw"))));
+            let s = ClickhouseConnector.connect(&cfg, creds).await.unwrap();
+            s.execute(databrain_connector_core::Statement::internal("SELECT x"), ExecOptions::default()).await.unwrap().collect().await
+        };
+        let e = run("x\nString\na\nb\nCode: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: boom. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 24.3.1.1)\n")
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("boom"), "{e:?}");
+        let r = run("x\nString\nCode: 1. DB::Exception: just text\nb\n").await.unwrap();
+        assert_eq!(r.num_rows(), 2, "a value like an exception, then another row");
+        let r = run("x\nString\nCode: 1 is not an exception\n").await.unwrap();
+        assert_eq!(r.num_rows(), 1);
+    }
+
+    /// A fake server that records each request. A query gets a header and
+    /// `rows` rows: all of them at once (the result ends), or with `slow`,
+    /// three and then nothing for a while (the query still running).
+    fn recording_server(rows: usize, slow: bool) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let log = log.clone();
+                // One thread per request: a KILL comes while the query streams.
+                std::thread::spawn(move || {
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 4096];
+                    loop {
+                        let Ok(n) = c.read(&mut b) else { return };
+                        req.extend_from_slice(&b[..n]);
+                        let text = String::from_utf8_lossy(&req).to_lowercase();
+                        let Some(end) = text.find("\r\n\r\n") else { continue };
+                        let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        if n == 0 || req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req).into_owned();
+                    log.lock().unwrap().push(req.clone());
+                    let whole = |c: &mut std::net::TcpStream, body: &str| {
+                        let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    };
+                    if req.contains("currentDatabase()") {
+                        return whole(&mut c, "currentDatabase()\nString\ndefault\n");
+                    }
+                    if req.contains("KILL QUERY") {
+                        return whole(&mut c, "");
+                    }
+                    let mut body = String::from("n\nUInt64\n");
+                    if !slow {
+                        for i in 0..rows {
+                            body.push_str(&format!("{i}\n"));
+                        }
+                        return whole(&mut c, &body);
+                    }
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                    body.push_str("0\n1\n2\n");
+                    let _ = write!(c, "{:x}\r\n{body}\r\n", body.len());
+                    let _ = c.flush();
+                    std::thread::sleep(Duration::from_secs(5));
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    async fn fake_session(port: u16) -> Box<dyn Session> {
+        use databrain_auth::InlineCredentialSource;
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Clickhouse, AuthMethod::Password { user: "default".into() });
+        cfg.host = Some("127.0.0.1".into());
+        cfg.port = Some(port);
+        let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: "default".into() }, Some(secrecy::SecretString::from("pw"))));
+        ClickhouseConnector.connect(&cfg, creds).await.unwrap()
+    }
+
+    /// A session busy at first (373: a stopped query still holds it): sent
+    /// again, and the trace says so, with the wait only (not the query's time).
+    #[tokio::test]
+    async fn a_busy_session_is_reported_as_a_retry() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while let Ok(n) = c.read(&mut b) {
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).to_lowercase();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let len = text.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                    if n == 0 || req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let (status, extra, body) = if req.contains("currentDatabase()") {
+                    ("200 OK", "", "currentDatabase()\nString\ndefault\n".to_string())
+                } else if !refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        "500 Internal Server Error",
+                        "X-ClickHouse-Exception-Code: 373\r\n",
+                        "Code: 373. DB::Exception: Session is locked by a concurrent client. (SESSION_IS_LOCKED) (version 24.8.1.1)".to_string(),
+                    )
+                } else {
+                    // Slow to answer: its time is the query's, not the retry's.
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    ("200 OK", "", "n\nUInt64\n1\n".to_string())
+                };
+                let _ = write!(c, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let s = fake_session(port).await;
+        let (r, report) =
+            s.execute(databrain_connector_core::Statement::internal("SELECT 1"), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap();
+        assert_eq!(r.num_rows(), 1);
+        assert_eq!(report.retries.len(), 1, "{report:?}");
+        assert_eq!(report.retries[0].what, "session_busy x1");
+        assert!((200..550).contains(&report.retries[0].ms), "the 250 ms wait, not the 600 ms query: {report:?}");
+        assert!(report.rows_read.is_none() && report.bytes_scanned.is_none(), "no partial totals: {report:?}");
+    }
+
+    /// The query id a request was sent with.
+    fn query_id(req: &str) -> Option<String> {
+        let q = req.split_once("query_id=")?.1;
+        Some(q.split(['&', ' ']).next()?.to_string())
+    }
+
+    /// The row limit stops a query still running on the server (KILL QUERY
+    /// with its id), not only the reading; one whose result had ended isn't
+    /// killed.
+    #[tokio::test]
+    async fn the_row_limit_stops_the_query_on_the_server() {
+        let opts = || ExecOptions { max_rows: Some(2), ..Default::default() };
+        let (port, seen) = recording_server(3, true);
+        let s = fake_session(port).await;
+        let run = s.execute(databrain_connector_core::Statement::internal("SELECT number FROM numbers(1e12)"), opts()).await.unwrap().collect();
+        let r = tokio::time::timeout(Duration::from_secs(4), run).await.expect("not waiting for the rest").unwrap();
+        assert_eq!(r.num_rows(), 2);
+        let reqs = seen.lock().unwrap().clone();
+        let select = reqs.iter().find(|r| r.contains("numbers(1e12)")).and_then(|r| query_id(r)).unwrap();
+        let kill = reqs.iter().find(|r| r.contains("KILL QUERY")).expect("a KILL QUERY was sent");
+        assert!(kill.contains(&select) && !query_id(kill).is_some_and(|k| k == select), "killed by its id, from a request of its own: {kill}");
+
+        // Ended at the limit: nothing to stop.
+        let (port, seen) = recording_server(2, false);
+        let s = fake_session(port).await;
+        let (r, report) =
+            s.execute(databrain_connector_core::Statement::internal("SELECT number FROM numbers(2)"), opts()).await.unwrap().collect_reported().await.unwrap();
+        assert_eq!(r.num_rows(), 2);
+        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("KILL QUERY")));
+        // Its query id, as sent, for its trace (system.query_log finds it).
+        let sent = seen.lock().unwrap().iter().find(|r| r.contains("numbers(2)")).and_then(|r| query_id(r));
+        assert_eq!(report.query_id, sent);
     }
 
     /// Live test: set DATABRAIN_CLICKHOUSE_HOST (+ _PORT, _USER, _PASSWORD).
@@ -269,7 +503,9 @@ mod tests {
         let s = ClickhouseConnector.connect(&cfg, creds).await.unwrap();
         assert!(s.server_version().await.unwrap().starts_with("ClickHouse "));
         let s = &s;
-        let run = |sql: &'static str| async move { s.execute(sql, ExecOptions::default()).await.unwrap().collect().await };
+        let run = |sql: &'static str| async move {
+            s.execute(databrain_connector_core::Statement::internal(sql), ExecOptions::default()).await.unwrap().collect().await
+        };
         run("CREATE DATABASE IF NOT EXISTS databrain_t").await.unwrap();
         run("USE databrain_t").await.unwrap();
         run("CREATE OR REPLACE TABLE t (id UInt64, name Nullable(String), d Date, ts DateTime64(3), amt Decimal(18, 4)) ENGINE = MergeTree PARTITION BY toYYYYMM(d) ORDER BY id")
@@ -312,12 +548,31 @@ mod tests {
             std::env::var("DATABRAIN_CLICKHOUSE_PASSWORD").ok().map(secrecy::SecretString::from),
         ));
         let r = ClickhouseConnector.connect(&ro, creds).await.unwrap();
-        assert!(r.execute("INSERT INTO databrain_t.t (id) VALUES (3)", ExecOptions::default()).await.unwrap().collect().await.is_err());
-        assert_eq!(r.execute("SELECT count() FROM databrain_t.t", ExecOptions::default()).await.unwrap().collect().await.unwrap().num_rows(), 1);
+        assert!(
+            r.execute(databrain_connector_core::Statement::internal("INSERT INTO databrain_t.t (id) VALUES (3)"), ExecOptions::default())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            r.execute(databrain_connector_core::Statement::internal("SELECT count() FROM databrain_t.t"), ExecOptions::default())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+                .num_rows(),
+            1
+        );
         // Cancel a long query.
         let cancel = databrain_connector_core::CancellationToken::new();
         let stream = s
-            .execute("SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1", ExecOptions { cancel: cancel.clone(), ..Default::default() })
+            .execute(
+                databrain_connector_core::Statement::internal("SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1"),
+                ExecOptions { cancel: cancel.clone(), ..Default::default() },
+            )
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;

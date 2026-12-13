@@ -12,11 +12,21 @@ name: string | null,
 /**
  * For older versions: the name and how many versions back (`revenue`, 1).
  */
-version_of: [string, number] | null, result_id: string, connection_id: string, connection_name: string, kind: ConnectorKind, sql: string, tab_id: string, statement_index: number, created_at: number, rows: number, columns: Array<ColumnMeta>, 
+version_of: [string, number] | null, result_id: string, connection_id: string, connection_name: string, kind: ConnectorKind, sql: string, tab_id: string, statement_index: number, created_at: number, 
+/**
+ * When the statement that read it started (ms; `created_at` when not
+ * known): rows read before a write may not have it.
+ */
+started_at: number, rows: number, columns: Array<ColumnMeta>, 
 /**
  * Cut at the row limit: more rows exist at the source.
  */
-truncated: boolean, row_limit: number | null, bytes: number, pinned: boolean, state: OutputState, origin: Origin, last_used: number, 
+truncated: boolean, row_limit: number | null, bytes: number, pinned: boolean, 
+/**
+ * Larger than memory: its rows are on disk (a live result), so it
+ * can't be pinned.
+ */
+spilled: boolean, state: OutputState, origin: Origin, last_used: number, 
 /**
  * Latest run of its tab, or kept from an earlier one (shown in the UI).
  */
@@ -30,4 +40,15 @@ kept: boolean,
  * Database session the statement ran on, when not `tab_id` (a
  * notebook's cells share `nb:{notebook}`).
  */
-session_key?: string, };
+session_key?: string, 
+/**
+ * A part of a combined query (its name), read for statement
+ * `statement_index`: never that statement's own result.
+ */
+part?: string, 
+/**
+ * One part of a combined statement run alone ("Run this part", its
+ * name): the tab's result for that statement, read whole on the part's
+ * connection, unlike [`Self::part`] (shown under its join).
+ */
+part_of?: string, };

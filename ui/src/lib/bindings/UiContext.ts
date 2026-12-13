@@ -29,4 +29,10 @@ no_database?: boolean,
 /**
  * Outputs the user mentioned with @ (handles or names).
  */
-mentions?: Array<string>, };
+mentions?: Array<string>, 
+/**
+ * Editor text the UI left out of this context, and why (a combined
+ * statement with a part whose connection doesn't allow the AI): the
+ * model is told, so it can say so.
+ */
+left_out?: string | null, };

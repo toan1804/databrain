@@ -36,4 +36,27 @@ output_name?: string | null,
 /**
  * Values of `:name` parameters in `sql` (editor parameter boxes).
  */
-params: { [key in string]?: ParamValue }, };
+params: { [key in string]?: ParamValue }, 
+/**
+ * Rows a part of a combined query may have (0: no limit); `None`: the
+ * setting ([`PART_ROWS_SETTING`]). "Run again without the limit" sends 0.
+ */
+part_rows?: number | null, 
+/**
+ * Push the outer query's columns, filters and limit into the parts;
+ * `None`: the setting ([`PUSHDOWN_SETTING`], on by default).
+ */
+pushdown?: boolean | null, 
+/**
+ * Run only this part (its CTE name) of the one combined statement in
+ * `sql`, alone on its connection ("Run this part"): its rows are the
+ * statement's result, read whole up to the part cap, without pushdown.
+ */
+only_part?: string | null, 
+/**
+ * "Run the join only": a part whose rows this tab already read, and
+ * that its database can't have changed since (as far as DataBrain
+ * knows), is reused instead of read again
+ * (`OutputRegistry::claim_part_output`); the others run.
+ */
+reuse_parts?: boolean, };

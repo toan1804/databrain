@@ -161,6 +161,7 @@ impl Workspace {
     pub fn delete_ai_session(&self, id: &str) -> Result<()> {
         let c = self.conn.lock();
         c.execute("DELETE FROM ai_sessions WHERE id = ?1", [id])?;
+        Workspace::delete_ai_traces_of(&c, id)?;
         // Kiro's own session id for it.
         c.execute("DELETE FROM settings WHERE key = ?1", [format!("kiro_session:{id}")])?;
         Ok(())
@@ -187,6 +188,8 @@ impl Workspace {
         for id in &ids {
             self.delete_ai_session(id)?;
         }
+        // MCP servers' traces (no conversation): by when they began.
+        self.prune_mcp_traces(cutoff)?;
         Ok(ids.len())
     }
 
@@ -220,6 +223,29 @@ impl Workspace {
             params![provider_id, since_ms],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
+    }
+
+    /// Credits (Kiro bills credits, not tokens) reported for a provider
+    /// since `since_ms`, conversations and other calls alike
+    /// ([`Self::record_ai_credits`]). Kept when the conversation is deleted:
+    /// they were spent.
+    pub fn ai_credit_total(&self, provider_id: &str, since_ms: i64) -> Result<f64> {
+        let c = self.conn.lock();
+        Ok(c.query_row("SELECT COALESCE(SUM(credits), 0) FROM ai_usage WHERE provider_id = ?1 AND created_at >= ?2", params![provider_id, since_ms], |r| {
+            r.get(0)
+        })?)
+    }
+
+    /// Credits a turn or call spent (`feature`: `chat`, `test_data`).
+    pub fn record_ai_credits(&self, provider_id: &str, feature: &str, credits: f64) -> Result<()> {
+        if !(credits.is_finite() && credits > 0.0) {
+            return Ok(());
+        }
+        self.conn.lock().execute(
+            "INSERT INTO ai_usage (provider_id, feature, tokens_in, tokens_out, credits, created_at) VALUES (?1, ?2, 0, 0, ?3, ?4)",
+            params![provider_id, feature, credits, now_ms()],
+        )?;
+        Ok(())
     }
 
     /// Tokens of an AI call outside a conversation (`feature`: `inline`,
@@ -263,13 +289,15 @@ impl Workspace {
         args: &serde_json::Value,
         decision: &str,
         summary: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let summary = summary.map(databrain_connector_core::sql::redact_text);
-        self.conn.lock().execute(
+        let c = self.conn.lock();
+        c.execute(
             "INSERT INTO ai_audit (session_id, connection_id, tool, args_json, decision, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![session_id, connection_id, tool, serde_json::to_string(&redact_json(args))?, decision, summary, now_ms()],
         )?;
-        Ok(())
+        // The row's id, for the trace step that links to it.
+        Ok(c.last_insert_rowid())
     }
 
     pub fn list_audit(&self, limit: u32) -> Result<Vec<AuditEntry>> {
@@ -295,7 +323,7 @@ impl Workspace {
 }
 
 /// Every string in `v` without passwords and keys ([`redact_text`](databrain_connector_core::sql::redact_text)).
-pub(crate) fn redact_json(v: &serde_json::Value) -> serde_json::Value {
+pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::String(s) => serde_json::Value::String(databrain_connector_core::sql::redact_text(s)),
         serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(redact_json).collect()),
@@ -350,6 +378,17 @@ mod tests {
         assert_eq!(ws.ai_token_totals("p1", i64::MAX).unwrap(), (0, 0));
         let n: i64 = ws.conn.lock().query_row("SELECT COUNT(*) FROM ai_usage", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2, "nothing recorded for a call without tokens");
+        // Credits (Kiro): per provider and since a time; none or nonsense isn't kept.
+        assert_eq!(ws.ai_credit_total("p1", 0).unwrap(), 0.0);
+        ws.record_ai_credits("p1", "chat", 0.25).unwrap();
+        ws.record_ai_credits("p1", "test_data", 0.5).unwrap();
+        ws.record_ai_credits("p2", "chat", 1.0).unwrap();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            ws.record_ai_credits("p1", "chat", bad).unwrap();
+        }
+        assert_eq!(ws.ai_credit_total("p1", 0).unwrap(), 0.75);
+        assert_eq!(ws.ai_credit_total("p1", i64::MAX).unwrap(), 0.0);
+        assert_eq!(ws.ai_token_totals("p1", 0).unwrap(), (140, 920), "credits add no tokens");
         // Retention: conversations idle for longer than the setting are deleted with their messages.
         assert_eq!(ws.ai_history_retention_days(), Some(30));
         ws.conn.lock().execute("UPDATE ai_sessions SET updated_at = ?1 WHERE id = ?2", rusqlite::params![crate::now_ms() - 31 * 86_400_000, a.id]).unwrap();
@@ -392,9 +431,13 @@ mod tests {
         assert_eq!(kept[0]["text"], "Connect with postgres://ann:***@db/app and run create user bob identified by '***'");
         assert_eq!(kept[1]["tool_calls"][0]["arguments"], serde_json::json!({"sql": "ALTER ROLE r PASSWORD '***'", "n": 3}), "structure and other values kept");
         assert_eq!(kept[2]["tool_call_id"], "c1");
-        ws.add_audit(Some(&s.id), None, "run_query", &serde_json::json!({"sql": "attach 'mysql://root:pw4@h/db'"}), "approved", Some("password 'pw5'"))
+        let id = ws
+            .add_audit(Some(&s.id), None, "run_query", &serde_json::json!({"sql": "attach 'mysql://root:pw4@h/db'"}), "approved", Some("password 'pw5'"))
             .unwrap();
         let a = &ws.list_audit(1).unwrap()[0];
+        assert_eq!(a.id, id, "add_audit returns the row's id");
+        let next = ws.add_audit(None, None, "list_connections", &serde_json::json!({}), "allowed", None).unwrap();
+        assert!(next > id);
         assert_eq!(a.args["sql"], "attach 'mysql://root:***@h/db'");
         assert_eq!(a.summary.as_deref(), Some("password '***'"));
     }

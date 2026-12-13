@@ -10,7 +10,23 @@
 
 ## Releasing the app
 
-Push a tag `vX.Y.Z` (matching `version` in `crates/app/tauri.conf.json`): the Release workflow (`.github/workflows/release.yml`) builds the installers for macOS (Apple Silicon, with and without DuckDB, and Intel), Windows and Linux and attaches them to a draft release, whose description is the version's section of `CHANGELOG.md` (`scripts/release-notes.mjs`; the same text goes into `latest.json`). Add the `## X.Y.Z - date` heading over the Unreleased entries in the release commit, or the release has no description. Publish the draft; running apps then see it in their update check (and, with an updater key, `latest.json` for in-app updates). The CI workflow builds and tests every push and pull request on macOS, Linux and Windows.
+Push a tag `vX.Y.Z` (matching `version` in `crates/app/tauri.conf.json`): the Release workflow (`.github/workflows/release.yml`) builds the installers for macOS (Apple Silicon, with and without DuckDB, and Intel), Windows and Linux and attaches them to a draft release, whose description is the version's section of `CHANGELOG.md` (`scripts/release-notes.mjs`; the same text goes into `latest.json`). Add the `## X.Y.Z - date` heading over the Unreleased entries in the release commit, or the release has no description. Publish the draft; running apps then see it in their update check (and, with an updater key, `latest.json` for in-app updates). The CI workflow builds and tests every push to main on macOS, Linux and Windows (pull requests run the other checks: cargo deny, MSRV, speed budgets, UI smoke tests and live databases; run the tests on a branch with "Run workflow"). Before tagging, check that main's last CI run passed.
+
+## Speed check before a release
+
+On the machine `crates/bench/baseline.json` is from (it is named in the file):
+
+```sh
+cargo run --release -p databrain-bench -- --max-slowdown 1.3
+```
+
+It fails when a critical path is 30% slower than at the last release, or over its budget. Fix it, or say why in the CHANGELOG; then write the new baseline and commit it with the release:
+
+```sh
+cargo run --release -p databrain-bench -- --save
+```
+
+See [PERFORMANCE.md](PERFORMANCE.md) for the paths and how to read the output.
 
 ## Checksums and provenance
 
@@ -18,7 +34,7 @@ Each installer and updater bundle gets a [build provenance attestation](https://
 
 ```sh
 shasum -a 256 -c SHA256SUMS --ignore-missing          # the file matches the release
-gh attestation verify DataBrain_0.4.1_aarch64.dmg --repo toan1804/databrain   # built by this repository's workflow
+gh attestation verify DataBrain_0.5.7_aarch64.dmg --repo toan1804/databrain   # built by this repository's workflow
 ```
 
 `SHA256SUMS` is written after the builds and `latest.json`; a file attached to the draft by hand afterwards is not in it (run the workflow again, or the checksums job, before publishing).
@@ -29,7 +45,9 @@ Each part turns on when its secrets are set (Settings → Secrets and variables 
 
 ### macOS: Developer ID and notarization
 
-Without it, macOS blocks the first open of a downloaded build (right-click → Open, or System Settings → Privacy & Security → Open Anyway).
+Without it, macOS blocks the first open of a downloaded build, or calls it damaged: users clear the quarantine flag with `sudo xattr -cr /Applications/DataBrain.app` (right-click → Open is not always enough).
+
+Such a build is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"` in `crates/app/tauri.conf.json`, with the hardened runtime and the same entitlements); `APPLE_SIGNING_IDENTITY` replaces it when set. The linker's signature alone covers each binary but not the bundle, and macOS then refuses the app's notifications (UNErrorDomain 1), so job notifications came from Script Editor. The workflow's "Check the ad hoc signature" step fails a build signed as `databrain` or by the linker only.
 
 | Secret | What |
 | --- | --- |

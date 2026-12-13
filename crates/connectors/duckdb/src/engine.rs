@@ -1,4 +1,5 @@
-use databrain_connector_core::{ConnectorError, Result};
+use databrain_connector_core::spill_dir::ProcessDir;
+use databrain_connector_core::{ConnectorError, Result, quote_literal};
 
 use crate::error::map_err;
 
@@ -99,6 +100,87 @@ pub fn extension_dir() -> Option<String> {
     EXTENSION_DIR.read().ok().and_then(|g| g.clone())
 }
 
+/// Where sessions spill (sorts, joins, aggregates bigger than their memory)
+/// and how much memory they may use; set by the app (None: DuckDB's own).
+/// The spill folder is this process's own under the app's (see
+/// [`ProcessDir`]), and each instance spills into a folder under it.
+static SPILL_DIR: std::sync::RwLock<Option<ProcessDir>> = std::sync::RwLock::new(None);
+static MEMORY_LIMIT: std::sync::RwLock<Option<u64>> = std::sync::RwLock::new(None);
+
+/// Tests that set the process's spill folder take turns.
+#[cfg(test)]
+pub(crate) static SPILL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Spill into a folder under `dir` for new sessions. DuckDB's default for an
+/// in-memory database is `.tmp` in the current directory, which is `/`
+/// (read-only) for an app started from Finder: work bigger than memory
+/// failed there. Folders left under `dir` by processes that ended are
+/// deleted. When this process can't have a folder of its own there, DuckDB
+/// keeps its default.
+pub fn set_spill_dir(dir: Option<String>) {
+    let claimed = dir.and_then(|d| ProcessDir::claim(std::path::Path::new(&d)).ok());
+    if let Ok(mut g) = SPILL_DIR.write() {
+        *g = claimed;
+    }
+}
+
+/// Memory each new DuckDB database may use, in bytes (DuckDB's default is
+/// 80% of the computer's, which doesn't leave room for the results budget).
+pub fn set_memory_limit(bytes: Option<u64>) {
+    if let Ok(mut g) = MEMORY_LIMIT.write() {
+        *g = bytes;
+    }
+}
+
+/// `SET` statements for a new session from [`set_spill_dir`] and
+/// [`set_memory_limit`] (empty when neither is set). Run before the
+/// sandbox locks the configuration.
+pub(crate) fn session_settings() -> String {
+    let mut sql = String::new();
+    // A folder per instance: DuckDB names its temp files the same in every
+    // instance, opens them without an exclusive create and deletes every
+    // `duckdb_temp_*` file in the folder when an instance closes, so two
+    // instances sharing one overwrite or delete each other's blocks.
+    if let Some(dir) = instance_spill_dir("") {
+        sql.push_str(&format!("SET temp_directory = {};", quote_literal(&dir)));
+    }
+    if let Some(b) = MEMORY_LIMIT.read().ok().and_then(|g| *g) {
+        sql.push_str(&format!("SET memory_limit = '{}MB';", (b / (1024 * 1024)).max(64)));
+    }
+    sql
+}
+
+/// A spill folder for one sandboxed instance, under this process's
+/// ([`set_spill_dir`]; `None` when the app set none): a sealed instance can
+/// read and write its `temp_directory`, so it doesn't share the others'.
+pub(crate) fn sandbox_spill_dir() -> Option<String> {
+    instance_spill_dir("sandbox-")
+}
+
+/// `<process folder>/<prefix><n>`, a new `n` each call. DuckDB creates the
+/// folder when it first spills.
+fn instance_spill_dir(prefix: &str) -> Option<String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let g = SPILL_DIR.read().ok()?;
+    let root = g.as_ref()?.path();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(root.join(format!("{prefix}{n}")).to_string_lossy().into_owned())
+}
+
+/// This process's spill folder (instances spill into folders under it).
+pub fn spill_dir() -> Option<std::path::PathBuf> {
+    SPILL_DIR.read().ok().and_then(|g| g.as_ref().map(|d| d.path().to_path_buf()))
+}
+
+/// Delete this process's spill folder (the process is quitting); new
+/// sessions keep DuckDB's default after this.
+pub fn remove_spill_dir() {
+    let taken = SPILL_DIR.write().ok().and_then(|mut g| g.take());
+    if let Some(d) = taken {
+        d.remove();
+    }
+}
+
 /// DuckDB version and platform of this build, e.g. ("v1.5.6", "osx_arm64").
 pub fn version_and_platform() -> Result<(String, String)> {
     engine()?;
@@ -139,5 +221,21 @@ mod bundled_extensions {
         // DuckDB writes the path with the system's separators (`\` on Windows).
         let norm = |s: &str| s.replace('\\', "/");
         assert!(norm(&path).starts_with(&norm(&dir.to_string_lossy())), "{path}");
+    }
+
+    /// DuckDB nests block comments, as `SqlSyntax::nested_block_comments`
+    /// says (the splitter, the parameter finder and the sandbox's checks
+    /// read DuckDB's text so): an upgrade that changes it fails here.
+    #[test]
+    fn block_comments_nest() {
+        engine().unwrap();
+        let c = duckdb::Connection::open_in_memory().unwrap();
+        let v: i64 = c.query_row("/* a /* b */ select 1 */ select 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 2);
+        assert!(databrain_connector_core::ConnectorKind::Duckdb.traits().syntax.nested_block_comments);
+        // What the sandbox reads as code is what DuckDB runs.
+        let code =
+            databrain_connector_core::sql::code_text("/* a /* b */ create view v as select 1 */ select 2", databrain_connector_core::ConnectorKind::Duckdb);
+        assert!(!code.to_ascii_lowercase().contains("create"), "{code}");
     }
 }

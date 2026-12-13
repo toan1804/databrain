@@ -29,6 +29,18 @@ pub fn default_dir() -> Option<String> {
     DEFAULT_DIR.read().ok().and_then(|g| g.clone())
 }
 
+/// Reads the saved folder (and its manifest) again before each attempt to
+/// load Instant Client: a process that outlives a change made in the app
+/// (the MCP server) then uses the folder installed or chosen since.
+type Reload = std::sync::Arc<dyn Fn() + Send + Sync>;
+static RELOAD: RwLock<Option<Reload>> = RwLock::new(None);
+
+pub fn set_reload(reload: Option<Reload>) {
+    if let Ok(mut g) = RELOAD.write() {
+        *g = reload;
+    }
+}
+
 /// File name of the OCI library on this platform.
 pub const fn library_name() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -192,6 +204,9 @@ pub struct ClientStatus {
     /// DataBrain loads only a folder the user chose or it installed.
     pub found: Option<String>,
     pub message: Option<String>,
+    /// The folder has Instant Client, but it doesn't load (`message` says
+    /// why): installing it again wouldn't help.
+    pub broken: bool,
     pub platform: Platform,
 }
 
@@ -205,6 +220,11 @@ pub fn init_client(dir: Option<&str>, extra: &[PathBuf]) -> Result<(), InitError
     if oracle::InitParams::is_initialized() {
         return Ok(());
     }
+    // Cloned out: the reload sets the default folder (its own locks).
+    let reload = RELOAD.read().ok().and_then(|g| g.clone());
+    if let Some(reload) = reload {
+        reload();
+    }
     let chosen = chosen_dir(dir, extra);
     // No folder chosen: nothing is loaded (not even from the system's
     // library search path, which a download can reach).
@@ -214,7 +234,43 @@ pub fn init_client(dir: Option<&str>, extra: &[PathBuf]) -> Result<(), InitError
     let mut p = oracle::InitParams::new();
     check_trusted(&d).map_err(InitError::Changed)?;
     p.oracle_client_lib_dir(d.as_str()).map_err(|e| InitError::Load(e.to_string()))?;
-    p.init().map(|_| ()).map_err(|e| InitError::Load(e.to_string()))
+    // ODPI-C repeats its first load failure's text on later ones: the
+    // folder named here is the one tried this time.
+    p.init().map(|_| ()).map_err(|e| {
+        if has_lib(Path::new(&d)) {
+            let e = e.to_string();
+            let note =
+                search_path_hint(std::env::consts::OS, &e, Path::new(&d)).or(platform().note.map(str::to_string)).map(|n| format!(" {n}")).unwrap_or_default();
+            InitError::Broken(format!("Oracle Instant Client in {d} could not be loaded.{note}\n\n{e}"))
+        } else {
+            InitError::Load(format!("{e} (in {d})"))
+        }
+    })
+}
+
+/// Linux: a library of Instant Client's own that `libclntsh.so` couldn't
+/// find (`libnnz.so: cannot open shared object file`), though it is in
+/// `dir`: its libraries carry no run path (and `libnnz.so` no soname, so
+/// loading it first doesn't help), so Linux looks for them only on the
+/// library search path, read when the process starts. What to do then.
+fn search_path_hint(os: &str, err: &str, dir: &Path) -> Option<String> {
+    if os != "linux" {
+        return None;
+    }
+    let (lib, _) = err.split_once(": cannot open shared object file")?;
+    let lib = lib.rsplit(['"', ' ', '\'']).next()?;
+    if lib.is_empty() || lib.contains('/') || !dir.join(lib).exists() {
+        return None;
+    }
+    let d = dir.display();
+    Some(format!(
+        "Linux finds Instant Client's libraries ({lib}) only on the library search path: add the folder to it and restart DataBrain (echo {d} | sudo tee /etc/ld.so.conf.d/oracle-instantclient.conf && sudo ldconfig), or start DataBrain with LD_LIBRARY_PATH={d}."
+    ))
+}
+
+/// Instant Client is loaded in this process (once loaded, it stays).
+pub fn loaded() -> bool {
+    oracle::InitParams::is_initialized()
 }
 
 /// Why Instant Client was not initialized.
@@ -223,14 +279,18 @@ pub enum InitError {
     /// The checked folder's libraries changed ([`verify`]): nothing may be
     /// loaded for it, not even from the default search path.
     Changed(String),
-    /// Not found or not loadable (retried on the next connect).
+    /// Not found (retried on the next connect).
     Load(String),
+    /// The folder has the library, but it doesn't load (another
+    /// architecture, a library it needs is missing: libaio on Linux).
+    /// Installing it again wouldn't help. Retried on the next connect.
+    Broken(String),
 }
 
 impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            InitError::Changed(m) | InitError::Load(m) => f.write_str(m),
+            InitError::Changed(m) | InitError::Load(m) | InitError::Broken(m) => f.write_str(m),
         }
     }
 }
@@ -320,20 +380,24 @@ pub fn status(dir: Option<&str>, extra: &[PathBuf]) -> ClientStatus {
     let lib_dir = chosen_dir(dir, extra);
     // Found elsewhere: shown, not loaded (the user chooses it).
     let found = || if lib_dir.is_none() { candidate_dirs(&[]).first().map(|p| p.to_string_lossy().into_owned()) } else { None };
-    match init_client(lib_dir.as_deref(), extra).map_err(|e| e.to_string()).and_then(|_| oracle::Version::client().map_err(|e| e.to_string())) {
-        Ok(v) => ClientStatus { installed: true, version: Some(v.to_string()), lib_dir, found: None, message: None, platform },
+    match init_client(lib_dir.as_deref(), extra).and_then(|_| oracle::Version::client().map_err(|e| InitError::Load(e.to_string()))) {
+        Ok(v) => ClientStatus { installed: true, version: Some(v.to_string()), lib_dir, found: None, message: None, broken: false, platform },
         Err(e) => {
             let found = found();
+            let missing = matches!(&e, InitError::Load(m) if m.contains("DPI-1047") || m.contains("Cannot locate"));
+            let broken = matches!(e, InitError::Broken(_));
+            let e = e.to_string();
             ClientStatus {
                 installed: false,
                 version: None,
-                message: Some(match (&found, e.contains("DPI-1047") || e.contains("Cannot locate")) {
+                message: Some(match (&found, missing) {
                     (Some(f), true) => format!("Oracle Instant Client is in {f}, but DataBrain only loads a folder you choose: use it if you trust it."),
                     (None, true) => "Oracle Instant Client was not found on this computer.".to_string(),
                     _ => e,
                 }),
                 lib_dir,
                 found,
+                broken,
                 platform,
             }
         }
@@ -422,6 +486,32 @@ fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(h.finalize()))
 }
 
+/// A new folder in `parent` for a download: named unpredictably, made only
+/// if it didn't exist (never one someone else made, or a link), and on Unix
+/// readable and writable by this user only.
+fn private_dir(parent: &Path) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..8 {
+        // RandomState is seeded from the OS's random source for each process.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u32(std::process::id());
+        let dir = parent.join(format!(".download-{:016x}", h.finish()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        match b.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("can't make a folder for the download in {}: {e}", parent.display())),
+        }
+    }
+    Err(format!("can't make a folder for the download in {}", parent.display()))
+}
+
 /// Download and install the pinned Basic package into `dest`
 /// (`<dest>/instantclient_<ver>`). Returns the library directory.
 ///
@@ -432,10 +522,11 @@ pub fn install(dest: &Path, progress: &dyn Fn(InstallProgress), cancel: &AtomicB
     let p = platform();
     let url = p.download_url.ok_or("no Instant Client build for this platform; use the download page")?;
     let want = p.sha256.ok_or("no checksum for this platform's Instant Client; use the download page")?;
-    let tmp = std::env::temp_dir().join(format!("databrain-instantclient-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    // Not a predictable folder in a shared /tmp (another user could make it
+    // first, or swap the package between its checksum and its extraction):
+    // a new, owner-only folder in the destination.
+    let tmp = private_dir(dest)?;
     let file = tmp.join(url.rsplit('/').next().unwrap_or("instantclient"));
     let result = (|| {
         download(url, &file, progress, cancel)?;
@@ -494,14 +585,40 @@ pub fn install(dest: &Path, progress: &dyn Fn(InstallProgress), cancel: &AtomicB
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Tests that set the process-wide folder, manifest or reload.
+    pub(crate) static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn globals() -> std::sync::MutexGuard<'static, ()> {
+        GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The download folder: new each time, in the destination (not a shared
+    /// /tmp), owner-only on Unix.
+    #[test]
+    fn downloads_go_to_a_new_private_folder() {
+        let parent = std::env::temp_dir().join(format!("dbtest-ic-private-{}", std::process::id()));
+        std::fs::create_dir_all(&parent).unwrap();
+        let (a, b) = (private_dir(&parent).unwrap(), private_dir(&parent).unwrap());
+        assert_ne!(a, b);
+        assert!(a.starts_with(&parent) && a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert!(private_dir(&parent.join("missing")).is_err(), "no parent: refused, not made");
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 
     /// Only a chosen folder, the default one or one in DataBrain's own
     /// folders is loaded; whatever is in Downloads, the home folder or the
     /// library path is found, never chosen.
     #[test]
     fn loads_only_chosen_or_own_folders() {
+        let _g = globals();
         let own = std::env::temp_dir().join(format!("dbtest-ic-own-{}", std::process::id()));
         let ic = own.join("instantclient_23_26");
         std::fs::create_dir_all(&ic).unwrap();
@@ -560,6 +677,7 @@ mod tests {
 
     #[test]
     fn checks_the_installed_libraries_before_loading() {
+        let _g = globals();
         let dir = std::env::temp_dir().join(format!("dbtest-ic-manifest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         fake_client(&dir);
@@ -607,6 +725,130 @@ mod tests {
         assert!(!matches!(init_client(Some(&dir.to_string_lossy()), &[]), Err(InitError::Changed(_))));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Clears the reload, folder and manifest when a test ends, even by a panic.
+    pub(crate) struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_reload(None);
+            set_default_dir(None);
+            set_trusted(None);
+        }
+    }
+
+    /// The saved folder is read again before each attempt to load (a
+    /// process that outlives a change made in the app): the folder saved
+    /// since is the one tried, and checked against its saved manifest.
+    #[test]
+    fn reads_the_saved_folder_again_before_each_load() {
+        let _g = globals();
+        let _reset = Reset;
+        if oracle::InitParams::is_initialized() {
+            return; // a live test loaded a real Instant Client: nothing is tried again
+        }
+        let dir = std::env::temp_dir().join(format!("dbtest-ic-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fake_client(&dir);
+        let d = dir.to_string_lossy().into_owned();
+        let saved: std::sync::Arc<std::sync::Mutex<Option<(String, Manifest)>>> = Default::default();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        set_default_dir(None);
+        set_trusted(None);
+        set_reload(Some({
+            let (saved, reads) = (saved.clone(), reads.clone());
+            std::sync::Arc::new(move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                let s = saved.lock().unwrap().clone();
+                set_default_dir(s.as_ref().map(|(d, _)| d.clone()));
+                set_trusted(s);
+            })
+        }));
+
+        // Nothing saved yet: nothing is chosen, so nothing loads.
+        match init_client(None, &[]) {
+            Err(InitError::Load(e)) => assert!(e.contains("choose its folder or install it"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        // Saved since (in another process): tried from that folder.
+        *saved.lock().unwrap() = Some((d.clone(), manifest(&dir).unwrap()));
+        match init_client(None, &[]) {
+            // Loading it was tried (the fake library doesn't load).
+            Err(InitError::Broken(e)) => assert!(e.contains(&d), "the saved folder is the one tried: {e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(default_dir().as_deref(), Some(d.as_str()), "the saved folder is the one chosen");
+        assert_eq!(chosen_dir(None, &[]).as_deref(), Some(d.as_str()));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        // Its libraries changed since they were hashed: refused before loading.
+        std::fs::write(dir.join(versioned().unwrap_or_else(|| library_name().into())), b"replaced").unwrap();
+        match init_client(None, &[]) {
+            Err(InitError::Changed(e)) => assert!(e.contains(library_name()) || e.contains("23.1"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+
+        // The connection's own folder still comes first.
+        let other = dir.with_extension("own");
+        let _ = std::fs::remove_dir_all(&other);
+        fake_client(&other);
+        assert!(!matches!(init_client(Some(&other.to_string_lossy()), &[]), Err(InitError::Changed(_))), "not the saved folder: not its manifest");
+
+        set_reload(None);
+        set_default_dir(None);
+        set_trusted(None);
+        assert!(matches!(init_client(None, &[]), Err(InitError::Load(_))), "no reload: nothing saved is read");
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// The Driver section's check: a folder whose library doesn't load is
+    /// told as such (not as missing, no reinstall); one without it is missing.
+    #[test]
+    fn status_tells_a_broken_folder_from_a_missing_one() {
+        let _g = globals();
+        let _reset = Reset;
+        if loaded() {
+            return; // a live test loaded a real Instant Client
+        }
+        let dir = std::env::temp_dir().join(format!("dbtest-ic-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fake_client(&dir);
+        let st = status(Some(&dir.to_string_lossy()), &[]);
+        assert!(!st.installed && st.broken, "{st:?}");
+        assert!(st.message.as_deref().is_some_and(|m| m.contains("could not be loaded") && m.contains(&*dir.to_string_lossy())), "{st:?}");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let st = status(Some(&empty.to_string_lossy()), &[]);
+        assert!(!st.installed && !st.broken, "{st:?}");
+        assert_eq!(st.message.as_deref(), Some("Oracle Instant Client was not found on this computer."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod search_path_tests {
+    use super::*;
+
+    /// On Linux, a library of Instant Client's own that wasn't found is
+    /// told as the search path it must be on (with the commands); a
+    /// missing system library (libaio) or another system keeps the note.
+    #[test]
+    fn linux_says_to_put_the_folder_on_the_search_path() {
+        let dir = std::env::temp_dir().join(format!("dbtest-ic-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libnnz.so"), b"x").unwrap();
+        let e = "DPI-1047: Cannot locate a 64-bit Oracle Client library: \"libnnz.so: cannot open shared object file: No such file or directory\". See https://oracle.github.io/odpi/doc/installation.html#linux for help";
+        let h = search_path_hint("linux", e, &dir).expect("a hint");
+        assert!(h.contains("(libnnz.so)") && h.contains("ldconfig") && h.contains(&format!("LD_LIBRARY_PATH={}", dir.display())), "{h}");
+        assert_eq!(search_path_hint("macos", e, &dir), None);
+        let aio = "DPI-1047: Cannot locate a 64-bit Oracle Client library: \"libaio.so.1: cannot open shared object file: No such file or directory\"";
+        assert_eq!(search_path_hint("linux", aio, &dir), None, "not in the folder: libaio's note instead");
+        assert_eq!(search_path_hint("linux", "DPI-1047: wrong ELF class", &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

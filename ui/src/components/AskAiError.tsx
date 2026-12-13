@@ -66,7 +66,8 @@ export function AskAiAboutError({ error, question, connectionId }: { error: stri
         {thinking ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} Ask AI
       </button>
       {!!chat && asked === error && (thinking || last) && (
-        <div className="basis-full rounded-md border border-line bg-panel p-2 text-[12.5px]" aria-live="polite">
+        // select-text: the body is unselectable (app chrome), and the user copies parts of the answer.
+        <div className="basis-full cursor-text rounded-md border border-line bg-panel p-2 text-[12.5px] select-text" aria-live="polite" aria-label="The assistant's answer">
           {last?.kind === "assistant" && last.text ? (
             <Markdown text={last.text} className="text-[12.5px]" />
           ) : last?.kind === "error" ? (

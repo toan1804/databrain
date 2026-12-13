@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useEvent, useWidth } from "../lib/hooks";
+import { LABELS_THEN_NAMES, useEvent, useLabelsFit } from "../lib/hooks";
 import { EditorState } from "@codemirror/state";
 import { EditorView, lineNumbers } from "@codemirror/view";
 import { syntaxHighlighting } from "@codemirror/language";
@@ -27,12 +27,12 @@ export function DdlTab({ tabId, reference, visible }: { tabId: string; reference
   const [state, setState] = useState<State>({ status: "loading" });
   const seq = useRef(0);
 
-  const load = useEvent(async () => {
+  const load = useEvent(async (fresh: boolean = false) => {
     const my = ++seq.current;
     setState({ status: "loading" });
     if (!conn) return setState({ status: "error", message: "The connection of this tab no longer exists." });
     try {
-      const ddl = await api.objectDdl(conn.id, reference.schema, reference.name, reference.kind);
+      const ddl = await api.objectDdl(conn.id, reference.schema, reference.name, reference.kind, fresh);
       if (my !== seq.current) return;
       setState(ddl?.trim() ? { status: "ready", ddl: ddl.endsWith("\n") ? ddl : `${ddl}\n` } : { status: "empty" });
     } catch (e) {
@@ -48,9 +48,8 @@ export function DdlTab({ tabId, reference, visible }: { tabId: string; reference
   const raw = state.status === "ready" ? state.ddl : null;
   // Format: the DDL as DataBrain formats SQL (connection's dialect); off = as the server returned it.
   const [formatted, setFormatted] = useState(() => localStorage.getItem("db.ddl.format") === "1");
-  // Narrow tab (AI panel open): buttons drop their labels, like the editor's.
-  const [barRef, barWidth] = useWidth<HTMLDivElement>();
-  const iconOnly = barWidth < 760;
+  // Labels show only while they fit (a long connection name, the AI panel); then the path narrows; past that the row scrolls.
+  const barRef = useLabelsFit<HTMLDivElement>(LABELS_THEN_NAMES);
   const pretty = useMemo(() => {
     if (!raw || !formatted) return null;
     try {
@@ -76,19 +75,20 @@ export function DdlTab({ tabId, reference, visible }: { tabId: string; reference
 
   return (
     <div className="h-full min-h-0 flex-col" style={{ display: visible ? "flex" : "none" }}>
-      <div ref={barRef} className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-[12.5px]">
+      <div ref={barRef} className="group no-scrollbar flex h-10 shrink-0 items-center gap-2 overflow-x-auto overflow-y-hidden border-b border-line px-3 text-[12.5px]">
         <FileCode2 size={14} className="shrink-0 text-muted" />
-        <span className="min-w-0 truncate font-mono" title={path}>
+        <span className="min-w-16 truncate font-mono group-data-tight:min-w-0" title={path}>
           {path}
         </span>
-        {!iconOnly && <span className="shrink-0 text-muted">· {reference.kind.replace("_", " ")}</span>}
-        {conn && !iconOnly && (
-          <span className="flex shrink-0 items-center gap-1 text-muted">
+        <span className="shrink-0 text-muted group-data-compact:hidden">· {reference.kind.replace("_", " ")}</span>
+        {conn && (
+          <span className="flex shrink-0 items-center gap-1 text-muted group-data-compact:hidden">
             · <ConnDot color={conn.color} connected={conn.connected} /> {conn.name}
           </span>
         )}
         <span className="flex shrink-0 items-center gap-1 rounded bg-panel-2 px-1.5 py-0.5 text-[11px] text-muted" title="This tab only shows the DDL; it can't be edited or run">
-          <Lock size={10} /> {iconOnly ? "RO" : "read-only"}
+          <Lock size={10} /> <span className="group-data-compact:hidden">read-only</span>
+          <span className="hidden group-data-compact:inline">RO</span>
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
@@ -99,16 +99,16 @@ export function DdlTab({ tabId, reference, visible }: { tabId: string; reference
             title={formatted ? "Formatted in the connection's dialect: click to show the DDL as the server returned it" : "Format the DDL in the connection's dialect"}
             aria-label="Format"
           >
-            <AlignLeft size={13} /> {!iconOnly && (formatted ? "Formatted" : "Format")}
+            <AlignLeft size={13} /> <span className="group-data-compact:hidden">{formatted ? "Formatted" : "Format"}</span>
           </button>
           <button className="btn-ghost py-1" onClick={() => ddl && void copyText(ddl, "DDL")} disabled={!ddl} title="Copy the DDL as shown" aria-label="Copy">
-            <ClipboardCopy size={13} /> {!iconOnly && "Copy"}
+            <ClipboardCopy size={13} /> <span className="group-data-compact:hidden">Copy</span>
           </button>
           <button className="btn-ghost py-1" onClick={openInEditor} disabled={!ddl} title="Open a copy in an editable query tab" aria-label="Open in editor">
-            <FileCode2 size={13} /> {!iconOnly && "Open in editor"}
+            <FileCode2 size={13} /> <span className="group-data-compact:hidden">Open in editor</span>
           </button>
-          <button className="btn-ghost py-1" onClick={() => void load()} disabled={state.status === "loading"} title="Load the DDL again from the server" aria-label="Reload">
-            <RefreshCw size={13} className={state.status === "loading" ? "animate-spin" : ""} /> {!iconOnly && "Reload"}
+          <button className="btn-ghost py-1" onClick={() => void load(true)} disabled={state.status === "loading"} title="Load the DDL again from the server" aria-label="Reload">
+            <RefreshCw size={13} className={state.status === "loading" ? "animate-spin" : ""} /> <span className="group-data-compact:hidden">Reload</span>
           </button>
         </div>
       </div>
@@ -127,7 +127,7 @@ export function DdlTab({ tabId, reference, visible }: { tabId: string; reference
               <AlertCircle size={14} /> Could not load the DDL
             </span>
             <span className="max-w-xl break-words text-muted">{state.message}</span>
-            <button className="btn-ghost border border-line py-1" onClick={() => void load()}>
+            <button className="btn-ghost border border-line py-1" onClick={() => void load(true)}>
               <RefreshCw size={12} /> Try again
             </button>
           </div>

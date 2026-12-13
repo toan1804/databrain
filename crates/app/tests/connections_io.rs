@@ -163,3 +163,142 @@ fn imported_ssh_keys_are_not_trusted() {
     assert_eq!(b.engine.trust_ssh_host_key("bastion", 22, "SHA256:other").unwrap(), 0, "an existing pin is never replaced");
     assert_eq!(b.engine.trust_ssh_host_key("bastion", 2222, "SHA256:x").unwrap(), 0);
 }
+
+/// A saved password goes only where it was saved for: Test with another
+/// server in the form doesn't get it, and saving the connection with
+/// another server, user or encryption setting drops it (Connect would
+/// send it there). A change that can't send it elsewhere keeps it.
+#[tokio::test]
+async fn saved_secrets_stay_with_their_server() {
+    let (st, secrets) = state();
+    let mut c = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "app".into() });
+    c.host = Some("db.example.com".into());
+    c.port = Some(5432);
+    let profile = ConnectionProfile {
+        id: String::new(),
+        name: "Main".into(),
+        config: c.clone(),
+        color: None,
+        env: EnvTag::None,
+        folder_id: None,
+        has_secret: false,
+        ai_policy: Default::default(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let args = |profile: ConnectionProfile, secret: Option<&str>| api::SaveConnectionArgs {
+        profile,
+        secret: secret.map(String::from),
+        clear_secret: false,
+        extra_secrets: Default::default(),
+    };
+    let saved = api::save_connection(&st, args(profile, Some("hunter2"))).unwrap();
+    let pw = SecretRef::for_connection(&saved.id);
+    assert!(secrets.get(&pw).unwrap().is_some());
+
+    // Test against another host with the saved id: refused, before anything connects.
+    let mut moved = c.clone();
+    moved.host = Some("evil.example.com".into());
+    let e = api::test_connection(&st, moved.clone(), None, Some(saved.id.clone()), None, None).await.unwrap_err();
+    assert!(e.message.contains("type the password"), "{}", e.message);
+
+    // A schema change keeps the secret on save.
+    let mut same = saved.clone();
+    same.config.options.insert("schema".into(), "sales".into());
+    let kept = api::save_connection(&st, args(same, None)).unwrap();
+    assert!(kept.has_secret && secrets.get(&pw).unwrap().is_some());
+
+    // Another host saved without a new password: the old one is dropped.
+    for change in [
+        Box::new(|c: &mut ConnectionConfig| c.host = Some("evil.example.com".into())) as Box<dyn Fn(&mut ConnectionConfig)>,
+        Box::new(|c: &mut ConnectionConfig| c.ssl_mode = databrain_connector_core::SslMode::Disable),
+    ] {
+        api::save_connection(&st, args(ConnectionProfile { config: c.clone(), ..kept.clone() }, Some("hunter2"))).unwrap();
+        let mut p = st.workspace.get_connection(&saved.id).unwrap();
+        change(&mut p.config);
+        let after = api::save_connection(&st, args(p, None)).unwrap();
+        assert!(!after.has_secret, "{:?}", after.config);
+        assert!(secrets.get(&pw).unwrap().is_none());
+    }
+    // With a new password typed for the new host, that one is saved.
+    let mut p = st.workspace.get_connection(&saved.id).unwrap();
+    p.config.host = Some("new.example.com".into());
+    let after = api::save_connection(&st, args(p, Some("new-pw"))).unwrap();
+    assert!(after.has_secret);
+}
+
+/// An export holds no secret: not the password, the SSH password or a key's
+/// passphrase (keychain slots), nor, in a record saved before options were
+/// cleaned on save, an option named for a secret or a password in a URL.
+#[test]
+fn an_export_holds_no_secret() {
+    use databrain_connector_core::{SshAuth, SshConfig};
+    let (a, secrets) = state();
+    let profile = |name: &str, config: ConnectionConfig| ConnectionProfile {
+        id: String::new(),
+        name: name.into(),
+        config,
+        color: None,
+        env: EnvTag::None,
+        folder_id: None,
+        has_secret: true,
+        ai_policy: Default::default(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mut pg = ConnectionConfig::new(ConnectorKind::Postgres, AuthMethod::Password { user: "app".into() });
+    pg.host = Some("pg.internal".into());
+    pg.ssh = Some(SshConfig { host: "bastion".into(), port: 22, user: "jump".into(), auth: SshAuth::Password, host_key_fingerprint: None });
+    let pg = api::save_connection(
+        &a,
+        api::SaveConnectionArgs {
+            profile: profile("PG", pg),
+            secret: Some("hunter2".into()),
+            clear_secret: false,
+            extra_secrets: [("ssh".to_string(), "ssh-SECRET-1".to_string())].into_iter().collect(),
+        },
+    )
+    .unwrap();
+    let mut keyed = ConnectionConfig::new(ConnectorKind::Mysql, AuthMethod::Password { user: "app".into() });
+    keyed.host = Some("my.internal".into());
+    keyed.ssh = Some(SshConfig {
+        host: "bastion".into(),
+        port: 22,
+        user: "jump".into(),
+        auth: SshAuth::Key { path: "/k/id_ed25519".into() },
+        host_key_fingerprint: None,
+    });
+    let keyed = api::save_connection(
+        &a,
+        api::SaveConnectionArgs {
+            profile: profile("MySQL", keyed),
+            secret: Some("hunter2".into()),
+            clear_secret: false,
+            extra_secrets: [("ssh".to_string(), "keypass-SECRET-2".to_string())].into_iter().collect(),
+        },
+    )
+    .unwrap();
+    assert!(secrets.get(&SecretRef::slot(&pg.id, "ssh")).unwrap().is_some() && secrets.get(&SecretRef::slot(&keyed.id, "ssh")).unwrap().is_some());
+    // Records as an older version kept them (written to the workspace directly).
+    let mut mongo = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::Password { user: "ann".into() });
+    mongo.options.insert("uri".into(), "mongodb+srv://ann:uri%40SECRET-3@c0.example.net/db?retryWrites=true".into());
+    mongo.options.insert("token".into(), "tok-SECRET-4".into());
+    a.workspace.save_connection(profile("Mongo", mongo)).unwrap();
+    let mut neo = ConnectionConfig::new(ConnectorKind::Neo4j, AuthMethod::Password { user: "neo4j".into() });
+    neo.options.insert("uri".into(), "neo4j+s://neo4j:neo-SECRET-5@graph.example.net:7687".into());
+    neo.options.insert("client_secret".into(), "cs-SECRET-6".into());
+    neo.options.insert("db_password".into(), "pw-SECRET-7".into());
+    a.workspace.save_connection(profile("Neo", neo)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("all.databrain-connections.json").to_string_lossy().into_owned();
+    assert_eq!(conn_io::export_connections(&a, None, &file).unwrap(), 4);
+    let text = std::fs::read_to_string(&file).unwrap();
+    for secret in ["hunter2", "SECRET"] {
+        assert!(!text.contains(secret), "{secret} in the export: {text}");
+    }
+    // The rest of the settings are there.
+    for kept in ["pg.internal", "bastion", "/k/id_ed25519", "mongodb+srv://ann@c0.example.net/db?retryWrites=true", "neo4j+s://neo4j@graph.example.net:7687"] {
+        assert!(text.contains(kept), "{kept} missing: {text}");
+    }
+}

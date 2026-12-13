@@ -51,8 +51,14 @@ export interface UiSlice {
   paletteOpen: boolean;
   /** Show the Oracle Instant Client install prompt. */
   oracleClientPrompt: boolean;
+  /** The folder the prompt checks (a connection's "Instant Client directory"; null: the default one). */
+  oracleClientPromptDir: string | null;
   /** An SSH server whose key the user is asked to check and trust. */
   sshHostKey: SshHostKeyPrompt | null;
+  /** A connection whose password expired: the change-password dialog is open for it. */
+  expiredPassword: string | null;
+  /** Connections whose expired-password dialog was cancelled: the explorer doesn't open it again (a run does). */
+  expiredDismissed: string[];
   toast: (message: string, kind?: Toast["kind"]) => void;
   dismissToast: (id: string) => void;
   setTheme: (t: Theme) => void;
@@ -98,7 +104,10 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   quickFilters: {},
   sidebarPanel: "connections",
   oracleClientPrompt: false,
+  oracleClientPromptDir: null,
   sshHostKey: null,
+  expiredPassword: null,
+  expiredDismissed: [],
   toasts: [],
   confirm: null,
   compareDialog: null,
@@ -176,7 +185,14 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   setSidebarPanel: (sidebarPanel) => set({ sidebarPanel }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
-  askConfirm: (confirm) => set({ confirm }),
+  // One dialog at a time: the one it replaces is answered "no", so whoever
+  // waits for it goes on (and a click meant for it can't land on the new one's button unanswered).
+  askConfirm: (confirm) => {
+    const waiting = get().confirm;
+    set({ confirm });
+    // (`null` closes the dialog after its own answer: nothing left to cancel.)
+    if (confirm && waiting && waiting !== confirm) waiting.onCancel?.();
+  },
   openCompareDialog: (compareDialog) => set({ compareDialog }),
   openTestDataDialog: (testDataDialog) => set({ testDataDialog }),
 });

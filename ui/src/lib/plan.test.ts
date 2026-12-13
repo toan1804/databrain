@@ -15,6 +15,18 @@ describe("plan", () => {
     expect(hottest(rows)?.id).toBe("0.1");
   });
 
+  it("flags filters that convert the column on every row", () => {
+    const ora = n("TABLE ACCESS FULL", { rows: 10, extra: [["Filter", `TO_NUMBER("RECID")=123 AND "T"."A"=1`]] });
+    expect(warningsOf(ora)).toEqual([`Converts every row's RECID to a number (TO_NUMBER("RECID")): an index on RECID can't be used. If RECID is text, compare it with text (RECID = '123').`]);
+    const c2c = n("INDEX RANGE SCAN", { extra: [["Access", `SYS_OP_C2C("T"."CODE")=U'abc'`]] });
+    expect(warningsOf(c2c)[0]).toContain("Converts every row's CODE to national text");
+    const ms = n("Clustered Index Scan", { rows: 5, extra: [["Argument", "OBJECT:([db].[dbo].[t].[PK_t]), WHERE:(CONVERT_IMPLICIT(int,[db].[dbo].[t].[recid],0)=(123))"]] });
+    expect(warningsOf(ms)).toEqual([`Converts every row's recid to int (CONVERT_IMPLICIT): it scans instead of seeking an index on recid. Compare it with a value of its own type (for a varchar recid: recid = '123').`]);
+    // A converted parameter or a literal isn't the column; a value converted to the column's type is fine.
+    expect(warningsOf(n("Index Seek", { extra: [["Argument", "SEEK:([t].[name]=CONVERT_IMPLICIT(nvarchar(4000),[@1],0))"]] }))).toEqual([]);
+    expect(warningsOf(n("INDEX UNIQUE SCAN", { extra: [["Access", `"AMOUNT"=TO_NUMBER('123')`]] }))).toEqual([]);
+  });
+
   it("flags full scans of many rows and bad estimates", () => {
     expect(warningsOf(n("Seq Scan", { rows: 50_000 }))).toEqual(["Full scan of 50.0k rows"]);
     expect(warningsOf(n("Seq Scan", { rows: 10 }))).toEqual([]);

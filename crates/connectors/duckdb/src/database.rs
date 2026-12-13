@@ -25,8 +25,6 @@ impl std::ops::DerefMut for FileConn {
     }
 }
 
-pub(crate) type Loaded = Mutex<std::collections::HashMap<String, String>>;
-
 /// One opened database file, shared by every session on it in this process.
 /// DuckDB allows a file to be opened by one database instance at a time
 /// (on Windows even within a process: a second open fails with "File is
@@ -34,8 +32,6 @@ pub(crate) type Loaded = Mutex<std::collections::HashMap<String, String>>;
 pub(crate) struct FileDb {
     /// The instance's last connection (sessions' connections close first).
     pub(crate) root: Mutex<Option<duckdb::Connection>>,
-    /// The `results` catalog is per instance, so is what was loaded into it.
-    pub(crate) loaded: Arc<Loaded>,
     pub(crate) key: FileKey,
 }
 
@@ -65,6 +61,11 @@ impl Drop for FileDb {
 pub(crate) type FileKey = (std::path::PathBuf, bool, bool);
 pub(crate) static FILE_DBS: std::sync::LazyLock<Mutex<std::collections::HashMap<FileKey, std::sync::Weak<FileDb>>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// How long a session waits for an instance of its file in the other access
+/// mode (or, for the assistant's sandbox, the user's instance, and the
+/// reverse) to close before it is refused.
+const OTHER_MODE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A new connection to the database file at `path`, opening it unless a
 /// live session already has it open (same access mode). A new instance is
@@ -106,7 +107,15 @@ pub(crate) fn connect_file(
         }
         // An instance of this file (any access mode) whose last session ended.
         let closing = dbs.iter().any(|(k, w)| k.0 == key.0 && w.strong_count() == 0);
-        if !closing {
+        // One in the other access mode may be about to close too: its last
+        // session lets go of it a moment after it ends (on another thread),
+        // so a session opened right after waits a little for that before
+        // the refusal below.
+        let other_mode = dbs.keys().any(|k| k.0 == key.0 && k.2 == sandbox && k.1 != read_only);
+        // The same for the sandboxed instance and the user's: a tab closed
+        // just before the assistant reads the file is still letting go.
+        let other_sandbox = dbs.keys().any(|k| k.0 == key.0 && k.2 != sandbox);
+        if !closing && !((other_mode || other_sandbox) && closing_since.elapsed() < OTHER_MODE_GRACE) {
             break dbs;
         }
         drop(dbs);
@@ -124,10 +133,21 @@ pub(crate) fn connect_file(
             format!("The assistant is using {path} right now; try again when it finishes.")
         }));
     }
+    // One instance per file: a read-only one next to a read-write one would
+    // be a second instance on a file being written (and DuckDB refuses a
+    // second configuration of a file it has open). The read-only session
+    // can't use the read-write instance either: its access mode is what
+    // keeps it read-only.
+    if let Some(k) = dbs.keys().find(|k| k.0 == key.0 && k.2 == sandbox && k.1 != read_only) {
+        let (open, want) = if k.1 { ("read-only", "read-write") } else { ("read-write", "read-only") };
+        return Err(ConnectorError::config(format!(
+            "{path} is open {open} in DataBrain (another connection to it), so it can't also be opened {want}. Close the tabs on that connection, or connect to the file the same way."
+        )));
+    }
     let root = open_file(path, read_only)?;
     init(&root)?;
     let conn = root.try_clone().map_err(|e| ConnectorError::connection(e.to_string()))?;
-    let db = Arc::new(FileDb { root: Mutex::new(Some(root)), loaded: Arc::default(), key: key.clone() });
+    let db = Arc::new(FileDb { root: Mutex::new(Some(root)), key: key.clone() });
     dbs.insert(key, Arc::downgrade(&db));
     Ok((conn, db))
 }
@@ -182,6 +202,109 @@ mod tests {
         conn.execute_batch("create table t as select 1 as x").unwrap();
         drop((conn, db));
         assert!(!super::FILE_DBS.lock().unwrap().contains_key(&key), "closed and left the registry");
+    }
+
+    /// A file is open in one access mode at a time: while a read-write
+    /// session has it, a read-only one is refused (and the reverse); the same
+    /// mode shares the instance, and once the first closes the other opens.
+    #[tokio::test]
+    async fn a_file_is_not_opened_read_only_and_read_write_at_once() {
+        use databrain_connector_core::Connector;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rw = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        rw.file_path = Some(dir.path().join("lake.duckdb").to_string_lossy().into_owned());
+        let mut ro = rw.clone();
+        ro.read_only = true;
+        let connect = |cfg: ConnectionConfig| async move {
+            crate::DuckdbConnector::new().connect(&cfg, std::sync::Arc::new(databrain_auth::InlineCredentialSource::new(AuthMethod::None, None))).await
+        };
+        let a = connect(rw.clone()).await.unwrap();
+        q(&*a, "create table t as select 1 as x").await;
+        let b = connect(rw.clone()).await.unwrap();
+        assert_eq!(q(&*b, "select * from t").await.num_rows(), 1, "same mode: shared");
+        let e = connect(ro.clone()).await.err().expect("read-only refused while open read-write");
+        assert_eq!(e.kind, databrain_connector_core::ErrorKind::Config);
+        assert!(e.message.contains("open read-write"), "{}", e.message);
+        drop((a, b));
+        let c = connect(ro.clone()).await.unwrap();
+        assert_eq!(q(&*c, "select * from t").await.num_rows(), 1, "read-only once the other closed");
+        let e = connect(rw.clone()).await.err().expect("read-write refused while open read-only");
+        assert!(e.message.contains("open read-only"), "{}", e.message);
+    }
+
+    /// The other access mode's last session lets go of the file a moment
+    /// after it ends (on another thread): a session opened right then waits
+    /// for that instead of being refused; one still open is refused after
+    /// the wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits_a_moment_for_the_other_access_mode_to_close() {
+        use databrain_connector_core::Connector;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rw = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        rw.file_path = Some(dir.path().join("lake.duckdb").to_string_lossy().into_owned());
+        let mut ro = rw.clone();
+        ro.read_only = true;
+        let connect = |cfg: ConnectionConfig| async move {
+            crate::DuckdbConnector::new().connect(&cfg, std::sync::Arc::new(databrain_auth::InlineCredentialSource::new(AuthMethod::None, None))).await
+        };
+        q(&*connect(rw.clone()).await.unwrap(), "create table t as select 1 as x").await;
+        // Read-only, let go 300 ms later on another thread: read-write waits and opens.
+        let a = connect(ro.clone()).await.unwrap();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(a);
+        });
+        let b = connect(rw.clone()).await.expect("opened once the read-only instance closed");
+        q(&*b, "insert into t values (2)").await;
+        later.join().unwrap();
+        drop(b);
+        // Still open read-only: refused, after the wait.
+        let c = connect(ro.clone()).await.unwrap();
+        let t = std::time::Instant::now();
+        let e = connect(rw.clone()).await.err().expect("refused while open read-only");
+        assert!(e.message.contains("open read-only"), "{}", e.message);
+        assert!(t.elapsed() >= super::OTHER_MODE_GRACE, "{:?}", t.elapsed());
+        drop(c);
+    }
+
+    /// The user's instance of a file lets go of it a moment after its last
+    /// session ends (on another thread): the assistant's sandboxed session
+    /// opened right then waits for that instead of being refused (CI flake
+    /// in `chats_sharing_a_sealed_file_see_only_the_outputs_they_name`); one
+    /// still open is refused after the wait, and the same the other way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sandbox_waits_a_moment_for_the_users_instance_to_close() {
+        use databrain_connector_core::Connector;
+        let dir = tempfile::tempdir().unwrap();
+        let mut user = ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None);
+        user.file_path = Some(dir.path().join("lake.duckdb").to_string_lossy().into_owned());
+        let mut sealed = user.clone();
+        sealed.options.insert(databrain_connector_core::SANDBOX_OPTION.into(), "1".into());
+        let connect = |cfg: ConnectionConfig| async move {
+            crate::DuckdbConnector::new().connect(&cfg, std::sync::Arc::new(databrain_auth::InlineCredentialSource::new(AuthMethod::None, None))).await
+        };
+        let a = connect(user.clone()).await.unwrap();
+        q(&*a, "create table t as select 1 as x").await;
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(a);
+        });
+        let b = connect(sealed.clone()).await.expect("opened once the user's instance closed");
+        assert_eq!(q(&*b, "select * from t").await.num_rows(), 1);
+        later.join().unwrap();
+        // The sandbox still has it: the user's tab is refused, after the wait.
+        let t = std::time::Instant::now();
+        let e = connect(user.clone()).await.err().expect("refused while the assistant has it");
+        assert!(e.message.contains("The assistant is using"), "{}", e.message);
+        assert!(t.elapsed() >= super::OTHER_MODE_GRACE, "{:?}", t.elapsed());
+        drop(b);
+        // The user's tab still open: the sandbox is refused, after the wait.
+        let c = connect(user.clone()).await.unwrap();
+        let t = std::time::Instant::now();
+        let e = connect(sealed.clone()).await.err().expect("refused while open in a tab");
+        assert!(e.message.contains("is open in DataBrain"), "{}", e.message);
+        assert!(t.elapsed() >= super::OTHER_MODE_GRACE, "{:?}", t.elapsed());
+        drop(c);
     }
 
     /// A transaction opened with BEGIN is reported, so the session isn't

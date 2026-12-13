@@ -58,7 +58,9 @@ export function SplitHandle({
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
         (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
-        if (d) onCommit(d.last);
+        // A click (or a double-click's halves) saves nothing: the width shown
+        // may be narrower than the saved one (a small window).
+        if (d && d.last !== d.w) onCommit(d.last);
       }}
       onDoubleClick={onReset}
       onKeyDown={(e) => {

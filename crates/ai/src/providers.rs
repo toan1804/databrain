@@ -148,14 +148,32 @@ impl KeySource {
     }
 }
 
+/// The one HTTP client of every provider (its connections are reused, so
+/// an inline completion doesn't pay a TLS handshake each time).
+/// - No redirects: a redirect to another host would carry the API key
+///   (`x-api-key`, `api-key`, `x-goog-api-key` and custom headers are not
+///   dropped the way `Authorization` is) and the prompt with it.
+///   [`check`] says where the server pointed, for the base URL to be fixed.
+/// - An idle limit, not a total one: a long answer may stream for many
+///   minutes, a server that stops sending is given up on.
 fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(600))
-        .user_agent(concat!("DataBrain/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("http client")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(IDLE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("DataBrain/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("http client")
+        })
+        .clone()
 }
+
+/// Longest silence from a provider (before its first byte, or between two
+/// parts of a streamed answer; local models can take minutes to start).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn net(e: reqwest::Error) -> AiError {
     AiError::Network(e.to_string())
@@ -166,6 +184,12 @@ async fn check(resp: reqwest::Response, provider: &str) -> Result<reqwest::Respo
         return Ok(resp);
     }
     let status = resp.status();
+    if status.is_redirection() {
+        let to = resp.headers().get(reqwest::header::LOCATION).and_then(|l| l.to_str().ok()).unwrap_or("another address");
+        return Err(AiError::Config(format!(
+            "{provider} ({status}): the server redirects to {to}. DataBrain doesn't follow redirects with an API key: set the provider's base URL to the final address."
+        )));
+    }
     let body = resp.text().await.unwrap_or_default();
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let msg = v
@@ -371,20 +395,64 @@ impl LlmProvider for OpenAi {
                 .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}))
                 .collect();
         }
-        if let Some(t) = req.temperature {
+        // Reasoning models refuse `temperature` and `max_tokens`.
+        let reasoning = openai_reasoning_model(&req.model);
+        if let Some(t) = req.temperature.filter(|_| !reasoning) {
             body["temperature"] = json!(t);
         }
         if let Some(m) = req.max_tokens {
-            body["max_tokens"] = json!(m);
+            body[if reasoning { "max_completion_tokens" } else { "max_tokens" }] = json!(m);
         }
         let resp = self.req(reqwest::Method::POST, &path).await?.json(&body).send().await.map_err(net)?;
         let resp = check(resp, self.kind.as_str()).await?;
-        Ok(openai_stream(resp.bytes_stream().boxed()))
+        Ok(with_headers(resp, openai_stream))
     }
 }
 
 /// Parse an OpenAI chat-completions SSE stream (tool-call argument deltas
 /// are assembled by index).
+/// OpenAI's reasoning models (o1, o3, o4-mini, gpt-5…, also behind a
+/// `vendor/` prefix): they take `max_completion_tokens` and no `temperature`.
+pub(crate) fn openai_reasoning_model(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|p| m.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', ':'])))
+}
+
+/// A response's events, after its headers' report (request id, rate limits).
+fn with_headers(
+    resp: reqwest::Response,
+    parse: fn(BoxStream<'static, reqwest::Result<bytes::Bytes>>) -> BoxStream<'static, Result<ChatEvent>>,
+) -> BoxStream<'static, Result<ChatEvent>> {
+    let r = ModelReport::from_headers(resp.headers());
+    let events = parse(resp.bytes_stream().boxed());
+    if r.is_empty() { events } else { futures::stream::once(async move { Ok(ChatEvent::Report(r)) }).chain(events).boxed() }
+}
+
+/// Ends a provider's stream with an error when it stopped without saying
+/// the reply was complete (no [`ChatEvent::Done`]): the connection closed
+/// mid-answer, or the provider sent something this code doesn't read. What
+/// came so far must not be saved as a finished answer.
+fn complete_or_error(events: BoxStream<'static, Result<ChatEvent>>, provider: &'static str) -> BoxStream<'static, Result<ChatEvent>> {
+    futures::stream::unfold((events, false, false), move |(mut ev, mut done, ended)| async move {
+        if ended {
+            return None;
+        }
+        match ev.next().await {
+            Some(e) => {
+                // An error is its own ending.
+                done |= matches!(e, Ok(ChatEvent::Done { .. }) | Err(_));
+                Some((e, (ev, done, false)))
+            }
+            None if done => None,
+            None => Some((
+                Err(AiError::Provider(format!("{provider}'s answer was cut off: the stream ended before the reply was complete. Try again."))),
+                (ev, done, true),
+            )),
+        }
+    })
+    .boxed()
+}
+
 pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -> BoxStream<'static, Result<ChatEvent>> {
     let events = sse::events(bytes);
     let state: (BTreeMap<u64, (String, String, String)>, bool) = (BTreeMap::new(), false);
@@ -405,7 +473,7 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
             };
             let e = match e {
                 Ok(e) => e,
-                Err(err) => return Some((futures::stream::iter(vec![Err(AiError::Network(err))]).boxed(), (ev, (calls, true)))),
+                Err(err) => return Some((futures::stream::iter(vec![Err(err.into())]).boxed(), (ev, (calls, true)))),
             };
             if e.data.trim() == "[DONE]" {
                 finished = true;
@@ -424,6 +492,18 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
                     input: u["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                     output: u["completion_tokens"].as_u64().unwrap_or(0) as u32,
                 }));
+                // The model that answered and the generation's id (OpenRouter's
+                // request id), the cache, reasoning and cost where given.
+                out.push(Ok(ChatEvent::Report(ModelReport {
+                    request_id: v["id"].as_str().filter(|i| !i.is_empty()).map(str::to_string),
+                    model: v["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string),
+                    input_tokens: u["prompt_tokens"].as_u64().map(|n| n as u32),
+                    output_tokens: u["completion_tokens"].as_u64().map(|n| n as u32),
+                    cached_input_tokens: u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).map(|n| n as u32),
+                    reasoning_tokens: u.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).map(|n| n as u32),
+                    cost: u["cost"].as_f64(),
+                    ..Default::default()
+                })));
             }
             if let Some(choice) = v["choices"].get(0) {
                 let d = &choice["delta"];
@@ -431,12 +511,20 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
                     out.push(Ok(ChatEvent::TextDelta(t.to_string())));
                 }
                 for tc in d["tool_calls"].as_array().cloned().unwrap_or_default() {
-                    let idx = tc["index"].as_u64().unwrap_or(0);
+                    // Servers that leave `index` out: a new id is a new call
+                    // (else two calls would run together as one).
+                    let id = tc["id"].as_str().filter(|i| !i.is_empty());
+                    let idx = tc["index"].as_u64().unwrap_or_else(|| match (calls.last_key_value(), id) {
+                        (Some((k, (last, _, _))), Some(id)) if !last.is_empty() && last != id => k + 1,
+                        (Some((k, _)), _) => *k,
+                        (None, _) => 0,
+                    });
                     let entry = calls.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
-                    if let Some(id) = tc["id"].as_str() {
+                    if let Some(id) = id {
                         entry.0 = id.to_string();
                     }
-                    if let Some(n) = tc.pointer("/function/name").and_then(|n| n.as_str()) {
+                    // The name comes once (or in pieces); a server repeating it whole doesn't double it.
+                    if let Some(n) = tc.pointer("/function/name").and_then(|n| n.as_str()).filter(|n| *n != entry.1) {
                         entry.1.push_str(n);
                     }
                     if let Some(a) = tc.pointer("/function/arguments").and_then(|n| n.as_str()) {
@@ -459,7 +547,17 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
 }
 
 fn parse_call(id: String, name: String, args: &str) -> ToolCall {
-    let arguments = if args.trim().is_empty() { json!({}) } else { serde_json::from_str(args).unwrap_or_else(|_| json!({"_raw": args})) };
+    // Not a JSON object (cut off, or a bare value): kept as `_raw`, still an
+    // object, as every provider wants a call's arguments sent back (Anthropic
+    // refuses a later turn whose `input` isn't one).
+    let arguments = if args.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(args) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => json!({"_raw": args}),
+        }
+    };
     ToolCall { id: if id.is_empty() { uuid::Uuid::new_v4().to_string() } else { id }, name, arguments }
 }
 
@@ -554,7 +652,7 @@ impl LlmProvider for Anthropic {
             .await
             .map_err(net)?;
         let resp = check(resp, "Anthropic").await?;
-        Ok(anthropic_stream(resp.bytes_stream().boxed()))
+        Ok(with_headers(resp, anthropic_stream))
     }
 }
 
@@ -562,17 +660,24 @@ pub fn anthropic_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>
     let events = sse::events(bytes);
     // block index -> (id, name, partial json)
     let blocks: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    futures::stream::unfold((Box::pin(events), blocks, 0u32), |(mut ev, mut blocks, mut input_tokens)| async move {
+    let parsed = futures::stream::unfold((Box::pin(events), blocks, 0u32), |(mut ev, mut blocks, mut input_tokens)| async move {
         loop {
             let e = match ev.next().await? {
                 Ok(e) => e,
-                Err(err) => return Some((vec![Err(AiError::Network(err))], (ev, blocks, input_tokens))),
+                Err(err) => return Some((vec![Err(err.into())], (ev, blocks, input_tokens))),
             };
             let Ok(v) = serde_json::from_str::<Value>(&e.data) else { continue };
             let mut out: Vec<Result<ChatEvent>> = Vec::new();
             match v["type"].as_str().unwrap_or("") {
                 "message_start" => {
                     input_tokens = v.pointer("/message/usage/input_tokens").and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+                    let cached = v.pointer("/message/usage/cache_read_input_tokens").and_then(Value::as_u64).map(|n| n as u32);
+                    out.push(Ok(ChatEvent::Report(ModelReport {
+                        model: v.pointer("/message/model").and_then(Value::as_str).map(str::to_string),
+                        input_tokens: Some(input_tokens),
+                        cached_input_tokens: cached,
+                        ..Default::default()
+                    })));
                 }
                 "content_block_start" => {
                     let idx = v["index"].as_u64().unwrap_or(0);
@@ -605,6 +710,7 @@ pub fn anthropic_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>
                     }
                     if let Some(o) = v.pointer("/usage/output_tokens").and_then(|t| t.as_u64()) {
                         out.push(Ok(ChatEvent::Usage { input: input_tokens, output: o as u32 }));
+                        out.push(Ok(ChatEvent::Report(ModelReport { output_tokens: Some(o as u32), ..Default::default() })));
                     }
                 }
                 "message_stop" => out.push(Ok(ChatEvent::Done { stop_reason: "stop".into() })),
@@ -617,7 +723,8 @@ pub fn anthropic_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>
         }
     })
     .flat_map(futures::stream::iter)
-    .boxed()
+    .boxed();
+    complete_or_error(parsed, "Anthropic")
 }
 
 // ------------------------------------------------------------------ Gemini
@@ -722,43 +829,69 @@ impl LlmProvider for Gemini {
         body["generationConfig"] = gen_cfg;
         let r = self.auth(self.http.post(format!("{}/models/{}:streamGenerateContent?alt=sse", self.base, req.model))).await?;
         let resp = check(r.json(&body).send().await.map_err(net)?, "Gemini").await?;
-        let events = sse::events(resp.bytes_stream().boxed());
-        Ok(events
-            .map(|e| -> Vec<Result<ChatEvent>> {
-                let e = match e {
-                    Ok(e) => e,
-                    Err(err) => return vec![Err(AiError::Network(err))],
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&e.data) else { return vec![] };
-                let mut out = Vec::new();
-                for p in v.pointer("/candidates/0/content/parts").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
-                    if let Some(t) = p["text"].as_str() {
-                        out.push(Ok(ChatEvent::TextDelta(t.into())));
-                    }
-                    if let Some(fc) = p.get("functionCall") {
-                        out.push(Ok(ChatEvent::ToolCall(ToolCall {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            name: fc["name"].as_str().unwrap_or("").into(),
-                            arguments: fc.get("args").cloned().unwrap_or(json!({})),
-                        })));
-                    }
-                }
-                if let Some(u) = v.get("usageMetadata")
-                    && v.pointer("/candidates/0/finishReason").is_some()
-                {
-                    out.push(Ok(ChatEvent::Usage {
-                        input: u["promptTokenCount"].as_u64().unwrap_or(0) as u32,
-                        output: u["candidatesTokenCount"].as_u64().unwrap_or(0) as u32,
-                    }));
-                }
-                if let Some(r) = v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
-                    out.push(Ok(ChatEvent::Done { stop_reason: r.to_lowercase() }));
-                }
-                out
-            })
-            .flat_map(futures::stream::iter)
-            .boxed())
+        Ok(with_headers(resp, gemini_stream))
     }
+}
+
+pub fn gemini_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -> BoxStream<'static, Result<ChatEvent>> {
+    let parsed = sse::events(bytes)
+        .map(|e| -> Vec<Result<ChatEvent>> {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => return vec![Err(err.into())],
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&e.data) else { return vec![] };
+            // An error in the stream (quota, overload) and a blocked
+            // prompt carry no candidate: said, not read as "nothing more".
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                let msg = err.get("message").and_then(|m| m.as_str()).map(str::to_string).unwrap_or_else(|| err.to_string());
+                return vec![Err(AiError::Provider(format!("Gemini: {msg}")))];
+            }
+            if let Some(r) = v.pointer("/promptFeedback/blockReason").and_then(|r| r.as_str()) {
+                return vec![Ok(ChatEvent::Done { stop_reason: r.to_lowercase() })];
+            }
+            let mut out = Vec::new();
+            for p in v.pointer("/candidates/0/content/parts").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
+                if let Some(t) = p["text"].as_str() {
+                    out.push(Ok(ChatEvent::TextDelta(t.into())));
+                }
+                if let Some(fc) = p.get("functionCall") {
+                    out.push(Ok(ChatEvent::ToolCall(ToolCall {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: fc["name"].as_str().unwrap_or("").into(),
+                        arguments: match fc.get("args") {
+                            Some(a @ Value::Object(_)) => a.clone(),
+                            None | Some(Value::Null) => json!({}),
+                            Some(other) => json!({"_raw": other.to_string()}),
+                        },
+                    })));
+                }
+            }
+            if let Some(u) = v.get("usageMetadata")
+                && v.pointer("/candidates/0/finishReason").is_some()
+            {
+                out.push(Ok(ChatEvent::Usage {
+                    input: u["promptTokenCount"].as_u64().unwrap_or(0) as u32,
+                    output: u["candidatesTokenCount"].as_u64().unwrap_or(0) as u32,
+                }));
+                out.push(Ok(ChatEvent::Report(ModelReport {
+                    request_id: v["responseId"].as_str().map(str::to_string),
+                    model: v["modelVersion"].as_str().map(str::to_string),
+                    input_tokens: u["promptTokenCount"].as_u64().map(|n| n as u32),
+                    output_tokens: u["candidatesTokenCount"].as_u64().map(|n| n as u32),
+                    cached_input_tokens: u["cachedContentTokenCount"].as_u64().map(|n| n as u32),
+                    reasoning_tokens: u["thoughtsTokenCount"].as_u64().map(|n| n as u32),
+                    ..Default::default()
+                })));
+            }
+            if let Some(r) = v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
+                out.push(Ok(ChatEvent::Done { stop_reason: r.to_lowercase() }));
+            }
+            out
+        })
+        .flat_map(futures::stream::iter)
+        .boxed();
+    complete_or_error(parsed, "Gemini")
 }
 
 // ------------------------------------------------------------------ OpenRouter browser sign-in
@@ -825,7 +958,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"l\\\":\\\"select 1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
         ]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         assert_eq!(evs[0], ChatEvent::TextDelta("Hel".into()));
         assert_eq!(evs[2], ChatEvent::ToolCall(ToolCall { id: "c1".into(), name: "run_query".into(), arguments: json!({"sql": "select 1"}) }));
         assert_eq!(evs[3], ChatEvent::Done { stop_reason: "tool_calls".into() });
@@ -842,7 +975,7 @@ mod tests {
             "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"table\\\": \\\"users\\\"}\"}}\n\n",
             "data: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
         ]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         assert_eq!(evs[0], ChatEvent::TextDelta("Hi".into()));
         assert_eq!(evs[1], ChatEvent::ToolCall(ToolCall { id: "t1".into(), name: "describe_table".into(), arguments: json!({"table": "users"}) }));
         assert_eq!(evs[2], ChatEvent::Usage { input: 12, output: 7 });
@@ -892,18 +1025,289 @@ mod tests {
     }
 
     /// Why a reply stopped reaches the agent: the specific reason comes first.
+    /// A stream that ends without saying the reply is complete, an error
+    /// sent inside it and a blocked prompt are reported, not read as the
+    /// end of a finished answer.
+    #[tokio::test]
+    async fn cut_off_and_failed_streams_are_errors() {
+        let all = |s: BoxStream<'static, Result<ChatEvent>>| async move {
+            s.filter(|e| futures::future::ready(!matches!(e, Ok(ChatEvent::Report(_))))).collect::<Vec<_>>().await
+        };
+        // Anthropic: text, then the connection closes before message_stop.
+        let evs = all(anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Half an ans\"}}\n\n",
+        ])))
+        .await;
+        assert!(matches!(&evs[0], Ok(ChatEvent::TextDelta(t)) if t == "Half an ans"), "{evs:?}");
+        assert!(matches!(evs.last(), Some(Err(AiError::Provider(m))) if m.contains("cut off")), "{evs:?}");
+        assert_eq!(evs.len(), 2);
+        // Gemini: an error object mid-stream.
+        let evs = all(gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Half\"}]}}]}\n\n",
+            "data: {\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}\n\n",
+        ])))
+        .await;
+        assert!(matches!(evs.last(), Some(Err(AiError::Provider(m))) if m.contains("Quota exceeded")), "{evs:?}");
+        assert_eq!(evs.len(), 2, "the error ends it, once: {evs:?}");
+        // Gemini: a blocked prompt says why; a complete answer is unchanged.
+        let evs = all(gemini_stream(bytes_stream(vec!["data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n"]))).await;
+        assert!(matches!(evs.as_slice(), [Ok(ChatEvent::Done { stop_reason })] if stop_reason == "safety"), "{evs:?}");
+        let evs = all(gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1}}\n\n",
+        ])))
+        .await;
+        assert_eq!(evs.len(), 3, "{evs:?}");
+        assert!(evs.iter().all(|e| e.is_ok()));
+    }
+
+    /// Tool calls sent without `index` are told apart by their id, and a
+    /// name sent again whole isn't doubled.
+    #[tokio::test]
+    async fn openai_tool_calls_without_an_index() {
+        let s = openai_stream(bytes_stream(vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"run_query\",\"arguments\":\"{\\\"sql\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"run_query\",\"arguments\":\"\\\"select 1\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"b\",\"function\":{\"name\":\"list_tables\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(
+            calls,
+            vec![
+                ToolCall { id: "a".into(), name: "run_query".into(), arguments: json!({"sql": "select 1"}) },
+                ToolCall { id: "b".into(), name: "list_tables".into(), arguments: json!({}) },
+            ]
+        );
+    }
+
+    /// Arguments cut off mid-stream, or a value that isn't an object, are
+    /// kept as `{"_raw": …}`: an object, as a later turn must send them back.
+    #[tokio::test]
+    async fn malformed_tool_arguments_stay_an_object() {
+        let s = openai_stream(bytes_stream(vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"run_query\",\"arguments\":\"{\\\"sql\\\":\\\"sel\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(calls, vec![ToolCall { id: "c1".into(), name: "run_query".into(), arguments: json!({"_raw": "{\"sql\":\"sel"}) }]);
+        // Anthropic: an `input` that is a string, then one that is an array.
+        let s = anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"run_query\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"select 1\\\"\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"list_tables\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[1]\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(calls.iter().map(|c| c.arguments.clone()).collect::<Vec<_>>(), [json!({"_raw": "\"select 1\""}), json!({"_raw": "[1]"})]);
+        // Sent back as an object.
+        let msgs = vec![Message::user("q"), Message::assistant("", calls.clone()), Message::tool(&calls[0], "r"), Message::tool(&calls[1], "r")];
+        let a = anthropic_messages(&msgs);
+        assert!(a[1]["content"].as_array().unwrap().iter().all(|b| b["input"].is_object()), "{a:?}");
+        // Gemini: `args` that aren't an object.
+        let s = gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"run_query\",\"args\":\"select 1\"}}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ]));
+        let calls: Vec<ToolCall> = s.filter_map(|e| async move { if let Ok(ChatEvent::ToolCall(c)) = e { Some(c) } else { None } }).collect().await;
+        assert_eq!(calls[0].arguments, json!({"_raw": "\"select 1\""}));
+    }
+
+    /// A local server answering every request with `head` (status line and
+    /// headers) and `body`; the requests it got, as text.
+    async fn http_mock(head: &'static str, body: &'static str) -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let got = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                // The headers, then the body its length says.
+                while let Ok(k) = s.read(&mut buf[n..]).await {
+                    n += k;
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let done = text.find("\r\n\r\n").is_some_and(|h| {
+                        let len = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)));
+                        n >= h + 4 + len.unwrap_or(0)
+                    });
+                    if k == 0 || done {
+                        break;
+                    }
+                }
+                got.lock().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!("{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    /// A provider's error answers: a redirect isn't followed (the key would
+    /// go with it) and says where it pointed; 401/403 are sign-in errors; a
+    /// body that isn't JSON is cut to 400 characters.
+    #[tokio::test]
+    async fn provider_errors_redirects_and_long_bodies() {
+        let (elsewhere, reached) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: [DONE]\n\n").await;
+        let location: &'static str = Box::leak(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}/v1/chat/completions").into_boxed_str());
+        let (base, asked) = http_mock(location, "").await;
+        let chat =
+            || ChatRequest { model: "m".into(), system: "s".into(), messages: vec![Message::user("q")], tools: vec![], temperature: None, max_tokens: None };
+        let provider = |base: &str, kind: ProviderKind| {
+            build(kind, &ProviderConfig { base_url: Some(format!("{base}/v1")), ..Default::default() }, KeySource::Inline("sk-secret".into())).unwrap()
+        };
+        for kind in [ProviderKind::OpenaiCompatible, ProviderKind::Anthropic] {
+            let e = provider(&base, kind).chat_stream(chat()).await.err().expect("a redirect is an error");
+            assert!(matches!(&e, AiError::Config(m) if m.contains("redirects to") && m.contains(&elsewhere)), "{kind:?}: {e:?}");
+        }
+        assert_eq!(asked.lock().len(), 2);
+        assert!(asked.lock().iter().all(|r| r.contains("sk-secret")), "the key went to the configured server only");
+        assert!(reached.lock().is_empty(), "the redirect target was never contacted");
+
+        for (head, auth) in [("HTTP/1.1 401 Unauthorized", true), ("HTTP/1.1 403 Forbidden", true), ("HTTP/1.1 500 Internal Server Error", false)] {
+            let (base, _) = http_mock(head, "{\"error\":{\"message\":\"bad key\"}}").await;
+            let e = provider(&base, ProviderKind::OpenaiCompatible).chat_stream(chat()).await.err().unwrap();
+            match (&e, auth) {
+                (AiError::Auth(m), true) | (AiError::Provider(m), false) => assert!(m.contains("bad key"), "{m}"),
+                _ => panic!("{head}: {e:?}"),
+            }
+        }
+        let long: &'static str = Box::leak(format!("<html>{}</html>", "x".repeat(1000)).into_boxed_str());
+        let (base, _) = http_mock("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html", long).await;
+        let e = provider(&base, ProviderKind::OpenaiCompatible).chat_stream(chat()).await.err().unwrap();
+        let AiError::Provider(m) = e else { panic!("{e:?}") };
+        let said = m.split_once(": ").unwrap().1;
+        assert_eq!(said.chars().count(), 400, "{m}");
+        assert!(said.starts_with("<html>xxx"));
+    }
+
+    #[test]
+    fn reasoning_models_are_told_apart() {
+        for m in ["o1", "o3-mini", "o4-mini-2025-04-16", "gpt-5", "gpt-5.1", "openai/gpt-5-mini", "GPT-5"] {
+            assert!(openai_reasoning_model(m), "{m}");
+        }
+        for m in ["gpt-4o", "gpt-4.1-mini", "olympus", "o1x", "llama3", "claude-sonnet", "gpt-50"] {
+            assert!(!openai_reasoning_model(m), "{m}");
+        }
+    }
+
     #[tokio::test]
     async fn streams_report_why_a_reply_stopped() {
         let s = anthropic_stream(bytes_stream(vec![
             "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n",
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
         ]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         let first = evs.iter().find_map(|e| if let ChatEvent::Done { stop_reason } = e { Some(stop_reason.as_str()) } else { None });
         assert_eq!(first, Some("refusal"), "{evs:?}");
         let s = openai_stream(bytes_stream(vec!["data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n"]));
-        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).collect().await;
+        let evs: Vec<ChatEvent> = s.map(|e| e.unwrap()).filter(|e| futures::future::ready(!matches!(e, ChatEvent::Report(_)))).collect().await;
         let first = evs.iter().find_map(|e| if let ChatEvent::Done { stop_reason } = e { Some(stop_reason.as_str()) } else { None });
         assert_eq!(first, Some("content_filter"), "{evs:?}");
+    }
+
+    /// What each provider's stream says about the request, merged as the
+    /// agent merges it; a field the stream doesn't give stays empty.
+    #[tokio::test]
+    async fn each_provider_reports_what_its_api_gives() {
+        let report = |s: BoxStream<'static, Result<ChatEvent>>| async move {
+            let mut r = ModelReport::default();
+            for e in s.collect::<Vec<_>>().await.into_iter().flatten() {
+                if let ChatEvent::Report(x) = e {
+                    r.merge(x);
+                }
+            }
+            r
+        };
+        // OpenAI (and Azure, OpenRouter, Ollama… on the same adapter): the
+        // model, cache and reasoning tokens, OpenRouter's cost.
+        let r = report(openai_stream(bytes_stream(vec![
+            "data: {\"id\":\"gen-9\",\"model\":\"openai/gpt-5\",\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"gen-9\",\"model\":\"openai/gpt-5\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":9,\"cost\":0.0021,\"prompt_tokens_details\":{\"cached_tokens\":32},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\ndata: [DONE]\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                request_id: Some("gen-9".into()),
+                model: Some("openai/gpt-5".into()),
+                input_tokens: Some(50),
+                output_tokens: Some(9),
+                cached_input_tokens: Some(32),
+                reasoning_tokens: Some(5),
+                cost: Some(0.0021),
+                ..Default::default()
+            }
+        );
+        // A local server that sends only the usage: only that.
+        let r = report(openai_stream(bytes_stream(vec!["data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"])))
+            .await;
+        assert_eq!(r, ModelReport { input_tokens: Some(4), output_tokens: Some(2), ..Default::default() });
+        // A server that sends no usage at all: nothing.
+        assert!(report(openai_stream(bytes_stream(vec!["data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n"]))).await.is_empty());
+        // Anthropic: the model and cache reads from message_start, output at the end.
+        let r = report(anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":16}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                model: Some("claude-sonnet-4".into()),
+                input_tokens: Some(20),
+                output_tokens: Some(7),
+                cached_input_tokens: Some(16),
+                ..Default::default()
+            }
+        );
+        let r = report(anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        ])))
+        .await;
+        assert_eq!((r.model, r.cached_input_tokens, r.input_tokens), (None, None, Some(3)));
+        // Gemini: the response id, model version, cached and thinking tokens.
+        let r = report(gemini_stream(bytes_stream(vec![
+            "data: {\"responseId\":\"resp-3\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":3,\"cachedContentTokenCount\":8,\"thoughtsTokenCount\":40}}\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                request_id: Some("resp-3".into()),
+                model: Some("gemini-2.5-pro".into()),
+                input_tokens: Some(11),
+                output_tokens: Some(3),
+                cached_input_tokens: Some(8),
+                reasoning_tokens: Some(40),
+                ..Default::default()
+            }
+        );
+        let r = report(gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}\n\n",
+        ])))
+        .await;
+        assert_eq!((r.request_id, r.cached_input_tokens, r.reasoning_tokens), (None, None, None));
+    }
+
+    /// The request id and rate limits in each provider's headers.
+    #[test]
+    fn headers_give_the_request_id_and_rate_limits() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+            }
+            ModelReport::from_headers(&m)
+        };
+        let openai = h(&[("x-request-id", "req_1"), ("x-ratelimit-remaining-requests", "499"), ("x-ratelimit-remaining-tokens", "29000")]);
+        assert_eq!((openai.request_id.as_deref(), openai.requests_remaining, openai.tokens_remaining), (Some("req_1"), Some(499), Some(29000)));
+        assert_eq!(h(&[("apim-request-id", "az-2")]).request_id.as_deref(), Some("az-2"), "Azure");
+        let anthropic = h(&[("request-id", "req_011"), ("anthropic-ratelimit-requests-remaining", "49"), ("anthropic-ratelimit-tokens-remaining", "7000")]);
+        assert_eq!((anthropic.request_id.as_deref(), anthropic.requests_remaining, anthropic.tokens_remaining), (Some("req_011"), Some(49), Some(7000)));
+        assert!(h(&[("content-type", "text/event-stream")]).is_empty(), "none of them: nothing");
     }
 }

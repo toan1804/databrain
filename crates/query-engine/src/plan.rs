@@ -18,11 +18,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databrain_connector_core::sql::{StatementKind, classify, split_statements};
+use databrain_connector_core::sql::{Checked, Statement, StatementKind, split_statements};
 use databrain_connector_core::{ConnectorKind, Session, query_table};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::guard::{Hold, Intent};
 use crate::{EngineError, QueryEngine, Result};
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, ts_rs::TS)]
@@ -87,7 +88,8 @@ impl QueryEngine {
     /// The plan of one statement on the session `session_key` (the tab's,
     /// so temporary tables and the open transaction are seen).
     pub async fn explain(&self, connection_id: &str, session_key: &str, sql: &str, analyze: bool) -> Result<QueryPlan> {
-        let kind = self.workspace().get_connection(connection_id)?.config.kind;
+        let config = self.workspace().get_connection(connection_id)?.config;
+        let kind = config.kind;
         let (plan, can_analyze) = plan_support(kind);
         if !plan {
             return Err(EngineError::new("unsupported", format!("{} has no query plan DataBrain can read", kind.traits().name)));
@@ -103,18 +105,18 @@ impl QueryEngine {
         if analyze && !can_analyze {
             return Err(EngineError::new("unsupported", format!("{} plans can't be analyzed here: use Explain for the estimated plan", kind.traits().name)));
         }
-        if analyze && classify(sql, kind).kind != StatementKind::Read {
+        let sql = Checked::new(sql, kind);
+        if analyze && sql.kind() != StatementKind::Read {
             return Err(EngineError::new("invalid", "ANALYZE runs the statement: it is only offered for read queries"));
         }
-        let _claim = self.claim(
-            connection_id,
-            session_key,
-            databrain_connector_core::CancellationToken::new(),
-            "A query is running in this tab: wait for it or stop it first",
-        )?;
+        let hold =
+            Hold::session(session_key, databrain_connector_core::CancellationToken::new(), "A query is running in this tab: wait for it or stop it first");
+        let (_, _claim) = self.guarded_or_refuse(connection_id, Some(hold), Intent::Inspect)?;
         let session = self.session(connection_id, session_key).await?;
         let stuck = std::sync::atomic::AtomicBool::new(false);
-        let r = explain_on(&*session, kind, sql, analyze, &stuck).await;
+        // ANALYZE runs it: a function it calls may write (as in a run).
+        let _written = (analyze && crate::run::read_may_write(sql.sql(), kind, crate::run::server_guards(&config))).then(|| self.write_mark(connection_id));
+        let r = explain_on(&*session, kind, &sql, analyze, &stuck).await;
         if stuck.load(std::sync::atomic::Ordering::Relaxed) {
             // Still in plan-only mode: its next statements wouldn't run.
             self.drop_session_if(connection_id, session_key, &session);
@@ -132,7 +134,7 @@ type Rows = (Vec<String>, Vec<Vec<Option<String>>>);
 /// classifier can't place are refused, so a preview never looks like a
 /// check that a schema change or unknown statement is fine. (BigQuery's dry
 /// run and Snowflake's and Databricks' EXPLAIN never run the statement.)
-pub fn cost_statement(kind: ConnectorKind, sql: &str) -> Result<String> {
+pub fn cost_statement(kind: ConnectorKind, sql: &str) -> Result<Checked> {
     if !kind.traits().cost_preview {
         return Err(EngineError::new(
             "unsupported",
@@ -146,8 +148,9 @@ pub fn cost_statement(kind: ConnectorKind, sql: &str) -> Result<String> {
     if databrain_connector_core::sql::split_statements(sql, kind).len() > 1 {
         return Err(EngineError::new("invalid", "Estimate one statement at a time: select it, or put the cursor in it"));
     }
-    match classify(sql, kind).kind {
-        StatementKind::Read | StatementKind::Dml => Ok(sql.to_string()),
+    let sql = Checked::new(sql, kind);
+    match sql.kind() {
+        StatementKind::Read | StatementKind::Dml => Ok(sql),
         _ => {
             Err(EngineError::new("invalid", "The cost preview estimates queries and data changes (SELECT, INSERT, UPDATE, DELETE, MERGE), not this statement"))
         }
@@ -165,15 +168,118 @@ impl QueryEngine {
         // one). Looked at, not claimed: the editor asks for an estimate
         // while you type, and Run must not find the tab busy because of it.
         let busy = self.jobs.lock().values().any(|j| j.session_key == session_key || j.tab_id == session_key);
-        let tab = if busy || session_key.is_empty() { crate::META_TAB } else { session_key };
-        let run = self.with_tab(connection_id, tab, |s| {
+        let meta = crate::meta_tab();
+        let tab = if busy || session_key.is_empty() { meta.as_str() } else { session_key };
+        let estimate = |s: Arc<dyn databrain_connector_core::Session>| {
             let sql = sql.clone();
             async move { s.estimate_cost(&sql).await }
-        });
+        };
+        let run = async {
+            if tab == meta {
+                // The metadata session: reconnected once on a dropped connection.
+                return self.with_tab(connection_id, tab, estimate).await;
+            }
+            // The tab's session as it is, never reconnected from here: a
+            // script that started meanwhile would go on in a new session
+            // (without its transaction and temp tables). A dropped
+            // connection fails the estimate; the tab's next run reconnects.
+            let s = self.session(connection_id, tab).await?;
+            Ok(estimate(s).await?)
+        };
         match tokio::time::timeout(std::time::Duration::from_secs(60), run).await {
             Ok(r) => r?.ok_or_else(|| EngineError::new("unsupported", format!("{} gives no cost estimate before a run", kind.traits().name))),
             Err(_) => Err(EngineError::new("timeout", "The database took more than 60 s to estimate the query")),
         }
+    }
+}
+
+impl QueryEngine {
+    /// The cost preview of a combined query: each part whose connection
+    /// estimates is estimated there as written (before pushdown, so an upper
+    /// bound of what it reads), on that connection's metadata session, four
+    /// at once, 60 s each; `bytes` is their sum ("data read across parts";
+    /// the parts' result rows say nothing of the join's, so no `rows`).
+    /// `auto` (asked while typing): only BigQuery parts, whose dry run is
+    /// free (a stopped Snowflake or Databricks warehouse would start).
+    pub async fn estimate_combined(
+        self: &Arc<Self>,
+        tab_connection: &str,
+        session_key: &str,
+        sql: &str,
+        params: &std::collections::HashMap<String, databrain_connector_core::sql::ParamValue>,
+        auto: bool,
+    ) -> Result<Option<databrain_connector_core::CostEstimate>> {
+        use databrain_connector_core::{CostEstimate, PartEstimate};
+        let text = sql.trim().trim_end_matches(';').trim();
+        // One statement, as the user's run splits it (parts in their dialects).
+        let kind = self.workspace().get_connection(tab_connection)?.config.kind;
+        let all = self.workspace().list_connections().unwrap_or_default();
+        if databrain_connector_core::sql::split_statements_with_parts(text, kind, &mut |r| databrain_workspace::part_kind(&all, r)).len() > 1 {
+            return Err(EngineError::new("invalid", "Estimate one statement at a time: select it, or put the cursor in it"));
+        }
+        // Not a combined query (a `@` that is a parameter or in a string):
+        // the caller estimates it as any statement.
+        let Some(plan) = self.plan_combined(text, params, databrain_workspace::Origin::User, session_key, None)? else { return Ok(None) };
+        let names: Vec<(String, String)> = plan.parts.iter().map(|p| (p.name.clone(), p.connection_name.clone())).collect();
+        let meta = crate::meta_tab();
+        let four = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut asks = tokio::task::JoinSet::new();
+        for (i, p) in plan.parts.into_iter().enumerate() {
+            let (engine, meta, four) = (self.clone(), meta.clone(), four.clone());
+            asks.spawn(async move {
+                let _turn = four.acquire().await;
+                let base = PartEstimate { name: p.name.clone(), connection: p.connection_name.clone(), ..Default::default() };
+                let traits = p.kind.traits();
+                if !traits.cost_preview {
+                    return (i, PartEstimate { note: Some(format!("not estimated: {} gives no estimate before a run", traits.name)), ..base });
+                }
+                if auto && p.kind != ConnectorKind::Bigquery {
+                    return (i, PartEstimate { note: Some("not estimated while typing (its warehouse could start): press Cost".into()), ..base });
+                }
+                let checked = p.bound.clone();
+                let run = engine.with_tab(&p.connection_id, &meta, move |s| {
+                    let checked = checked.clone();
+                    async move { s.estimate_cost(&checked).await }
+                });
+                let est = match tokio::time::timeout(std::time::Duration::from_secs(60), run).await {
+                    Ok(Ok(Some(e))) => PartEstimate {
+                        // From the cache: nothing billed (BigQuery).
+                        bytes: if e.cache_hit { Some(0) } else { e.bytes },
+                        over_limit: e.over_limit,
+                        method: Some(e.method),
+                        note: e.cache_hit.then(|| "from the cache: nothing billed".to_string()).or_else(|| (!e.notes.is_empty()).then(|| e.notes.join(" "))),
+                        ..base
+                    },
+                    Ok(Ok(None)) => PartEstimate { note: Some(format!("not estimated: {} gave no estimate", traits.name)), ..base },
+                    Ok(Err(e)) => PartEstimate { note: Some(format!("not estimated: {}", e.message)), ..base },
+                    Err(_) => PartEstimate { note: Some("not estimated: no answer in 60 s".into()), ..base },
+                };
+                (i, est)
+            });
+        }
+        let mut got: Vec<Option<PartEstimate>> = vec![None; names.len()];
+        while let Some(done) = asks.join_next().await {
+            if let Ok((i, p)) = done {
+                got[i] = Some(p);
+            }
+        }
+        // A part whose estimate stopped unexpectedly still says so.
+        let parts: Vec<PartEstimate> = got
+            .into_iter()
+            .zip(names)
+            .map(|(p, (name, connection))| {
+                p.unwrap_or(PartEstimate { name, connection, note: Some("not estimated: it stopped unexpectedly".into()), ..Default::default() })
+            })
+            .collect();
+        let known: Vec<u64> = parts.iter().filter_map(|p| p.bytes).collect();
+        Ok(Some(CostEstimate {
+            method: "each part, as written".into(),
+            bytes: (!known.is_empty()).then(|| known.iter().sum()),
+            over_limit: parts.iter().find_map(|p| p.over_limit),
+            notes: vec!["Data read across parts, each as written: pushdown (columns, filters) can only read less.".into()],
+            parts,
+            ..Default::default()
+        }))
     }
 }
 
@@ -182,35 +288,37 @@ impl QueryEngine {
 async fn explain_on(
     s: &dyn Session,
     kind: ConnectorKind,
-    sql: &str,
+    checked: &Checked,
     analyze: bool,
     stuck: &std::sync::atomic::AtomicBool,
 ) -> databrain_connector_core::Result<QueryPlan> {
     use ConnectorKind::*;
+    // `EXPLAIN` (SQL DataBrain writes) around the checked statement.
+    let sql = checked.sql();
     let first_cell = |r: &Rows| r.1.iter().filter_map(|row| row.first().cloned().flatten()).collect::<Vec<_>>().join("\n");
     match kind {
         Postgres => {
             let opts = if analyze { "FORMAT JSON, ANALYZE, BUFFERS" } else { "FORMAT JSON" };
-            let raw = first_cell(&query_table(s, &format!("EXPLAIN ({opts}) {sql}")).await?);
+            let raw = first_cell(&query_table(s, Statement::internal(&format!("EXPLAIN ({opts}) {sql}"))).await?);
             Ok(postgres_plan(&raw, analyze))
         }
         Mysql => {
             let q = if analyze { format!("EXPLAIN ANALYZE {sql}") } else { format!("EXPLAIN FORMAT=TREE {sql}") };
-            match query_table(s, &q).await {
+            match query_table(s, Statement::internal(&q)).await {
                 Ok(r) => {
                     let raw = first_cell(&r);
                     Ok(QueryPlan { analyzed: analyze, roots: arrow_tree(&raw), raw, ..Default::default() })
                 }
                 // MariaDB / old MySQL: the classic table.
                 Err(e) if !analyze => {
-                    let r = query_table(s, &format!("EXPLAIN {sql}")).await.map_err(|_| e)?;
+                    let r = query_table(s, Statement::internal(&format!("EXPLAIN {sql}"))).await.map_err(|_| e)?;
                     Ok(QueryPlan { roots: table_rows(&r), raw: rows_text(&r), ..Default::default() })
                 }
                 Err(e) => Err(e),
             }
         }
         Sqlite => {
-            let r = query_table(s, &format!("EXPLAIN QUERY PLAN {sql}")).await?;
+            let r = query_table(s, Statement::internal(&format!("EXPLAIN QUERY PLAN {sql}"))).await?;
             let col = |n: &str| r.0.iter().position(|c| c.eq_ignore_ascii_case(n));
             let (id, parent, detail) = (col("id").unwrap_or(0), col("parent").unwrap_or(1), col("detail").unwrap_or(3));
             let items = r.1.iter().map(|row| {
@@ -221,16 +329,16 @@ async fn explain_on(
         }
         Duckdb => {
             let opts = if analyze { "ANALYZE, FORMAT JSON" } else { "FORMAT JSON" };
-            let r = query_table(s, &format!("EXPLAIN ({opts}) {sql}")).await?;
+            let r = query_table(s, Statement::internal(&format!("EXPLAIN ({opts}) {sql}"))).await?;
             // (explain_key, explain_value): the JSON is in the last column.
             let raw = r.1.iter().filter_map(|row| row.last().cloned().flatten()).collect::<Vec<_>>().join("\n");
             Ok(duckdb_plan(&raw, analyze))
         }
         Mssql => {
-            s.execute("SET SHOWPLAN_ALL ON", Default::default()).await?.collect().await?;
-            let r = query_table(s, sql).await;
+            s.execute(Statement::internal("SET SHOWPLAN_ALL ON"), Default::default()).await?.collect().await?;
+            let r = query_table(s, checked.statement()).await;
             // Always back off, also after an error.
-            let off = async { s.execute("SET SHOWPLAN_ALL OFF", Default::default()).await?.collect().await };
+            let off = async { s.execute(Statement::internal("SET SHOWPLAN_ALL OFF"), Default::default()).await?.collect().await };
             if let Err(e) = off.await {
                 stuck.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
@@ -240,28 +348,28 @@ async fn explain_on(
         }
         Oracle => {
             let id = format!("DB{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-            s.execute(&format!("EXPLAIN PLAN SET STATEMENT_ID = '{id}' FOR {sql}"), Default::default()).await?.collect().await?;
+            s.execute(Statement::internal(&format!("EXPLAIN PLAN SET STATEMENT_ID = '{id}' FOR {sql}")), Default::default()).await?.collect().await?;
             let r = query_table(
                 s,
-                &format!(
+                Statement::internal(&format!(
                     "SELECT id, parent_id, operation, options, object_owner, object_name, object_alias, cost, cardinality, bytes, access_predicates, filter_predicates, partition_start, partition_stop \
                      FROM plan_table WHERE statement_id = '{id}' ORDER BY id"
-                ),
+                )),
             )
             .await;
             // Best effort, but run to the end before the session is reused.
-            if let Ok(st) = s.execute(&format!("DELETE FROM plan_table WHERE statement_id = '{id}'"), Default::default()).await {
+            if let Ok(st) = s.execute(Statement::internal(&format!("DELETE FROM plan_table WHERE statement_id = '{id}'")), Default::default()).await {
                 let _ = st.collect().await;
             }
             let r = r?;
             Ok(QueryPlan { roots: oracle_rows(&r), raw: rows_text(&r), ..Default::default() })
         }
         Snowflake => {
-            let raw = first_cell(&query_table(s, &format!("EXPLAIN USING JSON {sql}")).await?);
+            let raw = first_cell(&query_table(s, Statement::internal(&format!("EXPLAIN USING JSON {sql}"))).await?);
             Ok(snowflake_plan(&raw))
         }
         Databricks => {
-            let raw = first_cell(&query_table(s, &format!("EXPLAIN FORMATTED {sql}")).await?);
+            let raw = first_cell(&query_table(s, Statement::internal(&format!("EXPLAIN FORMATTED {sql}"))).await?);
             Ok(QueryPlan { raw, ..Default::default() })
         }
         _ => Err(databrain_connector_core::ConnectorError::unsupported("query plans")),
@@ -605,7 +713,7 @@ mod tests {
         use ConnectorKind::*;
         // Allowed: reads and DML, on the engines that estimate.
         for k in [Bigquery, Snowflake, Databricks] {
-            assert_eq!(cost_statement(k, "  SELECT * FROM t WHERE d > 1;  ").unwrap(), "SELECT * FROM t WHERE d > 1");
+            assert_eq!(cost_statement(k, "  SELECT * FROM t WHERE d > 1;  ").unwrap().sql(), "SELECT * FROM t WHERE d > 1");
             assert!(cost_statement(k, "INSERT INTO t SELECT * FROM s").is_ok(), "{k:?}");
             assert!(cost_statement(k, "WITH x AS (SELECT 1 a) SELECT a FROM x").is_ok(), "{k:?}");
         }

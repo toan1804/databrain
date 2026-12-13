@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use databrain_query_engine::QueryEngine;
-use databrain_workspace::{ConnectionProfile, KnObject, KnState, LearnedJoin, NoteStatus, Workspace, join_target, now_ms, split_target, target_mentions};
+use databrain_workspace::{
+    AiPolicy, ConnectionProfile, KnNote, KnObject, KnState, LearnedJoin, NoteStatus, Workspace, join_target, now_ms, split_target, target_mentions,
+};
 use serde::Serialize;
 
 use crate::catalog::AiTables;
@@ -15,7 +17,8 @@ use crate::types::{AiError, Result};
 use crate::{access, learn};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct IndexReport {
     pub schemas: usize,
     pub objects: usize,
@@ -47,7 +50,8 @@ pub fn scope_matches(scope: &[String], schema: &str) -> bool {
         let w = w.trim();
         w == "*"
             || w.eq_ignore_ascii_case(schema)
-            || w.strip_suffix(".*").is_some_and(|c| schema.len() > c.len() && schema[..c.len()].eq_ignore_ascii_case(c) && schema.as_bytes()[c.len()] == b'.')
+            || w.strip_suffix(".*")
+                .is_some_and(|c| schema.get(..c.len()).is_some_and(|head| head.eq_ignore_ascii_case(c)) && schema.as_bytes().get(c.len()) == Some(&b'.'))
     })
 }
 
@@ -84,6 +88,9 @@ pub struct IndexPlan {
     pub large: bool,
     /// Saved schemas-per-batch setting.
     pub batch: usize,
+    /// The connection points at another server since the scope was chosen:
+    /// the user chooses again before anything is indexed.
+    pub ask: bool,
 }
 
 /// What an index run would cover: one schema listing (+ one count query
@@ -112,8 +119,12 @@ pub async fn plan(engine: &Arc<QueryEngine>, connection_id: &str) -> Result<Inde
     let user = schemas.iter().filter(|s| !s.system).count();
     let large = user > LARGE_SCHEMAS || catalogs > LARGE_CATALOGS || total_objects.is_some_and(|n| n > LARGE_OBJECTS);
     let batch = (profile.ai_policy.index_batch as usize).clamp(1, MAX_BATCH);
-    Ok(IndexPlan { schemas, scope, catalogs, total_objects, large, batch })
+    let ask = engine.workspace().ai_index_must_choose(connection_id);
+    Ok(IndexPlan { schemas, scope, catalogs, total_objects, large, batch, ask })
 }
+
+/// Why an index run waits for the user after the connection moved.
+pub const MUST_CHOOSE: &str = "This connection now points at another server: choose the catalogs and schemas the AI may use there first (AI may use…).";
 
 /// Default schemas per metadata batch: progress and cancellation happen
 /// between batches (engines with bulk metadata use ~2 queries per batch).
@@ -136,6 +147,16 @@ pub async fn index_connection(
     index_connection_with(engine, connection_id, scope, false, progress, cancel).await
 }
 
+/// Told with a table the AI knows only from before the explorer cache lost
+/// it (`since`, ms): its definition may be out of date, or it may be gone.
+pub fn kept_note(since: i64) -> String {
+    let day = databrain_workspace::day_text(since);
+    format!(
+        "Not seen on the server since {day}: this is what DataBrain kept of it (the server wasn't read, or no longer lists it). \
+         It may have changed or been dropped; say so when you use it."
+    )
+}
+
 /// [`index_connection`]; `full` re-reads every schema even when its
 /// fingerprint says nothing changed.
 pub async fn index_connection_with(
@@ -156,6 +177,9 @@ pub async fn index_connection_with(
     let _end = EndSession(engine, connection_id);
     let ws = engine.workspace().clone();
     let profile = ws.get_connection(connection_id)?;
+    if scope.is_none() && ws.ai_index_must_choose(connection_id) {
+        return Err(AiError::Policy(MUST_CHOOSE.into()));
+    }
     let wanted: Vec<String> = scope.map(<[String]>::to_vec).unwrap_or_else(|| profile.ai_policy.index_schemas.clone());
     let listed = tokio::select! {
         r = engine.list_schemas(connection_id) => r?,
@@ -239,7 +263,11 @@ pub async fn index_connection_with(
                 })
                 .collect();
             report.objects += items.len();
-            let d = ws.kn_replace_schema(connection_id, &m.schema, &items)?;
+            // Keys only when the read covered them (dropped ones go then).
+            // A schema's write can take a while (thousands of tables): off the runtime's worker.
+            let d = databrain_query_engine::blocking(|| {
+                ws.kn_replace_schema_read(connection_id, &m.schema, &items, m.foreign_keys_read && m.error.is_none(), m.error.is_none())
+            })?;
             report.changed += d.changed;
             report.removed += d.removed;
             // Fingerprint taken before the fetch: a change during the run is picked up next time.
@@ -300,9 +328,13 @@ pub async fn index_tables(
     };
     let mut out = Vec::new();
     let mut fresh = Vec::new();
+    let allowed = |schema: &str, name: &str| !refused(schema, name);
     for want in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        if let Ok(Some((schema, name))) = ws.meta_get(connection_id, want)
-            && refused(&schema, &name)
+        // Every table the name may mean is refused: not read at all. (A bare
+        // name also in an allowed schema resolves to that one below.)
+        if let Ok(cands) = ws.meta_find_named(connection_id, want)
+            && !cands.is_empty()
+            && cands.iter().all(|(s, n)| refused(s, n))
         {
             out.push((want.to_string(), Err(not_available(want))));
             continue;
@@ -311,7 +343,11 @@ pub async fn index_tables(
         // connect, a sign-in, a busy metadata session, a large catalog);
         // Stop cancels it. Only a stuck server gives up, after INDEX_TABLE_TIMEOUT.
         let work = async {
-            let d = describe_named(engine, connection_id, want).await?;
+            let d = describe_named(engine, connection_id, want, &allowed).await.map_err(|e| {
+                // Unreachable or not signed in: told as it is (nothing about
+                // the table). Anything else is one answer, below.
+                if unreachable_error(&e) { format!("could not read `{want}`: {}", e.message) } else { not_available(want) }
+            })?;
             if !d.object.kind.is_relation() {
                 return Err(format!("`{}.{}` is not a table or view", d.object.schema, d.object.name));
             }
@@ -330,17 +366,18 @@ pub async fn index_tables(
             _ = cancel.cancelled() => return Err(AiError::Cancelled),
         };
         let r = r.and_then(|o| if refused(&o.schema, &o.name) { Err(not_available(want)) } else { Ok(o) });
-        // One answer for a table that isn't there and one that is refused,
-        // so the reply doesn't tell them apart; only a database that didn't
-        // answer is said as such.
-        let r = r.map_err(|e| if e.starts_with("no answer from the database") { e } else { not_available(want) });
+        // One answer for a table that isn't there and one that is refused
+        // (by DataBrain or the database's permissions: they can't be told
+        // apart), so the reply doesn't tell them apart; a database that
+        // didn't answer, couldn't be reached or signed in to is said as such.
+        let r = r.map_err(|e| if e.starts_with("no answer from the database") || e.starts_with("could not read") { e } else { not_available(want) });
         if let Ok(o) = &r {
             fresh.push(o.clone());
         }
         out.push((want.to_string(), r));
     }
     if !fresh.is_empty() {
-        ws.kn_upsert_objects(connection_id, &fresh)?;
+        databrain_query_engine::blocking(|| ws.kn_upsert_objects(connection_id, &fresh))?;
         let objects = AiTables::new(&ws, connection_id)?.count()?;
         let st = ws.kn_state(connection_id)?.unwrap_or(KnState {
             connection_id: connection_id.to_string(),
@@ -360,19 +397,44 @@ const INDEX_TABLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Describe `schema.table` (or a bare `table`) as written: a qualified name is
 /// described directly (no catalog search); otherwise, or when that fails
 /// (different case, a name only the search knows), it is looked up first.
-async fn describe_named(engine: &QueryEngine, connection_id: &str, want: &str) -> std::result::Result<databrain_connector_core::ObjectDetail, String> {
-    if let Some((schema, name)) = want.rsplit_once('.').filter(|(s, n)| !s.is_empty() && !n.is_empty())
-        && let Ok(d) = engine.describe(connection_id, schema, name).await
+/// A bare name in several schemas resolves to one `allowed` says the AI may
+/// use. Errors keep their kind (a failed connection or sign-in says so).
+async fn describe_named(
+    engine: &QueryEngine,
+    connection_id: &str,
+    want: &str,
+    allowed: &(dyn Fn(&str, &str) -> bool + Sync),
+) -> std::result::Result<databrain_connector_core::ObjectDetail, databrain_query_engine::EngineError> {
+    if let (Some(schema), name) = databrain_workspace::split_reference(want)
+        && !name.is_empty()
     {
-        return Ok(d);
+        match engine.describe(connection_id, &schema, &name).await {
+            Ok(d) => return Ok(d),
+            Err(e) if unreachable_error(&e) => return Err(e),
+            Err(_) => {}
+        }
     }
-    let (schema, name) = resolve_table(engine, connection_id, want).await?.ok_or_else(|| format!("no table or view named `{want}` on this connection"))?;
-    engine.describe(connection_id, &schema, &name).await.map_err(|e| e.message)
+    let not_found = || databrain_query_engine::EngineError::new("not_found", format!("no table or view named `{want}` on this connection"));
+    let (schema, name) = resolve_table_where(engine, connection_id, want, allowed).await?.ok_or_else(not_found)?;
+    engine.describe(connection_id, &schema, &name).await
+}
+
+/// The database couldn't be reached or signed in to: says nothing about
+/// the table, so it is told as it is.
+pub(crate) fn unreachable_error(e: &databrain_query_engine::EngineError) -> bool {
+    matches!(e.kind.as_str(), "connection" | "auth" | "reauth_required" | "timeout")
 }
 
 /// Compact DDL-like description for prompts. PII columns are listed but
-/// flagged so the model avoids selecting them.
-pub fn render_object(o: &KnObject, pii: &dyn Fn(&str) -> bool, notes: &[String]) -> String {
+/// flagged so the model avoids selecting them. With "share metadata" off
+/// (`policy`) only the name is given: decided here, so no caller can
+/// forget it.
+pub fn render_object(o: &KnObject, policy: &AiPolicy, notes: &[String]) -> String {
+    let full = o.full_name();
+    if !policy.share_metadata {
+        return format!("-- {} {full} (metadata sharing disabled)", o.kind);
+    }
+    let pii = |c: &str| is_pii(policy, Some(&full), c);
     let mut s = format!("-- {} {}", o.kind, o.full_name());
     if let Some(n) = o.row_estimate.filter(|n| *n > 0) {
         s.push_str(&format!(" (~{n} rows)"));
@@ -413,9 +475,25 @@ pub fn render_object(o: &KnObject, pii: &dyn Fn(&str) -> bool, notes: &[String])
     s
 }
 
-fn one_line(s: &str, n: usize) -> String {
-    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+/// Stored text (comments, notes, a join's source) as it enters a prompt: one
+/// line, at most `n` characters, and no code fence of its own (the schema
+/// is sent inside one, which such text could otherwise close).
+pub(crate) fn one_line(s: &str, n: usize) -> String {
+    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ").replace("```", "'''");
     if t.chars().count() > n { t.chars().take(n).collect::<String>() + "…" } else { t }
+}
+
+/// Longest note or glossary entry given to the model (older and imported
+/// notes are cut to it).
+const NOTE_PROMPT_CHARS: usize = 600;
+/// Longest note the assistant may save.
+pub const MAX_NOTE_CHARS: usize = 600;
+
+/// A note's text for a prompt: one line, capped, and marked when the
+/// assistant (or an MCP client) wrote it rather than the user.
+pub fn note_for_prompt(n: &KnNote) -> String {
+    let body = one_line(&n.body, NOTE_PROMPT_CHARS);
+    if matches!(n.author.as_str(), "ai" | "mcp") { format!("(written by the assistant) {body}") } else { body }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -455,10 +533,13 @@ pub fn retrieve(ws: &Workspace, connection_id: &str, question: &str, max_tables:
         if h.source == "note" {
             if let Some(n) = notes_all.iter().find(|n| n.id == h.reference) {
                 if n.target.is_none() {
-                    glossary.push(n.body.clone());
+                    glossary.push(note_for_prompt(n));
                 } else {
                     // Every table the note is about (`a & b`, `a or b`).
                     for (_, p) in split_target(n.target.as_deref().unwrap_or("")) {
+                        if chosen.len() >= max_tables + 3 {
+                            break;
+                        }
                         if let Some((o, _)) = t.resolve_path(&p)?
                             && seen.insert(o.full_name())
                         {
@@ -518,19 +599,22 @@ pub fn retrieve(ws: &Workspace, connection_id: &str, question: &str, max_tables:
     let mut text = String::new();
     let mut tables = Vec::new();
     let mut learned_joins = 0;
+    let kept = t.kept()?;
     for o in &chosen {
         let full = o.full_name();
         let table_notes: Vec<String> = notes_all
             .iter()
-            .filter(|n| n.target.as_deref().is_some_and(|t| target_mentions(t, &full, &o.name)))
+            .filter(|n| n.target.as_deref().is_some_and(|t| target_mentions(t, &o.schema, &o.name)))
             .map(|n| match n.target.as_deref() {
-                Some(t) if !t.eq_ignore_ascii_case(&full) => format!("{t}: {}", n.body),
-                _ => n.body.clone(),
+                Some(t) if !t.eq_ignore_ascii_case(&full) => format!("{t}: {}", note_for_prompt(n)),
+                _ => note_for_prompt(n),
             })
             .collect();
-        let pii = |c: &str| is_pii(&policy, Some(&full), c);
-        let mut block =
-            if policy.share_metadata { render_object(o, &pii, &table_notes) } else { format!("-- {} {} (metadata sharing disabled)", o.kind, full) };
+        let mut block = render_object(o, &policy, &table_notes);
+        if let Some(since) = kept.get(&full) {
+            block.push('\n');
+            block.push_str(&kept_note(*since));
+        }
         let lines = join_lines(&full, &learned);
         for l in &lines {
             block.push('\n');
@@ -538,6 +622,12 @@ pub fn retrieve(ws: &Workspace, connection_id: &str, question: &str, max_tables:
         }
         if !text.is_empty() && text.len() + block.len() > budget_chars {
             break;
+        }
+        // The first table alone over the budget (a very wide one): cut, not sent whole.
+        if block.len() > budget_chars {
+            let end = block.char_indices().map(|(i, _)| i).take_while(|i| *i <= budget_chars).last().unwrap_or(0);
+            block.truncate(end);
+            block.push_str("\n  … (more columns: use describe_table)");
         }
         text.push_str(&block);
         text.push_str("\n\n");
@@ -622,7 +712,7 @@ fn evidence(j: &LearnedJoin) -> String {
         n => format!(", used in {n} past queries"),
     };
     match (&j.documented, j.status) {
-        (Some(d), _) if learn::documented(j) => format!("documented ({}){used}", d.source),
+        (Some(d), _) if learn::documented(j) => format!("documented ({}){used}", one_line(&d.source, 120)),
         (_, databrain_workspace::JoinStatus::Confirmed) => "confirmed by the user".into(),
         _ if j.queries >= 2 => format!("learned from {} past queries", j.queries),
         _ => format!("learned from a past query run on {} days", j.days),
@@ -792,20 +882,35 @@ pub async fn check_note_target(engine: &QueryEngine, connection_id: &str, target
 /// `main.sales.orders`) to (schema id, table name): knowledge index first,
 /// then the live connection.
 pub async fn resolve_table(engine: &QueryEngine, connection_id: &str, path: &str) -> std::result::Result<Option<(String, String)>, String> {
-    if let Ok(Some(hit)) = engine.workspace().meta_get(connection_id, path) {
+    resolve_table_where(engine, connection_id, path, &|_, _| true).await.map_err(|e| e.message)
+}
+
+/// [`resolve_table`] among the tables `keep` accepts (the AI's scope): a
+/// bare name in several schemas resolves to one it may use, not the first
+/// the explorer cache has.
+async fn resolve_table_where(
+    engine: &QueryEngine,
+    connection_id: &str,
+    path: &str,
+    keep: &(dyn Fn(&str, &str) -> bool + Sync),
+) -> std::result::Result<Option<(String, String)>, databrain_query_engine::EngineError> {
+    if let Ok(cached) = engine.workspace().meta_find_named(connection_id, path)
+        && let Some(hit) = cached.into_iter().find(|(s, n)| keep(s, n))
+    {
         return Ok(Some(hit));
     }
-    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    let parts = databrain_workspace::path_parts(path);
     let Some(table) = parts.last() else { return Ok(None) };
     let schema_written = parts[..parts.len() - 1].join(".").to_ascii_lowercase();
-    let hits = engine.search_objects(connection_id, table, 50).await.map_err(|e| e.message)?;
+    let hits = engine.search_objects(connection_id, table, 50).await?;
     Ok(hits
         .into_iter()
         .filter(|o| o.kind.is_relation() && o.name.eq_ignore_ascii_case(table))
-        .find(|o| {
+        .filter(|o| {
             let s = o.schema.to_ascii_lowercase();
             schema_written.is_empty() || s == schema_written || s.ends_with(&format!(".{schema_written}"))
         })
+        .find(|o| keep(&o.schema, &o.name))
         .map(|o| (o.schema, o.name)))
 }
 
@@ -821,7 +926,8 @@ async fn live_limited<T>(f: impl std::future::Future<Output = std::result::Resul
 
 /// `path` = `[catalog.]schema.table[.column]` or a bare `table`, looked up live.
 async fn resolve_live(engine: &QueryEngine, connection_id: &str, path: &str) -> std::result::Result<Option<String>, String> {
-    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    let parts = databrain_workspace::path_parts(path);
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     // Splits where the table is part k and at most one column follows.
     for k in (0..parts.len()).rev() {
         let rest = &parts[k + 1..];
@@ -836,11 +942,10 @@ async fn resolve_live(engine: &QueryEngine, connection_id: &str, path: &str) -> 
             schema_written.is_empty() || s == schema_written || s.ends_with(&format!(".{schema_written}"))
         });
         let Some(o) = hit else { continue };
-        let full = format!("{}.{}", o.schema, o.name);
-        let Some(col) = rest.first() else { return Ok(Some(full)) };
+        let Some(col) = rest.first() else { return Ok(Some(databrain_workspace::table_path(&o.schema, &o.name, None))) };
         let d = engine.describe(connection_id, &o.schema, &o.name).await.map_err(|e| e.message)?;
         if let Some(c) = d.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)) {
-            return Ok(Some(format!("{full}.{}", c.name)));
+            return Ok(Some(databrain_workspace::table_path(&o.schema, &o.name, Some(&c.name))));
         }
     }
     Ok(None)
@@ -886,7 +991,11 @@ mod tests {
                 ref_columns: vec!["id".into()],
             }],
         };
-        let s = render_object(&o, &|c| c == "email", &["Cancelled orders have status = 'X'".into()]);
+        let s = render_object(&o, &AiPolicy { pii_columns: vec!["email".into()], ..Default::default() }, &["Cancelled orders have status = 'X'".into()]);
+        let hidden = render_object(&o, &AiPolicy { share_metadata: false, ..Default::default() }, &["a note".into()]);
+        assert_eq!(hidden, "-- table public.orders (metadata sharing disabled)", "names only when metadata isn't shared");
+        assert_eq!(one_line("a\n```\nb", 50), "a ''' b", "stored text can't close the prompt's code fence");
+        assert!(scope_matches(&["dev.*".into()], "dev.sales") && !scope_matches(&["dev.*".into()], "pré.sales"), "no slice inside a character");
         assert!(s.contains("-- table public.orders (~1200 rows): Web orders"));
         assert!(s.contains("id int PK NOT NULL"));
         assert!(s.contains("email text [PII: do not select] -- buyer"));

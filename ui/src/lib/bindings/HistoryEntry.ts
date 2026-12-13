@@ -6,4 +6,13 @@ export type HistoryEntry = { id: number, origin: Origin, connection_id: string |
 /**
  * Output produced by this statement (`r12`) and its result id.
  */
-output_handle: string | null, result_id: string | null, };
+output_handle: string | null, result_id: string | null, 
+/**
+ * A combined statement's join and its parts share one
+ * (`{job}:{statement index}`); History folds them together.
+ */
+group_id: string | null, 
+/**
+ * The group's join (the combined statement); its other entries are its parts.
+ */
+group_join: boolean, };

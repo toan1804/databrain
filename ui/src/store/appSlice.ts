@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand";
 import { parseAppearance } from "../lib/appearance";
 import { setSourceTraits } from "../lib/sourceTraits";
-import { type SshHostKeyPrompt, api, isTauri, onAuthEvent, onJobEvent, onOracleAgent, toError } from "../lib/api";
+import { type PasswordExpired, type SshHostKeyPrompt, api, isTauri, onAuthEvent, onJobEvent, onOracleAgent, toError } from "../lib/api";
 import { DEFAULT_SLOW_QUERY_SECONDS } from "../queryTips";
 import { uid } from "../lib/util";
 import type { Dashboard } from "../lib/charts";
@@ -10,7 +10,7 @@ import { parseInlineAiProvider } from "../lib/inlineAi";
 import { parseTestDataAi } from "../lib/testDataAi";
 import { parseStoredPatterns } from "../lib/testDataPatterns";
 import { parseQuickFilters, parseViews } from "../lib/gridViews";
-import { applyTheme, nextSignIn, parseParams, parseSchemaFilter } from "./helpers";
+import { applyTheme, nextSignIn, parseAdded, parseParams, parseSchemaFilter } from "./helpers";
 import type { State, Tab } from "./types";
 
 let storeInitStarted = false;
@@ -19,11 +19,17 @@ export interface AppSlice {
   ready: boolean;
   backendAvailable: boolean;
   init: () => Promise<void>;
+  /** Open the expired-password dialog for a connection: one at a time; not again after Cancel unless a run asks. */
+  askExpiredPassword: (p: PasswordExpired) => void;
 }
 
 export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) => ({
   ready: false,
   backendAvailable: false,
+  askExpiredPassword: ({ connectionId, run }) => {
+    if (get().expiredPassword || (!run && get().expiredDismissed.includes(connectionId))) return;
+    set({ expiredPassword: connectionId });
+  },
   init: async () => {
     // Once per app: React StrictMode runs effects twice in dev, which would
     // register every backend event listener twice.
@@ -88,6 +94,7 @@ export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) 
         savedQueries,
         schemaFilter: parseSchemaFilter(settings.explorer_schemas),
         params: parseParams(settings.editor_params, restored.map((t) => t.id)),
+        addedResults: parseAdded(settings.editor_added_results, restored.map((t) => t.id)),
         recentFiles: Array.isArray(settings.recent_sql_files) ? settings.recent_sql_files.filter((p): p is string => typeof p === "string") : [],
         dashboards: Array.isArray(settings.dashboards) ? (settings.dashboards as Dashboard[]).filter((d) => d && typeof d.id === "string" && Array.isArray(d.charts)) : [],
       });
@@ -101,15 +108,17 @@ export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) 
       await onJobEvent((e) => get().handleJobEvent(e));
       window.addEventListener("db:oracle-client-missing", () => set({ oracleClientPrompt: true }));
       window.addEventListener("db:ssh-host-key", (e) => set({ sshHostKey: (e as CustomEvent<SshHostKeyPrompt>).detail }));
-      // Thin Oracle driver: downloaded once, on the first Oracle connection.
+      // One dialog at a time: the explorer and a run failing together don't stack two.
+      window.addEventListener("db:password-expired", (e) => get().askExpiredPassword((e as CustomEvent<PasswordExpired>).detail));
+      // The thin Oracle driver's go-ora helper: downloaded once, on the first connection that uses it.
       let agentToast = false;
       void onOracleAgent((e) => {
         if (e.type === "progress" && !agentToast) {
           agentToast = true;
-          get().toast("Downloading the Oracle driver (about 5 MB, once)…", "info");
+          get().toast("Downloading the Oracle go-ora helper (about 5 MB, once)…", "info");
         } else if (e.type === "finished" && agentToast) {
           agentToast = false;
-          if (e.ok) get().toast("Oracle driver ready", "success"); // failures surface as the connection error
+          if (e.ok) get().toast("Oracle go-ora helper ready", "success"); // failures surface as the connection error
         }
       }).catch(() => {});
       void import("../components/OracleClient").then((m) => m.checkOracleClientAtStartup());

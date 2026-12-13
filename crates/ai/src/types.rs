@@ -77,6 +77,79 @@ pub enum ChatEvent {
     Done {
         stop_reason: String,
     },
+    /// What the provider said about the request, for the trace: sent any
+    /// number of times (from the response's headers, then its body), merged
+    /// ([`ModelReport::merge`]). A field the API doesn't give stays empty.
+    Report(ModelReport),
+}
+
+/// What a provider reports about one model request (docs/design/ai-and-query-trace.md §3.5).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+#[ts(optional_fields = nullable)]
+pub struct ModelReport {
+    /// The provider's id for the request, to quote to its support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    /// The model that answered (a router or an alias may pick another).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_tokens: Option<u32>,
+    /// Input tokens read from the provider's prompt cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cached_input_tokens: Option<u32>,
+    /// Thinking tokens (billed as output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_tokens: Option<u32>,
+    /// What the request cost, when the provider says (OpenRouter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cost: Option<f64>,
+    /// Requests and tokens left in the provider's rate limit window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub requests_remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tokens_remaining: Option<u64>,
+}
+
+impl ModelReport {
+    /// Fold a later report in: what it says wins.
+    pub fn merge(&mut self, r: ModelReport) {
+        macro_rules! take {
+            ($($f:ident),*) => { $( if r.$f.is_some() { self.$f = r.$f; } )* };
+        }
+        take!(request_id, model, input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, cost, requests_remaining, tokens_remaining);
+    }
+
+    /// The request id and rate limits in a response's headers (each
+    /// provider's names; one that isn't there stays empty).
+    pub fn from_headers(h: &reqwest::header::HeaderMap) -> ModelReport {
+        let get =
+            |names: &[&str]| names.iter().find_map(|n| h.get(*n).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));
+        let num = |names: &[&str]| get(names).and_then(|v| v.parse::<u64>().ok());
+        ModelReport {
+            // OpenAI, Azure (apim-request-id), Anthropic (request-id).
+            request_id: get(&["x-request-id", "apim-request-id", "request-id"]),
+            requests_remaining: num(&["x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining"]),
+            tokens_remaining: num(&["x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining"]),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == ModelReport::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]

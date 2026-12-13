@@ -7,6 +7,7 @@ import { inlineTarget } from "../lib/inlineAi";
 import { Prec, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type ViewUpdate } from "@codemirror/view";
 import { api, isTauri, toError } from "../lib/api";
+import { aiAllows, ghostScope, type GhostScope } from "../lib/combinedAi";
 import { advanceGhost, canSuggest, fitGhost, ghostWindow, nextWord } from "../lib/ghostText";
 import { traitsOf } from "../lib/sourceTraits";
 import { uid } from "../lib/util";
@@ -117,18 +118,37 @@ function ghostPlugin(getConnId: () => string | null | undefined) {
         const sel = state.selection.main;
         if (!isTauri() || !sel.empty || hasNextSnippetField(state)) return;
         const st = useStore.getState();
-        const conn = st.connections.find((c) => c.id === getConnId());
-        if (!conn || !conn.ai_policy.ai_enabled || traitsOf(conn.config.kind).language !== "sql") return;
+        const tab = st.connections.find((c) => c.id === getConnId());
+        if (!tab || traitsOf(tab.config.kind).language !== "sql") return;
         const doc = state.doc.toString();
         const pos = sel.head;
         if (!explicit && !canSuggest(doc, pos)) return;
-        const { prefix, suffix } = ghostWindow(doc, pos);
         const ai = useAi.getState();
-        const id = uid();
+        const target = inlineTarget(st.inlineAiProvider, ai.providers, ai);
         const my = ++this.seq;
+        // A combined statement's parts name other connections: the window is
+        // clipped to what they allow (the backend checks it again).
+        let scope: GhostScope = { from: 0, to: doc.length, connectionId: tab.id };
+        if (doc.includes("@")) {
+          const providerId = target.provider_id ?? ai.providers[0]?.id ?? null;
+          const allows = (id: string) => aiAllows(useStore.getState().connections.find((c) => c.id === id), providerId);
+          try {
+            scope = ghostScope(await api.combinedParts(tab.config.kind, doc), pos, doc.length, tab.id, allows);
+          } catch {
+            scope = { off: "Ghost text is off here: the combined statements couldn't be read" };
+          }
+          if (my !== this.seq || view.state.doc.toString() !== doc) return;
+        }
+        if ("off" in scope) {
+          if (explicit) useStore.getState().toast(scope.off, "info");
+          return;
+        }
+        const conn = st.connections.find((c) => c.id === scope.connectionId);
+        if (!conn || !conn.ai_policy.ai_enabled) return;
+        const { prefix, suffix } = ghostWindow(doc, pos, scope);
+        const id = uid();
         this.request = id;
         try {
-          const target = inlineTarget(st.inlineAiProvider, ai.providers, ai);
           const raw = await api.aiGhost(id, { connection_id: conn.id, ...target, prefix, suffix });
           if (my !== this.seq || view.state.doc.toString() !== doc || view.state.selection.main.head !== pos) return;
           const text = fitGhost(raw, prefix, suffix);

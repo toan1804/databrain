@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Ban, CheckCircle2, Loader2, Wrench, X } from "lucide-react";
+import { AlertCircle, Ban, CheckCircle2, Loader2, Play, Wrench, X } from "lucide-react";
 import { lineOf, locateStatement, useAi } from "../../aiStore";
 import { editorBridge } from "../../editorBridge";
 import { formatCount, formatDuration, sqlPreview } from "../../lib/util";
 import { useStore, type StatementRun, type TabRun } from "../../store";
 import { kbd } from "../../lib/platform";
+import { LiveTraceView, TraceView } from "./TraceView";
 
 export function StatusIcon({ s }: { s: StatementRun }) {
   if (s.status === "running" || s.status === "pending") return <Loader2 size={12} className="animate-spin text-accent" />;
@@ -32,19 +33,28 @@ export function RunSummary({ run }: { run: TabRun }) {
   }
   return (
     <span>
-      {run.finishedStatus === "cancelled" ? "Cancelled · " : run.finishedStatus === "error" ? "Failed · " : ""}
+      {run.finishedStatus === "cancelled" ? `${run.stopReason ?? "Cancelled"} · ` : run.finishedStatus === "error" ? "Failed · " : ""}
       {run.durationMs !== undefined && formatDuration(run.durationMs)}
     </span>
   );
 }
 
-export function RunningView({ run, tabId }: { run: TabRun; tabId: string }) {
+/** `compact`: a notebook cell's output, which may be short: what it does now, without its phases. */
+export function RunningView({ run, tabId, compact = false }: { run: TabRun; tabId: string; compact?: boolean }) {
   const cancel = useStore((s) => s.cancelTab);
   const cur = run.statements.find((s) => s.status === "running");
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 text-[12.5px] text-muted">
       <Loader2 size={22} className="animate-spin text-accent" />
       <div className="max-w-[70%] truncate font-mono text-[11.5px]">{cur ? sqlPreview(cur.plan.sql, 120) : "Connecting…"}</div>
+      {cur?.live &&
+        (compact ? (
+          <LiveTraceView live={cur.live} brief />
+        ) : (
+          <div className="w-[min(36rem,85%)] rounded-md border border-line bg-panel-2/40 px-3 py-2">
+            <LiveTraceView live={cur.live} />
+          </div>
+        ))}
       {cur?.downloading && cur.serverMs !== undefined && <div>Finished on the server in {formatDuration(cur.serverMs)} · downloading the result</div>}
       {cur?.progressRows ? <div>{formatCount(cur.progressRows)} rows fetched</div> : null}
       {cur?.notices.map((n, i) => (
@@ -59,9 +69,11 @@ export function RunningView({ run, tabId }: { run: TabRun; tabId: string }) {
   );
 }
 
-export function ErrorView({ stmt, tabId, connectionId, count }: { stmt: StatementRun; tabId: string; connectionId?: string | null; count: number }) {
+export function ErrorView({ stmt, tabId, connectionId, count, noEditor = false }: { stmt: StatementRun; tabId: string; connectionId?: string | null; count: number; noEditor?: boolean }) {
   const e = stmt.error!;
   const cancelled = stmt.status === "cancelled";
+  // Stopped from elsewhere (History, the assistant): the reason is its message.
+  const stoppedFor = cancelled && e.code === "stopped";
   const send = useAi((s) => s.send);
   // Line in the editor, so "statement 1" isn't read as the editor's first one
   // when only a later statement was run.
@@ -84,14 +96,25 @@ export function ErrorView({ stmt, tabId, connectionId, count }: { stmt: Statemen
       >
         <div className="mb-1 flex items-center gap-2 text-[13px] font-semibold">
           {cancelled ? <Ban size={15} className="text-muted" /> : <AlertCircle size={15} className="text-danger" />}
-          {cancelled
-            ? "Query cancelled"
-            : `${count > 1 ? `Statement ${stmt.plan.index + 1} of ${count}` : "Statement"} failed${line ? ` · line ${line}` : ""}`}
-          {e.code && <span className="rounded bg-panel px-1.5 font-mono text-[11px] text-muted">{e.code}</span>}
+          {stoppedFor
+            ? e.message
+            : cancelled
+              ? "Query cancelled"
+              : `${count > 1 ? `Statement ${stmt.plan.index + 1} of ${count}` : "Statement"} failed${line ? ` · line ${line}` : ""}`}
+          {e.code && !stoppedFor && <span className="rounded bg-panel px-1.5 font-mono text-[11px] text-muted">{e.code}</span>}
         </div>
         {!cancelled && <pre className="whitespace-pre-wrap break-words font-mono text-[12px] select-text">{e.message}</pre>}
         <div className="mt-2 font-mono text-[11px] text-muted">{sqlPreview(stmt.plan.sql, 200)}</div>
-        {!cancelled && (
+        {!cancelled && e.code === "part_too_large" && !noEditor && (
+          <button
+            className="btn-ghost mt-2 mr-2 border border-line py-1"
+            title="Read every row of each part, this run only"
+            onClick={() => void useStore.getState().runWithoutPartLimit(tabId, stmt.plan.sql, at?.from ?? 0)}
+          >
+            <Play size={12} /> Run again without the limit
+          </button>
+        )}
+        {!cancelled && !noEditor && (
           <button className="btn-ghost mt-2 border border-line py-1" onClick={fix}>
             <Wrench size={12} /> Fix with AI
           </button>
@@ -116,7 +139,15 @@ export function DoneView({ stmt }: { stmt: StatementRun }) {
   );
 }
 
-export function Messages({ run }: { run: TabRun }) {
+/** Where statement `s` of `run` ran, for Server details (a part: its own connection). */
+function detailsOf(run: TabRun, s: StatementRun, tabConnection?: string | null) {
+  const connectionId = s.part ? s.output?.connection_id : (run.connectionId ?? tabConnection ?? undefined);
+  if (!connectionId || s.startedAt === undefined || s.durationMs === undefined || (s.status !== "done" && s.status !== "error")) return undefined;
+  return { connectionId, sql: s.plan.sql, startedAt: s.startedAt, durationMs: s.durationMs };
+}
+
+export function Messages({ run, connectionId }: { run: TabRun; connectionId?: string | null }) {
+  const slowMs = useStore((s) => s.slowQuerySeconds) * 1000;
   return (
     <div className="h-full overflow-auto p-3 font-mono text-[12px] select-text">
       {run.statements.map((s) => (
@@ -143,6 +174,23 @@ export function Messages({ run }: { run: TabRun }) {
               {n}
             </div>
           ))}
+          {s.status === "running" && s.live && (
+            <details className="mt-1 pl-6" open>
+              <summary className="cursor-pointer font-sans text-[11.5px] text-muted select-none">Trace so far</summary>
+              <div className="mt-1 max-w-xl">
+                <LiveTraceView live={s.live} />
+              </div>
+            </details>
+          )}
+          {s.trace && (
+            // Open on its own for a slow statement.
+            <details className="mt-1 pl-6" open={slowMs > 0 && (s.durationMs ?? 0) >= slowMs}>
+              <summary className="cursor-pointer font-sans text-[11.5px] text-muted select-none">Trace</summary>
+              <div className="mt-1 max-w-xl">
+                <TraceView trace={s.trace} durationMs={s.durationMs} details={detailsOf(run, s, connectionId)} />
+              </div>
+            </details>
+          )}
         </div>
       ))}
     </div>

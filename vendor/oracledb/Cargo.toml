@@ -1,0 +1,40 @@
+# oracledb 26.0.0-beta.6 from crates.io, with DataBrain's changes
+# (DATABRAIN.md). The upstream manifest, less its examples, tests, helper
+# binaries, dev-dependencies and the optional Arrow integration.
+
+[package]
+name = "oracledb"
+version = "26.0.0-beta.6"
+authors = ["Oracle and/or its affiliates"]
+keywords = ["oracle", "database"]
+description = "Lightweight driver for Oracle Database"
+repository = "https://github.com/oracle/rust-oracledb"
+license = "UPL-1.0 OR Apache-2.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[features]
+# Declared so the upstream `cfg(feature = "arrow")` code stays valid; its
+# dependencies are left out of this copy, so it can't be turned on.
+arrow = []
+
+[dependencies]
+aes = "0.9.1"
+base16ct = { version = "1.0.0", features = ["alloc"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
+cbc = "0.2.1"
+chrono = "0.4.45"
+md-5 = "0.11.0"
+pbkdf2 = "0.13.0"
+pkcs8 = { version = "0.11.0", features = ["pem", "encryption"] }
+rand = "0.10.2"
+rustls = "0.23.42"
+sha1 = "0.11.0"
+sha2 = "0.11.0"
+uuid = { version = "1.24.0", features = ["v4"] }
+webpki-roots = "1.0.8"
+whoami = "2.1.2"
+
+[lib]
+doctest = false

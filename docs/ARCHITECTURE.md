@@ -21,7 +21,7 @@ DataBrain is a desktop SQL client written in Rust on Tauri 2, with a React UI an
 | `databrain` | `crates/app/src/main.rs` | The Tauri app: native window with the React UI, all Rust crates in-process. Also the MCP server and the jobs runner: `databrain mcp` and `databrain jobs …` (`crates/app/src/cli/`), so the engine ships once, not three times |
 | `databrain-mcp` | `crates/app/src/bin/databrain-mcp.rs` | Launcher (std only, a few hundred KB): runs `databrain mcp`, the MCP server over stdio for external agents (section 14), which opens the same workspace and secret store. MCP clients are set up with this path |
 | `databrain-jobs` | `crates/app/src/bin/databrain-jobs.rs` | Launcher: runs `databrain jobs …`. `tick` runs due jobs and exits (started every minute by launchd, a systemd user timer or Task Scheduler when background jobs are on); `run <job>` and `list` for the terminal |
-| `databrain-oracle-agent` | `crates/connectors/oracle/agent` (Go) | Thin Oracle driver, one per Oracle session, spoken to over stdin/stdout (section 5.3) |
+| `databrain-oracle-agent` | `crates/connectors/oracle/agent` (Go) | The thin Oracle driver's go-ora helper (servers that require native network encryption, go-ora's options), one per Oracle session, spoken to over stdin/stdout (section 5.3) |
 | `kiro-cli acp` | installed by the user | Started per turn when the AI provider is Kiro (section 13.7) |
 
 ---
@@ -78,6 +78,7 @@ crates/
   ai/               providers, agent, tools, policy, table access, knowledge,
                     MCP server, Kiro, inline completion
   auth/             credential sources, OAuth, JWT, cloud CLI reuse, secret stores
+  bench/            timings of the critical paths (docs/PERFORMANCE.md); not in the app
   ssh-tunnel/       SSH local forwarding with host-key pinning
 ui/                 React app
 ```
@@ -121,7 +122,7 @@ pub trait Session: Send + Sync {
     fn kind(&self) -> ConnectorKind;
     async fn server_version(&self) -> Result<String>;
     async fn ping(&self) -> Result<()>;
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream>;
+    async fn execute(&self, stmt: Statement<'_>, opts: ExecOptions) -> Result<QueryStream>;
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>>;
     async fn list_objects(&self, schema: &str) -> Result<Vec<DbObject>>;
     async fn describe(&self, schema: &str, name: &str) -> Result<ObjectDetail>;
@@ -146,7 +147,7 @@ Everything the rest of the app needs to know about a database type is declared o
 | Field | Used by |
 |---|---|
 | `language` (`sql`, `cypher`, `mongo_json`), `parser` | statement splitter and read/write classifier (`sql.rs`, `language.rs`), lineage, Format and SQL completion (SQL only) |
-| `quote`, `upper_folding`, `levels`, `whole_path_quotes`, `always_qualify_catalog`, `catalog_noun`, `table_folder`, `view_folder` | identifier quoting and qualified names (Rust `quote_ident`, UI `quoteIdent`/`qualifiedName`), explorer levels and wording, completion |
+| `quote`, `upper_folding`, `levels`, `whole_path_quotes`, `always_qualify_catalog`, `catalog_noun`, `table_folder`, `view_folder` | identifier quoting and qualified names (Rust `quote_ident`, UI `quoteIdent`/`qualifiedName`, which the table explorer's profile and statistics SQL in `ui/src/lib/explore.ts` use), explorer levels and wording, completion |
 | `row_limit`, `preview` | AI row caps, "Select top 100 rows" |
 | `explain` | EXPLAIN checks (`Session::check_sql`, lineage "Check with database"); `None` = no check |
 | `cost_preview` | the editor's cost preview (`Session::estimate_cost`: BigQuery dry run, Snowflake and Databricks EXPLAIN) |
@@ -163,9 +164,9 @@ The UI keeps a copy in `ui/src/lib/sourceTraits.json` for its tests and pure hel
 | Engine | Crate and protocol | Cancel |
 |---|---|---|
 | PostgreSQL, Amazon Redshift | `connectors/postgres`: `tokio-postgres`. The statement is prepared for column types, then rows come over the simple (text) protocol, so every type displays as `psql` shows it. Redshift is a flavor of this connector (`redshift.rs`) with its own catalog queries and IAM sign-in through the AWS CLI | `CancelToken` |
-| MySQL / MariaDB | `connectors/mysql`: `mysql_async` 0.36, text protocol | `KILL QUERY` from a second connection |
-| SQL Server | `connectors/mssql`: `tiberius` 0.12 with rustls (TLS 1.2/1.3 on every OS); SQL login, NTLM, Entra ID | drops the connection; the next statement reconnects |
-| Oracle | `connectors/oracle`: thin driver by default, Instant Client optional (below) | `agent.cancel` / `break_execution` |
+| MySQL / MariaDB | `connectors/mysql`: `mysql_async` 0.36 (a vendored copy, `vendor/mysql_async`), text protocol | `KILL QUERY` from a second connection |
+| SQL Server | `connectors/mssql`: `tiberius` 0.13 (a vendored copy, `vendor/tiberius`) with rustls (TLS 1.2/1.3 on every OS); SQL login, NTLM, Entra ID | drops the connection; the next statement reconnects |
+| Oracle | `connectors/oracle`: thin driver (`oracledb`, a vendored copy, `vendor/oracledb`) by default, its go-ora helper and Instant Client optional (below) | in-band break (`CancelHandle`) / `agent.cancel` / `break_execution` |
 | Snowflake | `connectors/cloud/snowflake.rs`: the driver REST protocol (login request, query request, result chunks) | abort request |
 | Databricks | `connectors/cloud/databricks.rs`: SQL Statement Execution API 2.0, chunks and external links | statement cancel |
 | BigQuery | `connectors/cloud/bigquery.rs`: Jobs API, run inside a BigQuery session | job cancel |
@@ -179,7 +180,7 @@ Notes that apply across engines:
 
 - Native types map to Arrow. Types Arrow can't hold become `Utf8`, and the database's type name is kept in field metadata (the grid shows it on hover). Exact decimals (Postgres `numeric`, MySQL `DECIMAL`) stay text so no precision is lost; filters and sorts treat them as numbers, and they are cast back to `DECIMAL` when DuckDB reads them as outputs.
 - The cloud connectors call the vendors' HTTP APIs directly. No ADBC or native driver is bundled.
-- **Oracle drivers.** The default is a thin driver: `databrain-oracle-agent`, a small Go program using go-ora (`crates/connectors/oracle/agent`). `agent.rs` downloads it on first use into `<app data>/oracle-agent/`, checks it against the SHA-256 sums compiled in from `agent/SHA256SUMS`, and starts one per session. A file downloaded by hand is accepted only if it matches the same sums. The "Oracle Instant Client" driver uses the `oracle` crate (ODPI-C) on blocking threads, for features only the thick client has. `client.rs` installs Instant Client's Basic package after checking the SHA-256 Oracle publishes, records a SHA-256 manifest of the folder's libraries, and checks the libraries against it before they are loaded into the process.
+- **Oracle drivers.** The default is the thin driver: Oracle's own Rust driver `oracledb`, in process (`native.rs`, `native_types.rs`; a vendored copy, `vendor/oracledb/DATABRAIN.md`, adds a cancel handle, a time limit on the whole connect, XMLTYPE values, and errors where it panicked). It runs on blocking threads, one call at a time per session, commits each statement that writes, opens a lost connection again with the session's ALTER SESSION statements, and keeps its statement cache off (upstream #106). A server that requires native network encryption, which `oracledb` doesn't speak, is connected by the go-ora helper instead (found on the first connect, remembered for the app's run), as is a connection set to "Thin, go-ora helper" or given go-ora's "Driver options": `databrain-oracle-agent`, a small Go program using go-ora (`crates/connectors/oracle/agent`; a vendored copy with one addition, `agent/go-ora/DATABRAIN.md`). `agent.rs` downloads it on first use into `<app data>/oracle-agent/`, checks it against the SHA-256 sums compiled in from `agent/SHA256SUMS`, and starts one per session. A file downloaded by hand is accepted only if it matches the same sums. The "Oracle Instant Client" driver uses the `oracle` crate (ODPI-C) on blocking threads, for features only the thick client has. `client.rs` installs Instant Client's Basic package after checking the SHA-256 Oracle publishes, records a SHA-256 manifest of the folder's libraries, and checks the libraries against it before they are loaded into the process.
 
 ### 5.4 Adding a database type
 
@@ -231,6 +232,8 @@ UI: fetch_page(result_id, view, offset, limit ≤ 5,000) → rows as display str
 - `run_and_wait` is the same run for the AI, MCP and job steps. Its outcome comes on a channel of its own, so a lagging event subscriber can't lose the end of a run.
 - `connect.rs` resolves credentials, opens the SSH tunnel and applies the connect timeout. `probe.rs` does a DNS and TCP check first so a test tells "unknown host", "refused" and "no answer" apart.
 - Every run is written to `query_history` with its origin.
+- Traces (docs/design/ai-and-query-trace.md): with `trace_enabled` (on by default, read at most once a second), each statement gets a `QueryTrace` (`trace.rs`: the phases from getting the session to the last rows, the fetch, a stop and who asked for it, what the server reported with the result through `StreamEvent::Server`), kept as numbers and codes only in `query_history.trace_json` and sent with `StatementFinished`/`StatementFailed`. A combined query's join and each part have their own. Server details (`server_details.rs` here, `Session::server_details`) reads what the server kept of a finished run when the user clicks, on the metadata session; only the app can ask.
+- Running queries (docs/design/running-queries.md): a run's entry in the engine's `jobs` holds a `RunInfo` (origin, start, statement, its SQL) from its start to its end, listed by `QueryEngine::running`. Each process's engine publishes its runs that last over 2 s to `running_queries` in the workspace every 2 s (`running.rs`: upsert, remove the ended, take the stops asked for them, drop rows of a process not seen for 60 s), so the app lists the MCP server's, `dbr -i`'s and the background runner's (`running_everywhere`) and stops them through the table (`running_ask_stop`). The app sends the list to the UI as `running-queries` (`api::watch_running`).
 - Sessions, the run loop, cancellation, transactions, outputs and which safety check lives where: [QUERY_ENGINE.md](QUERY_ENGINE.md).
 
 ---
@@ -239,11 +242,12 @@ UI: fetch_page(result_id, view, offset, limit ≤ 5,000) → rows as display str
 
 **Result store** (`crates/result-store`). Results stay in memory as Arrow batches. Views (column filters, quick filter, multi-column sort), find, column stats and selection summaries run on Arrow compute kernels (comparison, `ilike`, `cast`, `take`). `chart.rs` groups and aggregates chart data in Rust. `wide.rs` switches columns past 2 GiB to `LargeUtf8`/`LargeBinary`. Pages go to the UI as JSON arrays of display strings, at most 5,000 rows per request, which is enough for a virtualized window.
 
-**Outputs** (`crates/query-engine/src/outputs.rs`, `OutputRegistry`):
+**Outputs** (`crates/query-engine/src/outputs/`: `registry.rs` with `OutputRegistry`, `duckdb.rs`; comparing in `compare.rs`):
 
 - Every result set gets a handle `rN` (the counter persists), an optional name, and provenance: SQL, connection, row limit, whether it was truncated.
 - A rerun of a named output keeps up to 5 versions (`name`, `name__1`, ...).
-- The outputs of each tab's latest run, and results the user kept in the tab ("Keep": shown next to later runs' results), are never evicted. Older unpinned outputs are freed least recently used first above a 1 GB budget; their metadata stays.
+- The outputs of each tab's latest run, and results the user kept in the tab ("Keep": shown next to later runs' results), are never evicted. Older unpinned outputs are freed least recently used first above the results budget (a quarter of the computer's memory, 512 MB to 16 GB, or the size chosen in Settings → Queries); their metadata stays.
+- Job steps' outputs (run key `job:<job>:<step>`) have a budget of their own, a quarter of the results budget (`OutputRegistry::job_budget`), taken out of the tabs' share (`tabs_budget`, the other three quarters), so the setting stays the ceiling. They are freed only to make room for each other, never for a tab's results, and a tab's results never make room for them. Where results spill, a step's result keeps at most half of what that budget has left after what the other steps hold and reserved, and the rest goes to disk: a big scheduled run doesn't push out what the user is looking at, and isn't cut for memory. Where the disk refuses (low, or a failed write) or results don't spill, it stays in memory up to the tabs' cap, as before. A step loading now reserves its share (`reserve_job_memory`, released when its output is registered), so steps running at once stay within the budget together. Only outputs the job budget can't free count against it: pinned ones, those of a job running in this process (`job_running`), and those read in the last minute; the latest outputs of jobs that aren't running are freed least recently used first (memory, and their files when the disk is low; `free_disk` frees the needing result's own kind first) when room is needed, and a step reading a freed one fails saying so (Resume runs its step again). When a run ends, the earlier versions of its steps' outputs (`results.<step>__1`…) are freed (`OutputRegistry::release_earlier`), but not the one still holding the step's name (its rerun failed) nor one read in the last minute; the latest stays for the steps that read it and for "View output".
 - Pinned outputs are written as Parquet under `<app data>/outputs/` and recorded in the workspace `outputs` table; they load lazily after a restart. Each tab's latest outputs are also saved on quit (up to 64 MB each) so a reopened tab shows its last result.
 
 **SQL over outputs.** The DuckDB connector attaches an in-memory `results` catalog (`ATTACH ':memory:' AS results`). An output is loaded into it when SQL references `results.<handle or name>`, and reloaded when the name points at new data. The "Results (DuckDB)" connection is created on first use; it joins outputs from different databases, runs result diffs (generated `ANTI JOIN` / `IS DISTINCT FROM` SQL, or `EXCEPT ALL` without keys) and backs job steps that combine connections.
@@ -264,14 +268,14 @@ UI: fetch_page(result_id, view, offset, limit ≤ 5,000) → rows as display str
 
 ## 10. Workspace store
 
-`crates/workspace` is one SQLite file, `<app data>/workspace.db`, opened with `rusqlite`. `MIGRATIONS` in `lib.rs` is applied from `PRAGMA user_version`, one transaction per step (13 versions today). The file uses `foreign_keys` and `secure_delete`.
+`crates/workspace` is one SQLite file, `<app data>/workspace.db`, opened with `rusqlite`. `MIGRATIONS` in `migrations.rs` is applied from `PRAGMA user_version`, one transaction per step (32 versions today). The file uses `foreign_keys` and `secure_delete`.
 
 | Area | Tables |
 |---|---|
 | Core | `connections`, `folders`, `saved_queries`, `query_history`, `tabs`, `settings`, `maintenance` |
 | Explorer cache | `meta_catalogs`, `meta_schemas`, `meta_objects`, `meta_columns`, `meta_conn_state` |
-| AI | `ai_providers`, `ai_sessions`, `ai_messages`, `ai_audit` |
-| Knowledge | `kn_objects`, `kn_notes`, `kn_state`, `kn_schema_state`, FTS5 `kn_fts`; learned from history: `kn_joins`, `kn_join_seen`, `kn_table_seen`, `kn_learn_state` |
+| AI | `ai_providers`, `ai_sessions`, `ai_messages`, `ai_audit`; traces: `ai_traces` (one per app turn or MCP server process), `ai_trace_steps` (at most 50,000 across all, `ai_trace_cap`) |
+| Knowledge | `kn_notes`, `kn_state`, `kn_schema_state`, FTS5 `kn_fts`; learned from history: `kn_joins`, `kn_join_seen`, `kn_table_seen`, `kn_learn_state` |
 | Notebooks, jobs, outputs | `notebooks`, `jobs`, `job_runs` (with run logs and leases), `outputs` |
 
 How the explorer cache is filled, checked against the server and read by other features: [EXPLORER.md](EXPLORER.md).
@@ -292,11 +296,28 @@ See [LINEAGE.md](LINEAGE.md) for the crate in detail. `crates/lineage` parses SQ
 
 A job is a graph of steps stored in the `jobs` table. Each step runs a query, loads its upstream rows into a connection, or saves them to a file through DuckDB `COPY`. `crates/app/src/jobs.rs` runs the graph: independent branches run at the same time, a failure skips the steps after it, and each run keeps a log of up to 5,000 lines. Step results are outputs named after the step (`results.<step>`).
 
-Steps whose SQL the AI assistant or an MCP client wrote carry `JobNode::ai_sql` (set by `create_job` and `update_job`; a user save keeps it only while the SQL is unchanged, and may clear it but never set it). Jobs saved before the flag existed are marked once at workspace open (maintenance `ai_jobs_marked_v1`): every step of a job whose name an approved `create_job` or `update_job` audit entry records. Such steps, and every step of a run the assistant starts, run with `Origin::Ai`, so the DuckDB sandbox applies on the schedule and by hand too, not only when the assistant started the run. Load steps pass the origin in `LoadSpec`, so AI-written before/after SQL on a DuckDB target is sandboxed as well.
+Run limits (`RunLimits` on the job, `StepLimits` on a step, `crates/workspace/src/jobs/limits.rs`): `execute` starts a ready step only while fewer than `max_parallel` steps run and fewer than `max_per_connection` run on its connection (a query step's connection, a load's target; the Results DuckDB is not counted per connection); the others are recorded as `waiting`. `run_step` runs each try in `one_try`, which cancels a child token when the step's time limit passes and fails with kind `timeout`. A failure of kind `connection` is tried again after `retry_delay` (30 s × 4ⁿ, at most 30 min) only when `retry_refused` finds nothing that could write twice: every statement classified `Read` with no unknown function (`reads_only`), or a load that reported `LoadEvent::Failed { kept_nothing: true }` (one transaction, rolled back before any commit was sent, no before/after SQL that may commit) or failed before writing. The run's time limit cancels the run token; after any cancel, steps get `STOP_GRACE` (30 s) to end before they are aborted, so a statement the server won't let go of can't keep the run and its lease alive.
+
+Steps whose SQL the AI assistant or an MCP client wrote carry `JobNode::ai_sql` (set by `create_job` and `update_job` on steps whose effect they change — `JobNode::same_effect` compares `JobNode::same_sql` (the action, SQL, connections, before/after SQL; trimmed, an empty one as none) and a load's table, mode, keys (names exactly: `orders` and `"Orders"` differ on Postgres), "create", and an export's folder, file and format; a load or export without SQL also when the steps it runs after change. A user save keeps it while `JobNode::same_sql` holds, marks a copy of an AI step ("Duplicate") as the AI's, may clear it, never set it. Saves carry the version they were based on (`updated_at`) and are refused as `conflict` on an older one; the editor rebases the user's edits on the newer version (`rebaseJob`). A rename (`renames_of`) follows a step of the job to a valid step name, once and not onto another renamed step; the steps whose SQL it rewrites become the AI's. Names the user's tabs, notebooks or other jobs use are refused (`names_used_elsewhere`). A step that reads rows the AI's SQL selected (`results.<name>` of an AI output, on Results or any DuckDB connection, or a load/export's default upstream rows) runs with `Origin::Ai` too. Jobs saved before the flag existed are marked once at workspace open (maintenance `ai_jobs_marked_v1`): every step of a job whose name an approved `create_job` or `update_job` audit entry records. Such steps, every step of a run the assistant starts, and every step of a job that runs after such a run succeeds ("run after", carried as `JobRun::ai` through the queue of starts that had to wait, `job_after_pending`, which keeps a user's start and an AI one apart) run with `Origin::Ai`, so the DuckDB sandbox applies on the schedule and by hand too, not only when the assistant started the run. Load steps pass the step's origin in `LoadSpec`, so their before/after SQL on a DuckDB target is sandboxed as well when the step is the AI's or the run is under the AI rules. `run_job`'s approval reviews the jobs that would run after it (`crate::jobs::follower_problems` per visible follower, step by step) and lists what they change (`step_writes`: loads, exports, and queries the classifier doesn't call a plain read); a job started after the assistant's run has nobody to ask, so the runner (`ai_rules_now`, `Tracer::unattended_ai`) refuses its steps that need the user's approval (`review_step`'s confirm items and `copy_confirms`) rather than dropping them, and its other steps run. A workspace a development build upgraded to an earlier draft of v22 is brought to the final one at open (`repair_v22`).
+
+Loads (`crates/query-engine/src/load.rs`) write rows as batched INSERTs, with a faster path unless the step is "INSERTs only" (`LoadSpec::insert_only`): on Postgres, `Session::bulk_load` streams the rows as `COPY … FROM STDIN` text (`databrain_export::load::PgCopy`) after the target's column types are read (behind a savepoint, so a failed lookup leaves the transaction usable for the INSERTs; a failure of the savepoint itself stops the load with its own error) and each column is checked to land as its INSERT literal would (`pg_copy_fits`, `copy_fits`); a table with rules or row-level security, or rows holding an identity-always or generated column, go by INSERTs, and so does Redshift (`ConnectionConfig::is_redshift` or the session's detected flavor), which has neither COPY from the client nor SAVEPOINT. `bulk_load` takes the load's cancel token: Stop sends the server a cancel for the COPY's start (its lock wait), each chunk and its end. The rows always pass through DataBrain: a load never runs its upstream query again on the target (`INSERT … SELECT`), which would read the table after the load's own DELETE/DROP and before SQL, and load rows other than the step's.
+
+The mark follows what the assistant chose, not only its text:
+- **Copies:** a user save keeps the mark on a new step whose SQL and connections equal one of the assistant's steps (`api::save_job`: "Duplicate" keeps it the assistant's).
+- **Links:** a load or export without SQL takes its first upstream's rows, so `mark_ai_sql` treats an AI change of its links (which steps, in which order) like a change of its SQL, and `changes()` lists every link change in the approval.
+- **Rows:** at run time, a step on Results whose SQL (or default `select * from results.<upstream>`) reads an output made with `Origin::Ai` runs with `Origin::Ai` too (`run_node`): its write is re-checked with `ai_rules_now`, and its own output is the AI's, so this follows the rows down the job.
+- **Names:** `databrain_ai::jobs::output_name_user` (also behind the editor's name check) refuses an AI step name that a query tab, notebook or other job already uses, so `results.<name>` the user reads can't become the assistant's rows.
+- **Versions:** the editor's saves carry the job's `updated_at`; `api::save_job` refuses one made on an older version (kind `conflict`) and the editor puts its edits on top of the saved version (`rebaseJob`: a step whose text the user didn't touch keeps the saved text and mark). `update_job` reads the job again after the approval and refuses when it changed meanwhile. The workspace makes each save's `updated_at` larger than the last.
 
 Parameter sets (`param_sets` table, `crates/workspace/src/params.rs`) are named `:name` values shared by tabs, notebooks and jobs. A job keeps `params` and `param_set` in its spec; `jobs::effective_params` merges the set's values, the job's, then a run's `RunParams` (UI "Run with…", `databrain-jobs run --set/--param`, a resume replaying the resumed run's), records them on the run (`job_runs.params_json`) and passes them in every step's `RunRequest.params`; load before/after SQL is substituted the same way.
 
+Incremental steps (`JobNode::incremental_column`, `incremental_start`) keep a mark per job and step in `job_watermarks` (migration v23): the largest value of that column in the step's rows (`ResultSet::column_max`, over the rows on disk too), with the column it came from and its type (`sql::MarkType`); saving the job drops the marks of deleted steps and of columns a step no longer uses (switching the column back starts from the start value). NULL and NaN are never the largest value. A run passes the mark, or the start value while there is none, as `:watermark` to the step's SQL and its load's before/after SQL: a stored mark as a literal of its column's type for each connection's dialect (`MarkType::literal`: a text column's value always a string, timestamps with every fractional digit and their offset as typed literals that don't depend on the session's date format, binary as hex), the start value as any parameter. The new mark is saved after the run only when the step succeeded and every step downstream of it ran and succeeded (`advance_marks`), so a failed, skipped or not-run load reads the same rows again; a step without rows keeps its mark. Otherwise the new value waits in `job_watermarks_pending`, with when it was taken: a later run that doesn't run the step (a resume, "Run this step" or "Run from here" below it) moves it to `job_watermarks` once every step downstream (transitively) has succeeded since it was taken, in that run or in a run that ended after it, since the rows it was taken from are then loaded everywhere; a downstream step's success from before it was taken loaded older rows and doesn't count. A rerun of the step replaces it, one that fails drops it. Reset is refused while the job runs (the run's end would set the mark again). A capped result fails the step rather than giving a mark from part of the rows.
+
 The in-app scheduler runs due jobs while the app is open. With background jobs on, `crates/app/src/background.rs` installs an OS timer that starts `databrain-jobs tick` every minute. A lease in the workspace makes sure a job runs in only one process.
+
+Schedules (`crates/workspace/src/jobs/schedule.rs`, `JobSchedule` in the job's spec, every new field with a serde default so older jobs load unchanged): every N minutes, times of day on weekdays, days of the month (`-1` = last day; a day a month lacks is skipped), or a 5-field cron expression (parsed there, no crate: lists, ranges, steps, month and day names, `@daily` and the like; as in cron, day-of-month AND day-of-week when either starts with `*`, OR when both are set; a cron no month can run is refused). `time_zone` is empty (the computer's), an IANA name (`chrono-tz`, already in the build through arrow), `UTC`, or a fixed offset. Wall-clock times resolve in that zone: a time skipped by a daylight-saving change runs at the first valid time after it, a repeated one at its first occurrence only; intervals count elapsed time, aligned to the zone's standard-time offset all year (`standard_offset_ms`, the smaller of its January and July offsets), so runs stay exactly the interval apart when clocks change. A cron whose days can be more than the 8 years `next_after` looks ahead apart (Feb 29 on a Sunday) is refused (`Cron::longest_wait`, over the 400-year calendar cycle). `Job::schedule_base` is never later than now. `JobSchedule::due(base, now)` applies `missed`: `once` (one run, counted from now), `skip` (a run only when a time falls in the last 10 minutes, one look, otherwise just counted from now), `each` (one run per missed time, the last 24, each marking `last_scheduled_at` at its own time so the next pass finds the next one; counted in a window growing back from now, so a 1-minute schedule missed for months stays cheap on every tick); `jobs::tick_as` uses it in the app and the background runner, which ticks again after its runs so `each` doesn't wait a minute between them, and waits for the runs its last pass started before it exits (`cli::jobs::background_tick`, at most `TICK_DEADLINE`, 55 minutes: then the runs still going are stopped, with the reason as their error). It reports the runs this process started (`JobsState::take_started`, by run id; never the app's), notifying each failed or stopped one (`tick_report`). A run the runner itself stops (lease lost, lease not renewed, the deadline) records why (`JobsState::stop_for`). A start that can't be recorded (`mark_job_scheduled` fails) isn't made. A scheduled start that fails gives back its slot and lease (`jobs::give_back`) only when it may work later and only its own: the slot by compare-and-set (`give_back_job_slot`: still our mark, our lease); not while a run of the job started in the process meanwhile holds them (`let_go`, also on the no-run paths), not when another process runs it ("busy"), and a job that can't start (no steps) keeps its slot used. A "run after" start that is busy or meets a workspace error is queued. A save with the schedule on refuses a bad time, zone or cron expression.
+
+`after_jobs` lists jobs whose successful run as a whole (all steps, or a resume) starts this one, with trigger `after:<name>`; the start happens in the finished run's task before the job leaves `running`, so `databrain-jobs tick`/`run` (`jobs::wait_all`) wait for those runs too. A follower that is running (here or in the other process) when it should start is queued in `job_after_pending` and started by the next `tick_as` in either process once free (taken with one delete, so only one process starts it). `save_job` drops unknown ids, the job itself and repeats, and refuses a loop naming its jobs, reading the other jobs and writing in one `BEGIN IMMEDIATE` transaction (two processes can't each save half of a loop); `delete_job` takes the job out of other lists in one transaction too. A failed unattended run (schedule, background, after) whose failed steps use a connection with browser or device-code sign-in (`AuthMethod::is_interactive`) gets a log line saying so; the schedule panel warns about it ahead.
 
 ---
 
@@ -339,13 +360,18 @@ system prompt (dialect, rules) + tool specs
 loop until no tool calls or max_steps (12, set by the app):
     provider.chat_stream → TextDelta / ToolCall / Usage to the UI ("ai-event")
     each ToolCall → ToolContext::call → policy gate → result (cut at 16,000 chars)
+    past 200,000 characters of conversation, the oldest tool results are dropped from what is sent
 ```
 
+- A connection's own settings hold wherever it is reached from: a tool's `connection` argument, the other connections chosen for a question, an output's source and a job's steps all check `ai_enabled`, the MCP share and `allowed_providers` (`ToolContext::provider_allowed`) of that connection, not only of the chat's.
+- Jobs the assistant wrote are reviewed twice: when it creates, changes or runs them (`jobs::review`, with the user's approval), and by the job runner each time such a step runs (`jobs::review_step`), so a connection later tagged production, set read-only or closed to AI writes stops the step.
+
 - Modes: `Chat`, `Generate`, `Edit`, `FixError`, `Explain`, `AnalyzeResult`, `Optimize`. A question about connection settings runs without tools.
-- Approvals: the app emits an `approval_request` on `ai-event` and waits up to 10 minutes for `ai_respond`. The user can edit the SQL before approving; edited SQL is reviewed again.
+- Approvals: the app emits an `approval_request` on `ai-event` and waits up to 10 minutes (`ai_api::ANSWER_WAIT`) for `ai_respond`; only `"approved": true` approves, and a wait that ends unanswered declines. The user can edit the SQL before approving; `run_query` reviews edited SQL again (`policy::review_sql`): what the policy refuses is refused, an edit that adds `@` parts is refused (a combined query is checked part by part only when the assistant proposes it), and an edit that needs a stronger approval than the card had (`Confirm`, the user's own, where the card was an `Ask` that Auto-approve may answer) is asked again about the edited SQL. An edit needing no more than the card runs: the card showed it, so its approval was for it.
 - Each run has a `CancellationToken`. Stop cancels the model stream and any query the run started.
 - Every gated tool call is written to `ai_audit` with its decision (`allowed`, `approved`, `denied`, `blocked`, `error`, `approved by MCP client`).
 - Several conversations run at once, each with its own run, approvals and auto-approve state.
+- Each turn has a trace (`crates/ai/src/trace.rs` `Tracer`, written to `ai_traces`/`ai_trace_steps` as it happens and sent to the UI as `AgentEvent::TraceStep`): the question, each model request with what the provider reported (`ChatEvent::Report`), each tool call with the rules that decided it (`CallRecord`: a record only, nothing reads it to decide), the approval and what went back, and how the turn ended. A query a tool runs names its step (`RunRequest.ai_step`), so its query trace opens from the step. Kiro turns record one model step and the tools Kiro ran itself (their lengths, not their text). Export (`api/trace_export.rs`) leaves SQL and every other text out unless asked.
 
 ### 13.3 Tools
 
@@ -357,18 +383,19 @@ Defined once in `specs()` in `crates/ai/src/tools.rs`, with hand-written JSON Sc
 | `find_join_path` | Shortest chains of joins between two tables over declared foreign keys and learned joins | `share_metadata`; tables the AI may not read are never on a path |
 | `index_tables` | Add tables the index is missing (structure only) | approval |
 | `get_sample_rows` | A few rows of a table | `share_sample_values` or `share_result_rows` |
-| `run_query` | Run SQL on the current or another connection; reads capped at 1,000 rows | `review_sql` (13.4) |
+| `run_query` | Run SQL on the current or another connection; reads capped at 1,000 rows. A query over several connections runs with each part on its connection (`tools/combined.rs`) | `review_sql` (13.4); for a combined query, per part, one approval always |
 | `query_result` | SQLite SQL over one stored result (`result` table), up to 200 rows back | results of this conversation, or `share_result_rows` of the source connection |
 | `list_outputs`, `query_outputs` | List outputs; DuckDB SQL over `results.<name>` | the source connection's policy |
 | `result_summary` | Columns, row count, column stats; rows (up to `max_rows_to_model`) only with `share_result_rows` | |
 | `list_knowledge_notes`, `add_knowledge_note`, `update_knowledge_note` | Notes and glossary | saved as proposed unless `auto_approve_notes` |
 | `add_knowledge_join` | A join written in a document or said by the user (tables and columns checked against the index, with its source); used by `find_join_path` and `describe_table` without being seen in queries | saved as proposed unless `auto_approve_notes`; a join the user rejected is not recorded |
 | `list_connections` | Connections the assistant may use, plus Results (DuckDB) | |
+| `list_running_queries`, `stop_query` | Queries running now in any DataBrain process (`QueryEngine::running_everywhere`); stop one an assistant started in this process (`cancel_with`). No `connection` over MCP | each run on its own connection's rules: AI on, shared with MCP, provider allowed; SQL only of an assistant's run, under the outputs' checks (`tools/running.rs`) |
 | `list_jobs`, `get_job`, `create_job`, `update_job`, `run_job` | Read, create, change and run jobs (over MCP only `list_jobs` and `get_job`) | approval with a summary of what changes |
 | `save_query` | Save to saved queries | approval |
 | `get_editor`, `write_editor` | Read the editor; propose SQL as a diff (insert, replace selection, replace all, new tab) | the user accepts or rejects the diff |
 
-Only tables allowed by the connection's table access rules reach the model, and columns listed in `pii_columns` are masked (`pii.rs` follows aliases, expressions and `SELECT *`).
+Only tables allowed by the connection's table access rules reach the model, and columns listed in `pii_columns` are masked (`pii.rs` follows aliases, expressions and `SELECT *`, and views: a view's definition, kept in the explorer cache's `meta_views` with the view's version, is expanded by the lineage so a rule on `users.email` masks `v_users.contact`; the AI's query tools read the definitions of the views a result reads before masking it, again each time for databases that don't version views; a view whose definition isn't known, or a column a view gives that its definition doesn't explain, is masked).
 
 ### 13.4 Policy
 
@@ -377,8 +404,8 @@ Only tables allowed by the connection's table access rules reach the model, and 
 | Field | Default | Meaning |
 |---|---|---|
 | `ai_enabled` | true | AI may use the connection |
-| `allowed_providers` | empty (any) | provider ids allowed |
-| `share_metadata`, `share_sample_values`, `share_result_rows` | true, false, false | what may be sent to the model |
+| `allowed_providers` | empty (any) | provider ids allowed; also for another connection's chat reaching this one |
+| `share_metadata`, `share_sample_values`, `share_result_rows` | true, false, false | what may be sent to the model (`share_metadata` off: table names only, in the prompt and in `describe_table`) |
 | `run_query` | `ask` | `never`, `ask`, or `auto_read` (reads run without asking) |
 | `allow_write` | false | AI may propose writes (always with approval) |
 | `max_rows_to_model` | 50 | rows sent to the model |
@@ -436,6 +463,7 @@ Auth is the `kiro-cli login` browser session (run in the user's terminal and det
 - `Confirm` decisions are never approved over MCP.
 - `create_job`, `update_job` and `run_job` are not offered over MCP (`tools::APP_ONLY_TOOLS`) and are refused if called: jobs are created, changed and run in DataBrain's assistant.
 - Settings → MCP shows the client config (`ai_api::mcp_config`), which points at the `databrain-mcp` binary next to the app.
+- Each server process keeps one trace (`McpServer.trace`), opened at `initialize` (or at the first call once tracing is on) and ended when the client closes; each call's step is written as it begins, so its queries name it. Past 2,000 steps the oldest fold into one summary per tool (`ai_trace_fold`); the audit keeps every call. The app lists these traces under "MCP clients" and reads an open one again while it runs.
 
 ---
 
@@ -497,8 +525,8 @@ ui/src/
   - `test` on macOS, Linux and Windows: UI lint (Linux), Vitest, UI build, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the bindings check (Linux).
   - `deny`: `cargo deny check` with `deny.toml` (advisories, licenses, sources).
   - `e2e`: the Playwright smoke tests.
-  - `live`: the ignored tests of the Postgres, MySQL, MongoDB and ClickHouse connectors and the app, against GitHub Actions service containers.
-- Snowflake, Databricks, BigQuery, SQL Server, Oracle, Neo4j and Redshift have live tests that run only with credentials set; CI doesn't run them.
+  - `live`: the ignored tests of the Postgres, MySQL/MariaDB, MongoDB, ClickHouse, SQL Server, Oracle (Oracle Database Free 23ai, both drivers: the thin helper built from the tree and Instant Client installed by its own install test) and Neo4j connectors and the app, against GitHub Actions service containers.
+- Snowflake, Databricks, BigQuery and Redshift have live tests that run only with credentials set; CI doesn't run them.
 
 ---
 

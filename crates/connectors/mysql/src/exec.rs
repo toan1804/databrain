@@ -17,7 +17,6 @@ use databrain_connector_core::StreamEvent;
 use databrain_connector_core::StreamSender;
 use databrain_connector_core::value::Column;
 use mysql_async::Conn;
-use mysql_async::Opts;
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::*;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ pub(crate) struct Ctx {
     pub(crate) conn: Arc<Mutex<Conn>>,
     /// Thread id of the current connection (for KILL).
     pub(crate) conn_id: Arc<AtomicU32>,
-    pub(crate) opts: Opts,
+    pub(crate) opener: Arc<crate::config::Opener>,
     pub(crate) state: Arc<ConnState>,
     /// Set once the statement no longer needs the server: a late cancel must
     /// not KILL whatever runs next on the connection.
@@ -41,6 +40,28 @@ pub(crate) struct Ctx {
 }
 
 pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSender) -> Result<()> {
+    let res = run_statement(ctx, sql, opts, tx).await;
+    // The statement's text guessed the transaction (BEGIN, COMMIT…); the
+    // server says after each statement whether one is open, which also
+    // covers DDL and other statements that commit by themselves. A failed
+    // statement leaves no new answer: a `DO 0` asks.
+    let mut conn = ctx.conn.lock().await;
+    if res.is_err() {
+        let _ = conn.query_drop("DO 0").await;
+    }
+    sync_transaction(&ctx.state, &conn);
+    res
+}
+
+/// The transaction as the server last reported it (its OK packet's
+/// `SERVER_STATUS_IN_TRANS`) replaces the guess from statement text.
+pub(crate) fn sync_transaction(state: &ConnState, conn: &Conn) {
+    if let Some(p) = conn.last_ok_packet() {
+        state.set_depth(u32::from(p.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS)));
+    }
+}
+
+async fn run_statement(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSender) -> Result<()> {
     let mut guard = ctx.conn.lock().await;
     ctx.state.observe(&sql, ConnectorKind::Mysql);
     // An open transaction counts too, also one a procedure started.
@@ -51,6 +72,7 @@ pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSen
         // be changed while that transaction runs).
         guard.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(map_err)?;
     }
+    let sql_text = sql.clone();
     let mut result = guard.query_iter(sql).await.map_err(map_err)?;
 
     let columns = result.columns().unwrap_or_else(|| Arc::from(Vec::new()));
@@ -72,14 +94,23 @@ pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSen
 
     let max = opts.max_rows.unwrap_or(usize::MAX);
     let mut rows = 0usize;
-    // Stopped before the end: the row limit, or the consumer went away.
+    // Stopped before the end: the row limit, the consumer went away, or Stop.
     let mut stopped = false;
+    let mut cancelled = false;
+    // At the row limit a statement that isn't a read (`CALL p()`, whose
+    // writes may come after its rows) runs to its end, its other rows
+    // discarded: stopping it would cut its work short and report success.
+    let mut ran_on = false;
     while let Some(row) = result.next().await.map_err(map_err)? {
         let vals = row.unwrap();
         builder.push_row(vals.into_iter().zip(types.iter()).map(|(v, t)| convert(*t, v)));
         rows += 1;
         if rows >= max {
-            stopped = true;
+            if databrain_connector_core::sql::classify(&sql_text, ConnectorKind::Mysql).kind.is_read() {
+                stopped = true;
+            } else {
+                ran_on = true;
+            }
             break;
         }
         if builder.is_full() && !tx.send(StreamEvent::Batch(builder.finish()?)).await {
@@ -87,10 +118,19 @@ pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSen
             break;
         }
         if opts.cancel.is_cancelled() {
-            return Err(ConnectorError::cancelled());
+            // Stopped as the row limit stops it: the statement is ended on
+            // the server and the connection left ready (returning here left
+            // the result unread, and often no KILL QUERY was sent).
+            stopped = true;
+            cancelled = true;
+            break;
         }
     }
-    if stopped {
+    if ran_on {
+        // Every result set of the statement, to its end (Stop still kills it).
+        result.drop_result().await.map_err(map_err)?;
+        ctx.finished.store(true, Ordering::SeqCst);
+    } else if stopped {
         // The rest of the result is still coming. Reading it takes as long
         // as the whole result; a clean connection is replaced instead.
         drop(result);
@@ -99,7 +139,7 @@ pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSen
         if !replaced {
             // Keep the connection (transaction, settings): stop the
             // statement on the server, then read what is left.
-            MysqlSession::kill_query(ctx.opts.clone(), ctx.conn_id.load(Ordering::SeqCst)).await;
+            MysqlSession::kill_query(&ctx.opener, ctx.conn_id.load(Ordering::SeqCst)).await;
             settle_kill(&mut guard).await;
         }
     } else {
@@ -109,6 +149,15 @@ pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSen
         ctx.finished.store(true, Ordering::SeqCst);
     }
     drop(guard);
+    if cancelled {
+        return Err(ConnectorError::cancelled());
+    }
+    if ran_on {
+        tx.send(StreamEvent::Notice(format!(
+            "The statement isn't a read, so it ran to its end; only its first {rows} rows were kept (the rest were read and discarded)."
+        )))
+        .await;
+    }
     if !builder.is_empty() && !tx.send(StreamEvent::Batch(builder.finish()?)).await {
         return Ok(());
     }
@@ -119,12 +168,25 @@ pub(crate) async fn run(ctx: &Ctx, sql: String, opts: ExecOptions, tx: StreamSen
     Ok(())
 }
 
+/// A cancel whose statement didn't stop within its wait: the connection
+/// was replaced (`replaced`), or couldn't be.
+pub(crate) fn stuck_cancel(replaced: bool) -> ConnectorError {
+    ConnectorError::new(
+        databrain_connector_core::ErrorKind::Cancelled,
+        if replaced {
+            "Query cancelled. It didn't stop within 10 s, so DataBrain ended its connection and opened a new one: an open transaction was rolled back and session settings were reset."
+        } else {
+            "Query cancelled. It didn't stop within 10 s, and a new connection couldn't be opened: reconnect before running more."
+        },
+    )
+}
+
 /// Open a new connection in place of `conn`, which is still receiving a
 /// result, and end the old one on the server (`KILL` from the new
 /// connection: no extra login). False when no new connection could be
 /// opened; `conn` is then unchanged.
 pub(crate) async fn replace_conn(ctx: &Ctx, conn: &mut Conn) -> bool {
-    let Ok(Ok(mut fresh)) = tokio::time::timeout(Duration::from_secs(5), Conn::new(ctx.opts.clone())).await else {
+    let Some(mut fresh) = ctx.opener.open(Duration::from_secs(5)).await else {
         return false;
     };
     let old_id = conn.id();

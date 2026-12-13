@@ -95,6 +95,12 @@ async fn query_view(st: &AppState, conn: &str, sql: &str, view: ViewSpec) -> (St
                 output_name: None,
                 params: Default::default(),
                 output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+                ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -199,6 +205,7 @@ async fn sqlite_explorer_and_queries() {
         filters: vec![ColumnFilter { column: 0, op: FilterOp::Equals, value: "Vietnam".into() }],
         quick_filter: None,
         sort: vec![SortKey { column: 1, descending: false }],
+        first_rows: None,
     };
     let (_, header, rows) = query_view(&st, &id, "SELECT 1; SELECT country, city, count(*) AS n FROM customers GROUP BY 1, 2", view).await;
     assert_eq!(header, vec!["country", "city", "n"]);
@@ -217,6 +224,12 @@ async fn sqlite_explorer_and_queries() {
         output_name: None,
         params: Default::default(),
         output_masks: None,
+        part_rows: None,
+        pushdown: None,
+        only_part: None,
+        reuse_parts: false,
+        ai_parts: None,
+        ai_step: None,
     });
     assert!(blocked.is_err(), "write on a read-only connection must be rejected");
 }
@@ -229,7 +242,8 @@ async fn duckdb_attached_csv_and_parquet_files() {
     let id = duck_conn(&st);
 
     let schemas = api::list_schemas(&st, &id).await.unwrap();
-    let files = schemas.iter().find(|s| s.name.ends_with(".files")).expect("files schema").name.clone();
+    // Attached files are a catalog of their own (`files`), not a schema of the user's database.
+    let files = schemas.iter().find(|s| s.name == "files.main").unwrap_or_else(|| panic!("files catalog in {schemas:?}")).name.clone();
     let objects = api::list_objects(&st, &id, &files).await.unwrap();
     assert_eq!(objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), vec!["customers", "order_items", "orders", "orders_by_year", "products"]);
     assert!(objects.iter().all(|o| o.kind == ObjectKind::View));
@@ -309,6 +323,21 @@ async fn query_local_file_suggestions_run() {
     assert_eq!(cell(&query(&st, &id, &glob).await, 0, 0), "3000");
 }
 
+/// A wide DuckDB result is measured by what it really holds: its batches
+/// come through Arrow IPC with every column in one buffer, which used to be
+/// counted once per column (80× for 40 columns) and cut the result short.
+#[tokio::test]
+async fn wide_duckdb_results_are_not_cut_short() {
+    let st = state();
+    st.engine.outputs().set_budget(0); // the 16 MB floor: 8 MB per result
+    let id = add_connection(&st, "scratch", ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None));
+    let cols = (0..40).map(|i| format!("'value ' || (range % 1000) AS c{i}")).collect::<Vec<_>>().join(", ");
+    let out = run_named(&st, &id, "wide", &format!("SELECT {cols} FROM range(5000)"), None, None).await;
+    let r = out[0].result.as_ref().unwrap_or_else(|| panic!("{:?}", out[0].error));
+    assert!(!r.truncated && r.total_rows == 5000, "{} rows, truncated {}", r.total_rows, r.truncated);
+    assert!(r.bytes < 8 << 20, "{} bytes", r.bytes);
+}
+
 /// Excel workbook with several sheets and a blank header cell: first sheet by
 /// default, every sheet on request, all columns read.
 #[tokio::test]
@@ -320,6 +349,8 @@ async fn query_local_excel_sheets() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("book.xlsx");
     let mut wb = rust_xlsxwriter::Workbook::new();
+    // A blank cover sheet first: "first sheet" means the first with data.
+    wb.add_worksheet().set_name("Cover").unwrap();
     let a = wb.add_worksheet().set_name("Orders").unwrap();
     a.write_string(0, 0, "id").unwrap();
     a.write_string(0, 2, "total").unwrap(); // B1 blank
@@ -335,7 +366,7 @@ async fn query_local_excel_sheets() {
     let path = p.to_string_lossy().to_string();
 
     let sheets = api::excel_sheets(&path).unwrap();
-    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["Orders", "Customers"]);
+    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["Cover", "Orders", "Customers"]);
 
     let st = state();
     let id = add_connection(&st, "scratch", ConnectionConfig::new(ConnectorKind::Duckdb, AuthMethod::None));
@@ -410,6 +441,12 @@ async fn run_named(
                 output_name: name.map(str::to_string),
                 params: Default::default(),
                 output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+                ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -538,7 +575,7 @@ async fn outputs_handles_cross_source_queries_diff_chart_and_pins() {
 /// reports real differences.
 #[tokio::test]
 async fn compare_outputs_ignores_how_each_database_types_values() {
-    use databrain_query_engine::outputs::{CompareKind, CompareOptions};
+    use databrain_query_engine::compare::{CompareKind, CompareOptions};
     let st = state();
     let res = api::results_connection(&st).unwrap();
     let sq = sqlite_conn(&st);
@@ -683,6 +720,12 @@ async fn compare_reads_time_zone_values_in_utc() {
                 output_name: None,
                 params: Default::default(),
                 output_masks: None,
+                part_rows: None,
+                pushdown: None,
+                only_part: None,
+                reuse_parts: false,
+                ai_parts: None,
+                ai_step: None,
             },
             None,
         )
@@ -707,7 +750,7 @@ async fn compare_reads_time_zone_values_in_utc() {
 /// differently (dates and booleans as text in SQLite), so nothing differs.
 #[tokio::test]
 async fn compare_a_table_with_a_file_without_writing_queries() {
-    use databrain_query_engine::outputs::CompareOptions;
+    use databrain_query_engine::compare::CompareOptions;
     let st = state();
     let sq = sqlite_conn(&st);
     let table = api::CompareSource::Table { connection_id: sq.clone(), schema: "main".into(), table: "customers".into() };

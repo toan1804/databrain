@@ -53,7 +53,7 @@ export function EditingBar({
       <button className="btn-ghost h-6 shrink-0 whitespace-nowrap py-0 text-[11.5px]" disabled={!changes} onClick={() => void showPreview()}>
         Preview SQL
       </button>
-      <button className="btn-ghost h-6 shrink-0 whitespace-nowrap py-0 text-[11.5px]" disabled={!changes} onClick={() => setEdits(emptyEdits())}>
+      <button className="btn-ghost h-6 shrink-0 whitespace-nowrap py-0 text-[11.5px]" disabled={!changes || saving} onClick={() => setEdits(emptyEdits())}>
         Discard
       </button>
       <button className="btn-primary h-6 shrink-0 whitespace-nowrap py-0 text-[11.5px]" disabled={!changes || saving} onClick={() => void saveEdits()}>

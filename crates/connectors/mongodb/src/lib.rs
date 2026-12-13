@@ -111,7 +111,7 @@ impl Connector for MongoConnector {
         }
         let database = cfg.database.clone().filter(|d| !d.trim().is_empty()).or_else(|| o.default_database.clone());
         let client = mongodb::Client::with_options(o).map_err(err)?;
-        let s = MongoSession { client, database };
+        let s = MongoSession { client, database, tags: Default::default() };
         // Fail now (wrong host, password…) rather than on the first query.
         s.ping().await?;
         Ok(Box::new(s))
@@ -128,10 +128,99 @@ fn err(e: mongodb::error::Error) -> ConnectorError {
     }
 }
 
+/// A user that may not read `system.profile` or set the profiler
+/// (Unauthorized, 13): the role to grant.
+fn profile_refusal(e: &mongodb::error::Error, run: &databrain_connector_core::RunRef, db: &str) -> Option<databrain_connector_core::ServerDetails> {
+    let code = match &*e.kind {
+        mongodb::error::ErrorKind::Command(c) => c.code,
+        _ => return None,
+    };
+    (code == 13).then(|| refused_profile(run, db))
+}
+
+fn refused_profile(run: &databrain_connector_core::RunRef, db: &str) -> databrain_connector_core::ServerDetails {
+    let user = run.user.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| "your_user".into());
+    databrain_connector_core::ServerDetails::Missing {
+        message: format!("Your user can't read the profiler's record (system.profile) of the database {db}."),
+        grant: Some(format!(
+            "use {db}\ndb.grantRolesToUser({}, [{{ role: 'dbAdmin', db: {} }}])",
+            serde_json::to_string(&user).unwrap_or_default(),
+            serde_json::to_string(db).unwrap_or_default()
+        )),
+    }
+}
+
+/// Server details from a `system.profile` document.
+fn profile_details(d: &Document) -> databrain_connector_core::ServerDetails {
+    use databrain_connector_core::DetailItem;
+    let num = |k: &str| match d.get(k) {
+        Some(Bson::Int32(n)) => Some(n.to_string()),
+        Some(Bson::Int64(n)) => Some(n.to_string()),
+        Some(Bson::Double(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let mut items = Vec::new();
+    for (label, key) in
+        [("Time (ms)", "millis"), ("Documents examined", "docsExamined"), ("Keys examined", "keysExamined"), ("Documents returned", "nreturned")]
+    {
+        if let Some(value) = num(key) {
+            items.push(DetailItem { label: label.into(), value });
+        }
+    }
+    if let Ok(p) = d.get_str("planSummary") {
+        items.push(DetailItem { label: "Plan".into(), value: p.to_string() });
+    }
+    databrain_connector_core::ServerDetails::Found { source: "system.profile".into(), items, note: None }
+}
+
 pub struct MongoSession {
     client: mongodb::Client,
     /// The connection's database (`db.` refers to it).
     database: Option<String>,
+    /// Whether the server takes a `comment` on every command (4.4+), so a
+    /// command can be found and stopped on the server; read once.
+    tags: Arc<tokio::sync::OnceCell<bool>>,
+}
+
+/// A command's `comment` (a unique tag) when the server takes one on every
+/// command and the user didn't write their own: Stop finds the command by it.
+fn tag_command(cmd: &mut Document, tag: &str, tags: bool) {
+    if tags && !cmd.contains_key("comment") {
+        cmd.insert("comment", tag);
+    }
+}
+
+/// Stop the commands tagged `tag` on the server: found among this user's own
+/// operations (`$currentOp`; a `getMore` of its cursor carries the tag of
+/// the command that opened it) and killed (`killOp`; a user may always
+/// kill their own operations). Best effort, a few seconds at most.
+async fn kill_tagged(client: &mongodb::Client, tag: &str) {
+    let admin = client.database("admin");
+    let find = async {
+        let pipeline = vec![
+            doc! {"$currentOp": {"allUsers": false, "idleConnections": false}},
+            doc! {"$match": {"$or": [{"command.comment": tag}, {"cursor.originatingCommand.comment": tag}, {"originatingCommand.comment": tag}]}},
+        ];
+        let mut ops = Vec::new();
+        if let Ok(mut cur) = admin.aggregate(pipeline).await {
+            while let Some(Ok(op)) = cur.next().await {
+                if let Some(id) = op.get("opid") {
+                    ops.push(id.clone());
+                }
+            }
+        }
+        for id in ops {
+            let _ = admin.run_command(doc! {"killOp": 1, "op": id}).await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), find).await;
+}
+
+/// Whether the server takes `comment` on every command (MongoDB 4.4+).
+async fn takes_comments(client: &mongodb::Client) -> bool {
+    let Ok(d) = client.database("admin").run_command(doc! {"buildInfo": 1}).await else { return false };
+    let v: Vec<u32> = d.get_str("version").unwrap_or("0").split('.').filter_map(|p| p.parse().ok()).collect();
+    (v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0)) >= (4, 4)
 }
 
 impl MongoSession {
@@ -201,9 +290,23 @@ async fn emit(tx: &StreamSender, evs: Vec<StreamEvent>) -> bool {
     true
 }
 
-async fn run(s: &MongoSession, text: &str, opts: &ExecOptions, tx: &StreamSender) -> Result<()> {
-    let plan = shell::parse(text, opts.max_rows).map_err(ConnectorError::query)?;
+/// Resolves when nobody reads the stream any more.
+async fn receiver_gone(tx: &StreamSender) {
+    while !tx.is_closed() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn run(s: &MongoSession, text: &str, opts: &ExecOptions, tx: &StreamSender, tag: &str) -> Result<()> {
+    let mut plan = shell::parse(text, opts.max_rows).map_err(ConnectorError::query)?;
     let db = s.db(plan.db.as_deref())?;
+    let tags = *s.tags.get_or_init(|| takes_comments(&s.client)).await;
+    tag_command(&mut plan.command, tag, tags);
+    // Its tag, for the trace (`system.profile` finds it). A comment the user
+    // wrote is their text: not kept.
+    if plan.command.get_str("comment") == Ok(tag) {
+        tx.send(StreamEvent::Server(databrain_connector_core::ServerReport::id(tag))).await;
+    }
     let mut rows = RowBatcher::new(opts.batch_size);
     let max = opts.max_rows.unwrap_or(usize::MAX);
     match plan.output {
@@ -289,6 +392,51 @@ impl Session for MongoSession {
         databrain_connector_core::TxState::None
     }
 
+    /// Server details: the profiler's record of the command, found by its
+    /// tag (`comment`) in the connection's database's `system.profile`.
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
+        use databrain_connector_core::ServerDetails;
+        // DataBrain's tags: `databrain:<hex>`.
+        let Some(tag) = run
+            .query_id
+            .as_deref()
+            .filter(|t| !t.is_empty() && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')))
+        else {
+            return Ok(ServerDetails::NotFound { message: "This command has no tag to find it by (MongoDB before 4.4, or a comment of your own).".into() });
+        };
+        let Ok(db) = self.db(None) else {
+            return Ok(ServerDetails::NotFound {
+                message: "The profiler keeps a record per database: set the connection's database to look the command up there.".into(),
+            });
+        };
+        let name = db.name().to_string();
+        let level = match db.run_command(doc! {"profile": -1}).await {
+            Ok(d) => d.get_i32("was").ok().or_else(|| d.get_f64("was").ok().map(|f| f as i32)).unwrap_or(0),
+            Err(e) => return profile_refusal(&e, run, &name).map(Ok).unwrap_or_else(|| Err(err(e))),
+        };
+        if level == 0 {
+            return Ok(ServerDetails::Missing {
+                message: format!("The profiler is off for the database {name}, so it keeps no record of commands."),
+                grant: Some(format!("use {name}\ndb.setProfilingLevel(1)  // records commands slower than slowms (100 ms by default)")),
+            });
+        }
+        let found = db
+            .collection::<Document>("system.profile")
+            // The command itself, not a getMore of its cursor.
+            .find_one(doc! {"command.comment": tag, "op": {"$ne": "getmore"}})
+            .sort(doc! {"ts": -1})
+            .await;
+        match found {
+            Ok(Some(d)) => Ok(profile_details(&d)),
+            Ok(None) => Ok(ServerDetails::NotFound {
+                message:
+                    "Not in system.profile: at level 1 the profiler records only commands slower than slowms (100 ms by default), and keeps the newest ones."
+                        .into(),
+            }),
+            Err(e) => profile_refusal(&e, run, &name).map(Ok).unwrap_or_else(|| Err(err(e))),
+        }
+    }
+
     async fn server_version(&self) -> Result<String> {
         let d = self.client.database("admin").run_command(doc! {"buildInfo": 1}).await.map_err(err)?;
         Ok(format!("MongoDB {}", d.get_str("version").unwrap_or("?")))
@@ -298,14 +446,26 @@ impl Session for MongoSession {
         self.client.database("admin").run_command(doc! {"ping": 1}).await.map(|_| ()).map_err(err)
     }
 
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream> {
+    async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
+        let sql = stmt.sql();
         let (tx, stream) = QueryStream::channel(4);
-        let s = MongoSession { client: self.client.clone(), database: self.database.clone() };
+        let s = MongoSession { client: self.client.clone(), database: self.database.clone(), tags: self.tags.clone() };
         let text = sql.to_string();
         tokio::spawn(async move {
+            // Its tag on the server: Stop (or nobody reading any more) stops
+            // the command there, not only here (a dropped open cursor is
+            // killed by the driver).
+            let tag = format!("databrain:{}", mongodb::bson::oid::ObjectId::new().to_hex());
             let r = tokio::select! {
-                r = run(&s, &text, &opts, &tx) => r,
-                _ = opts.cancel.cancelled() => Err(ConnectorError::cancelled()),
+                r = run(&s, &text, &opts, &tx, &tag) => r,
+                _ = opts.cancel.cancelled() => {
+                    kill_tagged(&s.client, &tag).await;
+                    Err(ConnectorError::cancelled())
+                }
+                _ = receiver_gone(&tx) => {
+                    kill_tagged(&s.client, &tag).await;
+                    return;
+                }
             };
             if let Err(e) = r {
                 tx.send_err(e).await;
@@ -350,8 +510,22 @@ impl Session for MongoSession {
 
     /// Fields found in a sample of documents, with their types.
     async fn describe(&self, schema: &str, name: &str) -> Result<ObjectDetail> {
-        let objects = self.list_objects(schema).await?;
-        let mut object = objects.into_iter().find(|o| o.name == name).ok_or_else(|| ConnectorError::query(format!("collection not found: {schema}.{name}")))?;
+        // This collection only (not the database's every collection), its
+        // options kept for the DDL below.
+        let info = self
+            .client
+            .database(schema)
+            .list_collections()
+            .filter(doc! {"name": name})
+            .await
+            .map_err(err)?
+            .next()
+            .await
+            .transpose()
+            .map_err(err)?
+            .ok_or_else(|| ConnectorError::query(format!("collection not found: {schema}.{name}")))?;
+        let kind = if matches!(info.collection_type, mongodb::results::CollectionType::View) { ObjectKind::View } else { ObjectKind::Table };
+        let mut object = DbObject { schema: schema.to_string(), name: name.to_string(), kind, comment: None, row_estimate: None };
         let coll = self.client.database(schema).collection::<Document>(name);
         object.row_estimate = coll.estimated_document_count().await.ok().map(|n| n as i64);
         let docs = self.sample(schema, name).await?;
@@ -383,8 +557,7 @@ impl Session for MongoSession {
             .collect();
         // DDL: the collection's options and indexes as shell commands.
         let mut ddl = String::new();
-        let info = self.client.database(schema).list_collections().filter(doc! {"name": name}).await.map_err(err)?.next().await;
-        let opts = info.and_then(|c| c.ok()).map(|c| mongodb::bson::to_document(&c.options).unwrap_or_default()).unwrap_or_default();
+        let opts = mongodb::bson::to_document(&info.options).unwrap_or_default();
         let opts: Document = opts.into_iter().filter(|(_, v)| !matches!(v, Bson::Null)).collect();
         let q = serde_json::to_string(name).unwrap_or_default();
         ddl.push_str(&format!(
@@ -454,6 +627,161 @@ mod tests {
         assert_eq!(r[4].1.value, Value::Text("{\"city\":\"HN\"}".into()));
     }
 
+    /// A command is tagged so Stop can find it on the server: not when the
+    /// user wrote a comment, nor on a server before 4.4 (it refuses a
+    /// comment on most commands).
+    #[test]
+    fn commands_are_tagged_for_stop() {
+        let mut c = doc! {"find": "people", "filter": {}};
+        tag_command(&mut c, "databrain:1", true);
+        assert_eq!(c.get_str("comment").unwrap(), "databrain:1");
+        let mut c = doc! {"find": "people", "comment": "mine"};
+        tag_command(&mut c, "databrain:1", true);
+        assert_eq!(c.get_str("comment").unwrap(), "mine");
+        let mut c = doc! {"count": "people"};
+        tag_command(&mut c, "databrain:1", false);
+        assert!(!c.contains_key("comment"));
+    }
+
+    /// Server details from the profiler's document; an unauthorized user
+    /// is told the role, with the user and database quoted.
+    #[test]
+    fn server_details_from_the_profiler() {
+        use databrain_connector_core::{RunRef, ServerDetails};
+        let d = profile_details(&doc! {"millis": 12, "docsExamined": 5000_i64, "nreturned": 3, "keysExamined": 0, "planSummary": "COLLSCAN"});
+        let ServerDetails::Found { items, .. } = d else { panic!() };
+        let got: Vec<(&str, &str)> = items.iter().map(|i| (i.label.as_str(), i.value.as_str())).collect();
+        assert_eq!(got, [("Time (ms)", "12"), ("Documents examined", "5000"), ("Keys examined", "0"), ("Documents returned", "3"), ("Plan", "COLLSCAN")]);
+        let r = refused_profile(&RunRef { user: Some("o'neil".into()), ..Default::default() }, "shop");
+        assert!(
+            matches!(&r, ServerDetails::Missing { grant: Some(g), .. } if g.contains(r#"db.grantRolesToUser("o'neil", [{ role: 'dbAdmin', db: "shop" }])"#)),
+            "{r:?}"
+        );
+    }
+
+    /// Live: Server details reads the profiler's record of a command by its
+    /// tag; with the profiler off it says so.
+    #[ignore = "live: needs DATABRAIN_MONGO_URI (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_server_details_read_the_profiler() {
+        use databrain_connector_core::{RunRef, ServerDetails};
+        let Ok(uri) = std::env::var("DATABRAIN_MONGO_URI") else {
+            panic!("live test: DATABRAIN_MONGO_URI not set (run with --ignored)");
+        };
+        use databrain_auth::{AuthMethod, InlineCredentialSource};
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::None);
+        cfg.options.insert("uri".into(), uri.clone());
+        cfg.database = Some("databrain_details".into());
+        let s = MongoConnector.connect(&cfg, Arc::new(InlineCredentialSource::new(AuthMethod::None, None))).await.unwrap();
+        let q = |t: &'static str| {
+            let s = &s;
+            async move { s.execute(databrain_connector_core::Statement::internal(t), ExecOptions::default()).await.unwrap().collect_reported().await }
+        };
+        q("db.t.insertOne({a: 1})").await.unwrap();
+        q("db.runCommand({profile: 0})").await.unwrap();
+        let (_, report) = q("db.t.find({a: 1})").await.unwrap();
+        let run = RunRef { query_id: report.query_id.clone(), ..Default::default() };
+        assert!(run.query_id.as_deref().is_some_and(|t| t.starts_with("databrain:")), "tagged: {run:?}");
+        assert!(matches!(s.server_details(&run).await.unwrap(), ServerDetails::Missing { grant: Some(g), .. } if g.contains("setProfilingLevel")));
+        // Every command recorded (slowms 0 at level 1 would do too).
+        q("db.runCommand({profile: 2})").await.unwrap();
+        let (_, report) = q("db.t.find({a: 1})").await.unwrap();
+        let d = s.server_details(&RunRef { query_id: report.query_id, ..Default::default() }).await.unwrap();
+        q("db.runCommand({profile: 0})").await.unwrap();
+        q("db.dropDatabase()").await.ok();
+        let ServerDetails::Found { items, .. } = &d else { panic!("{d:?}") };
+        assert!(items.iter().any(|i| i.label == "Documents examined"), "{items:?}");
+    }
+
+    /// Live: Stop ends the command on the server (it ran on before, its
+    /// future only dropped here); a finished command is left alone.
+    #[ignore = "live: needs DATABRAIN_MONGO_URI (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_stop_ends_the_command_on_the_server() {
+        let Ok(uri) = std::env::var("DATABRAIN_MONGO_URI") else {
+            panic!("live test: DATABRAIN_MONGO_URI not set (run with --ignored)");
+        };
+        use databrain_auth::{AuthMethod, InlineCredentialSource};
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::None);
+        cfg.options.insert("uri".into(), uri.clone());
+        cfg.database = Some("databrain_stop".into());
+        let s = MongoConnector.connect(&cfg, Arc::new(InlineCredentialSource::new(AuthMethod::None, None))).await.unwrap();
+        let q = |t: &'static str| {
+            let s = &s;
+            async move { s.execute(databrain_connector_core::Statement::internal(t), ExecOptions::default()).await.unwrap().collect().await }
+        };
+        q("db.slow.drop()").await.ok();
+        q("db.slow.insertMany([{a: 1}, {a: 2}, {a: 3}, {a: 4}, {a: 5}, {a: 6}, {a: 7}, {a: 8}, {a: 9}, {a: 10}])").await.unwrap();
+        // 10 documents, 2 s each: 20 s on the server.
+        let cancel = databrain_connector_core::CancellationToken::new();
+        let stream = s
+            .execute(
+                databrain_connector_core::Statement::internal("db.slow.find({$where: 'sleep(2000) || true'})"),
+                ExecOptions { cancel: cancel.clone(), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        // The find's operations on the server, and whether each is being killed.
+        let ops = || async {
+            let mut cur = client
+                .database("admin")
+                .aggregate(vec![doc! {"$currentOp": {"allUsers": true}}, doc! {"$match": {"ns": "databrain_stop.slow"}}])
+                .await
+                .unwrap();
+            let mut v = vec![];
+            while let Some(Ok(d)) = cur.next().await {
+                v.push(d.get_bool("killPending").unwrap_or(false));
+            }
+            v
+        };
+        assert_eq!(ops().await.len(), 1, "the find runs");
+        cancel.cancel();
+        let e = tokio::time::timeout(Duration::from_secs(10), stream.collect()).await.expect("stopped").unwrap_err();
+        assert_eq!(e.kind, databrain_connector_core::ErrorKind::Cancelled);
+        // Killed by the time Stop returns (not left for the server to notice
+        // the dropped connection, which many commands never check).
+        assert!(ops().await.iter().all(|killed| *killed), "the find was not killed on the server");
+        let running = || async {
+            let mut cur = client
+                .database("admin")
+                .aggregate(vec![doc! {"$currentOp": {"allUsers": true}}, doc! {"$match": {"ns": "databrain_stop.slow"}}])
+                .await
+                .unwrap();
+            let mut n = 0;
+            while let Some(Ok(_)) = cur.next().await {
+                n += 1;
+            }
+            n
+        };
+        let mut left = running().await;
+        for _ in 0..20 {
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            left = running().await;
+        }
+        assert_eq!(left, 0, "the find still runs on the server");
+        // The kill itself, on a command whose connection stays open (the
+        // server never sees it dropped): only killOp by its tag stops it.
+        let other = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        let slow = tokio::spawn(async move {
+            other
+                .database("databrain_stop")
+                .run_command(doc! {"find": "slow", "filter": {"$where": "sleep(2000) || true"}, "comment": "databrain:kept-open"})
+                .await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        kill_tagged(&client, "databrain:kept-open").await;
+        let r = tokio::time::timeout(Duration::from_secs(5), slow).await.expect("killed on the server, not left to run 20 s").unwrap();
+        assert!(r.is_err_and(|e| e.to_string().to_lowercase().contains("interrupted")));
+        // A command that finished: answered as usual.
+        assert_eq!(q("db.slow.countDocuments({})").await.unwrap().num_rows(), 1);
+        q("db.slow.drop()").await.unwrap();
+    }
+
     /// Live test: DATABRAIN_MONGO_URI=mongodb://localhost:27017 cargo test -p databrain-connector-mongodb -- --nocapture
     #[ignore = "live: needs DATABRAIN_MONGO_URI (cargo test -- --ignored)"]
     #[tokio::test]
@@ -469,7 +797,7 @@ mod tests {
         let q = |t: &str| {
             let t = t.to_string();
             let s = &s;
-            async move { s.execute(&t, ExecOptions::default()).await.unwrap().collect().await }
+            async move { s.execute(databrain_connector_core::Statement::internal(&t), ExecOptions::default()).await.unwrap().collect().await }
         };
         q("db.people.drop()").await.ok();
         assert_eq!(q("db.people.insertMany([{name: 'An', age: 30, tags: ['a']}, {name: 'Binh', age: 41.5}])").await.unwrap().summary.rows_affected, Some(2));
@@ -479,6 +807,14 @@ mod tests {
         assert_eq!(schema.field(0).name(), "name");
         assert_eq!(schema.field(1).data_type(), &databrain_connector_core::arrow::datatypes::DataType::Float64);
         assert_eq!(q("db.people.countDocuments({age: {$gt: 35}})").await.unwrap().num_rows(), 1);
+        // The command's tag, for its trace (`system.profile` finds it); a comment the user wrote isn't kept.
+        let report = |t: &str| {
+            let t = t.to_string();
+            let s = &s;
+            async move { s.execute(databrain_connector_core::Statement::internal(&t), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap().1 }
+        };
+        assert!(report("db.people.find({})").await.query_id.is_some_and(|id| id.starts_with("databrain:")));
+        assert_eq!(report("db.people.find({}).comment('mine')").await.query_id, None);
         assert_eq!(q("db.people.updateMany({}, {$set: {ok: true}})").await.unwrap().summary.rows_affected, Some(2));
         assert!(s.list_schemas().await.unwrap().iter().any(|d| d.name == "databrain_test"));
         assert!(s.list_objects("databrain_test").await.unwrap().iter().any(|o| o.name == "people"));

@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::types::ConnectorKind;
 
 /// Query language typed in the editor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryLanguage {
     Sql,
@@ -38,7 +38,7 @@ impl QueryLanguage {
 }
 
 /// sqlparser dialect used to classify statements and trace lineage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SqlParser {
     Generic,
@@ -55,7 +55,7 @@ pub enum SqlParser {
 }
 
 /// How identifiers are quoted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentQuote {
     /// `"name"`, `""` inside.
@@ -69,7 +69,7 @@ pub enum IdentQuote {
 }
 
 /// Levels of names above a table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum NameLevels {
     /// `schema.table`.
@@ -81,7 +81,7 @@ pub enum NameLevels {
 }
 
 /// How a query is capped to N rows (AI queries, previews).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum RowLimit {
     /// `… LIMIT n`.
@@ -93,7 +93,7 @@ pub enum RowLimit {
 }
 
 /// `$…$` quoting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum DollarQuotes {
     None,
@@ -104,7 +104,7 @@ pub enum DollarQuotes {
 }
 
 /// How a procedural block containing `;` ends, and which statements start one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockEnd {
     /// No procedural blocks: `;` ends every statement.
@@ -118,7 +118,7 @@ pub enum BlockEnd {
 }
 
 /// Lexical rules the statement splitter and parameter finder use.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct SqlSyntax {
     /// `\'` escapes inside `'…'`.
     pub backslash_escapes: bool,
@@ -135,6 +135,18 @@ pub struct SqlSyntax {
     pub slash_comment: bool,
     /// `[…]` is quoted text.
     pub brackets: bool,
+    /// …where `]]` is an escaped `]` (SQL Server; SQLite's brackets have no
+    /// escape).
+    pub bracket_doubling: bool,
+    /// A block comment opened inside a block comment must be closed too:
+    /// `/* a /* b` needs two `*` `/` to end (SQL Server, DuckDB). Off where
+    /// unsure: reading a nesting the server doesn't do would take code
+    /// that runs for a comment. Off for the `Postgres` kind, which also
+    /// connects Redshift, CockroachDB and Greenplum.
+    pub nested_block_comments: bool,
+    /// `--` starts a comment only before whitespace, a control character or
+    /// the end (MySQL, MariaDB): `5--1` is `5 - -1`.
+    pub dash_comment_needs_space: bool,
     pub dollar: DollarQuotes,
     /// `'''…'''` / `"""…"""`.
     pub triple_quotes: bool,
@@ -142,6 +154,9 @@ pub struct SqlSyntax {
     /// server reads them so: elsewhere `E'a\'` is a name and a string that
     /// ends at `\'`.
     pub escape_strings: bool,
+    /// Raw strings `r'…'` / `R"…"`: no escapes, they end at the first
+    /// closing quote (Databricks / Spark SQL).
+    pub raw_strings: bool,
     /// `q'[…]'` strings with their own delimiter (Oracle; `[]`, `{}`, `()`,
     /// `<>` pair up, any other character closes itself).
     pub q_quotes: bool,
@@ -164,12 +179,22 @@ pub struct SqlSyntax {
 }
 
 /// Column types for `CREATE TABLE` from Arrow types.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct TypeNames {
     pub boolean: &'static str,
     pub integer: &'static str,
     pub float: &'static str,
+    /// An exact decimal whose precision and scale aren't known (Postgres
+    /// `numeric` without a type modifier, Oracle `NUMBER`): a type that
+    /// holds any such value without rounding where the database has one,
+    /// else the widest the database allows with room after the point. Never
+    /// a bare `DECIMAL`, which is `(10, 0)` on MySQL, `(18, 0)` on SQL
+    /// Server and `(18, 3)` on DuckDB.
     pub decimal: &'static str,
+    /// An exact decimal of known precision and scale (Arrow `Decimal128(p,
+    /// s)`, or a database type `numeric(12,2)`): `name(p, s)`, within the
+    /// database's limits. `None`: always [`Self::decimal`].
+    pub decimal_sized: Option<DecimalSized>,
     pub date: &'static str,
     pub timestamp: &'static str,
     pub timestamp_tz: &'static str,
@@ -178,8 +203,17 @@ pub struct TypeNames {
     pub text: &'static str,
 }
 
+/// `name(p, s)` for an exact decimal of known precision and scale, at most
+/// `max_precision` digits, `max_scale` of them after the point.
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
+pub struct DecimalSized {
+    pub name: &'static str,
+    pub max_precision: u16,
+    pub max_scale: u16,
+}
+
 /// Text literal style.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TextLiteral {
     /// `'it''s'`.
@@ -191,7 +225,7 @@ pub enum TextLiteral {
 }
 
 /// `CREATE TABLE` that does nothing when the table exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CreateIfMissing {
     IfNotExists,
@@ -202,7 +236,7 @@ pub enum CreateIfMissing {
 }
 
 /// How the empty staging table of Update/Merge is created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum StageTable {
     /// `CREATE TEMP TABLE s AS SELECT … WHERE 1 = 0`.
@@ -220,7 +254,7 @@ pub enum StageTable {
 }
 
 /// How Update/Merge by key is written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeStyle {
     /// `MERGE INTO t AS tg USING s AS src ON …`.
@@ -238,7 +272,7 @@ pub enum MergeStyle {
 }
 
 /// When DDL ends a transaction by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub enum DdlCommits {
     /// DDL runs inside a transaction.
     No,
@@ -251,7 +285,7 @@ pub enum DdlCommits {
 /// How DataBrain opens and ends a transaction on this database: loads,
 /// grid edits, manual commit and the Commit/Rollback buttons all use this.
 /// `None` on [`SourceTraits::transactions`]: DataBrain doesn't open one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub struct TxDialect {
     pub begin: &'static str,
     pub commit: &'static str,
@@ -277,7 +311,7 @@ const STANDARD_TX: TxDialect = TxDialect {
 
 /// How DataBrain writes rows into this database (job load steps, export as
 /// INSERTs). `None` on [`SourceTraits::load`] = not a load target.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
 pub struct LoadTraits {
     pub types: TypeNames,
     pub default_rows: usize,
@@ -314,10 +348,17 @@ pub struct LoadTraits {
     pub delete_all: &'static str,
     /// Written between an INSERT's column list and `VALUES`.
     pub insert_settings: &'static str,
+    /// INSERTs a load outside a transaction may have running at once (1:
+    /// one after the other). For a database where each INSERT waits seconds
+    /// for its commit and concurrent appends don't conflict (Databricks).
+    pub parallel_inserts: usize,
+    /// No column type keeps a time zone (MySQL's DATETIME): a timestamp with
+    /// one is written as its UTC time, the same instant whatever offset it had.
+    pub utc_timestamps: bool,
 }
 
 /// How "first rows of a table" is written (explorer preview, AI samples).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Preview {
     /// `SELECT * FROM t` with the row limit syntax.
@@ -331,7 +372,7 @@ pub enum Preview {
 
 /// Where the first network hop of a connection goes (the quick DNS + TCP
 /// check before connecting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkTarget {
     /// `host` + `port` (or the default port).
@@ -343,7 +384,8 @@ pub enum NetworkTarget {
 }
 
 /// Static facts about a source type. Served to the UI with each connector.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
+#[ts(export)]
 pub struct SourceTraits {
     /// Short name in messages (`SQL Server`).
     pub name: &'static str,
@@ -384,6 +426,9 @@ pub struct SourceTraits {
     /// Transactions DataBrain opens (loads, grid edits, manual commit).
     pub transactions: Option<TxDialect>,
     pub load: Option<LoadTraits>,
+    /// The signed-in user can change its own password from DataBrain
+    /// ([`crate::Session::change_password`]).
+    pub change_password: bool,
 }
 
 const KB: usize = 1024;
@@ -398,9 +443,13 @@ pub const STANDARD_SYNTAX: SqlSyntax = SqlSyntax {
     hash_comment: false,
     slash_comment: false,
     brackets: false,
+    bracket_doubling: false,
+    nested_block_comments: false,
+    dash_comment_needs_space: false,
     dollar: DollarQuotes::None,
     triple_quotes: false,
     escape_strings: false,
+    raw_strings: false,
     q_quotes: false,
     delimiter_directive: false,
     block_end: BlockEnd::None,
@@ -416,7 +465,9 @@ pub const STANDARD_TYPES: TypeNames = TypeNames {
     boolean: "BOOLEAN",
     integer: "BIGINT",
     float: "DOUBLE",
+    // Postgres: NUMERIC without a modifier keeps any value as it is.
     decimal: "NUMERIC",
+    decimal_sized: Some(DecimalSized { name: "NUMERIC", max_precision: 1000, max_scale: 1000 }),
     date: "DATE",
     timestamp: "TIMESTAMP",
     timestamp_tz: "TIMESTAMP",
@@ -448,6 +499,8 @@ pub const STANDARD_LOAD: LoadTraits = LoadTraits {
     explicit_null: false,
     delete_all: "DELETE FROM {}",
     insert_settings: "",
+    parallel_inserts: 1,
+    utc_timestamps: false,
 };
 
 /// Starting point for a new source: standard SQL, two name levels,
@@ -478,6 +531,7 @@ pub const STANDARD: SourceTraits = SourceTraits {
     syntax: STANDARD_SYNTAX,
     transactions: None,
     load: Some(STANDARD_LOAD),
+    change_password: false,
 };
 
 pub const SQLITE: SourceTraits = SourceTraits {
@@ -490,7 +544,10 @@ pub const SQLITE: SourceTraits = SourceTraits {
     formatter: "sqlite",
     syntax: SqlSyntax { backtick: true, brackets: true, block_end: BlockEnd::EndWord, block_objects: &["TRIGGER"], ..STANDARD_SYNTAX },
     load: Some(LoadTraits {
-        types: TypeNames { integer: "INTEGER", float: "REAL", ..STANDARD_TYPES },
+        // NUMERIC affinity: a precision and scale would be ignored.
+        types: TypeNames { integer: "INTEGER", float: "REAL", decimal_sized: None, ..STANDARD_TYPES },
+        // Local, in one transaction: the byte limit ends a statement first.
+        default_rows: 5_000,
         default_bytes: 1_000_000,
         max_bytes: 1_000_000,
         bytes_note: "SQLite's default SQLITE_MAX_SQL_LENGTH is 1,000,000 bytes",
@@ -519,9 +576,13 @@ pub const POSTGRES: SourceTraits = SourceTraits {
     load: Some(LoadTraits {
         types: TypeNames { float: "DOUBLE PRECISION", timestamp_tz: "TIMESTAMPTZ", binary: "BYTEA", ..STANDARD_TYPES },
         binary_literal: "'\\x{}'::bytea",
+        // When COPY can't be used: no packet limit (1 GB), fewer statements to parse.
+        default_rows: 5_000,
+        default_bytes: 8 * MB,
         ..STANDARD_LOAD
     }),
     transactions: Some(STANDARD_TX),
+    change_password: true,
     ..STANDARD
 };
 
@@ -538,6 +599,7 @@ pub const MYSQL: SourceTraits = SourceTraits {
         backslash_in_double_quotes: true,
         backtick: true,
         hash_comment: true,
+        dash_comment_needs_space: true,
         delimiter_directive: true,
         // Bodies without DELIMITER: BEGIN … END; (as most clients accept).
         block_end: BlockEnd::EndWord,
@@ -545,15 +607,29 @@ pub const MYSQL: SourceTraits = SourceTraits {
         ..STANDARD_SYNTAX
     },
     load: Some(LoadTraits {
-        types: TypeNames { timestamp: "DATETIME(6)", timestamp_tz: "DATETIME(6)", ..STANDARD_TYPES },
+        types: TypeNames {
+            // MySQL's widest: 65 digits, 30 after the point.
+            decimal: "DECIMAL(65, 30)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 65, max_scale: 30 }),
+            timestamp: "DATETIME(6)",
+            // No type keeps an offset: the instant goes in as UTC (`utc_timestamps`).
+            timestamp_tz: "DATETIME(6)",
+            ..STANDARD_TYPES
+        },
+        utc_timestamps: true,
+        // Under max_allowed_packet's smallest default (4 MB on 5.7; 64 MB on
+        // 8.0): a statement past it closes the connection.
+        default_rows: 5_000,
+        default_bytes: 3 * MB,
         max_bytes: 16 * MB,
-        bytes_note: "must also stay under the server's max_allowed_packet",
+        bytes_note: "must also stay under the server's max_allowed_packet (4 MB by default on MySQL 5.7, 64 MB on 8.0); a larger statement closes the connection",
         text_literal: TextLiteral::BackslashEscaped,
         stage: StageTable::TemporaryDropTemporary,
         merge: MergeStyle::UpdateJoin,
         ..STANDARD_LOAD
     }),
     transactions: Some(TxDialect { begin: "START TRANSACTION", ddl_commits: DdlCommits::Ddl, ..STANDARD_TX }),
+    change_password: true,
     ..STANDARD
 };
 
@@ -567,6 +643,8 @@ pub const MSSQL: SourceTraits = SourceTraits {
     formatter: "transactsql",
     syntax: SqlSyntax {
         brackets: true,
+        bracket_doubling: true,
+        nested_block_comments: true,
         block_end: BlockEnd::GoLine,
         block_objects: &["PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "VIEW"],
         block_on_alter: true,
@@ -576,14 +654,20 @@ pub const MSSQL: SourceTraits = SourceTraits {
         types: TypeNames {
             boolean: "BIT",
             float: "FLOAT",
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 38 }),
             timestamp: "DATETIME2",
             timestamp_tz: "DATETIMEOFFSET",
             binary: "VARBINARY(MAX)",
             text: "NVARCHAR(MAX)",
             ..STANDARD_TYPES
         },
+        // 500, not the 1,000 maximum: on a 30-column table 1,000-row VALUES
+        // lists loaded 50,000 rows in 36.5 s, 500-row ones in 30.3 s (they
+        // compile slower). Loads go by bulk copy where the columns allow.
         max_rows: 1000,
         rows_note: "SQL Server allows at most 1,000 rows in one VALUES list",
+        default_bytes: 8 * MB,
         bool_words: false,
         binary_literal: "0x{}",
         text_literal: TextLiteral::NPrefix,
@@ -600,6 +684,7 @@ pub const MSSQL: SourceTraits = SourceTraits {
         savepoint: Some(("SAVE TRANSACTION {}", "ROLLBACK TRANSACTION {}")),
         release_savepoint: None,
     }),
+    change_password: true,
     ..STANDARD
 };
 
@@ -625,6 +710,7 @@ pub const ORACLE: SourceTraits = SourceTraits {
             integer: "NUMBER(19)",
             float: "BINARY_DOUBLE",
             decimal: "NUMBER",
+            decimal_sized: Some(DecimalSized { name: "NUMBER", max_precision: 38, max_scale: 127 }),
             timestamp_tz: "TIMESTAMP WITH TIME ZONE",
             time: "VARCHAR2(32)",
             text: "CLOB",
@@ -643,6 +729,7 @@ pub const ORACLE: SourceTraits = SourceTraits {
         merge: MergeStyle::MergeNoAs,
         ..STANDARD_LOAD
     }),
+    change_password: true,
     ..STANDARD
 };
 
@@ -668,7 +755,16 @@ pub const SNOWFLAKE: SourceTraits = SourceTraits {
         ..STANDARD_SYNTAX
     },
     load: Some(LoadTraits {
-        types: TypeNames { decimal: "DECIMAL(38, 10)", timestamp_tz: "TIMESTAMP_TZ", binary: "BINARY", text: "VARCHAR", ..STANDARD_TYPES },
+        types: TypeNames {
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 37 }),
+            timestamp_tz: "TIMESTAMP_TZ",
+            binary: "BINARY",
+            text: "VARCHAR",
+            ..STANDARD_TYPES
+        },
+        // Each INSERT is a commit: as many rows as 1 MB of SQL holds.
+        default_rows: 10_000,
         default_bytes: 1_000_000,
         max_bytes: 1_000_000,
         bytes_note: "kept under 1 MB of SQL text for Snowflake",
@@ -692,11 +788,25 @@ pub const DATABRICKS: SourceTraits = SourceTraits {
     catalog_noun: "catalog",
     cloud: true,
     formatter: "spark",
-    syntax: SqlSyntax { backslash_escapes: true, backslash_in_double_quotes: true, backtick: true, ..STANDARD_SYNTAX },
+    syntax: SqlSyntax { backslash_escapes: true, backslash_in_double_quotes: true, backtick: true, raw_strings: true, ..STANDARD_SYNTAX },
     load: Some(LoadTraits {
-        types: TypeNames { decimal: "DECIMAL(38, 10)", binary: "BINARY", text: "STRING", ..STANDARD_TYPES },
+        types: TypeNames {
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 38 }),
+            binary: "BINARY",
+            text: "STRING",
+            ..STANDARD_TYPES
+        },
+        // Each INSERT is a Delta commit taking seconds whatever its size:
+        // few large ones load far faster than many small ones.
+        default_rows: 10_000,
+        max_rows: 100_000,
+        rows_note: "each INSERT is one Delta commit; an INSERT the warehouse refuses as too large is split in two",
+        // Appends to a Delta table don't conflict with each other.
+        parallel_inserts: 4,
+        default_bytes: 8 * MB,
         max_bytes: 16 * MB,
-        bytes_note: "the warehouse rejects requests past its message size; lower this if large inserts fail",
+        bytes_note: "the SQL Statement Execution API takes statements up to 16 MB",
         binary_literal: "unhex('{}')",
         text_literal: TextLiteral::BackslashEscaped,
         stage: StageTable::Regular,
@@ -736,12 +846,15 @@ pub const BIGQUERY: SourceTraits = SourceTraits {
             integer: "INT64",
             float: "FLOAT64",
             decimal: "BIGNUMERIC",
+            decimal_sized: None,
             timestamp: "DATETIME",
             timestamp_tz: "TIMESTAMP",
             binary: "BYTES",
             text: "STRING",
             ..STANDARD_TYPES
         },
+        // Each INSERT is a query job of seconds: as many rows as the text holds.
+        default_rows: 10_000,
         default_bytes: 1_000_000,
         max_bytes: 1_000_000,
         bytes_note: "BigQuery limits the query text to 1,024 KB",
@@ -764,8 +877,21 @@ pub const DUCKDB: SourceTraits = SourceTraits {
     explain: Some("EXPLAIN "),
     local: true,
     formatter: "duckdb",
-    syntax: SqlSyntax { dollar: DollarQuotes::Tagged, escape_strings: true, ..STANDARD_SYNTAX },
-    load: Some(LoadTraits { types: TypeNames { timestamp_tz: "TIMESTAMPTZ", ..STANDARD_TYPES }, ..STANDARD_LOAD }),
+    syntax: SqlSyntax { dollar: DollarQuotes::Tagged, escape_strings: true, nested_block_comments: true, ..STANDARD_SYNTAX },
+    // Local, in one transaction: fewer, larger statements to parse.
+    load: Some(LoadTraits {
+        types: TypeNames {
+            decimal: "DECIMAL(38, 10)",
+            decimal_sized: Some(DecimalSized { name: "DECIMAL", max_precision: 38, max_scale: 38 }),
+            timestamp_tz: "TIMESTAMPTZ",
+            ..STANDARD_TYPES
+        },
+        default_rows: 10_000,
+        default_bytes: 8 * MB,
+        // DuckDB reads `X'00ff'` as the text "x00ff", not bytes.
+        binary_literal: "from_hex('{}')",
+        ..STANDARD_LOAD
+    }),
     transactions: Some(TxDialect { savepoint: None, ..STANDARD_TX }),
     ..STANDARD
 };
@@ -797,6 +923,7 @@ pub const CLICKHOUSE_LOAD: LoadTraits = LoadTraits {
         integer: "Int64",
         float: "Float64",
         decimal: "Decimal(38, 10)",
+        decimal_sized: Some(DecimalSized { name: "Decimal", max_precision: 76, max_scale: 76 }),
         date: "Date32",
         timestamp: "DateTime64(6)",
         timestamp_tz: "DateTime64(6, 'UTC')",
@@ -804,9 +931,12 @@ pub const CLICKHOUSE_LOAD: LoadTraits = LoadTraits {
         binary: "String",
         text: "String",
     },
+    // Each INSERT writes a new part: small ones are slow and lead to "too
+    // many parts". max_query_size bounds the SQL text, not the streamed rows.
+    default_rows: 100_000,
     max_rows: 100_000,
     rows_note: "ClickHouse parses VALUES as a stream; DataBrain's limit",
-    default_bytes: MB,
+    default_bytes: 16 * MB,
     max_bytes: 16 * MB,
     bytes_note: "DataBrain's limit for one HTTP request",
     binary_literal: "unhex('{}')",

@@ -158,9 +158,10 @@ pub fn return_columns(cypher: &str) -> Vec<String> {
                 }
             }
             _ if depth == 0 => {
-                let rest = body[i..].to_ascii_uppercase();
+                // Bytes, not `body[i..]`: `i` may be inside a character (`họ`).
+                let starts = |k: &str| b.get(i..i + k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k.as_bytes()));
                 let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-                if boundary && ["ORDER BY", "SKIP ", "LIMIT ", "UNION"].iter().any(|k| rest.starts_with(k)) {
+                if boundary && ["ORDER BY", "SKIP ", "LIMIT ", "UNION"].iter().any(|k| starts(k)) {
                     end = i;
                     break;
                 }
@@ -226,6 +227,65 @@ fn split_top(s: &str) -> Vec<String> {
 }
 
 /// A record as a row: keys in RETURN order, nodes/relationships expanded.
+/// A tag no other query carries (time and a counter).
+fn query_tag() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("databrain-{t:x}-{:x}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The query as sent: the user's text and, on a line of its own, a comment
+/// with its tag. Neo4j lists a running transaction with its query text
+/// (`SHOW TRANSACTIONS`), so Stop finds it by the tag; the comment changes
+/// nothing else (the text was classified before).
+fn tagged(text: &str, tag: &str) -> String {
+    format!("{text}\n/* {tag} */")
+}
+
+/// End the transactions running the query tagged `tag` (`SHOW TRANSACTIONS`
+/// and `TERMINATE TRANSACTION`, Neo4j 4.4+; `dbms.listTransactions` and
+/// `dbms.killTransaction` before). A user may always end their own. Best
+/// effort, a few seconds at most; a query that finished isn't found.
+async fn terminate(graph: &Graph, tag: &str) {
+    let ids = |q: &'static str| async move {
+        let mut out = Vec::new();
+        let mut s = graph.execute(query(q).param("tag", tag)).await.ok()?;
+        while let Ok(Some(r)) = s.next().await {
+            if let Ok(id) = r.get::<String>("transactionId") {
+                out.push(id);
+            }
+        }
+        Some(out)
+    };
+    let work = async {
+        if let Some(found) = ids("SHOW TRANSACTIONS YIELD transactionId, currentQuery WHERE currentQuery CONTAINS $tag RETURN transactionId").await {
+            for id in found {
+                // Executed and read: `Graph::run` doesn't make the server
+                // carry it out (the transaction stayed Running).
+                if let Ok(mut st) = graph.execute(query("TERMINATE TRANSACTION $id").param("id", id)).await {
+                    while let Ok(Some(_)) = st.next().await {}
+                }
+            }
+        } else if let Some(found) =
+            ids("CALL dbms.listTransactions() YIELD transactionId, currentQuery WHERE currentQuery CONTAINS $tag RETURN transactionId").await
+        {
+            for id in found {
+                if let Ok(mut st) = graph.execute(query("CALL dbms.killTransaction($id)").param("id", id)).await {
+                    while let Ok(Some(_)) = st.next().await {}
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), work).await;
+}
+
+/// Resolves when nobody reads the stream any more.
+async fn receiver_gone(tx: &databrain_connector_core::StreamSender) {
+    while !tx.is_closed() {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 fn row_of(record: BoltMap, order: &[String]) -> Row {
     let mut entries: Vec<(String, BoltType)> = record.value.into_iter().map(|(k, v)| (k.value, v)).collect();
     entries.sort_by(|a, b| {
@@ -298,10 +358,10 @@ fn cell(v: BoltType) -> Cell {
             let (nt, off) = <(NaiveTime, chrono::FixedOffset)>::from(&t);
             Cell::new(Value::Text(format!("{nt}{off}")), "zoned time")
         }
-        BoltType::Duration(d) => {
-            let d: std::time::Duration = d.into();
-            Cell::new(Value::Text(format!("PT{}S", d.as_secs_f64())), "duration")
-        }
+        // Months, days and seconds apart, as Neo4j writes it (`P1Y2M3DT4H`):
+        // the driver's conversion counts a month as 30.4 days and wraps
+        // negative durations.
+        BoltType::Duration(d) => Cell::new(Value::Text(iso_duration(&d)), "duration"),
         v @ BoltType::Node(_) => Cell::json(&json(&v), "node"),
         v @ (BoltType::Relation(_) | BoltType::UnboundedRelation(_)) => Cell::json(&json(&v), "relationship"),
         v @ BoltType::Path(_) => Cell::json(&json(&v), "path"),
@@ -348,13 +408,79 @@ fn json(v: &BoltType) -> serde_json::Value {
         BoltType::Path(p) => json!({"nodes": self::json(&BoltType::List(p.nodes.clone())), "relationships": self::json(&BoltType::List(p.rels.clone()))}),
         BoltType::Point2D(p) => json!({"srid": p.sr_id.value, "x": p.x.value, "y": p.y.value}),
         BoltType::Point3D(p) => json!({"srid": p.sr_id.value, "x": p.x.value, "y": p.y.value, "z": p.z.value}),
-        other => match cell(other.clone()).value {
-            Value::Text(s) => J::String(s),
-            Value::Int(i) | Value::Timestamp(i) | Value::TimestampTz(i) | Value::Time(i) => J::from(i),
-            Value::Date(d) => J::from(d),
-            _ => J::Null,
-        },
+        // Inside a list or map a value has no column type: dates, times and
+        // durations as Neo4j writes them, not day or microsecond counts.
+        BoltType::Bytes(b) => J::Array(b.value.iter().map(|x| J::from(*x)).collect()),
+        other => J::String(temporal_text(other)),
     }
+}
+
+/// A temporal value as Neo4j writes it: `2020-01-02`,
+/// `2020-01-02T03:04:05.5+01:00[Europe/Paris]`, `03:04:05Z`, `P1M2DT3S`.
+fn temporal_text(v: &BoltType) -> String {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat};
+    const T: &str = "%H:%M:%S%.f";
+    let ok = match v {
+        BoltType::Date(d) => NaiveDate::try_from(d).ok().map(|d| d.to_string()),
+        BoltType::LocalDateTime(d) => NaiveDateTime::try_from(d).ok().map(|t| t.format(&format!("%Y-%m-%dT{T}")).to_string()),
+        BoltType::DateTime(d) => DateTime::<FixedOffset>::try_from(d).ok().map(|t| t.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        BoltType::DateTimeZoneId(d) => {
+            DateTime::<FixedOffset>::try_from(d).ok().map(|t| format!("{}[{}]", t.to_rfc3339_opts(SecondsFormat::AutoSi, true), d.tz_id()))
+        }
+        BoltType::LocalTime(t) => Some(NaiveTime::from(t).format(T).to_string()),
+        BoltType::Time(t) => {
+            let (nt, off) = <(NaiveTime, FixedOffset)>::from(t);
+            Some(format!("{}{}", nt.format(T), if off.local_minus_utc() == 0 { "Z".to_string() } else { off.to_string() }))
+        }
+        BoltType::Duration(d) => Some(iso_duration(d)),
+        _ => None,
+    };
+    ok.unwrap_or_else(|| format!("{v:?}"))
+}
+
+/// Months, days, seconds and nanoseconds of a duration (the driver keeps
+/// them private; its `Debug` lists them in this order).
+fn duration_parts(d: &neo4rs::BoltDuration) -> Option<[i64; 4]> {
+    let text = format!("{d:?}");
+    let mut out = [0i64; 4];
+    let mut it = text.split("value: ").skip(1);
+    for slot in &mut out {
+        let n = it.next()?;
+        let end = n.find(|c: char| !(c == '-' || c.is_ascii_digit())).unwrap_or(n.len());
+        *slot = n[..end].parse().ok()?;
+    }
+    Some(out)
+}
+
+/// A duration as Neo4j writes it: `P1Y2M3DT4H5M6.000000007S`, `PT-1H30M`
+/// (a sign per part), `PT0S`.
+fn iso_duration(d: &neo4rs::BoltDuration) -> String {
+    let Some([months, days, seconds, nanos]) = duration_parts(d) else { return format!("{d:?}") };
+    let mut s = String::from("P");
+    for (n, unit) in [(months / 12, 'Y'), (months % 12, 'M'), (days, 'D')] {
+        if n != 0 {
+            s.push_str(&format!("{n}{unit}"));
+        }
+    }
+    let total = seconds as i128 * 1_000_000_000 + nanos as i128;
+    if total != 0 {
+        s.push('T');
+        let (sign, abs) = (if total < 0 { "-" } else { "" }, total.unsigned_abs());
+        let (h, rest) = (abs / 3_600_000_000_000, abs % 3_600_000_000_000);
+        let (m, rest) = (rest / 60_000_000_000, rest % 60_000_000_000);
+        let (sec, frac) = (rest / 1_000_000_000, rest % 1_000_000_000);
+        if h != 0 {
+            s.push_str(&format!("{sign}{h}H"));
+        }
+        if m != 0 {
+            s.push_str(&format!("{sign}{m}M"));
+        }
+        if sec != 0 || frac != 0 {
+            let frac = if frac == 0 { String::new() } else { format!(".{frac:09}").trim_end_matches('0').to_string() };
+            s.push_str(&format!("{sign}{sec}{frac}S"));
+        }
+    }
+    if s == "P" { "PT0S".into() } else { s }
 }
 
 #[async_trait]
@@ -383,18 +509,33 @@ impl Session for Neo4jSession {
         self.rows(query("RETURN 1 AS ok")).await.map(|_| ())
     }
 
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream> {
+    async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
+        let sql = stmt.sql();
         let (tx, stream) = QueryStream::channel(4);
         let graph = self.graph.clone();
         let text = sql.to_string();
         tokio::spawn(async move {
+            // Its tag on the server: Stop (or nobody reading any more) ends
+            // the transaction there, not only the stream here.
+            let tag = query_tag();
             let work = async {
                 let order = return_columns(&text);
-                let mut s = graph.execute(query(&text)).await.map_err(err)?;
+                let mut s = graph.execute(query(&tagged(&text, &tag))).await.map_err(err)?;
                 let mut rows = RowBatcher::new(opts.batch_size);
                 let max = opts.max_rows.unwrap_or(usize::MAX);
                 while let Some(r) = s.next().await.map_err(err)? {
                     if rows.rows() as usize >= max {
+                        // A read stops on the server; a write runs to its end
+                        // (its rows past the limit are dropped), never cut off.
+                        if databrain_connector_core::sql::classify(&text, ConnectorKind::Neo4j).kind == databrain_connector_core::sql::StatementKind::Read {
+                            drop(s);
+                            terminate(&graph, &tag).await;
+                        } else {
+                            while s.next().await.map_err(err)?.is_some() {}
+                            // `max` is the row limit plus one (the engine asks for one more to tell it was cut).
+                            tx.send(StreamEvent::Notice(format!("The statement ran to its end; only its first {} rows are kept.", max.saturating_sub(1))))
+                                .await;
+                        }
                         break;
                     }
                     let m = r.to_strict::<BoltMap>().map_err(|e| ConnectorError::query(e.to_string()))?;
@@ -412,7 +553,14 @@ impl Session for Neo4jSession {
             };
             let r = tokio::select! {
                 r = work => r,
-                _ = opts.cancel.cancelled() => Err(ConnectorError::cancelled()),
+                _ = opts.cancel.cancelled() => {
+                    terminate(&graph, &tag).await;
+                    Err(ConnectorError::cancelled())
+                }
+                _ = receiver_gone(&tx) => {
+                    terminate(&graph, &tag).await;
+                    return;
+                }
             };
             if let Err(e) = r {
                 tx.send_err(e).await;
@@ -531,6 +679,12 @@ mod tests {
         assert_eq!(return_columns("RETURN {a: 1, b: [1, 2]} AS m, 'x, y' AS `odd name`"), ["m", "odd name"]);
         assert_eq!(return_columns("MATCH (n) WITH n RETURN n.returned_at"), ["n.returned_at"]);
         assert!(return_columns("CREATE (n:X)").is_empty());
+        // Names outside ASCII are read, not a crash.
+        assert_eq!(return_columns("MATCH (n) RETURN n.họ_tên, n.tuổi AS tuổi ORDER BY tuổi LIMIT 5"), ["n.họ_tên", "tuổi"]);
+        assert_eq!(return_columns("MATCH (n:Người) RETURN n.`tên đầy đủ` AS `tên`, '日本, 語' AS s"), ["tên", "s"]);
+        for q in ["RETURN é", "RETURN 'ê", "MATCH (n) RETURN n.🙂 limit 1", "RETURN\u{a0}1", "é RETURN"] {
+            let _ = return_columns(q);
+        }
     }
 
     #[test]
@@ -552,6 +706,202 @@ mod tests {
         assert_eq!(r.last().unwrap(), &("total".to_string(), Cell::new(Value::Float(1.5), "float")));
     }
 
+    fn duration(months: i64, days: i64, seconds: i64, nanos: i64) -> neo4rs::BoltDuration {
+        neo4rs::BoltDuration::new(months.into(), days.into(), seconds.into(), nanos.into())
+    }
+
+    /// Durations keep their months and days, and their sign.
+    #[test]
+    fn durations_as_neo4j_writes_them() {
+        assert_eq!(iso_duration(&duration(14, 3, 3723, 5)), "P1Y2M3DT1H2M3.000000005S");
+        assert_eq!(iso_duration(&duration(1, 0, 0, 0)), "P1M", "a month is not 30.4 days");
+        assert_eq!(iso_duration(&duration(0, 0, -5400, 0)), "PT-1H-30M", "not wrapped around");
+        assert_eq!(iso_duration(&duration(0, 0, 0, 500_000_000)), "PT0.5S");
+        assert_eq!(iso_duration(&duration(0, 0, 0, 0)), "PT0S");
+        assert_eq!(cell(BoltType::Duration(duration(0, 2, 60, 0))), Cell::new(Value::Text("P2DT1M".into()), "duration"));
+    }
+
+    /// Dates, times and durations inside a list or a map are written as
+    /// Neo4j writes them, not as day or microsecond counts.
+    #[test]
+    fn temporal_values_inside_lists_and_maps() {
+        use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
+        let day = NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
+        let at = day.and_hms_milli_opt(3, 4, 5, 500).unwrap();
+        let paris = FixedOffset::east_opt(3600).unwrap();
+        let list = BoltType::List(neo4rs::BoltList::from(vec![
+            BoltType::Date(day.into()),
+            BoltType::LocalDateTime(at.into()),
+            BoltType::DateTime(paris.from_local_datetime(&at).unwrap().into()),
+            BoltType::LocalTime(NaiveTime::from_hms_opt(3, 4, 5).unwrap().into()),
+            BoltType::Time((NaiveTime::from_hms_opt(3, 4, 5).unwrap(), paris).into()),
+            BoltType::Duration(duration(1, 2, 3, 0)),
+        ]));
+        assert_eq!(
+            json(&list),
+            serde_json::json!(["2020-01-02", "2020-01-02T03:04:05.500", "2020-01-02T03:04:05.500+01:00", "03:04:05", "03:04:05+01:00", "P1M2DT3S"])
+        );
+        let mut m = BoltMap::new();
+        m.put("since".into(), BoltType::Date(day.into()));
+        m.put("zoned".into(), BoltType::DateTimeZoneId((at, "Europe/Paris").into()));
+        let j = json(&BoltType::Map(m));
+        assert_eq!(j["since"], "2020-01-02");
+        assert!(j["zoned"].as_str().unwrap().ends_with("[Europe/Paris]"), "{j}");
+    }
+
+    /// The query sent carries its tag in a comment on a line of its own (a
+    /// `//` comment ending the text can't swallow it); tags differ.
+    #[test]
+    fn queries_carry_their_tag() {
+        let (a, b) = (query_tag(), query_tag());
+        assert_ne!(a, b);
+        assert_eq!(tagged("MATCH (n) RETURN n // all", &a), format!("MATCH (n) RETURN n // all\n/* {a} */"));
+    }
+
+    /// Live: Stop and the row limit end a read on the server (it ran on
+    /// before); a write at the row limit runs to its end; a finished query
+    /// is left alone.
+    #[ignore = "live: needs DATABRAIN_NEO4J_URI (cargo test -- --ignored)"]
+    #[tokio::test]
+    async fn live_stop_ends_the_transaction_on_the_server() {
+        let Ok(uri) = std::env::var("DATABRAIN_NEO4J_URI") else {
+            panic!("live test: DATABRAIN_NEO4J_URI not set (run with --ignored)");
+        };
+        use databrain_auth::{AuthMethod, InlineCredentialSource};
+        let user = std::env::var("DATABRAIN_NEO4J_USER").unwrap_or_else(|_| "neo4j".into());
+        let mut cfg = ConnectionConfig::new(ConnectorKind::Neo4j, AuthMethod::Password { user: user.clone() });
+        cfg.options.insert("uri".into(), uri);
+        let creds = InlineCredentialSource::new(AuthMethod::Password { user }, std::env::var("DATABRAIN_NEO4J_PASSWORD").ok().map(secrecy::SecretString::from));
+        let s = Neo4jConnector.connect(&cfg, Arc::new(creds)).await.unwrap();
+        let s = &s;
+        // Transactions running a query with this text in it (not this one: its text holds only `$t`).
+        let running = |text: &'static str| async move {
+            let r = s
+                .execute(
+                    databrain_connector_core::Statement::internal(&format!(
+                        "SHOW TRANSACTIONS YIELD currentQuery WHERE currentQuery CONTAINS '{text}' AND NOT currentQuery CONTAINS 'SHOW TRANSACTIONS' RETURN count(*) AS n"
+                    )),
+                    ExecOptions::default(),
+                )
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            databrain_connector_core::arrow::util::display::ArrayFormatter::try_new(r.batches[0].column(0).as_ref(), &Default::default())
+                .unwrap()
+                .value(0)
+                .to_string()
+        };
+        let gone = |text: &'static str| async move {
+            for _ in 0..20 {
+                if running(text).await == "0" {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            false
+        };
+        // A long read, stopped: ended on the server.
+        let long = "UNWIND range(1, 4000000000) AS slowread RETURN count(slowread) AS n";
+        let cancel = databrain_connector_core::CancellationToken::new();
+        let stream =
+            s.execute(databrain_connector_core::Statement::internal(long), ExecOptions { cancel: cancel.clone(), ..Default::default() }).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(running("slowread").await, "1", "the read runs");
+        cancel.cancel();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(10), stream.collect()).await.expect("stopped").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        assert!(gone("slowread").await, "the read still runs on the server");
+        // The termination itself, on a query whose connection stays open
+        // (the server never sees it dropped): only its tag ends it.
+        let graph = Arc::new(
+            Graph::connect(
+                ConfigBuilder::new()
+                    .uri(std::env::var("DATABRAIN_NEO4J_URI").unwrap())
+                    .user(std::env::var("DATABRAIN_NEO4J_USER").unwrap_or_else(|_| "neo4j".into()))
+                    .password(std::env::var("DATABRAIN_NEO4J_PASSWORD").unwrap_or_default())
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let tag = query_tag();
+        let held = {
+            let (graph, text) = (graph.clone(), tagged("UNWIND range(1, 4000000000) AS keptopen RETURN count(keptopen) AS n", &tag));
+            tokio::spawn(async move {
+                let mut st = graph.execute(query(&text)).await?;
+                st.next().await.map(|_| ())
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(running("keptopen").await, "1");
+        terminate(&graph, &tag).await;
+        // Terminated on the server: gone, or marked so (a tight loop like
+        // this one notices it at its next check).
+        let status = || async {
+            let mut st = graph
+                .execute(query(
+                    "SHOW TRANSACTIONS YIELD currentQuery, status WHERE currentQuery CONTAINS 'keptopen' AND NOT currentQuery CONTAINS 'SHOW' RETURN status",
+                ))
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Ok(Some(r)) = st.next().await {
+                out.push(r.get::<String>("status").unwrap_or_default());
+            }
+            out
+        };
+        let mut ok = false;
+        for _ in 0..20 {
+            let st = status().await;
+            if st.iter().all(|s| s.starts_with("Terminated")) {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(ok, "still running on the server: {:?}", status().await);
+        held.abort();
+        // The row limit on a read: its first rows, and it ends on the server.
+        let many = "UNWIND range(1, 4000000000) AS limitedread RETURN limitedread";
+        let opts = ExecOptions { max_rows: Some(3), ..Default::default() };
+        let r = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            s.execute(databrain_connector_core::Statement::internal(many), opts).await.unwrap().collect().await
+        })
+        .await
+        .expect("not read to its end")
+        .unwrap();
+        assert_eq!(r.num_rows(), 3);
+        assert!(gone("limitedread").await, "the limited read still runs on the server");
+        // The row limit on a write: it runs to its end.
+        s.execute(databrain_connector_core::Statement::internal("MATCH (n:DbStop) DELETE n"), ExecOptions::default()).await.unwrap().collect().await.unwrap();
+        let opts = ExecOptions { max_rows: Some(2), ..Default::default() };
+        let w = s
+            .execute(databrain_connector_core::Statement::internal("UNWIND range(1, 50) AS i CREATE (n:DbStop {i: i}) RETURN n.i AS i"), opts)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(w.num_rows(), 2);
+        assert!(w.notices.iter().any(|n| n.contains("ran to its end")), "{:?}", w.notices);
+        let n = s
+            .execute(databrain_connector_core::Statement::internal("MATCH (n:DbStop) RETURN count(n) AS c"), ExecOptions::default())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let c = databrain_connector_core::arrow::util::display::ArrayFormatter::try_new(n.batches[0].column(0).as_ref(), &Default::default())
+            .unwrap()
+            .value(0)
+            .to_string();
+        assert_eq!(c, "50", "every node was created");
+        s.execute(databrain_connector_core::Statement::internal("MATCH (n:DbStop) DELETE n"), ExecOptions::default()).await.unwrap().collect().await.unwrap();
+    }
+
     /// Live: DATABRAIN_NEO4J_URI=neo4j://localhost:7687 DATABRAIN_NEO4J_PASSWORD=… cargo test -p databrain-connector-neo4j -- --nocapture
     #[ignore = "live: needs DATABRAIN_NEO4J_URI (cargo test -- --ignored)"]
     #[tokio::test]
@@ -568,7 +918,7 @@ mod tests {
         let q = |t: &str| {
             let t = t.to_string();
             let s = &s;
-            async move { s.execute(&t, ExecOptions::default()).await.unwrap().collect().await }
+            async move { s.execute(databrain_connector_core::Statement::internal(&t), ExecOptions::default()).await.unwrap().collect().await }
         };
         q("MATCH (n:DbTest) DETACH DELETE n").await.unwrap();
         q("CREATE (:DbTest {name: 'An', age: 30})-[:KNOWS {since: date('2020-01-02')}]->(:DbTest {name: 'Binh', age: 41})").await.unwrap();

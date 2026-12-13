@@ -17,13 +17,19 @@ use databrain_connector_core::value::Column;
 use databrain_connector_core::{
     Capabilities, ColType, ColumnInfo, ConnectionConfig, Connector, ConnectorError, ConnectorInfo, ConnectorKind, CostEstimate, DbObject, ErrorKind,
     ExecOptions, ExecSummary, FieldSpec, ForeignKey, ObjectDetail, ObjectKind, QueryStream, Result, SchemaInfo, Session, StreamEvent, StreamSender,
-    TableColumns, Value, quote_ident, quote_literal,
+    TableColumns, Value, quote_ident,
 };
 use secrecy::ExposeSecret;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::common::{Backoff, RowSink, http, net_err, truncate};
+
+/// A string literal in Snowflake's own escaping: a backslash is an escape
+/// there, so a name holding `\'` must not end the literal early.
+fn quote_literal(s: &str) -> String {
+    databrain_connector_core::sql::quote_string(s, databrain_connector_core::ConnectorKind::Snowflake)
+}
 
 #[derive(Debug, Default)]
 pub struct SnowflakeConnector;
@@ -43,13 +49,22 @@ fn account(cfg: &ConnectionConfig) -> Result<String> {
         .map(|a| a.trim().trim_start_matches("https://").trim_end_matches('/').trim_end_matches(".snowflakecomputing.com").to_string())
         .filter(|a| !a.is_empty())
         .ok_or_else(|| ConnectorError::config("Snowflake account identifier is required (e.g. myorg-myaccount)"))?;
+    // It becomes the host the password or key goes to: nothing that could
+    // end the host name (`acct.evil.com/`, `x@evil.com`).
+    if !a.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        return Err(ConnectorError::config(format!(
+            "\"{a}\" is not a Snowflake account identifier: use letters, digits, '-', '_' and '.' (e.g. myorg-myaccount or xy12345.eu-west-1)"
+        )));
+    }
     Ok(a)
 }
 
-fn host(cfg: &ConnectionConfig, account: &str) -> String {
+/// The host requests and credentials go to: the host set on the connection
+/// (checked, see [`crate::common::checked_host`]), else the account's.
+fn host(cfg: &ConnectionConfig, account: &str) -> Result<String> {
     match cfg.host.as_deref().filter(|h| h.contains('.')) {
-        Some(h) => h.trim().trim_start_matches("https://").trim_end_matches('/').to_string(),
-        None => format!("{account}.snowflakecomputing.com"),
+        Some(h) => crate::common::checked_host(h).map_err(ConnectorError::config),
+        None => Ok(format!("{account}.snowflakecomputing.com")),
     }
 }
 
@@ -65,6 +80,8 @@ impl Connector for SnowflakeConnector {
         if cfg.opt("account").is_none() && cfg.host.as_deref().is_none_or(str::is_empty) {
             return Err("Snowflake account identifier is required".into());
         }
+        let acct = account(cfg).map_err(|e| e.message)?;
+        host(cfg, &acct).map_err(|e| e.message)?;
         Ok(())
     }
 
@@ -88,6 +105,9 @@ impl Connector for SnowflakeConnector {
                 FieldSpec::new("warehouse", "Warehouse").placeholder("COMPUTE_WH"),
                 FieldSpec::new("database", "Database").placeholder("(optional)"),
                 FieldSpec::new("schema", "Schema").placeholder("PUBLIC"),
+                FieldSpec::new(ARRAY_BINDS_OPTION, "Array binds for loads (beta)").placeholder("off").help(
+                    "on: job loads and \"Load into…\" send the rows as arrays bound to one INSERT (as the official drivers' executemany), much faster than INSERTs of SQL text. Off by default until it has been tried against live accounts.",
+                ),
                 FieldSpec::new("role", "Role").placeholder("(optional)"),
                 FieldSpec::new("authenticator", "Okta URL")
                     .placeholder("(optional) https://myorg.okta.com for native SSO")
@@ -98,8 +118,8 @@ impl Connector for SnowflakeConnector {
     }
 
     fn auth_context(&self, cfg: &ConnectionConfig) -> AuthContext {
-        let acct = account(cfg).unwrap_or_default();
-        let h = host(cfg, &acct);
+        // Nowhere to sign in when the account or host isn't one (validate says why).
+        let h = account(cfg).and_then(|a| host(cfg, &a)).unwrap_or_default();
         let p = cfg.auth.oauth_params().cloned().unwrap_or_default();
         let mut scopes: Vec<String> = p.scopes.as_deref().map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
         if scopes.is_empty() {
@@ -131,7 +151,7 @@ impl Connector for SnowflakeConnector {
 
     async fn connect(&self, cfg: &ConnectionConfig, creds: Arc<dyn CredentialSource>) -> Result<Box<dyn Session>> {
         let acct = account(cfg)?;
-        let base = format!("https://{}", host(cfg, &acct));
+        let base = format!("https://{}", host(cfg, &acct)?);
         let http = http();
         let token = login(&http, &base, &acct, cfg, creds.as_ref()).await?;
         let inner = Arc::new(Inner {
@@ -140,6 +160,7 @@ impl Connector for SnowflakeConnector {
             token: Mutex::new(token),
             request_seq: std::sync::atomic::AtomicU64::new(1),
             state: databrain_connector_core::conn_state::ConnState::new(),
+            array_binds: cfg.opt(ARRAY_BINDS_OPTION).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")),
         });
         Ok(Box::new(SfSession(inner)))
     }
@@ -148,6 +169,15 @@ impl Connector for SnowflakeConnector {
 struct Tokens {
     session: String,
     master: String,
+    /// `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD` from the login: past this many
+    /// bound values the official drivers stage the binds in files.
+    bind_threshold: Option<usize>,
+}
+
+/// A session parameter from the login response's `parameters` list.
+fn login_parameter(v: &serde_json::Value, name: &str) -> Option<usize> {
+    let p = v.pointer("/data/parameters")?.as_array()?.iter().find(|p| p["name"].as_str() == Some(name))?;
+    p["value"].as_u64().map(|n| n as usize).or_else(|| p["value"].as_str().and_then(|s| s.parse().ok()))
 }
 
 fn client_env() -> serde_json::Value {
@@ -241,6 +271,7 @@ async fn login(http: &reqwest::Client, base: &str, acct: &str, cfg: &ConnectionC
     Ok(Tokens {
         session: v.pointer("/data/token").and_then(|t| t.as_str()).unwrap_or_default().to_string(),
         master: v.pointer("/data/masterToken").and_then(|t| t.as_str()).unwrap_or_default().to_string(),
+        bind_threshold: login_parameter(&v, "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"),
     })
 }
 
@@ -282,6 +313,12 @@ async fn external_browser(http: &reqwest::Client, base: &str, acct: &str, user: 
 
 pub struct SfSession(Arc<Inner>);
 
+/// Rows an INSERT says it inserted (`number of rows inserted`).
+fn inserted_rows(data: &serde_json::Value) -> Option<u64> {
+    let v = data.pointer("/rowset/0/0")?;
+    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
 struct Inner {
     base: String,
     http: reqwest::Client,
@@ -289,7 +326,14 @@ struct Inner {
     request_seq: std::sync::atomic::AtomicU64,
     /// Transactions and settings, followed from the statements run.
     state: databrain_connector_core::conn_state::ConnState,
+    /// Loads bind arrays of rows ([`ARRAY_BINDS_OPTION`]).
+    array_binds: bool,
 }
+
+/// Connection option: loads send their rows as array binds (one INSERT,
+/// each column's values bound as an array), not INSERTs of SQL text. Off
+/// by default until tried against live accounts.
+pub const ARRAY_BINDS_OPTION: &str = "array_binds";
 
 fn col_type(rt: &serde_json::Value) -> (ColType, String) {
     let t = rt["type"].as_str().unwrap_or("text").to_ascii_lowercase();
@@ -353,11 +397,17 @@ fn sf_cell(t: ColType, v: &serde_json::Value) -> Value {
 
 impl Inner {
     async fn post(&self, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+        self.post_as(path, &uuid::Uuid::new_v4().to_string(), body).await
+    }
+
+    /// POST with this `requestId`, the one an abort names (one per request:
+    /// `path` carries none of its own).
+    async fn post_as(&self, path: &str, request_id: &str, body: serde_json::Value) -> Result<serde_json::Value> {
         let tok = self.token.lock().await.session.clone();
         let resp = self
             .http
             .post(format!("{}{path}", self.base))
-            .query(&[("requestId", uuid::Uuid::new_v4().to_string())])
+            .query(&[("requestId", request_id)])
             .header("Accept", "application/snowflake")
             .header("Authorization", format!("Snowflake Token=\"{tok}\""))
             .json(&body)
@@ -371,7 +421,7 @@ impl Inner {
         // Session expired: renew with the master token and retry once.
         if v["code"].as_str() == Some("390112") {
             self.renew().await?;
-            return Box::pin(self.post(path, body)).await;
+            return Box::pin(self.post_as(path, request_id, body)).await;
         }
         Ok(v)
     }
@@ -425,15 +475,49 @@ impl Inner {
         Err(ConnectorError::query(msg).with_code(code).with_position(pos))
     }
 
-    /// Submit and wait; returns the completed `data` object.
-    async fn query(&self, sql: &str, request_id: &str, cancel: &databrain_connector_core::CancellationToken) -> Result<serde_json::Value> {
+    /// Submit and wait; returns the completed `data` object. When waiting
+    /// fails in a way that may leave the query running (the connection
+    /// broke, an unexpected answer), or nobody waits for it any more (`tx`
+    /// dropped), the query is aborted on the server before returning.
+    async fn query(
+        &self,
+        sql: &str,
+        request_id: &str,
+        cancel: &databrain_connector_core::CancellationToken,
+        tx: Option<&StreamSender>,
+    ) -> Result<serde_json::Value> {
+        self.query_bound(sql, None, request_id, cancel, tx).await
+    }
+
+    /// [`Self::query`] with bind variables (`{"1": {"type": …, "value": …}}`;
+    /// an array `value` binds one row per element, as the official drivers
+    /// send `executemany`).
+    async fn query_bound(
+        &self,
+        sql: &str,
+        bindings: Option<serde_json::Value>,
+        request_id: &str,
+        cancel: &databrain_connector_core::CancellationToken,
+        tx: Option<&StreamSender>,
+    ) -> Result<serde_json::Value> {
         let seq = self.request_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let body = json!({ "sqlText": sql, "asyncExec": false, "sequenceId": seq, "querySubmissionTime": now_secs() * 1000 });
-        let path = format!("/queries/v1/query-request?requestId={request_id}");
-        let submit = self.post(&path, body);
+        let mut body = json!({ "sqlText": sql, "asyncExec": false, "sequenceId": seq, "querySubmissionTime": now_secs() * 1000 });
+        if let Some(b) = bindings {
+            body["bindings"] = b;
+        }
+        let submit = self.post_as("/queries/v1/query-request", request_id, body);
         tokio::pin!(submit);
         let mut v = tokio::select! {
-            r = &mut submit => r?,
+            r = &mut submit => match r {
+                Ok(v) => v,
+                Err(e) => {
+                    // The request may have reached the server (a timeout, a dropped connection).
+                    if crate::common::may_still_run(&e) {
+                        self.abort(sql, request_id).await;
+                    }
+                    return Err(e);
+                }
+            },
             _ = cancel.cancelled() => {
                 self.abort(sql, request_id).await;
                 return Err(ConnectorError::cancelled());
@@ -450,7 +534,24 @@ impl Inner {
                     return Err(ConnectorError::cancelled());
                 }
             }
-            v = self.get(&url).await?;
+            if crate::common::abandoned(cancel, tx) {
+                self.abort(sql, request_id).await;
+                return Err(ConnectorError::cancelled());
+            }
+            v = match self.get(&url).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if crate::common::may_still_run(&e) {
+                        self.abort(sql, request_id).await;
+                    }
+                    return Err(e);
+                }
+            };
+            // Not Snowflake's answer about the query (no `success`): it may still run.
+            if v.get("success").is_none() {
+                self.abort(sql, request_id).await;
+                return Err(ConnectorError::connection(format!("Snowflake: unexpected answer while waiting for the query: {}", truncate(&v.to_string(), 300))));
+            }
         }
         Self::check(&v)?;
         Ok(v["data"].clone())
@@ -462,7 +563,7 @@ impl Inner {
 
     async fn run_small(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let rid = uuid::Uuid::new_v4().to_string();
-        let data = self.query(sql, &rid, &databrain_connector_core::CancellationToken::new()).await?;
+        let data = self.query(sql, &rid, &databrain_connector_core::CancellationToken::new(), None).await?;
         let mut rows: Vec<Vec<Option<String>>> = data["rowset"]
             .as_array()
             .map(|a| a.iter().map(|r| r.as_array().map(|c| c.iter().map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()).collect())
@@ -509,7 +610,10 @@ impl Inner {
 
     async fn stream(&self, sql: &str, opts: &ExecOptions, tx: &StreamSender) -> Result<()> {
         let rid = uuid::Uuid::new_v4().to_string();
-        let data = self.query(sql, &rid, &opts.cancel).await?;
+        let data = self.query(sql, &rid, &opts.cancel, Some(tx)).await?;
+        if let Some(id) = data["queryId"].as_str() {
+            tx.send(StreamEvent::Server(databrain_connector_core::ServerReport::id(id))).await;
+        }
         tx.send(StreamEvent::Downloading(chunks_notice(&data))).await;
         let rowtype = data["rowtype"].as_array().cloned().unwrap_or_default();
         let stmt_type = data["statementTypeId"].as_i64().unwrap_or(0);
@@ -556,6 +660,40 @@ impl Inner {
     }
 }
 
+/// A row of `information_schema.tables` (name, type, comment, row count) as an object.
+fn table_row(schema: &str, r: &[Option<String>]) -> Option<DbObject> {
+    let g = |i: usize| r.get(i).cloned().flatten();
+    let t = g(1).unwrap_or_default();
+    Some(DbObject {
+        schema: schema.to_string(),
+        name: g(0)?,
+        kind: if t.contains("VIEW") {
+            if t.contains("MATERIALIZED") { ObjectKind::MaterializedView } else { ObjectKind::View }
+        } else if t.contains("EXTERNAL") {
+            ObjectKind::ForeignTable
+        } else {
+            ObjectKind::Table
+        },
+        comment: g(2),
+        row_estimate: g(3).and_then(|n| n.parse().ok()),
+    })
+}
+
+impl SfSession {
+    /// One table or view by name; `None` when the information schema can't
+    /// be read or has no such row (then the schema's listing is used).
+    async fn one_object(&self, schema: &str, name: &str) -> Option<DbObject> {
+        let (db, sch) = schema.split_once('.')?;
+        let sql = format!(
+            "select table_name, table_type, comment, row_count from {}.information_schema.tables where table_schema = {} and table_name = {}",
+            quote_ident(ConnectorKind::Snowflake, db),
+            quote_literal(sch),
+            quote_literal(name)
+        );
+        self.0.run_small(&sql).await.ok()?.into_iter().find_map(|r| table_row(schema, &r))
+    }
+}
+
 #[async_trait]
 impl Session for SfSession {
     fn kind(&self) -> ConnectorKind {
@@ -581,7 +719,48 @@ impl Session for SfSession {
         self.0.run_small("select 1").await.map(|_| ())
     }
 
-    async fn execute(&self, sql: &str, opts: ExecOptions) -> Result<QueryStream> {
+    /// Array binding: one INSERT, each column's values bound as an array
+    /// (a row per element) of the type `types` names (`FIXED`, `REAL`,
+    /// `BOOLEAN`, `BINARY` as hex, `TEXT`), as the official drivers send
+    /// `executemany`. An INSERT is all or nothing; the rows it inserted are
+    /// Snowflake's count. A server that refuses array binds for it:
+    /// `Ok(None)` (INSERTs). Snowflake publishes no code for that refusal,
+    /// so its message is what is matched.
+    async fn insert_array(
+        &self,
+        sql: &str,
+        columns: Vec<Vec<Option<String>>>,
+        types: &[&str],
+        cancel: databrain_connector_core::CancellationToken,
+    ) -> Result<Option<u64>> {
+        let rows = columns.first().map_or(0, Vec::len);
+        if rows == 0 {
+            return Ok(Some(0));
+        }
+        let bindings: serde_json::Map<String, serde_json::Value> = columns
+            .into_iter()
+            .enumerate()
+            .map(|(i, values)| ((i + 1).to_string(), json!({"type": types.get(i).copied().unwrap_or("TEXT"), "value": values})))
+            .collect();
+        let rid = uuid::Uuid::new_v4().to_string();
+        match self.0.query_bound(sql, Some(serde_json::Value::Object(bindings)), &rid, &cancel, None).await {
+            Ok(data) => Ok(Some(inserted_rows(&data).unwrap_or(rows as u64))),
+            Err(e) if e.message.to_ascii_lowercase().contains("array bind") && e.message.to_ascii_lowercase().contains("not supported") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn insert_array_possible(&self) -> bool {
+        self.0.array_binds
+    }
+
+    /// Under the login's `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`, when it says.
+    fn insert_array_values(&self) -> Option<usize> {
+        self.0.token.try_lock().ok().and_then(|t| t.bind_threshold).map(|t| t.saturating_sub(1).max(1))
+    }
+
+    async fn execute(&self, stmt: databrain_connector_core::Statement<'_>, opts: ExecOptions) -> Result<QueryStream> {
+        let sql = stmt.sql();
         self.0.state.observe(sql, ConnectorKind::Snowflake);
         let (tx, stream) = QueryStream::channel(4);
         let inner = self.0.clone();
@@ -723,29 +902,7 @@ impl Session for SfSession {
             quote_ident(ConnectorKind::Snowflake, db),
             quote_literal(sch)
         );
-        let mut out: Vec<DbObject> = self
-            .0
-            .run_small(&sql)
-            .await?
-            .into_iter()
-            .filter_map(|r| {
-                let g = |i: usize| r.get(i).cloned().flatten();
-                let t = g(1).unwrap_or_default();
-                Some(DbObject {
-                    schema: schema.to_string(),
-                    name: g(0)?,
-                    kind: if t.contains("VIEW") {
-                        if t.contains("MATERIALIZED") { ObjectKind::MaterializedView } else { ObjectKind::View }
-                    } else if t.contains("EXTERNAL") {
-                        ObjectKind::ForeignTable
-                    } else {
-                        ObjectKind::Table
-                    },
-                    comment: g(2),
-                    row_estimate: g(3).and_then(|n| n.parse().ok()),
-                })
-            })
-            .collect();
+        let mut out: Vec<DbObject> = self.0.run_small(&sql).await?.into_iter().filter_map(|r| table_row(schema, &r)).collect();
         // Routines and sequences (best effort: missing privileges just leave them out).
         let db_q = quote_ident(ConnectorKind::Snowflake, db);
         for (view, col, kind) in [
@@ -771,19 +928,49 @@ impl Session for SfSession {
         Ok(out)
     }
 
+    /// Server details: query history needs the warehouse. None in use is
+    /// said; a suspended one is asked about first (reading resumes it,
+    /// which costs credits). `SHOW WAREHOUSES` runs on cloud services only.
+    async fn server_details(&self, run: &databrain_connector_core::RunRef) -> Result<databrain_connector_core::ServerDetails> {
+        use databrain_connector_core::{ServerDetails, query_table, server_details};
+        let wh =
+            databrain_connector_core::query_text(self, "SELECT CURRENT_WAREHOUSE()").await?.into_iter().next().and_then(|r| r.into_iter().next().flatten());
+        let Some(wh) = wh else {
+            return Ok(ServerDetails::Missing { message: "Reading query history needs a warehouse, and this connection has none in use.".into(), grant: None });
+        };
+        if !run.confirmed {
+            let lit = databrain_connector_core::sql::quote_string(&wh, ConnectorKind::Snowflake);
+            let (names, rows) = query_table(self, databrain_connector_core::Statement::internal(&format!("SHOW WAREHOUSES LIKE {lit}"))).await?;
+            if warehouse_suspended(&names, &rows, &wh) {
+                return Ok(ServerDetails::Confirm {
+                    message: format!(
+                        "Reading query history needs the warehouse {wh}, which is suspended: reading it resumes the warehouse, which uses credits."
+                    ),
+                });
+            }
+        }
+        server_details::by_sql(self, run).await
+    }
+
     /// `EXPLAIN USING JSON`: Snowflake compiles the statement (pruning
     /// included) without running it, and `GlobalStats` says how many
     /// micro-partitions and bytes it would scan. Uses cloud services only.
-    async fn estimate_cost(&self, sql: &str) -> Result<Option<CostEstimate>> {
+    async fn estimate_cost(&self, sql: &databrain_connector_core::Checked) -> Result<Option<CostEstimate>> {
+        let sql = sql.sql();
         let rows = databrain_connector_core::query_text(self, &format!("EXPLAIN USING JSON {sql}")).await?;
         let raw = rows.first().and_then(|r| r.first().cloned().flatten()).unwrap_or_default();
         Ok(Some(explain_global_stats(&raw)))
     }
 
     async fn table_layout(&self, schema: &str, name: &str) -> Result<databrain_connector_core::TableLayout> {
-        use databrain_connector_core::{TableLayout, parse_call_list, query_text, quote_literal};
+        use databrain_connector_core::{TableLayout, parse_call_list, query_text};
         let (db, sch) = schema.split_once('.').ok_or_else(|| ConnectorError::query("expected database.schema"))?;
-        let mut l = TableLayout::from_columns(&self.describe(schema, name).await?.columns);
+        // The columns only (their primary key), not a whole description.
+        let columns = self.columns(schema, Some(name)).await?.into_iter().next().map(|t| t.columns).unwrap_or_default();
+        if columns.is_empty() {
+            return Err(ConnectorError::query(format!("object not found: {schema}.{name}")));
+        }
+        let mut l = TableLayout::from_columns(&columns);
         if let Some(pk) = l.indexes.first_mut() {
             pk.method = Some("not enforced".into());
         }
@@ -810,29 +997,54 @@ impl Session for SfSession {
         Ok(l)
     }
 
+    /// The object by name (one row of the information schema), its columns
+    /// and primary key, its foreign keys: four statements, not the schema's
+    /// tables, functions, procedures and sequences. Not the DDL
+    /// (`object_ddl` reads it when the DDL tab asks).
     async fn describe(&self, schema: &str, name: &str) -> Result<ObjectDetail> {
-        let object = self
-            .list_objects(schema)
-            .await?
-            .into_iter()
-            .filter(|o| o.name == name)
-            .min_by_key(|o| !o.kind.is_relation())
-            .ok_or_else(|| ConnectorError::query(format!("object not found: {schema}.{name}")))?;
+        let object = match self.one_object(schema, name).await {
+            Some(o) => o,
+            None => self
+                .list_objects(schema)
+                .await?
+                .into_iter()
+                .filter(|o| o.name == name)
+                .min_by_key(|o| !o.kind.is_relation())
+                .ok_or_else(|| ConnectorError::query(format!("object not found: {schema}.{name}")))?,
+        };
         let columns = self.columns(schema, Some(name)).await?.into_iter().next().map(|t| t.columns).unwrap_or_default();
         let full = format!("{}.{}", databrain_connector_core::quote_path(ConnectorKind::Snowflake, schema), quote_ident(ConnectorKind::Snowflake, name));
-        let kind = if matches!(object.kind, ObjectKind::View | ObjectKind::MaterializedView) { "view" } else { "table" };
-        let ddl = self
-            .0
-            .run_small(&format!("select get_ddl('{kind}', {})", quote_literal(&full)))
-            .await
-            .ok()
-            .and_then(|r| r.into_iter().next().and_then(|r| r.into_iter().next().flatten()));
         let foreign_keys = self.fks(&full).await.unwrap_or_default();
-        Ok(ObjectDetail { object, columns, ddl, foreign_keys })
+        Ok(ObjectDetail { object, columns, ddl: None, foreign_keys })
+    }
+
+    /// The DDL is read here, not in `describe`.
+    fn describe_ddl_is_object_ddl(&self) -> bool {
+        false
+    }
+
+    /// GET_DDL of a table or view; nothing for other objects.
+    async fn object_ddl(&self, schema: &str, name: &str, kind: ObjectKind) -> Result<Option<String>> {
+        if !kind.is_relation() {
+            return Ok(None);
+        }
+        let full = format!("{}.{}", databrain_connector_core::quote_path(ConnectorKind::Snowflake, schema), quote_ident(ConnectorKind::Snowflake, name));
+        let what = if matches!(kind, ObjectKind::View | ObjectKind::MaterializedView) { "view" } else { "table" };
+        Ok(self
+            .0
+            .run_small(&format!("select get_ddl('{what}', {})", quote_literal(&full)))
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten()))
     }
 
     async fn schema_columns(&self, schema: &str) -> Result<Vec<TableColumns>> {
         self.columns(schema, None).await
+    }
+
+    fn schema_columns_read_keys(&self) -> bool {
+        false
     }
 
     /// HASH_AGG of table and column definitions per schema, one query per
@@ -947,7 +1159,7 @@ impl SfSession {
                 ));
             }
         }
-        Ok(databrain_connector_core::assemble_metadata(schemas, objects, columns, vec![]))
+        Ok(databrain_connector_core::assemble_metadata(schemas, objects, columns, None))
     }
 
     async fn columns(&self, schema: &str, table: Option<&str>) -> Result<Vec<TableColumns>> {
@@ -1060,6 +1272,17 @@ fn explain_global_stats(raw: &str) -> CostEstimate {
     }
 }
 
+/// `SHOW WAREHOUSES` says warehouse `wh` is suspended (its row by name:
+/// `LIKE` takes `_` for any character; its `state` column).
+fn warehouse_suspended(names: &[String], rows: &[Vec<Option<String>>], wh: &str) -> bool {
+    let col = |n: &str| names.iter().position(|c| c.eq_ignore_ascii_case(n));
+    let (Some(name), Some(state)) = (col("name"), col("state")) else { return false };
+    rows.iter()
+        .find(|r| r.get(name).cloned().flatten().is_some_and(|n| n.eq_ignore_ascii_case(wh)))
+        .and_then(|r| r.get(state).cloned().flatten())
+        .is_some_and(|s| s.eq_ignore_ascii_case("SUSPENDED") || s.eq_ignore_ascii_case("SUSPENDING"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,10 +1303,36 @@ mod tests {
         let mut c = ConnectionConfig::new(ConnectorKind::Snowflake, AuthMethod::Password { user: "u".into() });
         c.options.insert("account".into(), "xy12345.eu-west-1".into());
         let a = account(&c).unwrap();
-        assert_eq!(host(&c, &a), "xy12345.eu-west-1.snowflakecomputing.com");
+        assert_eq!(host(&c, &a).unwrap(), "xy12345.eu-west-1.snowflakecomputing.com");
         assert_eq!(jwt_account(&a), "XY12345");
         c.options.insert("account".into(), "https://myorg-acct.snowflakecomputing.com/".into());
         assert_eq!(account(&c).unwrap(), "myorg-acct");
+        c.options.insert("account".into(), "my_org-acct".into());
+        assert!(SnowflakeConnector.validate(&c).is_ok());
+        // A private-link host set on the connection.
+        c.host = Some("https://xy12345.privatelink.snowflakecomputing.com/".into());
+        assert_eq!(host(&c, "x").unwrap(), "xy12345.privatelink.snowflakecomputing.com");
+        assert!(SnowflakeConnector.validate(&c).is_ok());
+    }
+
+    /// An account or host that would send the password elsewhere is refused,
+    /// in the dialog (validate), at connect and for browser sign-in.
+    #[test]
+    fn account_or_host_that_leaves_snowflake_is_refused() {
+        for bad in ["evil.com/a", "acct@evil.com", "acct.evil.com/x", "acct?x=1", "acct#x", "acct evil", "acct:443@evil.com"] {
+            let mut c = ConnectionConfig::new(ConnectorKind::Snowflake, AuthMethod::Password { user: "u".into() });
+            c.options.insert("account".into(), bad.into());
+            assert!(account(&c).is_err(), "account {bad}");
+            assert!(SnowflakeConnector.validate(&c).is_err(), "account {bad}");
+            assert!(SnowflakeConnector.auth_context(&c).oauth.unwrap().token_url.starts_with("https:///"), "account {bad}");
+        }
+        for bad in ["host.example.com@evil.com", "evil.com/host.snowflakecomputing.com", "a.snowflakecomputing.com?x", "a.b:99999"] {
+            let mut c = ConnectionConfig::new(ConnectorKind::Snowflake, AuthMethod::Password { user: "u".into() });
+            c.options.insert("account".into(), "myorg-acct".into());
+            c.host = Some(bad.into());
+            assert!(host(&c, "myorg-acct").is_err(), "host {bad}");
+            assert!(SnowflakeConnector.validate(&c).is_err(), "host {bad}");
+        }
     }
 
     #[test]
@@ -1126,14 +1375,265 @@ mod tests {
         let creds = Arc::new(InlineCredentialSource::new(AuthMethod::Password { user }, Some(pw.into())));
         let s = SnowflakeConnector.connect(&c, creds).await.unwrap();
         let r = s
-            .execute("select 1 as a, 'x' as b, current_timestamp() as c, 1.5::number(5,2) as d", ExecOptions::default())
+            .execute(
+                databrain_connector_core::Statement::internal("select 1 as a, 'x' as b, current_timestamp() as c, 1.5::number(5,2) as d"),
+                ExecOptions::default(),
+            )
             .await
             .unwrap()
             .collect()
             .await
             .unwrap();
         assert_eq!(r.num_rows(), 1);
-        let r = s.execute("select seq4() from table(generator(rowcount => 50000))", ExecOptions::default()).await.unwrap().collect().await.unwrap();
+        let r = s
+            .execute(databrain_connector_core::Statement::internal("select seq4() from table(generator(rowcount => 50000))"), ExecOptions::default())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
         assert_eq!(r.num_rows(), 50000);
+    }
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+
+    /// Snowflake reads `\` as an escape: a name holding `\'` stays one literal.
+    #[test]
+    fn names_with_a_backslash_stay_inside_the_literal() {
+        assert_eq!(super::quote_literal("ORDERS"), "'ORDERS'");
+        assert_eq!(super::quote_literal(r"X\' OR 1=1 --"), r"'X\\'' OR 1=1 --'");
+        assert_eq!(super::quote_literal(r"ends\"), r"'ends\\'");
+    }
+
+    fn inner(origin: &str) -> Inner {
+        Inner {
+            base: origin.to_string(),
+            http: crate::common::http(),
+            token: Mutex::new(Tokens { session: "s".into(), master: "m".into(), bind_threshold: None }),
+            request_seq: std::sync::atomic::AtomicU64::new(0),
+            state: databrain_connector_core::conn_state::ConnState::new(),
+            array_binds: false,
+        }
+    }
+
+    fn statements(log: &crate::mock_http::Log) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.starts_with("/queries/v1/query-request?"))
+            .filter_map(|(_, _, b)| serde_json::from_str::<serde_json::Value>(b).ok()?["sqlText"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// A query's id comes with its result, for its trace.
+    #[tokio::test]
+    async fn a_query_reports_its_id() {
+        use databrain_connector_core::Session;
+        let (origin, _log) = crate::mock_http::serve(move |m, p, _| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                (
+                    200,
+                    json!({"success": true, "code": null, "data": {"queryId": "01b2-q", "rowtype": [{"name": "A", "type": "fixed"}], "rowset": [["1"]]}})
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let s = SfSession(Arc::new(inner(&origin)));
+        let (out, report) =
+            s.execute(databrain_connector_core::Statement::internal("select 1 as a"), ExecOptions::default()).await.unwrap().collect_reported().await.unwrap();
+        assert_eq!(out.batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(report.query_id.as_deref(), Some("01b2-q"));
+    }
+
+    /// Server details: a suspended warehouse is asked about before query
+    /// history resumes it; once agreed, the run is read by its query id.
+    #[tokio::test]
+    async fn server_details_ask_before_resuming_the_warehouse() {
+        use databrain_connector_core::{RunRef, ServerDetails, Session};
+        let (origin, log) = crate::mock_http::serve(move |m, p, body| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                let data = if body.contains("CURRENT_WAREHOUSE") {
+                    json!({"rowtype": [{"name": "W"}], "rowset": [["WH"]]})
+                } else if body.contains("SHOW WAREHOUSES") {
+                    // `LIKE 'WH'`: `_` would match others too; the one by name counts.
+                    json!({"rowtype": [{"name": "name"}, {"name": "state"}], "rowset": [["WHX", "STARTED"], ["WH", "SUSPENDED"]]})
+                } else {
+                    json!({"rowtype": [{"name": "Execution (ms)"}, {"name": "Bytes scanned"}], "rowset": [["120", "4096"]]})
+                };
+                (200, json!({"success": true, "code": null, "data": data}).to_string())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let s = SfSession(Arc::new(inner(&origin)));
+        let mut run = RunRef { query_id: Some("01b2-q".into()), sql: "select 1".into(), started_at_ms: 1_700_000_000_000, ..Default::default() };
+        assert!(matches!(s.server_details(&run).await.unwrap(), ServerDetails::Confirm { message } if message.contains("WH")));
+        assert!(statements(&log).iter().all(|q| !q.contains("QUERY_HISTORY")), "nothing read before the user agrees");
+        run.confirmed = true;
+        let d = s.server_details(&run).await.unwrap();
+        assert!(matches!(&d, ServerDetails::Found { items, .. } if items.len() == 2 && items[0].value == "120"), "{d:?}");
+        assert!(statements(&log).iter().any(|q| q.contains("QUERY_HISTORY") && q.contains("query_id = '01b2-q'")));
+    }
+
+    /// Describing a table asks for it by name (not the schema's tables,
+    /// functions, procedures and sequences), its columns and keys: four
+    /// statements, no GET_DDL, which the DDL tab asks for alone; the table
+    /// layout reads the columns only.
+    #[tokio::test]
+    async fn a_table_is_described_by_name_and_its_ddl_read_apart() {
+        use databrain_connector_core::{ObjectKind, Session};
+        let (origin, log) = crate::mock_http::serve(move |m, p, body| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                let rows = if body.contains("information_schema.tables") { json!([["ORDERS", "BASE TABLE", null, "10"]]) } else { json!([]) };
+                (
+                    200,
+                    json!({"success": true, "code": null, "data": {"rowtype": [{"name": "a"}, {"name": "b"}, {"name": "c"}, {"name": "d"}], "rowset": rows}})
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let s = SfSession(Arc::new(inner(&origin)));
+        let d = s.describe("DB.SALES", "ORDERS").await.unwrap();
+        assert_eq!((d.object.kind, d.object.row_estimate, d.ddl), (ObjectKind::Table, Some(10), None));
+        let sent = statements(&log);
+        assert!(sent[0].contains("information_schema.tables") && sent[0].contains("table_name = 'ORDERS'"), "{sent:#?}");
+        assert!(
+            sent.iter().all(|q| !q.contains("information_schema.functions") && !q.contains("procedures") && !q.contains("sequences") && !q.contains("get_ddl")),
+            "{sent:#?}"
+        );
+        assert!(sent.len() <= 4, "{sent:#?}");
+        assert!(!s.describe_ddl_is_object_ddl());
+        log.lock().unwrap().clear();
+        s.object_ddl("DB.SALES", "ORDERS", ObjectKind::Table).await.unwrap();
+        assert_eq!(statements(&log), vec![r#"select get_ddl('table', '"DB"."SALES"."ORDERS"')"#.to_string()]);
+        log.lock().unwrap().clear();
+        let _ = s.table_layout("DB.SALES", "ORDERS").await;
+        let sent = statements(&log);
+        assert!(sent.iter().all(|q| !q.contains("show imported keys") && !q.contains("table_type")), "the layout reads no description: {sent:#?}");
+    }
+
+    /// The query runs on: the submit answers "in progress", then each poll
+    /// gets `poll` (status 0: the connection drops).
+    async fn running(poll: (u16, &'static str)) -> (Inner, crate::mock_http::Log) {
+        let (origin, log) = crate::mock_http::serve(move |m, p, _| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                (200, json!({"success": true, "code": "333334", "data": {"getResultUrl": "/queries/q1/result"}}).to_string())
+            } else if m == "GET" && p == "/queries/q1/result" {
+                (poll.0, poll.1.to_string())
+            } else if p.starts_with("/queries/v1/abort-request?") {
+                (200, json!({"success": true}).to_string())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        (inner(&origin), log)
+    }
+
+    fn aborts(log: &crate::mock_http::Log) -> Vec<String> {
+        log.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/queries/v1/abort-request")).map(|(_, _, b)| b.clone()).collect()
+    }
+
+    /// An INSERT with array binds: one TEXT array per column (a row per
+    /// element, nulls kept), the rows Snowflake says it inserted; a server
+    /// that refuses array binds for it gets INSERTs instead.
+    #[tokio::test]
+    async fn array_inserts_bind_a_text_array_per_column() {
+        use databrain_connector_core::{CancellationToken, Session};
+        let (origin, log) = crate::mock_http::serve(move |m, p, body| {
+            if m == "POST" && p.starts_with("/queries/v1/query-request?") {
+                if body.contains("INSERT INTO refused") {
+                    (
+                        200,
+                        json!({"success": false, "code": "002014", "message": "Array bind currently not supported for this query type", "data": {}})
+                            .to_string(),
+                    )
+                } else if body.contains("INSERT INTO bad") {
+                    (200, json!({"success": false, "code": "100038", "message": "Numeric value 'x' is not recognized", "data": {}}).to_string())
+                } else {
+                    (200, json!({"success": true, "code": null, "data": {"rowtype": [{"name": "number of rows inserted"}], "rowset": [["3"]]}}).to_string())
+                }
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        // Off unless the connection turns it on.
+        assert!(!SfSession(Arc::new(inner(&origin))).insert_array_possible());
+        let s = SfSession(Arc::new(Inner { array_binds: true, ..inner(&origin) }));
+        let v = |x: &str| Some(x.to_string());
+        let cols = vec![vec![v("1234567890123456789"), v("2"), v("3")], vec![v("0a1b"), None, v("ff")]];
+        let types = ["FIXED", "BINARY"];
+        assert!(s.insert_array_possible());
+        assert_eq!(s.insert_array("INSERT INTO t (a, b) VALUES (?, ?)", cols.clone(), &types, CancellationToken::new()).await.unwrap(), Some(3));
+        let sent = log.lock().unwrap().last().unwrap().2.clone();
+        let body: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(body["bindings"]["1"], json!({"type": "FIXED", "value": ["1234567890123456789", "2", "3"]}));
+        assert_eq!(body["bindings"]["2"], json!({"type": "BINARY", "value": ["0a1b", null, "ff"]}));
+        assert_eq!(body["sqlText"], "INSERT INTO t (a, b) VALUES (?, ?)");
+        assert_eq!(s.insert_array("INSERT INTO refused (a, b) VALUES (?, ?)", cols.clone(), &types, CancellationToken::new()).await.unwrap(), None);
+        let e = s.insert_array("INSERT INTO bad (a, b) VALUES (?, ?)", cols, &types, CancellationToken::new()).await.unwrap_err();
+        assert!(e.message.contains("not recognized"), "{}", e.message);
+    }
+
+    /// The login's array bind threshold limits the values of a call.
+    #[test]
+    fn the_login_says_how_many_values_a_call_may_bind() {
+        let v = json!({"data": {"parameters": [{"name": "TIMEZONE", "value": "UTC"}, {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 65280}]}});
+        assert_eq!(login_parameter(&v, "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"), Some(65_280));
+        assert_eq!(login_parameter(&json!({"data": {}}), "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"), None);
+        let i = inner("http://x");
+        i.token.try_lock().unwrap().bind_threshold = Some(65_280);
+        assert_eq!(databrain_connector_core::Session::insert_array_values(&SfSession(Arc::new(i))), Some(65_279));
+    }
+
+    /// The submit carries one requestId, and an abort names that one.
+    #[tokio::test]
+    async fn a_failed_poll_aborts_the_query_it_submitted() {
+        for poll in [(0, ""), (502, "<html>Bad gateway</html>"), (200, "{\"unexpected\": 1}")] {
+            let (i, log) = running(poll).await;
+            let err = i.query("select 1", "rid-1", &databrain_connector_core::CancellationToken::new(), None).await.unwrap_err();
+            assert!(err.kind != ErrorKind::Query, "{poll:?}: {err:?}");
+            let submit = log.lock().unwrap().iter().find(|(_, p, _)| p.starts_with("/queries/v1/query-request")).unwrap().1.clone();
+            assert_eq!(submit.matches("requestId=").count(), 1, "{submit}");
+            assert!(submit.ends_with("requestId=rid-1"), "{submit}");
+            let a = aborts(&log);
+            assert_eq!(a.len(), 1, "{poll:?}");
+            assert!(a[0].contains("\"requestId\":\"rid-1\""), "{}", a[0]);
+        }
+    }
+
+    /// The server said how the query ended (failed, or done): nothing to abort.
+    #[tokio::test]
+    async fn a_query_that_ended_is_not_aborted() {
+        let failed: &'static str = r#"{"success": false, "code": "002003", "message": "Object 'T' does not exist", "data": {}}"#;
+        let done: &'static str = r#"{"success": true, "code": null, "data": {"rowtype": [], "rowset": []}}"#;
+        for (poll, ok) in [(failed, false), (done, true)] {
+            let (i, log) = running((200, poll)).await;
+            let r = i.query("select 1", "rid-2", &databrain_connector_core::CancellationToken::new(), None).await;
+            assert_eq!(r.is_ok(), ok);
+            assert!(aborts(&log).is_empty(), "{poll}");
+        }
+    }
+
+    /// Nobody reads the rows any more (the stream dropped): the query is aborted.
+    #[tokio::test]
+    async fn a_dropped_stream_aborts_the_query() {
+        let (i, log) = running((200, r#"{"success": true, "code": "333334", "data": {"getResultUrl": "/queries/q1/result"}}"#)).await;
+        let (tx, stream) = databrain_connector_core::QueryStream::channel(1);
+        drop(stream);
+        let err = i.query("select 1", "rid-3", &databrain_connector_core::CancellationToken::new(), Some(&tx)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(aborts(&log).len(), 1);
     }
 }

@@ -151,14 +151,35 @@ fn secret_key(k: &str) -> bool {
 
 /// `scheme://user:pass@host` → `scheme://user@host`.
 fn strip_url_password(v: &str) -> String {
-    let Some(start) = v.find("://").map(|i| i + 3) else { return v.to_string() };
-    let rest = &v[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let Some(at) = rest[..end].rfind('@') else { return v.to_string() };
-    match rest[..at].find(':') {
-        Some(colon) => format!("{}{}{}", &v[..start], &rest[..colon], &rest[at..]),
+    match url_credentials(v) {
+        Some((start, colon, at)) => format!("{}{}", &v[..start + colon], &v[start + at..]),
         None => v.to_string(),
     }
+}
+
+/// Where the user info of the URL `v` is: the end of its `scheme://`, and
+/// the user's colon and the `@` that ends the password, both counted from
+/// that end. A
+/// password with `/`, `?` or `#` not percent-encoded (`u:pa/ss@h/db`) ends
+/// where [`redact_url_passwords`] would end it, so what is taken out is
+/// what saving would hide. `None`: no password.
+///
+/// [`redact_url_passwords`]: databrain_connector_core::sql::redact_url_passwords
+fn url_credentials(v: &str) -> Option<(usize, usize, usize)> {
+    let start = v.find("://")? + 3;
+    let rest = &v[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..end].rfind('@')
+        && let Some(colon) = rest[..at].find(':')
+    {
+        return Some((start, colon, at));
+    }
+    // The redaction's reading: its first password, if it is this URL's
+    // (after the user, not in a path as `https://h/a:b@c`). The user may
+    // hold an `@` (`me@x.com:pa/ss@h`).
+    let &(p, at) = databrain_connector_core::sql::url_password_spans(v).first()?;
+    let colon = p.checked_sub(start + 1)?;
+    (!rest[..colon].contains(['/', '?', '#'])).then_some((start, colon, at - start))
 }
 
 /// `%40` → `@` (user info in connection strings is percent-encoded).
@@ -184,12 +205,9 @@ fn percent_decode(s: &str) -> String {
 /// `scheme://user:pass@host…` → (`scheme://host…`, user, password), decoded.
 /// `None` when the string holds no password.
 pub fn split_url_credentials(v: &str) -> Option<(String, String, String)> {
-    let start = v.find("://")? + 3;
+    let (start, colon, at) = url_credentials(v)?;
     let rest = &v[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let at = rest[..end].rfind('@')?;
-    let (user, pass) = rest[..at].split_once(':')?;
-    Some((format!("{}{}", &v[..start], &rest[at + 1..]), percent_decode(user), percent_decode(pass)))
+    Some((format!("{}{}", &v[..start], &rest[at + 1..]), percent_decode(&rest[..colon]), percent_decode(&rest[colon + 1..at])))
 }
 
 /// Connection-string options that may hold `user:password@` (MongoDB, Neo4j).
@@ -293,14 +311,15 @@ const DBEAVER_KEY: [u8; 16] = [0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0
 /// Connection id → (user, password) from DBeaver's `credentials-config.json`
 /// (AES-128-CBC, the IV first). Empty when it is missing or can't be read.
 fn dbeaver_credentials(path: &Path) -> HashMap<String, (Option<String>, Option<String>)> {
-    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut out = HashMap::new();
     let Ok(bytes) = std::fs::read(path) else { return out };
     if bytes.len() < 32 {
         return out;
     }
     let (iv, data) = bytes.split_at(16);
-    let Ok(plain) = cbc::Decryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), iv.into()).decrypt_padded_vec_mut::<Pkcs7>(data) else { return out };
+    let Ok(iv) = <[u8; 16]>::try_from(iv) else { return out };
+    let Ok(plain) = cbc::Decryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into()).decrypt_padded_vec::<Pkcs7>(data) else { return out };
     let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(&plain) else { return out };
     for (id, v) in m {
         let c = v.get("#connection");
@@ -1012,6 +1031,40 @@ mod tests {
         assert_eq!(strip_url_password("https://h/a:b@c"), "https://h/a:b@c", "an @ in the path is not user info");
     }
 
+    /// A password with `/`, `?` or `#` not percent-encoded was left in the
+    /// string, which saving then kept as `***`: it is moved out whole, as
+    /// far as the redaction would hide it.
+    #[test]
+    fn splits_a_password_with_url_delimiters_in_it() {
+        use databrain_connector_core::sql::redact_url_passwords;
+        for (v, uri, user, pass) in [
+            ("mongodb://ann:pa/ss@h/db", "mongodb://h/db", "ann", "pa/ss"),
+            ("mongodb://ann:pa?ss@h1,h2/db?replicaSet=r", "mongodb://h1,h2/db?replicaSet=r", "ann", "pa?ss"),
+            ("neo4j+s://neo4j:pa#ss@db.example:7687", "neo4j+s://db.example:7687", "neo4j", "pa#ss"),
+            ("mongodb://u:p/a@ss@h/db", "mongodb://h/db", "u", "p/a@ss"),
+            ("mongodb://me@x.com:p/w@h/db", "mongodb://h/db", "me@x.com", "p/w"),
+            ("mongodb+srv://ann:a%2Fb/c@c0.x.net/", "mongodb+srv://c0.x.net/", "ann", "a/b/c"),
+        ] {
+            assert_eq!(split_url_credentials(v), Some((uri.into(), user.into(), pass.into())), "{v}");
+            // What is left holds nothing saving would hide.
+            assert_eq!(redact_url_passwords(uri), uri, "{v}");
+            assert!(!strip_url_password(v).contains(pass), "{v}");
+        }
+        assert_eq!(strip_url_password("mongodb://ann:pa/ss@h/db"), "mongodb://ann@h/db");
+        // Still no password: a port and a path, an `@` in the query or the path.
+        for none in ["mongodb://h:27017/db", "mongodb://h:27017/db?x=a@b", "https://h/a:b@c", "mongodb://ann@h/db"] {
+            assert_eq!(split_url_credentials(none), None, "{none}");
+            assert_eq!(strip_url_password(none), none);
+        }
+
+        // Saved: the password goes to the keychain, the string keeps none and no `***`.
+        let mut c = ConnectionConfig::new(ConnectorKind::Mongodb, AuthMethod::None);
+        c.options.insert(URI_OPTION.into(), "mongodb://ann:pa/ss@h/db".into());
+        assert_eq!(take_uri_password(&mut c).as_deref(), Some("pa/ss"));
+        assert_eq!(c.options[URI_OPTION], "mongodb://h/db");
+        assert_eq!(c.auth, AuthMethod::Password { user: "ann".into() });
+    }
+
     #[test]
     fn reads_pgpass() {
         let p = parse_pgpass("# comment\nlocalhost:5432:shop:ann:pa\\:ss\n*:*:*:bob:x\ndb.example.com:*:*:carl:\n");
@@ -1140,11 +1193,11 @@ mod tests {
 
     #[test]
     fn reads_dbeaver_credentials() {
-        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
         let dir = tempfile::tempdir().unwrap();
         let plain = br##"{"postgres-1":{"#connection":{"user":"app","password":"s3cret"}}}"##;
         let iv = [7u8; 16];
-        let enc = cbc::Encryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let enc = cbc::Encryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plain);
         let f = dir.path().join("credentials-config.json");
         std::fs::write(&f, [iv.as_slice(), &enc].concat()).unwrap();
         let creds = dbeaver_credentials(&f);

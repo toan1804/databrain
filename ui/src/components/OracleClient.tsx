@@ -4,6 +4,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, isTauri, onOracleInstall, toError } from "../lib/api";
 import type { OracleAgentInfo, OracleClientStatus, OracleInstallProgress } from "../lib/types";
+import { isInstantClient } from "../lib/oracle";
 import { formatBytes } from "../lib/util";
 import { useStore } from "../store";
 import { Modal } from "./ui";
@@ -81,12 +82,14 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
       <div className="flex items-start gap-2">
         <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warning" />
         <div className="min-w-0 flex-1">
-          <div className="font-medium">Oracle Instant Client is required</div>
+          <div className="font-medium">{st.broken ? "Oracle Instant Client doesn't load" : "Oracle Instant Client is required"}</div>
           {!compact && (
             <div className="text-[12px] text-muted">
-              {st.found
-                ? `Oracle connections use Oracle's client library. One is in ${st.found}; DataBrain loads it only if you choose it (its code runs inside the app).`
-                : `Oracle connections use Oracle's client library. It was not found on this computer${st.lib_dir ? ` (checked ${st.lib_dir})` : ""}.`}
+              {st.broken
+                ? <span className="whitespace-pre-wrap break-words">{st.message}</span>
+                : st.found
+                  ? `Oracle connections use Oracle's client library. One is in ${st.found}; DataBrain loads it only if you choose it (its code runs inside the app).`
+                  : `Oracle connections use Oracle's client library. It was not found on this computer${st.lib_dir ? ` (checked ${st.lib_dir})` : ""}.`}
             </div>
           )}
         </div>
@@ -101,7 +104,7 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
             <FolderOpen size={12} /> Use the one found
           </button>
         )}
-        {st.platform.auto_install && (
+        {st.platform.auto_install && !st.broken && (
           <button className="btn-primary py-1" onClick={() => void install()} disabled={!!busy}>
             {busy === "install" ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
             Install Instant Client
@@ -116,12 +119,14 @@ export function OracleClientPanel({ libDir, onUseDir, compact }: { libDir?: stri
           </button>
         )}
       </div>
-      <p className="text-[11px] text-muted">
-        {st.platform.auto_install
-          ? "Downloads Oracle's Basic package (~85–145 MB), checks it against the SHA-256 Oracle publishes, and installs it into DataBrain's app-data folder."
-          : "Download the Basic package for your system and choose its folder."}
-        {st.platform.note ? ` ${st.platform.note}` : ""} By installing you accept Oracle's license terms for Instant Client.
-      </p>
+      {!st.broken && (
+        <p className="text-[11px] text-muted">
+          {st.platform.auto_install
+            ? "Downloads Oracle's Basic package (~85–145 MB), checks it against the SHA-256 Oracle publishes, and installs it into DataBrain's app-data folder."
+            : "Download the Basic package for your system and choose its folder."}
+          {st.platform.note ? ` ${st.platform.note}` : ""} By installing you accept Oracle's license terms for Instant Client.
+        </p>
+      )}
     </div>
   );
 }
@@ -173,11 +178,12 @@ function InstallProgressBar({ p, onCancel }: { p: OracleInstallProgress | null; 
 /** App-wide prompt (opened at startup or after a DPI-1047 connect error). */
 export function OracleClientDialog() {
   const open = useStore((s) => s.oracleClientPrompt);
-  const close = () => useStore.setState({ oracleClientPrompt: false });
+  const dir = useStore((s) => s.oracleClientPromptDir);
+  const close = () => useStore.setState({ oracleClientPrompt: false, oracleClientPromptDir: null });
   if (!open) return null;
   return (
     <Modal title="Oracle Instant Client" onClose={close} width={520} footer={<button className="btn-ghost" onClick={close}>Close</button>}>
-      <OracleClientPanel />
+      <OracleClientPanel libDir={dir} />
     </Modal>
   );
 }
@@ -186,20 +192,23 @@ export function OracleClientDialog() {
 export async function checkOracleClientAtStartup() {
   const st = useStore.getState();
   // Only connections using the Instant Client driver need it (thin is the default).
-  const thick = st.connections.filter((c) => c.config.kind === "oracle" && c.config.options?.driver === "instant_client");
+  const thick = st.connections.filter((c) => c.config.kind === "oracle" && isInstantClient(c.config.options?.driver));
   if (!isTauri() || thick.length === 0) return;
   try {
     const dir = thick.map((c) => c.config.options?.client_lib_dir).find(Boolean) ?? null;
     const r = await api.oracleClientStatus(dir);
-    if (!r.installed) useStore.setState({ oracleClientPrompt: true });
+    // The folder checked is the one the prompt shows (a connection's own is tried before the default).
+    if (!r.installed) useStore.setState({ oracleClientPrompt: true, oracleClientPromptDir: dir });
   } catch {
     /* Oracle not enabled in this build */
   }
 }
 
-/** Thin driver: downloaded on first use; where the network blocks that,
- *  download the file another way and install it from disk here. */
-export function OracleAgentPanel() {
+/** The thin driver's go-ora helper: downloaded on first use; where the network
+ *  blocks that, download the file another way and install it from disk here.
+ *  `chosen`: the connection uses it; else only a server that requires native
+ *  network encryption would. */
+export function OracleAgentPanel({ chosen }: { chosen: boolean }) {
   const toast = useStore((s) => s.toast);
   const [info, setInfo] = useState<OracleAgentInfo | null>(null);
   const [busy, setBusy] = useState(false);
@@ -214,7 +223,7 @@ export function OracleAgentPanel() {
     setBusy(true);
     try {
       setInfo(await api.oracleAgentInstallFile(picked));
-      toast("Oracle thin driver installed", "success");
+      toast("Oracle go-ora helper installed", "success");
     } catch (e) {
       toast(toError(e).message, "error");
     } finally {
@@ -227,7 +236,11 @@ export function OracleAgentPanel() {
       <div className="flex items-center gap-2">
         {info.installed ? <CheckCircle2 size={14} className="shrink-0 text-success" /> : <Download size={14} className="shrink-0 text-muted" />}
         <span className="min-w-0 flex-1">
-          {info.installed ? `Thin driver ${info.release} is installed.` : `Thin driver ${info.release} is downloaded on the first connection (about 5 MB).`}
+          {info.installed
+            ? `The go-ora helper ${info.release} is installed.`
+            : chosen
+              ? `The go-ora helper ${info.release} is downloaded on the first connection (about 5 MB).`
+              : `A server that requires native network encryption is connected by the go-ora helper ${info.release}, downloaded the first time (about 5 MB).`}
         </span>
         <button type="button" className="btn-ghost shrink-0 py-0.5 text-[11.5px]" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           {info.installed ? "Install another copy…" : "Download blocked?"}

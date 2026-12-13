@@ -11,20 +11,22 @@ test.describe("explorer", () => {
     await expect(tree.filter({ hasText: /^orders/ })).toBeVisible();
     await expect(tree.filter({ hasText: /^customers/ })).toBeVisible();
     await expect(tree.filter({ hasText: /revenue_by_day/ })).toBeVisible();
-    expect(await calls(page, "list_objects")).toContainEqual({ id: "conn-shop", schema: "public" });
+    // The user's: opened on a click, not listed ahead of time.
+    expect(await calls(page, "list_objects")).toContainEqual({ id: "conn-shop", schema: "public", background: false });
 
     // A table opens to its columns (described on demand).
     await tree.filter({ hasText: /^orders/ }).click();
     await expect(tree.filter({ hasText: "customer_id" })).toBeVisible();
     await expect(tree.filter({ hasText: "amount" })).toBeVisible();
-    expect(await calls(page, "describe_object")).toContainEqual({ id: "conn-shop", schema: "public", name: "orders" });
+    // Not fresh: a description made a moment ago (by the tab opening it) is reused.
+    expect(await calls(page, "describe_object")).toContainEqual({ id: "conn-shop", schema: "public", name: "orders", fresh: false });
   });
 
   test("a schema's context menu opens its ER diagram", async ({ page }) => {
     await openApp(
       page,
       backend({
-        schema_tables: [
+        schema_tables: { offline: null, stale: false, tables: [
           { table: "customers", columns: [{ name: "id", data_type: "integer", nullable: false, is_primary_key: true }], foreign_keys: [] },
           {
             table: "orders",
@@ -34,7 +36,7 @@ test.describe("explorer", () => {
             ],
             foreign_keys: [{ columns: ["customer_id"], ref_schema: "public", ref_table: "customers", ref_columns: ["id"] }],
           },
-        ],
+        ] },
       }),
     );
     await page.getByRole("treeitem").filter({ hasText: "Shop" }).first().click();
@@ -51,9 +53,22 @@ test.describe("explorer", () => {
     await page.getByRole("textbox", { name: "Filter tables" }).fill("cust");
     await expect(node("public.orders")).toHaveCount(0);
     await expect(node("public.customers")).toBeVisible();
-    await answer(page, "schema_tables", []);
+    // Offline: the cached tables, and a note saying why.
+    await page.getByRole("textbox", { name: "Filter tables" }).fill("");
+    await answer(page, "schema_tables", {
+      offline: "Connection refused by db.local:5432",
+      stale: true,
+      tables: [{ table: "customers", columns: [{ name: "id", data_type: "integer", nullable: false, is_primary_key: true }], foreign_keys: [] }],
+    });
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await expect(page.getByRole("note")).toContainText("Offline");
+    await expect(page.getByRole("note")).toContainText("Connection refused by db.local:5432");
+    await expect(node("public.customers")).toBeVisible();
+    await expect(node("public.orders")).toHaveCount(0);
+    await answer(page, "schema_tables", { offline: null, stale: false, tables: [] });
     await page.getByRole("button", { name: "Refresh" }).click();
     await expect(page.getByText("This schema has no tables.")).toBeVisible();
+    await expect(page.getByRole("note")).toHaveCount(0);
   });
 
   test("an unreachable schema shows the error", async ({ page }) => {
