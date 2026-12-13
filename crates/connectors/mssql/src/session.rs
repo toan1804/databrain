@@ -705,6 +705,11 @@ mod tests {
     use databrain_connector_core::Connector;
     use std::time::Duration;
 
+    /// The live tests that create, change and drop logins run one at a time:
+    /// run together, SQL Server may pick one's change of `sys.server_principals`
+    /// as a deadlock victim (1205).
+    static LOGINS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Live: a SQL Server login changes its own password (with its current
     /// one): the new one signs in, the old one no longer does.
     #[ignore = "live: needs DATABRAIN_MSSQL_HOST (cargo test -- --ignored)"]
@@ -727,6 +732,7 @@ mod tests {
                 MssqlConnector.connect(&cfg, Arc::new(InlineCredentialSource::new(AuthMethod::Password { user }, Some(secrecy::SecretString::from(pw))))).await
             }
         };
+        let _one_at_a_time = LOGINS.lock().await;
         let admin =
             connect(std::env::var("DATABRAIN_MSSQL_USER").unwrap_or_else(|_| "sa".into()), std::env::var("DATABRAIN_MSSQL_PASSWORD").unwrap_or_default())
                 .await
@@ -775,6 +781,7 @@ mod tests {
         let creds = |user: &str, pw: &str| -> Arc<dyn databrain_auth::CredentialSource> {
             Arc::new(InlineCredentialSource::new(AuthMethod::Password { user: user.into() }, Some(secrecy::SecretString::from(pw.to_string()))))
         };
+        let _one_at_a_time = LOGINS.lock().await;
         let admin_user = std::env::var("DATABRAIN_MSSQL_USER").unwrap_or_else(|_| "sa".into());
         let admin =
             MssqlConnector.connect(&cfg_for(&admin_user), creds(&admin_user, &std::env::var("DATABRAIN_MSSQL_PASSWORD").unwrap_or_default())).await.unwrap();
