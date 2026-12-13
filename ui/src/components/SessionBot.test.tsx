@@ -7,6 +7,19 @@ const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
 const { SessionBot, SLEEP_AFTER_MS } = await import("./SessionBot");
 const { BOT_KINDS, DEFAULT_BOT_LOOK } = await import("../lib/botMotion");
+const { checkPack } = await import("../lib/botPack");
+const { BotFigure } = await import("./BotCharacter");
+
+const PACK = checkPack({
+  format: "databrain-bot",
+  version: 1,
+  id: "cat",
+  name: "Whiskers",
+  svg: `<svg viewBox="0 0 100 100"><circle class="head" cx="50" cy="50" r="30" onclick="steal()"/><script>steal()</script><g class="eyes-open"><circle cx="40" cy="48" r="4"/></g></svg>`,
+  css: `.head { fill: #fb923c; animation: purr 1s infinite } @keyframes purr { to { scale: 1.05 } } .x { position: fixed }`,
+  moves: { down: "jet", floor: "hop" },
+  jetTop: 70,
+}).pack;
 
 const BRIEF: SessionBrief = {
   connection_name: "Sample shop",
@@ -309,5 +322,60 @@ describe("SessionBot", () => {
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }
+  });
+
+  it("draws a pack's character checked, with its scoped CSS in the page while it is shown", () => {
+    const { container, unmount } = render(<BotFigure kind="custom:cat" pack={PACK} mood="think" size={56} />);
+    const fig = container.querySelector(".bot-figure") as HTMLElement;
+    expect(fig.dataset.kind).toBe("custom:cat");
+    expect(fig.className).toContain("is-think");
+    expect(fig.style.getPropertyValue("--bot-jet-top")).toBe("70%");
+    const art = fig.querySelector(".bot-custom svg")!;
+    expect(art.querySelector("circle.head")).toBeTruthy();
+    expect(art.innerHTML).not.toMatch(/steal|script|onclick/);
+    const style = document.head.querySelector('style[data-bot-pack="cat"]')!;
+    expect(style.textContent).toBe('.bot-figure[data-kind="custom:cat"] .head { fill: #fb923c; animation: bp-cat-purr 1s infinite }\n@keyframes bp-cat-purr { to { scale: 1.05 } }');
+    unmount();
+    expect(document.head.querySelector('style[data-bot-pack="cat"]')).toBeNull();
+  });
+
+  it("stands Brainy in for a pack it doesn't have", () => {
+    const { container } = render(<BotFigure kind="custom:gone" mood="idle" size={56} />);
+    expect((container.querySelector(".bot-figure") as HTMLElement).dataset.kind).toBe("brainy");
+  });
+
+  it("shows the chosen pack in the corner and brings it home with the pack's moves", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ botPacks: [PACK], sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "custom:cat" } });
+    const tick = playFrames();
+    render(<SessionBot />);
+    expect(figure().dataset.kind).toBe("custom:cat");
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 500, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 200 });
+    fireEvent.pointerUp(window);
+    tick(100);
+    expect(dock().dataset.move).toBe("jet"); // the pack comes down on its jets, not a parachute
+    expect(figure().dataset.move).toBe("jet"); // and its CSS can see that on its own figure
+    tick(10_000);
+    expect(figure().dataset.move).toBeUndefined();
+  });
+
+  it("deleting the chosen pack puts the bot back to Random", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ botPacks: [PACK], sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "custom:cat" } });
+    render(<SessionBot />);
+    act(() => useStore.getState().deleteBotPack("cat"));
+    expect(useStore.getState().botPacks).toEqual([]);
+    expect(useStore.getState().sessionBotLook.character).toBe("random");
+    expect(BOT_KINDS).toContain(figure().dataset.kind);
+  });
+
+  it("Settings → Editor lists added packs with the built-in characters", async () => {
+    useStore.setState({ botPacks: [PACK] });
+    const { EditorSettings } = await import("./EditorSettings");
+    render(<EditorSettings />);
+    fireEvent.click(screen.getByRole("radio", { name: "Whiskers" }));
+    expect(useStore.getState().sessionBotLook.character).toBe("custom:cat");
   });
 });

@@ -1,5 +1,6 @@
-import { forwardRef, useId, type ComponentType, type CSSProperties, type ReactNode } from "react";
-import type { BotKind, BotMood } from "../lib/botMotion";
+import { forwardRef, useEffect, useId, type ComponentType, type CSSProperties, type ReactNode } from "react";
+import { isKind, type BotId, type BotKind, type BotMood } from "../lib/botMotion";
+import { drawPack, type BotPack } from "../lib/botPack";
 
 // The session bot's characters: inline SVG (a few KB each, no images) moved
 // by the `bot-*` rules in index.css. Every character has the same parts, so
@@ -339,31 +340,75 @@ function Dust() {
   );
 }
 
+/** Each pack's scoped CSS is one <style> in the page while any figure of it is shown. */
+const packStyles = new Map<string, { el: HTMLStyleElement; users: number }>();
+function usePackStyle(id: string, css: string) {
+  useEffect(() => {
+    let s = packStyles.get(id);
+    if (!s) {
+      const el = document.createElement("style");
+      el.dataset.botPack = id;
+      document.head.appendChild(el);
+      s = { el, users: 0 };
+      packStyles.set(id, s);
+    }
+    s.users++;
+    // textContent: the CSS is text, never markup.
+    s.el.textContent = css;
+    const held = s;
+    return () => {
+      held.users--;
+      if (held.users <= 0) {
+        held.el.remove();
+        packStyles.delete(id);
+      }
+    };
+  }, [id, css]);
+}
+
+/**
+ * A pack's drawing, checked (lib/botPack.ts drawPack: DOMPurify, prefixed
+ * ids), painted inside a box it can't draw out of (`contain: paint`).
+ */
+function PackArt({ pack }: { pack: BotPack }) {
+  const d = drawPack(pack);
+  usePackStyle(pack.id, d.css);
+  return (
+    <div className="bot-custom">
+      <svg className="bot-art" viewBox={d.viewBox} aria-hidden="true" dangerouslySetInnerHTML={{ __html: d.body }} />
+    </div>
+  );
+}
+
 /**
  * One character with its mood. `mini` draws only the character (no badge,
  * thinking dots or z's), for the card's header and the settings picker.
+ * A pack's character (`custom:<id>`) needs its `pack`; without it, Brainy
+ * stands in.
  */
-export const BotFigure = forwardRef<HTMLDivElement, { kind: BotKind; mood: BotMood; size: number; mini?: boolean; className?: string }>(function BotFigure(
-  { kind, mood, size, mini, className },
+export const BotFigure = forwardRef<HTMLDivElement, { kind: BotId; pack?: BotPack; mood: BotMood; size: number; mini?: boolean; className?: string }>(function BotFigure(
+  { kind, pack, mood, size, mini, className },
   ref,
 ) {
   // useId gives ":r1:"; ids in url(#…) keep to letters and digits.
   const u = `bot${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
-  const Art = ART[kind];
+  const custom = !isKind(kind) && pack ? pack : null;
+  const shown: BotId = isKind(kind) || custom ? kind : "brainy";
+  const Art = ART[isKind(shown) ? shown : "brainy"];
+  const style = { width: size, height: size, "--bot-size": `${size}px`, ...(custom?.jetTop != null ? { "--bot-jet-top": `${custom.jetTop}%` } : {}) } as CSSProperties;
   return (
-    <div
-      ref={ref}
-      className={`bot-figure is-${mood} ${mini ? "bot-mini" : ""} ${className ?? ""}`}
-      data-kind={kind}
-      style={{ width: size, height: size, "--bot-size": `${size}px` } as CSSProperties}
-    >
+    <div ref={ref} className={`bot-figure is-${mood} ${mini ? "bot-mini" : ""} ${className ?? ""}`} data-kind={shown} style={style}>
       {!mini && <Parachute />}
       {!mini && <Jets />}
       <div className="bot-hopper">
         <div className="bot-rig">
-          <svg className="bot-art" viewBox="0 0 100 100" aria-hidden="true">
-            <Art u={u} />
-          </svg>
+          {custom ? (
+            <PackArt pack={custom} />
+          ) : (
+            <svg className="bot-art" viewBox="0 0 100 100" aria-hidden="true">
+              <Art u={u} />
+            </svg>
+          )}
         </div>
       </div>
       {!mini && (

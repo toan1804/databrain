@@ -117,3 +117,36 @@ test("the session bot flies back on the jets under it from far along the floor",
   expect(Math.abs(back.x - home.x)).toBeLessThan(1);
   expect(Math.abs(back.y - home.y)).toBeLessThan(1);
 });
+
+test("a bot pack from the settings is drawn checked: no script runs and it can't paint over the app", async ({ page }) => {
+  const pack = {
+    format: "databrain-bot",
+    version: 1,
+    id: "cat",
+    name: "Whiskers",
+    svg: `<svg viewBox="0 0 100 100" onload="window.__pwned = 1"><script>window.__pwned = 2</script><circle class="head" cx="50" cy="50" r="30" onmouseover="window.__pwned = 3"/><foreignObject width="100" height="100"><img src="x" onerror="window.__pwned = 4"></foreignObject><circle class="huge" cx="50" cy="50" r="2000"/></svg>`,
+    css: `.head { fill: rgb(251, 146, 60) } .huge { fill: rgb(0, 128, 0); opacity: .01 } .x { position: fixed }`,
+    moves: { down: "chute", floor: "run" },
+  };
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "custom:cat", effect: "none", tips: false }, session_bot_packs: [pack] },
+      session_brief: { ...BRIEF, last_failure: null },
+    }),
+  );
+  const bot = page.getByRole("button", { name: "Session bot" });
+  const fig = bot.locator(".bot-figure");
+  await expect(fig).toHaveAttribute("data-kind", "custom:cat");
+  const head = fig.locator(".bot-custom circle.head");
+  await expect(head).toHaveCSS("fill", "rgb(251, 146, 60)");
+  await head.hover();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  expect(await fig.locator("script, foreignObject, img").count()).toBe(0);
+  await expect(fig.locator(".bot-custom")).toHaveCSS("contain", "paint");
+  // `contain: paint` cuts the huge circle at the pack's box (it would cover the app otherwise).
+  const circle = (await fig.locator(".bot-custom circle.huge").boundingBox())!;
+  expect(circle.width).toBeGreaterThan(1000);
+});

@@ -4,8 +4,24 @@
 
 export const BOT_KINDS = ["brainy", "nova", "mochi", "bolt", "dibi"] as const;
 export type BotKind = (typeof BOT_KINDS)[number];
+/** A character from a bot pack the user added (lib/botPack.ts): `custom:<pack id>`. */
+export type CustomKind = `custom:${string}`;
+export type BotId = BotKind | CustomKind;
 /** A character, or a new one each time the app starts. */
-export type BotChoice = BotKind | "random";
+export type BotChoice = BotId | "random";
+
+/** How a character comes home after a drag. */
+export interface BotMoves {
+  /** From high up: a parachute, or the jets under the bot. */
+  down: "chute" | "jet";
+  /** Along the floor near the corner. */
+  floor: "run" | "hop" | "roll";
+}
+
+/** The built-in characters' moves: Bolt comes down on its jets, Mochi hops and Nova rolls. */
+export function movesOf(kind: BotKind): BotMoves {
+  return { down: kind === "bolt" ? "jet" : "chute", floor: kind === "mochi" ? "hop" : kind === "nova" ? "roll" : "run" };
+}
 export const BOT_EFFECTS = ["sparkles", "confetti", "ripple", "none"] as const;
 export type BotEffect = (typeof BOT_EFFECTS)[number];
 
@@ -27,22 +43,29 @@ export const BOT_NAMES: Record<BotKind, { name: string; what: string }> = {
   dibi: { name: "Dibi", what: "a little database" },
 };
 
-const isKind = (v: unknown): v is BotKind => typeof v === "string" && (BOT_KINDS as readonly string[]).includes(v);
+export const isKind = (v: unknown): v is BotKind => typeof v === "string" && (BOT_KINDS as readonly string[]).includes(v);
+export const isCustomKind = (v: unknown): v is CustomKind => typeof v === "string" && /^custom:[a-z0-9][a-z0-9-]{0,31}$/.test(v);
 
 /** The saved setting, with anything unknown or missing at its default. */
 export function parseBotLook(v: unknown): BotLook {
   const o = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
   return {
-    character: o.character === "random" || isKind(o.character) ? o.character : DEFAULT_BOT_LOOK.character,
+    character: o.character === "random" || isKind(o.character) || isCustomKind(o.character) ? o.character : DEFAULT_BOT_LOOK.character,
     effect: typeof o.effect === "string" && (BOT_EFFECTS as readonly string[]).includes(o.effect) ? (o.effect as BotEffect) : DEFAULT_BOT_LOOK.effect,
     tips: typeof o.tips === "boolean" ? o.tips : DEFAULT_BOT_LOOK.tips,
   };
 }
 
-/** The character to draw: the chosen one, or one picked by `random` (0..1). */
-export function botKind(choice: BotChoice, random: number): BotKind {
-  if (choice !== "random") return choice;
-  return BOT_KINDS[Math.min(BOT_KINDS.length - 1, Math.floor(random * BOT_KINDS.length))];
+/**
+ * The character to draw: the chosen one, or one picked by `random` (0..1)
+ * among the built-in ones and the packs in `customs`. A chosen pack that was
+ * deleted counts as random.
+ */
+export function botKind(choice: BotChoice, random: number, customs: readonly CustomKind[] = []): BotId {
+  if (isKind(choice)) return choice;
+  if (choice !== "random" && customs.includes(choice)) return choice;
+  const all: BotId[] = [...BOT_KINDS, ...customs];
+  return all[Math.min(all.length - 1, Math.floor(random * all.length))];
 }
 
 export type BotMood = "idle" | "think" | "alert" | "happy" | "sleep" | "drag";
@@ -87,16 +110,18 @@ const HOME: Pt = { x: 0, y: 0 };
 
 /**
  * The way back to the corner from where the user let go: from high up
- * straight to the corner by parachute (jets for Bolt); near the floor and
- * far away on the jets under it; otherwise down to the floor and along it.
+ * straight to the corner by parachute (or jets); near the floor and far away
+ * on the jets under it; otherwise down to the floor and along it (running,
+ * hopping or rolling). `how` is a built-in character or a pack's moves.
  */
-export function returnPath(from: Pt, kind: BotKind): Leg[] {
+export function returnPath(from: Pt, how: BotKind | BotMoves): Leg[] {
+  const moves = typeof how === "string" ? movesOf(how) : how;
   const up = -from.y;
   const across = Math.abs(from.x);
   const dist = Math.hypot(from.x, from.y);
   if (dist <= 4 || (up <= 4 && across <= 4)) return [];
   if (up > CHUTE_ABOVE) {
-    const jet = kind === "bolt";
+    const jet = moves.down === "jet";
     return [
       { mode: jet ? "jet" : "chute", from, to: HOME, ms: Math.round(clamp((dist / (jet ? 260 : 120)) * 1000, 700, 3200)) },
       { mode: "land", from: HOME, to: HOME, ms: 320 },
@@ -116,7 +141,7 @@ export function returnPath(from: Pt, kind: BotKind): Leg[] {
     legs.push({ mode: "land", from: floor, to: floor, ms: 260 });
   }
   if (across > 4) {
-    const mode = kind === "mochi" ? "hop" : kind === "nova" ? "roll" : "run";
+    const mode = moves.floor;
     const speed = mode === "hop" ? 230 : mode === "roll" ? 320 : 300;
     legs.push({ mode, from: floor, to: HOME, ms: Math.round(clamp((across / speed) * 1000, 300, 2600)) });
   }

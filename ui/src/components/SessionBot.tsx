@@ -8,7 +8,8 @@ import { editorBridge } from "../editorBridge";
 import { useAi } from "../aiStore";
 import { useStore } from "../store";
 import { botGreeting, botQuestions, botTarget, shortName, tableFacts, type BotQuestion } from "../lib/sessionBot";
-import { botKind, botMood, clampDrag, legAt, returnPath, type BotEffect, type Pt } from "../lib/botMotion";
+import { botKind, botMood, clampDrag, isKind, legAt, returnPath, type BotEffect, type Pt } from "../lib/botMotion";
+import { packKind } from "../lib/botPack";
 import { BotFigure } from "./BotCharacter";
 
 /** The character's size in the corner, and its distance from the editor area's edges (px). */
@@ -141,6 +142,7 @@ export function SessionBot() {
   const enabled = useStore((s) => s.sessionBot);
   const setEnabled = useStore((s) => s.setSessionBot);
   const look = useStore((s) => s.sessionBotLook);
+  const packs = useStore((s) => s.botPacks);
   const backend = useStore((s) => s.backendAvailable);
   const tab = useStore((s) => s.tabs.find((t) => t.id === s.activeTabId));
   const connections = useStore((s) => s.connections);
@@ -170,7 +172,12 @@ export function SessionBot() {
   const asleepNow = useRef(false);
   const lastInput = useRef(Date.now());
 
-  const kind = botKind(look.character, LAUNCH_PICK);
+  const kind = botKind(
+    look.character,
+    LAUNCH_PICK,
+    packs.map((p) => packKind(p.id)),
+  );
+  const pack = isKind(kind) ? undefined : packs.find((p) => packKind(p.id) === kind);
   const connectionId = target?.connectionId ?? null;
   const sql = target?.sql ?? "";
   const editor = target?.editor ?? false;
@@ -339,12 +346,13 @@ export function SessionBot() {
       delete d.dataset.move;
       delete d.dataset.dir;
     }
+    if (figure.current) delete figure.current.dataset.move;
   };
 
   /** Back to the corner from where the user let go: by parachute (Bolt on its jets) from high up, flying on its jets from far along the floor, else a drop and a run, hop or roll. */
   const goHome = (from: Pt) => {
     settle();
-    const legs = reducedMotion() ? [] : returnPath(from, kind);
+    const legs = reducedMotion() ? [] : returnPath(from, isKind(kind) ? kind : (pack?.moves ?? "brainy"));
     if (!legs.length) {
       place({ x: 0, y: 0 });
       return;
@@ -364,6 +372,8 @@ export function SessionBot() {
       if (!d) return;
       const p = legAt(leg, t);
       d.dataset.move = leg.mode;
+      // On the figure too: a pack's CSS sees its own figure only (`:scope[data-move="run"]`).
+      if (figure.current) figure.current.dataset.move = leg.mode;
       if (leg.to.x !== leg.from.x) d.dataset.dir = leg.to.x > leg.from.x ? "right" : "left";
       d.style.setProperty("--bot-spin", `${p.spin.toFixed(1)}deg`);
       d.style.setProperty("--bot-tilt", `${p.tilt.toFixed(1)}deg`);
@@ -473,7 +483,7 @@ export function SessionBot() {
           className="bot-card absolute bottom-[84px] right-3 z-40 flex max-h-[62vh] w-[350px] flex-col overflow-hidden rounded-2xl border border-line shadow-2xl"
         >
           <div className="flex items-center gap-2.5 border-b border-line px-3 py-2">
-            <BotFigure kind={kind} mood={mood === "drag" ? "idle" : mood} size={30} mini />
+            <BotFigure kind={kind} pack={pack} mood={mood === "drag" ? "idle" : mood} size={30} mini />
             <span className="flex min-w-0 flex-col">
               <span className="truncate text-[12.5px] font-semibold">{brief?.connection_name ?? "This session"}</span>
               <span className="flex items-center gap-1.5 text-[11px] text-muted">
@@ -572,7 +582,7 @@ export function SessionBot() {
           onClick={click}
           onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}
         >
-          <BotFigure ref={figure} kind={kind} mood={mood} size={SIZE} className={hopping ? "is-hop" : ""} />
+          <BotFigure ref={figure} kind={kind} pack={pack} mood={mood} size={SIZE} className={hopping ? "is-hop" : ""} />
         </button>
       </div>
       {burst && <Burst key={burst.n} from={burst.from} effect={look.effect} onDone={endBurst} />}

@@ -453,6 +453,18 @@ textarea,
   height: 100%;
   overflow: visible;
 }
+/* A pack's drawing (lib/botPack.ts): a box a quarter bigger than the bot on
+   each side, which it can't paint out of (no covering the app). */
+.bot-rig {
+  position: relative;
+}
+.bot-custom {
+  position: absolute;
+  inset: -25%;
+  padding: 25%;
+  contain: paint;
+  pointer-events: none;
+}
 .bot-button:hover .bot-rig,
 .bot-button:focus-visible .bot-rig {
   scale: 1.1;
