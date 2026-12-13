@@ -48,7 +48,8 @@ pub fn get_job(state: &AppState, id: &str) -> Result<databrain_workspace::Job> {
 ///
 /// `job.updated_at` is the version the editor's changes are based on: a
 /// save made on an older version (the assistant or another window saved the
-/// job since) is refused with kind `conflict`. Saved as it is, it would put
+/// job since) is refused with kind `conflict`, and one of a job deleted
+/// since with kind `not_found` (saved, it would come back without its runs). Saved as it is, it would put
 /// back what the other change replaced, and SQL the assistant wrote before
 /// would come back as the user's (it differs from the assistant's current
 /// SQL, so it counts as edited).
@@ -84,8 +85,10 @@ pub fn save_job(state: &AppState, mut job: databrain_workspace::Job) -> Result<d
     }
     // Checked again as it is saved (one write transaction): a save that came
     // between the read above and this one (another window, the assistant,
-    // another process) is not overwritten.
-    let base = old.as_ref().map(|o| o.updated_at);
+    // another process) is not overwritten. A job with an id is always saved
+    // on a version: one deleted before this save (the read above found
+    // none) is refused rather than created again.
+    let base = (!job.id.is_empty()).then_some(job.updated_at);
     let name = job.name.clone();
     match state.workspace.save_job_based_on(job, base) {
         Err(databrain_workspace::Error::Conflict(_)) => Err(conflict(old.as_ref().map_or(&name, |o| &o.name))),
