@@ -204,6 +204,9 @@ mod boundary {
             // `read_view_definitions`).
             ("query.rs", ".meta_get("),
             ("query.rs", ".kn_column_names("),
+            // The session bot's brief counts approved notes per table, only
+            // for tables AiTables returns (brief.rs).
+            ("brief.rs", ".kn_notes("),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut bad = vec![];
