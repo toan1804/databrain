@@ -28,7 +28,7 @@ export interface UiSlice {
   setInlineAiCompletion: (on: boolean) => void;
   /** Vim keys in the SQL editors (Settings → Editor). */
   vimKeys: boolean;
-  /** The session bot in the corner of the editor area (setting `session_bot`, on unless turned off). */
+  /** The session bot in the corner of the editor area (setting `session_bot`, off until turned on). */
   sessionBot: boolean;
   setVimKeys: (on: boolean) => void;
   setSessionBot: (on: boolean) => void;
@@ -103,7 +103,7 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   slowQuerySeconds: DEFAULT_SLOW_QUERY_SECONDS,
   inlineAiCompletion: false,
   vimKeys: false,
-  sessionBot: true,
+  sessionBot: false,
   inlineAiProvider: null,
   testDataAi: DEFAULT_TEST_DATA_AI,
   testDataPatterns: {},

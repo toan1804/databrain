@@ -97,6 +97,24 @@ describe("SessionBot", () => {
     expect(screen.queryByRole("button", { name: "Session bot" })).toBeNull();
   });
 
+  it("is off by default, and Settings → Editor turns it on and saves the choice", async () => {
+    useStore.setState(initial, true);
+    expect(useStore.getState().sessionBot).toBe(false);
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const saved = vi.spyOn(api, "setSetting").mockResolvedValue(undefined as never);
+    const { EditorSettings } = await import("./EditorSettings");
+    try {
+      render(<EditorSettings />);
+      const box = screen.getByRole("checkbox", { name: "Show the session bot" }) as HTMLInputElement;
+      expect(box.checked).toBe(false);
+      fireEvent.click(box);
+      expect(useStore.getState().sessionBot).toBe(true);
+      expect(saved.mock.calls.filter(([k]) => k === "session_bot")).toEqual([["session_bot", true]]);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
+  });
+
   it("Hide the bot turns the setting off", async () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
     const toast = vi.spyOn(useStore.getState(), "toast");

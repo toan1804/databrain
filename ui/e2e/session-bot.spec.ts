@@ -12,9 +12,23 @@ const BRIEF: SessionBrief = {
   indexed: true,
 };
 
+test("the session bot is off until turned on", async ({ page }) => {
+  await openApp(page, backend({ session_brief: BRIEF }));
+  await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Session bot" })).toHaveCount(0);
+  expect(await calls(page, "session_brief")).toEqual([]);
+});
+
 test("the session bot shows the tab's brief after a burst, and hands a question to the assistant", async ({ page }) => {
   page.on("console", (m) => m.type() === "error" && console.log("[console]", m.text().slice(0, 300)));
-  await openApp(page, backend({ load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }], session_brief: BRIEF }));
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true },
+      session_brief: BRIEF,
+    }),
+  );
   const bot = page.getByRole("button", { name: "Session bot" });
   await expect(bot).toBeVisible();
   await expect.poll(async () => (await calls(page, "session_brief")).at(-1)).toEqual({ connectionId: "conn-shop", sql: "select * from orders" });
