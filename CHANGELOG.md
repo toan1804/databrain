@@ -12,7 +12,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Changed
 
-- Tauri updated from 2.11 to 2.13 (with its dialog, clipboard, opener and updater plugins). Building DataBrain from source now needs Rust 1.92 or newer (was 1.89).
+- Tauri updated from 2.11 to 2.13 (with its dialog, clipboard, opener and updater plugins). Building DataBrain from source now needs Rust 1.94 or newer (was 1.89): Tauri 2.13 needs 1.92 and its dialog plugin 1.94.
 
 ### Fixed
 

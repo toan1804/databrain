@@ -34,7 +34,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-    # Its ref is the Rust toolchain (`@stable`, `@nightly`, `@1.92` = the
+    # Its ref is the Rust toolchain (`@stable`, `@nightly`, `@1.94` = the
     # MSRV), not a version of the action: never "update" it.
     ignore:
       - dependency-name: dtolnay/rust-toolchain
