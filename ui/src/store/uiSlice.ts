@@ -26,6 +26,9 @@ export interface UiSlice {
   /** Inline AI suggestions while typing (off by default: it sends the SQL around the cursor to the AI provider). */
   inlineAiCompletion: boolean;
   setInlineAiCompletion: (on: boolean) => void;
+  /** Vim keys in the SQL editors (Settings → Editor). */
+  vimKeys: boolean;
+  setVimKeys: (on: boolean) => void;
   /** Provider (and model) for inline completion; null = the AI panel's. */
   inlineAiProvider: InlineAiProvider | null;
   setInlineAiProvider: (p: InlineAiProvider | null) => void;
@@ -96,6 +99,7 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   rowLimit: 1000,
   slowQuerySeconds: DEFAULT_SLOW_QUERY_SECONDS,
   inlineAiCompletion: false,
+  vimKeys: false,
   inlineAiProvider: null,
   testDataAi: DEFAULT_TEST_DATA_AI,
   testDataPatterns: {},
@@ -146,6 +150,10 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   setInlineAiCompletion: (inlineAiCompletion) => {
     set({ inlineAiCompletion });
     if (isTauri()) api.setSetting("inline_ai_completion", inlineAiCompletion).catch(() => {});
+  },
+  setVimKeys: (vimKeys) => {
+    set({ vimKeys });
+    if (isTauri()) api.setSetting("vim_keys", vimKeys).catch(() => {});
   },
   setInlineAiProvider: (inlineAiProvider) => {
     set({ inlineAiProvider });
