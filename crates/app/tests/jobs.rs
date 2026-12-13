@@ -650,7 +650,7 @@ async fn clickhouse_tsv_loads_write_what_inserts_do() {
                     n.load_mode = LoadMode::Append;
                     n.load_insert_only = insert_only;
                 });
-                let run = run_all(&st, &job).await;
+                let run = run_all_within(&st, &job, Duration::from_secs(240)).await;
                 assert_eq!(run.status, "success", "{label} {table}: {run:?}");
                 assert_eq!(step(&run, "loaded").rows, Some(250_000), "{label} {table}");
                 let log = api::job_run_log(&st, &job.id, run.id).unwrap();
@@ -680,7 +680,10 @@ async fn clickhouse_tsv_loads_write_what_inserts_do() {
 /// zone into a TIMESTAMP) goes by INSERTs.
 #[tokio::test(flavor = "multi_thread")]
 async fn duckdb_appended_loads_write_what_inserts_do() {
-    guarded(async {
+    // Six loads of 250,000 rows (three appender calls each; INSERTs the
+    // slowest): about 76 s alone, several times that while the whole
+    // workspace's tests run at once.
+    guarded_within(Duration::from_secs(900), async {
         let dir = tempfile::tempdir().unwrap();
         let st = state();
         let dst = duckdb(&st, "dst", &dir.path().join("dst.duckdb"));
