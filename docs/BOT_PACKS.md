@@ -24,12 +24,12 @@ A pack only draws and animates itself. DataBrain checks it when it is added and 
 | Field | What |
 |---|---|
 | `format`, `version` | Always `"databrain-bot"` and `1`. |
-| `id` | Lowercase letters, digits and dashes, up to 32 characters. It is made from the name when missing, and gets a number when another pack has it (`whiskers-2`). |
-| `name` | Up to 40 characters. `author` (60) and `description` (200) are optional. |
+| `id` | Lowercase letters, digits and dashes, up to 32 characters, starting with a letter or digit. Any other id is turned into one (`Mr. Cat!` becomes `mr-cat`), a missing one is made from the name, and one another pack has gets a number (`whiskers-2`). Importing a pack whose id you have offers to replace that bot. |
+| `name` | Up to 40 characters. `author` (60) and `description` (200) are optional. Longer text is cut. |
 | `svg` | One `<svg>` element, drawn in the bot's square. Its `viewBox` is used (`0 0 100 100` when missing). |
 | `css` | The animations. See below. |
 | `moves.down` | How the bot comes back from high up: `"chute"` (a parachute) or `"jet"` (the jets under it). |
-| `moves.floor` | How it crosses the floor near the corner: `"run"`, `"hop"` or `"roll"`. Far from the corner every bot flies home on its jets. |
+| `moves.floor` | How it crosses the floor near the corner: `"run"`, `"hop"` or `"roll"` (the whole drawing turns as it rolls). Far from the corner every bot flies home on its jets. |
 | `jetTop` | Where the jets sit, from the top of the square, in percent (40 to 100; 86 when missing). Put them under the feet. |
 
 A pack is at most 100 KB, and its drawing at most 1,500 elements. At most 20 packs are kept.
@@ -66,24 +66,32 @@ The moods are `is-idle`, `is-think`, `is-alert`, `is-happy`, `is-sleep`, `is-dra
 
 What the CSS can use:
 
-- **Rules:** style rules, `@keyframes`, and `@media (prefers-reduced-motion: reduce | no-preference)` or `(prefers-color-scheme: dark | light)`. Nothing else (no `@import`, `@font-face`, `@supports`).
+- **Rules:**
+  - style rules and `@keyframes` (at the top level, not inside `@media`);
+  - `@media` with one query: `(prefers-reduced-motion: reduce | no-preference)` or `(prefers-color-scheme: dark | light)`, holding style rules.
+
+  Nothing else is kept: no `@import`, `@font-face` or `@supports`, and no queries joined with `and`.
 - **Selectors:**
   - names, classes, `#ids` and combinators;
-  - `:hover`, `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`;
-  - `:nth-child(…)` and `:nth-of-type(…)` with a plain formula, and `:not(.one-class)`;
-  - `[attr]` or `[attr=value]` without quotes.
+  - `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`;
+  - `:nth-child(…)`, `:nth-last-child(…)`, `:nth-of-type(…)` and `:nth-last-of-type(…)` with a plain formula (`2n+1`, `odd`);
+  - `:not(.one-class)`;
+  - `[attr]`, or `[attr=value]` with `=`, `~=`, `|=`, `^=`, `$=` or `*=`, without quotes.
 
-  `:is()`, `:where()`, `:has()` and `:root` are not allowed.
+  `:is()`, `:where()`, `:has()`, `:root` and `:hover` are not allowed: the drawing takes no pointer events, so `:hover` would never match. Quotes are allowed only in `:scope[data-move="…"]`.
 - **Properties:**
   - transforms (`transform`, `transform-origin`, `transform-box`, `translate`, `rotate`, `scale`);
   - `opacity`, `visibility`, `display`;
-  - fill and stroke, `stop-color`, `flood-color`, `filter`, `mix-blend-mode`, `color`;
+  - `fill`, `fill-opacity`, `fill-rule`, and `stroke` with its `-width`, `-opacity`, `-dasharray`, `-dashoffset`, `-linecap`, `-linejoin` and `-miterlimit`;
+  - `paint-order`, `vector-effect`, `color`, `stop-color`, `stop-opacity`, `flood-color`, `flood-opacity`, `filter`, `mix-blend-mode`;
   - SVG geometry (`r`, `cx`, `cy`, `rx`, `ry`, `x`, `y`, `width`, `height`);
   - text (`font-size`, `font-weight`, `font-style`, `letter-spacing`, `text-anchor`, `dominant-baseline`);
   - `animation*` and `transition*`, and custom properties (`--name`).
 - **Values:** no quotes, backslashes or image functions. `url()` only as `url(#an-id-in-the-drawing)`.
 
 Keyframe names and ids get the pack's prefix in the page. The app's own keyframes (`bot-float`, `bot-blink`, …) can be used as they are.
+
+The import dialog plays every mood and move of the pack, and lists anything the check took out. What is taken out is gone from the pack DataBrain keeps, and from the file you export.
 
 ## What the drawing can't have
 

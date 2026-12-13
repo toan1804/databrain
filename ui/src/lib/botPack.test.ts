@@ -133,8 +133,13 @@ describe("scopeCss: what a stylesheet keeps", () => {
   });
 
   it("scopes each part of a selector list, and selectors that name the page (they match nothing inside)", () => {
-    const { css } = scopeCss("html, body .x, g > .c:nth-child(2n+1), .a:not(.b) [data-x=y], .e:first-child, .f:hover { opacity: 0 }", SCOPE, P);
-    expect(css).toBe(`${IN} html, ${IN} body .x, ${IN} g > .c:nth-child(2n+1), ${IN} .a:not(.b) [data-x=y], ${IN} .e:first-child, ${IN} .f:hover { opacity: 0 }`);
+    const { css } = scopeCss("html, body .x, g > .c:nth-child(2n+1), .a:not(.b) [data-x=y], .e:first-child { opacity: 0 }", SCOPE, P);
+    expect(css).toBe(`${IN} html, ${IN} body .x, ${IN} g > .c:nth-child(2n+1), ${IN} .a:not(.b) [data-x=y], ${IN} .e:first-child { opacity: 0 }`);
+    // What docs/BOT_PACKS.md lists as allowed.
+    expect(scopeCss(".a:nth-last-child(odd), .b:nth-last-of-type(3), [data-k^=x], [data-k*=y], [data-k|=z] { opacity: 0 }", SCOPE, P).removed).toEqual([]);
+    expect(scopeCss("@media (prefers-reduced-motion: reduce) and (prefers-color-scheme: dark) { .a { opacity: 0 } }", SCOPE, P).css).toBe("");
+    // :hover would never match (the drawing takes no pointer events): refused, not kept dead.
+    expect(scopeCss(".f:hover { opacity: 0 }", SCOPE, P).css).toBe("");
   });
 });
 
@@ -238,12 +243,20 @@ describe("checkPack", () => {
     const { pack, removed } = checkPack(JSON.stringify(CAT));
     expect(removed).toEqual([]);
     expect(pack).toMatchObject({ format: "databrain-bot", version: 1, id: "cat", name: "Whiskers", author: "Ann", moves: { down: "jet", floor: "hop" } });
-    expect(pack.svg).toBe(CAT.svg); // kept as written: checked again each time it is drawn
+    // Kept without what the check takes out (nothing here), and checked again each time it is drawn.
+    expect(pack.svg).toContain('<linearGradient id="fur">');
+    expect(pack.svg).toContain('<path class="tail" d="M80 60q10-10 0-20"></path>');
+    expect(pack.css).toContain(':scope.is-think .tail { animation-duration: .3s }');
+    expect(pack.css).toContain('@keyframes wag { from { rotate: -10deg } to { rotate: 10deg } }');
   });
 
-  it("lists what the check took out of the drawing and the CSS", () => {
-    const { removed } = checkPack({ ...CAT, svg: `<svg><script>x()</script><circle r="1" onclick="x()"/></svg>`, css: `@import url(x.css); .a { position: fixed }` });
+  it("lists what the check took out of the drawing and the CSS, and keeps the pack without it", () => {
+    const { pack, removed } = checkPack({ ...CAT, svg: `<svg><script>x()</script><circle r="1" onclick="x()"/></svg>`, css: `@import url(x.css); .a { position: fixed; opacity: 1 }` });
     expect(removed.join(" | ")).toMatch(/script.*onclick.*CSS: the rule @import.*CSS: position/);
+    // What an export writes: none of it.
+    expect(packFile(pack)).not.toMatch(/<script|onclick|x\(\)|@import|position/);
+    expect(pack.svg).toBe('<svg viewBox="0 0 100 100"><circle r="1"></circle></svg>');
+    expect(pack.css).toBe(".a { opacity: 1 }");
   });
 
   it("defaults the moves, clamps the jets' place, trims the name", () => {

@@ -693,6 +693,10 @@ textarea,
 .bot-dock[data-move="roll"] .nova-ball {
   transform: rotate(var(--bot-spin, 0deg));
 }
+/* A pack that rolls turns its whole drawing. */
+.bot-dock[data-move="roll"] .bot-custom > svg {
+  rotate: var(--bot-spin, 0deg);
+}
 
 /* Mochi */
 .mochi-jelly {

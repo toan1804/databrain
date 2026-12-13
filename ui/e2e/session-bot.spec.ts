@@ -238,3 +238,25 @@ test("Settings → Editor imports a bot file, previews it and makes it the sessi
   await page.waitForTimeout(400);
   await page.screenshot({ path: "test-results/bot-pack-corner.png" });
 });
+
+test("a bot pack that rolls turns its whole drawing on the way home", async ({ page }) => {
+  const pack = { ...JSON.parse(readFileSync(new URL("../../docs/examples/whiskers.databrain-bot.json", import.meta.url), "utf8")), moves: { down: "chute", floor: "roll" } };
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "custom:whiskers", effect: "none", tips: false }, session_bot_packs: [pack] },
+      session_brief: { ...BRIEF, last_failure: null },
+    }),
+  );
+  const { bot, dock, home } = { bot: page.getByRole("button", { name: "Session bot" }), dock: page.getByTestId("bot-dock"), home: (await page.getByRole("button", { name: "Session bot" }).boundingBox())! };
+  await expect(bot.locator(".bot-figure")).toHaveAttribute("data-kind", "custom:whiskers");
+  await dragBy(page, home, -240, 0);
+  await page.mouse.up();
+  await expect(dock).toHaveAttribute("data-move", "roll");
+  await page.waitForTimeout(200);
+  const turned = await bot.locator(".bot-custom > svg").evaluate((el) => getComputedStyle(el).rotate);
+  expect(turned).not.toBe("none");
+  expect(turned).not.toBe("0deg");
+  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 5000 });
+});

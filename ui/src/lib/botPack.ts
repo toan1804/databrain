@@ -336,8 +336,9 @@ const ATTR = /\[[\w-]+(?:[~|^$*]?=[\w-]+)?\]/g;
  * it (a `url(` or a quote in a selector made them disagree), and nothing
  * can look at the page around the bot (`:has()`, `:is()`, `:root`).
  */
-const SELECTOR_REST = /^[\w\s.#:>+~*-]+$/;
-const SELECTOR_PSEUDO = /:(?!(?:hover|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty)\b)[\w-]+/;
+const SELECTOR_REST = /^[\w\s.#:>+~*-]*$/;
+// (No :hover: the drawing takes no pointer events, so it would never match.)
+const SELECTOR_PSEUDO = /:(?!(?:first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty)\b)[\w-]+/;
 function plainSelector(rest: string): boolean {
   const left = rest.replace(NTH, "").replace(NOT, "").replace(ATTR, "");
   return SELECTOR_REST.test(left) && !SELECTOR_PSEUDO.test(left);
@@ -348,7 +349,7 @@ function plainSelector(rest: string): boolean {
  * (`scope`), its keyframes and `#id`s with the pack's prefix, anything not
  * allowed taken out (and listed in `removed`).
  */
-export function scopeCss(css: string, scope: string, prefix: string): { css: string; removed: string[] } {
+export function scopeCss(css: string, scope: string, prefix: string, { source = false }: { source?: boolean } = {}): { css: string; removed: string[] } {
   const removed: string[] = [];
   const src = css.replace(/\/\*[\s\S]*?(\*\/|$)/g, " ");
   if (/[\\<]/.test(src)) return { css: "", removed: ["the whole stylesheet (it has a backslash or a <)"] };
@@ -416,7 +417,9 @@ export function scopeCss(css: string, scope: string, prefix: string): { css: str
         rest = m[2];
       }
       if (!plainSelector(rest)) return null;
-      parts.push(`${inside}${state} .bot-custom > svg ${rest.replace(/#([\w-]+)/g, (_, id) => `#${prefix}${id}`)}`);
+      // `source`: the rule as the pack writes it (what is kept in the settings and exported).
+      if (source) parts.push(part.startsWith(":scope") ? `:scope${state} ${rest}` : rest);
+      else parts.push(`${inside}${state} .bot-custom > svg ${rest.replace(/#([\w-]+)/g, (_, id) => `#${prefix}${id}`)}`);
     }
     return parts.length ? parts.join(", ") : null;
   };
@@ -495,9 +498,9 @@ export function checkPack(input: string | unknown, taken: Iterable<string> = [])
   if (!name) throw new Error('The bot needs a "name".');
   if (typeof o.svg !== "string" || !o.svg.trim()) throw new Error('The bot needs a drawing ("svg").');
   const id = packId(typeof o.id === "string" ? o.id : name, taken);
-  const prefix = packPrefix(id);
-  const art = cleanSvg(o.svg, prefix);
-  const style = scopeCss(typeof o.css === "string" ? o.css : "", packScope(id), prefix);
+  // What is kept is the pack without what the check takes out: an export writes no removed <script> back.
+  const art = cleanSvg(o.svg, "");
+  const style = scopeCss(typeof o.css === "string" ? o.css : "", "", "", { source: true });
   const m = o.moves && typeof o.moves === "object" ? (o.moves as Record<string, unknown>) : {};
   const moves: BotMoves = {
     down: typeof m.down === "string" && MOVES_DOWN.has(m.down) ? (m.down as BotMoves["down"]) : "chute",
@@ -511,9 +514,9 @@ export function checkPack(input: string | unknown, taken: Iterable<string> = [])
     name,
     ...(text(o.author, 60) ? { author: text(o.author, 60) } : {}),
     ...(text(o.description, 200) ? { description: text(o.description, 200) } : {}),
-    // Kept as written (the check runs again every time it is drawn); what it took out is listed.
-    svg: o.svg,
-    css: typeof o.css === "string" ? o.css : "",
+    // The drawing and CSS without what was taken out (checked again every time they are drawn).
+    svg: `<svg viewBox="${art.viewBox}">${art.body}</svg>`,
+    css: style.css,
     moves,
     ...(jetTop != null ? { jetTop } : {}),
   };

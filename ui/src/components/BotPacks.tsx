@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Download, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, Download, ExternalLink, Trash2, Upload } from "lucide-react";
 import { api, toError } from "../lib/api";
-import { checkPack, packFile, packKind, type BotPack, type CheckedPack } from "../lib/botPack";
+import { MAX_PACKS, checkPack, packFile, packKind, type BotPack, type CheckedPack } from "../lib/botPack";
 import type { BotId, BotMood } from "../lib/botMotion";
 import { useStore } from "../store";
 import { BotFigure } from "./BotCharacter";
@@ -17,7 +17,11 @@ const MOODS: [BotMood, string][] = [
   ["drag", "Carried"],
 ];
 
-type Move = "" | "chute" | "jet" | "ignite" | "fly" | "run" | "hop" | "roll" | "land";
+type Move = "" | "chute" | "jet" | "ignite" | "fly" | "fall" | "run" | "hop" | "roll" | "land";
+
+/** The format, for people making bots (the app has no copy of the docs). */
+export const BOT_PACKS_DOC = "https://github.com/toan1804/databrain/blob/main/docs/BOT_PACKS.md";
+const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
 /** The moves a character makes on its way home, in order, with what to call them. */
 function movesFor(pack?: BotPack): [Move, string][] {
@@ -28,6 +32,7 @@ function movesFor(pack?: BotPack): [Move, string][] {
     [down, down === "jet" ? "Jets down" : "Parachute"],
     ["ignite", "Lighting the jets"],
     ["fly", "Flying"],
+    ["fall", "Falling"],
     ["land", "Landing"],
     [floor, floor === "hop" ? "Hop" : floor === "roll" ? "Roll" : "Run"],
   ];
@@ -43,7 +48,9 @@ const chip = (on: boolean) =>
 export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotPack; size?: number }) {
   const [mood, setMood] = useState<BotMood>("idle");
   const [move, setMove] = useState<Move>("");
+  /** Clicks so far (a new figure each, so the hop plays again), and whether one is playing. */
   const [hop, setHop] = useState(0);
+  const [hopping, setHopping] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   const figure = useRef<HTMLDivElement>(null);
   // The figure says its move too (packs see their own figure only).
@@ -56,7 +63,7 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
   // A hop goes up and down and a roll turns: played here, like on the way home.
   useEffect(() => {
     const s = stage.current;
-    if (!s || (move !== "hop" && move !== "roll")) return;
+    if (!s || (move !== "hop" && move !== "roll") || reducedMotion()) return;
     let t = 0;
     const timer = setInterval(() => {
       t += 1;
@@ -83,7 +90,9 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
           data-testid="bot-preview"
           style={{ "--bot-tilt": "20deg", translate: "0 var(--bot-preview-y, 0)" } as CSSProperties}
         >
-          <BotFigure key={hop} ref={figure} kind={kind} pack={pack} mood={mood} size={size} className={hop ? "is-hop" : ""} />
+          <div onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}>
+            <BotFigure key={hop} ref={figure} kind={kind} pack={pack} mood={mood} size={size} className={hopping ? "is-hop" : ""} />
+          </div>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Mood">
@@ -93,7 +102,13 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
             {label}
           </button>
         ))}
-        <button className={chip(false)} onClick={() => setHop((n) => n + 1)}>
+        <button
+          className={chip(false)}
+          onClick={() => {
+            setHop((n) => n + 1);
+            setHopping(true);
+          }}
+        >
           Click
         </button>
       </div>
@@ -127,16 +142,22 @@ export function RemovedList({ removed }: { removed: string[] }) {
   );
 }
 
-/** A pack read from a file, shown before it is added. */
-export function BotPackDialog({ checked, onClose }: { checked: CheckedPack; onClose: () => void }) {
+/**
+ * A pack read from a file, shown before it is added. `replaces`: a bot the
+ * user has with the id the file asks for (the same bot imported again);
+ * replacing it is the default, keeping both gives the new one another id.
+ */
+export function BotPackDialog({ checked, replaces, onClose }: { checked: CheckedPack; replaces?: BotPack; onClose: () => void }) {
   const [use, setUse] = useState(true);
+  const [replace, setReplace] = useState(!!replaces);
   const [error, setError] = useState<string | null>(null);
-  const { pack, removed } = checked;
+  const { removed } = checked;
+  const pack = replace && replaces ? { ...checked.pack, id: replaces.id } : checked.pack;
   const save = () => {
     try {
       useStore.getState().saveBotPack(pack);
       if (use) useStore.getState().setSessionBotLook({ character: packKind(pack.id) });
-      useStore.getState().toast(`Added ${pack.name}`, "success");
+      useStore.getState().toast(replace && replaces ? `Replaced ${replaces.name}` : `Added ${pack.name}`, "success");
       onClose();
     } catch (e) {
       setError(toError(e).message);
@@ -156,7 +177,7 @@ export function BotPackDialog({ checked, onClose }: { checked: CheckedPack; onCl
             Cancel
           </button>
           <button className="btn-primary" onClick={save}>
-            Add bot
+            {replace && replaces ? "Replace bot" : "Add bot"}
           </button>
         </>
       }
@@ -170,7 +191,17 @@ export function BotPackDialog({ checked, onClose }: { checked: CheckedPack; onCl
         </div>
         <BotPreview kind={packKind(pack.id)} pack={pack} />
         <RemovedList removed={removed} />
-        {error && <p className="text-danger">{error}</p>}
+        {replaces && (
+          <label className="flex items-center gap-2 text-[12px]">
+            <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} /> Replace the {replaces.name} you have (clear to keep
+            both)
+          </label>
+        )}
+        {error && (
+          <p className="text-danger" role="alert">
+            {error}
+          </p>
+        )}
       </div>
     </Modal>
   );
@@ -179,14 +210,20 @@ export function BotPackDialog({ checked, onClose }: { checked: CheckedPack; onCl
 /** Settings → Editor → Session bot: the packs the user added, with import, export and delete. */
 export function BotPackList() {
   const packs = useStore((s) => s.botPacks);
-  const [checked, setChecked] = useState<CheckedPack | null>(null);
+  const [checked, setChecked] = useState<{ checked: CheckedPack; replaces?: BotPack } | null>(null);
 
   const importFile = async () => {
     try {
       const path = await openDialog({ multiple: false, directory: false, filters: [{ name: "DataBrain bot", extensions: ["json"] }] });
       if (typeof path !== "string") return;
       const { text } = await api.readSqlFile(path);
-      setChecked(checkPack(text, useStore.getState().botPacks.map((p) => p.id)));
+      const { botPacks, botPackLeftovers } = useStore.getState();
+      // Ids kept for entries this version can't show are taken too: a new pack never lands on one.
+      const leftoverIds = botPackLeftovers.flatMap((v) => (v && typeof v === "object" && typeof (v as { id?: unknown }).id === "string" ? [(v as { id: string }).id] : []));
+      const wanted = checkPack(text).pack.id;
+      const replaces = botPacks.find((p) => p.id === wanted);
+      if (!replaces && botPacks.length >= MAX_PACKS) throw new Error(`you have ${MAX_PACKS} bots already: delete one first.`);
+      setChecked({ checked: checkPack(text, [...botPacks.map((p) => p.id), ...leftoverIds]), replaces });
     } catch (e) {
       useStore.getState().toast(`That bot can't be added: ${toError(e).message}`, "error");
     }
@@ -241,10 +278,13 @@ export function BotPackList() {
         </button>
       </div>
       <p className="text-[11.5px] text-muted">
-        A bot is one JSON file with its drawing (SVG) and animations (CSS); see docs/BOT_PACKS.md for the format. DataBrain checks it when you add it and
-        every time it shows it: nothing in a bot runs, loads a file or reaches the rest of the app.
+        A bot is one JSON file with its drawing (SVG) and animations (CSS). DataBrain checks it when you add it and every time it shows it: nothing in a
+        bot runs, loads a file or reaches the rest of the app.{" "}
+        <button className="inline-flex items-center gap-0.5 text-accent hover:underline" onClick={() => void api.openLink(BOT_PACKS_DOC).catch(() => {})}>
+          How to make one <ExternalLink size={10} />
+        </button>
       </p>
-      {checked && <BotPackDialog checked={checked} onClose={() => setChecked(null)} />}
+      {checked && <BotPackDialog checked={checked.checked} replaces={checked.replaces} onClose={() => setChecked(null)} />}
     </div>
   );
 }

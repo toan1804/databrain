@@ -83,22 +83,100 @@ describe("BotPackList", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("keeps both when the same bot is imported twice, and says when there are too many", async () => {
+  it("replaces a bot imported again, or keeps both when asked", async () => {
     const pack = checkPack(EXAMPLE).pack;
-    useStore.setState({ botPacks: [pack] });
+    useStore.setState({ botPacks: [{ ...pack, name: "Old whiskers" }] });
+    dialog.open.mockResolvedValue("/tmp/whiskers.json");
+    file(EXAMPLE);
+    render(<BotPackList />);
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    let add = await screen.findByRole("dialog", { name: "Add Whiskers" });
+    expect(within(add).getByRole("checkbox", { name: /Replace the Old whiskers you have/ })).toBeChecked();
+    fireEvent.click(within(add).getByRole("button", { name: "Replace bot" }));
+    expect(useStore.getState().botPacks.map((p) => [p.id, p.name])).toEqual([["whiskers", "Whiskers"]]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    add = await screen.findByRole("dialog", { name: "Add Whiskers" });
+    fireEvent.click(within(add).getByRole("checkbox", { name: /Replace the Whiskers you have/ }));
+    fireEvent.click(within(add).getByRole("button", { name: "Add bot" }));
+    expect(useStore.getState().botPacks.map((p) => p.id)).toEqual(["whiskers", "whiskers-2"]);
+  });
+
+  it("says there are too many bots before showing a new one, but still replaces one", async () => {
+    const pack = checkPack(EXAMPLE).pack;
+    useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...pack, id: `c${i}` })) });
+    dialog.open.mockResolvedValue("/tmp/whiskers.json");
+    file(EXAMPLE);
+    const toast = vi.spyOn(useStore.getState(), "toast");
+    render(<BotPackList />);
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining("you have 20 bots already: delete one first."), "error"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    act(() => useStore.setState({ botPacks: [...useStore.getState().botPacks.slice(1), pack] }));
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Add Whiskers" })).getByRole("button", { name: "Replace bot" }));
+    expect(useStore.getState().botPacks).toHaveLength(20);
+  });
+
+  it("shows a save that fails in the dialog, as an alert", async () => {
+    dialog.open.mockResolvedValue("/tmp/whiskers.json");
+    file(EXAMPLE);
+    render(<BotPackList />);
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    const add = await screen.findByRole("dialog", { name: "Add Whiskers" });
+    vi.spyOn(useStore.getState(), "saveBotPack").mockImplementation(() => {
+      throw new Error("You have 20 bots already: delete one first.");
+    });
+    fireEvent.click(within(add).getByRole("button", { name: "Add bot" }));
+    expect(within(add).getByRole("alert").textContent).toBe("You have 20 bots already: delete one first.");
+  });
+
+  it("never gives a new bot the id of an entry it can't show", async () => {
+    useStore.setState({ botPackLeftovers: [{ format: "databrain-bot", version: 2, id: "whiskers" }] });
     dialog.open.mockResolvedValue("/tmp/whiskers.json");
     file(EXAMPLE);
     render(<BotPackList />);
     fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
     fireEvent.click(within(await screen.findByRole("dialog", { name: "Add Whiskers" })).getByRole("button", { name: "Add bot" }));
-    expect(useStore.getState().botPacks.map((p) => p.id)).toEqual(["whiskers", "whiskers-2"]);
+    expect(useStore.getState().botPacks.map((p) => p.id)).toEqual(["whiskers-2"]);
+    expect(api.setSetting).toHaveBeenCalledWith("session_bot_packs", [expect.objectContaining({ id: "whiskers-2" }), { format: "databrain-bot", version: 2, id: "whiskers" }]);
+  });
 
-    act(() => useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...pack, id: `c${i}` })) }));
+  it("says when the file can't be read, and Cancel or Escape adds nothing", async () => {
+    dialog.open.mockResolvedValue("/tmp/gone.json");
+    vi.spyOn(api, "readSqlFile").mockRejectedValue({ kind: "io", message: "/tmp/gone.json: No such file" });
+    const toast = vi.spyOn(useStore.getState(), "toast");
+    render(<BotPackList />);
     fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
-    const add = await screen.findByRole("dialog", { name: "Add Whiskers" });
-    fireEvent.click(within(add).getByRole("button", { name: "Add bot" }));
-    expect(add.textContent).toContain("You have 20 bots already: delete one first.");
-    expect(useStore.getState().botPacks).toHaveLength(20);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("That bot can't be added: /tmp/gone.json: No such file", "error"));
+
+    file(EXAMPLE);
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Add Whiskers" })).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    await screen.findByRole("dialog", { name: "Add Whiskers" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useStore.getState().botPacks).toEqual([]);
+  });
+
+  it("shows a pack's name, author and description as text, never as markup", async () => {
+    dialog.open.mockResolvedValue("/tmp/x.json");
+    file(JSON.stringify({ ...JSON.parse(EXAMPLE), name: "<img src=x onerror=steal()>", author: "<b>Ann</b>", description: "<script>steal()</script>" }));
+    render(<BotPackList />);
+    fireEvent.click(screen.getByRole("button", { name: /Import a bot/ }));
+    const add = await screen.findByRole("dialog", { name: /Add <img src=x onerror=steal\(\)>/ });
+    expect(add.querySelector("img, b, script")).toBeNull();
+    expect(add.textContent).toContain("by <b>Ann</b>");
+    expect(add.textContent).toContain("<script>steal()</script>");
+  });
+
+  it("links to how to make a bot", () => {
+    const open = vi.spyOn(api, "openLink").mockResolvedValue(undefined as never);
+    render(<BotPackList />);
+    fireEvent.click(screen.getByRole("button", { name: /How to make one/ }));
+    expect(open).toHaveBeenCalledWith("https://github.com/toan1804/databrain/blob/main/docs/BOT_PACKS.md");
   });
 
   it("exports a bot to the file chosen, as the same JSON", async () => {
@@ -111,6 +189,42 @@ describe("BotPackList", () => {
     await waitFor(() => expect(saved).toHaveBeenCalledWith("/tmp/out/whiskers.databrain-bot.json", packFile(pack)));
     expect(dialog.save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "whiskers.databrain-bot.json" }));
     expect(checkPack(saved.mock.calls[0][1]).pack).toEqual(pack);
+  });
+
+  it("writes nothing when the save dialog is closed, and says when the save fails", async () => {
+    const pack = checkPack(EXAMPLE).pack;
+    useStore.setState({ botPacks: [pack] });
+    const saved = vi.spyOn(api, "saveTextFile").mockRejectedValue({ kind: "io", message: "read-only disk" });
+    const toast = vi.spyOn(useStore.getState(), "toast");
+    render(<BotPackList />);
+    dialog.save.mockResolvedValue(null);
+    fireEvent.click(screen.getByRole("button", { name: "Export Whiskers" }));
+    await act(async () => {});
+    expect(saved).not.toHaveBeenCalled();
+    dialog.save.mockResolvedValue("/ro/whiskers.json");
+    fireEvent.click(screen.getByRole("button", { name: "Export Whiskers" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("read-only disk", "error"));
+  });
+
+  it("keeps a bot when the delete is cancelled, and deletes one that isn't the session bot without touching the choice", () => {
+    const pack = checkPack(EXAMPLE).pack;
+    useStore.setState({ botPacks: [pack], sessionBotLook: { ...useStore.getState().sessionBotLook, character: "nova" } });
+    render(
+      <>
+        <BotPackList />
+        <ConfirmDialog />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete Whiskers" }));
+    let ask = screen.getByRole("dialog", { name: "Delete Whiskers?" });
+    expect(ask.textContent).not.toContain("Random takes its place");
+    fireEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    expect(useStore.getState().botPacks).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Delete Whiskers" }));
+    ask = screen.getByRole("dialog", { name: "Delete Whiskers?" });
+    fireEvent.click(within(ask).getByRole("button", { name: "Delete" }));
+    expect(useStore.getState().botPacks).toEqual([]);
+    expect(useStore.getState().sessionBotLook.character).toBe("nova");
   });
 
   it("deletes a bot after asking, and the session bot goes back to Random", () => {
@@ -163,10 +277,64 @@ describe("BotPreview", () => {
       expect(stage.dataset.move).toBe(move);
       expect(fig().dataset.move).toBe(move);
     }
+    fireEvent.click(within(moves).getByRole("button", { name: "Falling" }));
+    expect(stage.dataset.move).toBe("fall");
     fireEvent.click(within(moves).getByRole("button", { name: "Still" }));
     expect(stage.dataset.move).toBeUndefined();
     expect(fig().dataset.move).toBeUndefined();
-    fireEvent.click(within(moods).getByRole("button", { name: "Click" }));
+  });
+
+  it("plays a click once, keeping the move on the new figure", () => {
+    const pack = checkPack(EXAMPLE).pack;
+    render(<BotPreview kind="custom:whiskers" pack={pack} />);
+    const stage = screen.getByTestId("bot-preview");
+    const fig = () => stage.querySelector(".bot-figure") as HTMLElement;
+    fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Run" }));
+    fireEvent.click(within(screen.getByRole("group", { name: "Mood" })).getByRole("button", { name: "Click" }));
     expect(fig().className).toContain("is-hop");
+    expect(fig().dataset.move).toBe("run");
+    // jsdom has no AnimationEvent, so React listens for the prefixed name there: the end of the hop, with its name.
+    for (const type of ["animationend", "webkitAnimationEnd"]) {
+      const end = Object.assign(new Event(type, { bubbles: true }), { animationName: "bot-hop" });
+      act(() => void fig().querySelector(".bot-hopper")?.dispatchEvent(end));
+    }
+    expect(fig().className).not.toContain("is-hop");
+    expect(fig().dataset.move).toBe("run");
+  });
+
+  it("turns a rolling bot and hops a hopping one, and stops when the move changes", () => {
+    vi.useFakeTimers();
+    try {
+      const pack = checkPack({ ...JSON.parse(EXAMPLE), moves: { down: "chute", floor: "roll" } }).pack;
+      const { unmount } = render(<BotPreview kind="custom:whiskers" pack={pack} />);
+      const stage = screen.getByTestId("bot-preview");
+      fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Roll" }));
+      act(() => vi.advanceTimersByTime(300));
+      expect(stage.style.getPropertyValue("--bot-spin")).toBe("90deg");
+      fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Still" }));
+      expect(stage.style.getPropertyValue("--bot-spin")).toBe("");
+      unmount();
+      const hopper = checkPack({ ...JSON.parse(EXAMPLE), moves: { down: "chute", floor: "hop" } }).pack;
+      render(<BotPreview kind="custom:whiskers" pack={hopper} />);
+      fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Hop" }));
+      act(() => vi.advanceTimersByTime(300));
+      expect(parseFloat(screen.getByTestId("bot-preview").style.getPropertyValue("--bot-preview-y"))).toBeLessThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("doesn't move the stage with reduced motion", () => {
+    vi.useFakeTimers();
+    vi.spyOn(window, "matchMedia").mockImplementation((q: string) => ({ matches: q.includes("reduce"), media: q, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
+    try {
+      const pack = checkPack({ ...JSON.parse(EXAMPLE), moves: { down: "chute", floor: "roll" } }).pack;
+      render(<BotPreview kind="custom:whiskers" pack={pack} />);
+      fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Roll" }));
+      act(() => vi.advanceTimersByTime(300));
+      expect(screen.getByTestId("bot-preview").style.getPropertyValue("--bot-spin")).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
