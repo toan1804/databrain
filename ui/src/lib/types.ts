@@ -202,6 +202,8 @@ import type { UpdateInfo } from "./bindings/UpdateInfo";
 export type AgentRequest = AiSendArgs;
 import type { GhostRequest } from "./bindings/GhostRequest";
 export type { GhostRequest };
+import type { BotRequest } from "./bindings/BotRequest";
+export type { BotRequest };
 import type { AiProviderRecord } from "./bindings/AiProviderRecord";
 export type {
   JobNodeKind,

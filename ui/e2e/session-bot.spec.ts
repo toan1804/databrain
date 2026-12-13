@@ -260,3 +260,30 @@ test("a bot pack that rolls turns its whole drawing on the way home", async ({ p
   expect(turned).not.toBe("0deg");
   await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 5000 });
 });
+
+test("Make one with AI: the provider draws a bot from a description, shown before it is added", async ({ page }) => {
+  const text = readFileSync(new URL("../../docs/examples/whiskers.databrain-bot.json", import.meta.url), "utf8");
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "brainy", effect: "none", tips: false } },
+      session_brief: { ...BRIEF, last_failure: null },
+      ai_make_bot: text,
+    }),
+  );
+  await page.getByRole("button", { name: "Settings" }).first().click();
+  await page.getByRole("button", { name: /^Editor$/ }).or(page.getByRole("tab", { name: /Editor/ })).first().click();
+  await page.getByRole("button", { name: /Make one with AI/ }).click();
+  const maker = page.getByRole("dialog", { name: "Make a bot with AI" });
+  await maker.getByRole("textbox", { name: "Describe your bot" }).fill("an orange cat that wags its tail");
+  await maker.getByRole("button", { name: /Make it/ }).click();
+  await expect(maker.getByTestId("bot-preview")).toBeVisible();
+  const sent = (await calls(page, "ai_make_bot"))[0] as { request: { description: string; provider_id: string } };
+  expect(sent.request.description).toBe("an orange cat that wags its tail");
+  expect(sent.request.provider_id).toBeTruthy();
+  await page.waitForTimeout(300);
+  await maker.screenshot({ path: "test-results/bot-maker.png" });
+  await maker.getByRole("button", { name: "Add bot" }).click();
+  await expect(page.getByRole("radio", { name: "Whiskers" })).toHaveAttribute("aria-checked", "true");
+});

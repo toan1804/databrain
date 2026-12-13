@@ -3986,3 +3986,38 @@ async fn a_running_mcp_server_follows_the_trace_setting() {
     assert_eq!((traces.len(), traces[0].client.as_deref()), (2, Some("late 1")));
     assert_eq!(steps(&traces[0].id), 1);
 }
+
+// ------------------------------------------------------------------ make a bot with AI
+
+/// "Make one with AI" sends the description only (no connection, schema or
+/// data), takes the pack out of the answer, and counts its tokens.
+#[tokio::test]
+async fn making_a_bot_sends_the_description_only_and_returns_the_pack() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let pack = json!({"format": "databrain-bot", "version": 1, "name": "Pip", "svg": "<svg viewBox=\"0 0 100 100\"><circle r=\"9\"/></svg>", "css": ""});
+    let answer = format!("Here you go:\n```json\n{pack}\n```");
+    let port = mock_server(requests.clone(), move |_| {
+        sse(&[
+            json!({"choices": [{"delta": {"content": answer.clone()}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 3000, "completion_tokens": 400}}),
+        ])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let req = databrain_ai::bot::BotRequest { provider_id: Some(f.provider.clone()), model: None, description: "a small bird".into(), retry: None };
+    let text = databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), pack);
+    let sent = requests.lock()[0].to_string();
+    assert!(sent.contains("Make this bot: a small bird"), "{sent}");
+    assert!(sent.contains("databrain-bot"), "the format goes along");
+    for private in ["Shop", "orders", "customers", "a@x.io", "Vietnam"] {
+        assert!(!sent.contains(private), "{private} went to the provider");
+    }
+    assert_eq!(requests.lock()[0]["model"], "mock-1");
+    assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (3000, 400));
+
+    // An empty description asks nothing.
+    let empty = databrain_ai::bot::BotRequest { description: "  ".into(), ..req.clone() };
+    assert!(databrain_ai::bot::make(&f.ws, f.secrets.clone(), &empty, &Default::default()).await.is_err());
+    assert_eq!(requests.lock().len(), 1);
+}

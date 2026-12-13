@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod agent;
+pub mod bot;
 pub mod brief;
 pub mod catalog;
 pub mod combined_text;

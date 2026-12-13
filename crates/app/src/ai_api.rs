@@ -443,6 +443,17 @@ pub async fn ai_ghost(state: &AppState, request_id: String, request: databrain_a
     r.map_err(ai_err)
 }
 
+/// A bot pack the AI writes from the user's description (Settings → Editor →
+/// Session bot → Make one with AI). `request_id` cancels it with
+/// [`ai_cancel`]. The UI checks the answer like an imported pack.
+pub async fn ai_make_bot(state: &AppState, request_id: String, request: databrain_ai::bot::BotRequest) -> Result<String> {
+    let cancel = CancellationToken::new();
+    state.ai.runs.lock().insert(request_id.clone(), cancel.clone());
+    let r = databrain_ai::bot::make(&state.workspace, state.secrets.clone(), &request, &cancel).await;
+    state.ai.runs.lock().remove(&request_id);
+    r.map_err(ai_err)
+}
+
 /// Rows the AI writes for "Generate test data".
 pub async fn ai_test_data(
     state: &AppState,
