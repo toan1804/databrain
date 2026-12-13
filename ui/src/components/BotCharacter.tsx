@@ -297,62 +297,33 @@ function Parachute() {
   );
 }
 
-/** Rocket flames under Bolt while it flies down. */
+/**
+ * Jets under the bot, like Iron Man's boots: sparks when they start, then
+ * flames (and smoke) pushing it along. Bolt also comes down on them.
+ */
 function Jets() {
   return (
-    <svg className="bot-jets" viewBox="0 0 100 40" aria-hidden="true">
-      {[38, 62].map((x) => (
-        <g key={x} className="bot-flame">
-          <path d={`M${x - 5} 2q5 34 5 34q0 0 5-34Z`} fill="#fb923c" />
-          <path d={`M${x - 2.5} 2q2.5 20 2.5 20q0 0 2.5-20Z`} fill="#fde68a" />
-        </g>
-      ))}
-    </svg>
-  );
-}
-
-/** One small rocket, held in a hand (pointing right; CSS flips the pair to fly left), with sparks, flame and smoke at its nozzle. */
-function Rocket({ side }: { side: "l" | "r" }) {
-  return (
-    <span className={`bot-rocket bot-rocket-${side}`}>
-      <span className="bot-rocket-sparks">
-        <i />
-        <i />
-        <i />
+    <span className="bot-jets" aria-hidden="true">
+      <span className="bot-jet-sparks">
+        {Array.from({ length: 8 }, (_, i) => (
+          <i key={i} />
+        ))}
+      </span>
+      <span className="bot-jet-smoke">
         <i />
         <i />
         <i />
       </span>
-      <span className="bot-rocket-smoke">
-        <i />
-        <i />
-        <i />
-      </span>
-      <span className="bot-rocket-arm" />
-      <svg viewBox="0 0 64 26">
-        <g className="bot-rocket-flame">
-          <path d="M16 8.5L0 13L16 17.5Z" fill="#fb923c" />
-          <path d="M16 10.5L6 13L16 15.5Z" fill="#fde68a" />
-        </g>
-        <path d="M23 7L16 1L29 7Z" fill="#ef4444" />
-        <path d="M23 19L16 25L29 19Z" fill="#ef4444" />
-        <rect x="14" y="9" width="4" height="8" rx="1" fill="#64748b" />
-        <rect x="17" y="7" width="32" height="12" rx="6" fill="#f1f5f9" stroke="#94a3b8" strokeWidth=".9" />
-        <rect x="24" y="7" width="3" height="12" fill="#ef4444" />
-        <circle cx="43" cy="13" r="2.4" fill="#38bdf8" stroke="#0369a1" strokeWidth=".7" />
-        <path d="M47 7Q60 7 63 13Q60 19 47 19Z" fill="#ef4444" />
-        <ellipse className="bot-rocket-hand" cx="34" cy="13" rx="5.6" ry="6.2" />
+      <svg viewBox="0 0 100 60">
+        {[40, 60].map((x) => (
+          <g key={x} className="bot-flame">
+            <circle cx={x} cy="1" r="5" fill="#fde68a" opacity=".7" />
+            <path d={`M${x - 6} 0Q${x} 50 ${x} 56Q${x} 50 ${x + 6} 0Z`} fill="#f97316" />
+            <path d={`M${x - 4} 0Q${x} 34 ${x} 38Q${x} 34 ${x + 4} 0Z`} fill="#fbbf24" />
+            <path d={`M${x - 2} 0Q${x} 18 ${x} 20Q${x} 18 ${x + 2} 0Z`} fill="#fff7ed" />
+          </g>
+        ))}
       </svg>
-    </span>
-  );
-}
-
-/** Two small rockets the bot pulls out, lights, and lets push it home. */
-function HandRockets() {
-  return (
-    <span className="bot-rockets" aria-hidden="true">
-      <Rocket side="l" />
-      <Rocket side="r" />
     </span>
   );
 }
@@ -397,7 +368,6 @@ export const BotFigure = forwardRef<HTMLDivElement, { kind: BotKind; mood: BotMo
       </div>
       {!mini && (
         <>
-          <HandRockets />
           <Dust />
           <span className="bot-badge" aria-hidden="true">
             !
