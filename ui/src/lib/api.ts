@@ -26,6 +26,7 @@ import type {
   AgentEvent,
   AgentRequest,
   GhostRequest,
+  BotRequest,
   AiMessageRecord,
   AiProviderRecord,
   AiSessionRecord,
@@ -543,6 +544,8 @@ export const api = {
   aiCancel: (runId: string) => call<boolean>("ai_cancel", { runId }),
   /** Inline completion at the cursor; cancel with `aiCancel(requestId)`. */
   aiGhost: (requestId: string, request: GhostRequest) => call<string>("ai_ghost", { requestId, request }),
+  /** A bot pack the AI writes from a description (its JSON, not checked yet); cancel with `aiCancel(requestId)`. */
+  aiMakeBot: (requestId: string, request: BotRequest) => call<string>("ai_make_bot", { requestId, request }),
   aiRespond: (requestId: string, response: unknown) => call<boolean>("ai_respond", { requestId, response }),
   aiSessions: (connectionId: string | null) => call<AiSessionRecord[]>("ai_sessions", { connectionId }),
   aiSessionMessages: (sessionId: string) => call<AiMessageRecord[]>("ai_session_messages", { sessionId }),

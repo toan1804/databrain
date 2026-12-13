@@ -82,6 +82,11 @@ pub(crate) async fn ai_ghost(state: State<'_, AppState>, request_id: String, req
 }
 
 #[tauri::command]
+pub(crate) async fn ai_make_bot(state: State<'_, AppState>, request_id: String, request: databrain_ai::bot::BotRequest) -> R<String> {
+    ai_api::ai_make_bot(&state, request_id, request).await
+}
+
+#[tauri::command]
 pub(crate) async fn ai_cancel(state: State<'_, AppState>, run_id: String) -> R<bool> {
     Ok(ai_api::ai_cancel(&state, &run_id))
 }
