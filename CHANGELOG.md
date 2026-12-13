@@ -7,6 +7,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 ### Fixed
 
 - **⌘Q quit without saving or asking on macOS:** quitting from the app menu, the Dock or by logging out ended DataBrain at once, so text typed in the last moment, a notebook or job waiting to save, and open transactions, unsaved files and grid changes were lost without the question closing the window asks. Each now goes through the window's close: DataBrain saves, asks when something would be lost, and brings the window forward to ask.
+- **A MongoDB or Neo4j connection string whose password has `/`, `?` or `#` not percent-encoded** (`mongodb://ann:pa/ss@h/db`) kept `***` in place of the password on save, so the connection failed to sign in until the password was typed in its field. The password now goes to the keychain whole, as other connection-string passwords do.
 
 ### Security
 
