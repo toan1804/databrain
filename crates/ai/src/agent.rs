@@ -750,11 +750,13 @@ impl Agent {
         let budget = if others.is_empty() { 14_000 } else { 8_000 };
         let offline = req.context.no_database;
         let empty = || knowledge::Retrieved { tables: vec![], text: String::new(), notes: vec![], learned_joins: 0 };
-        let mut retrieved = if offline { empty() } else { knowledge::retrieve(&ws, &profile.id, &retrieval_q, 8, budget).unwrap_or_else(|_| empty()) };
+        // Off the runtime's worker: each search reads the workspace's SQLite.
+        let search = |id: &str, tables: usize, chars: usize| databrain_query_engine::blocking(|| knowledge::retrieve(&ws, id, &retrieval_q, tables, chars));
+        let mut retrieved = if offline { empty() } else { search(&profile.id, 8, budget).unwrap_or_else(|_| empty()) };
         // The chosen connections' relevant tables too, labelled by connection.
         let per = 12_000 / others.len().max(1);
         for p in &others {
-            if let Ok(r) = knowledge::retrieve(&ws, &p.id, &retrieval_q, 5, per) {
+            if let Ok(r) = search(&p.id, 5, per) {
                 if !r.text.is_empty() {
                     retrieved.text.push_str(&format!(
                         "\n\n[Connection \"{}\" ({}): pass connection=\"{}\"]\n{}",

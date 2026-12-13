@@ -36,7 +36,8 @@ impl ToolContext {
     pub(super) fn search_schema(&self, args: &Value) -> Result<ToolOutput> {
         let q = arg(args, "query")?;
         let target = self.schema_target(args)?;
-        let r = knowledge::retrieve(self.engine.workspace(), &target.id, q, 8, 12_000)?;
+        // Off the runtime's worker: a search reads the workspace's SQLite.
+        let r = databrain_query_engine::blocking(|| knowledge::retrieve(self.engine.workspace(), &target.id, q, 8, 12_000))?;
         self.audit_on(&target.id, "search_schema", args, "allowed", Some(&format!("{} tables", r.tables.len())));
         if r.tables.is_empty() {
             let hint = if AiTables::with_profile(self.engine.workspace(), &target).count()? == 0 {

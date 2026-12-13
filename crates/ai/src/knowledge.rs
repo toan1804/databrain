@@ -264,7 +264,10 @@ pub async fn index_connection_with(
                 .collect();
             report.objects += items.len();
             // Keys only when the read covered them (dropped ones go then).
-            let d = ws.kn_replace_schema_read(connection_id, &m.schema, &items, m.foreign_keys_read && m.error.is_none(), m.error.is_none())?;
+            // A schema's write can take a while (thousands of tables): off the runtime's worker.
+            let d = databrain_query_engine::blocking(|| {
+                ws.kn_replace_schema_read(connection_id, &m.schema, &items, m.foreign_keys_read && m.error.is_none(), m.error.is_none())
+            })?;
             report.changed += d.changed;
             report.removed += d.removed;
             // Fingerprint taken before the fetch: a change during the run is picked up next time.
@@ -374,7 +377,7 @@ pub async fn index_tables(
         out.push((want.to_string(), r));
     }
     if !fresh.is_empty() {
-        ws.kn_upsert_objects(connection_id, &fresh)?;
+        databrain_query_engine::blocking(|| ws.kn_upsert_objects(connection_id, &fresh))?;
         let objects = AiTables::new(&ws, connection_id)?.count()?;
         let st = ws.kn_state(connection_id)?.unwrap_or(KnState {
             connection_id: connection_id.to_string(),
