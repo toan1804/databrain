@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { answer, backend, calls, openApp } from "./app";
 import type { SessionBrief } from "../src/lib/bindings/SessionBrief";
 
@@ -53,36 +53,47 @@ test("the session bot shows the tab's brief after a burst, and hands a question 
   expect(sent.connection_id).toBe("conn-shop");
 });
 
-test("the session bot can be dragged away and comes back to its corner by parachute", async ({ page }) => {
+async function openWithBot(page: Page, character: string) {
   await openApp(
     page,
     backend({
       load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
-      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "brainy", effect: "sparkles", tips: true } },
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character, effect: "sparkles", tips: true } },
       session_brief: { ...BRIEF, last_failure: null },
     }),
   );
   const bot = page.getByRole("button", { name: "Session bot" });
-  const dock = page.getByTestId("bot-dock");
-  await expect(bot.locator(".bot-figure")).toHaveAttribute("data-kind", "brainy");
-  const home = (await bot.boundingBox())!;
+  await expect(bot.locator(".bot-figure")).toHaveAttribute("data-kind", character);
+  return { bot, dock: page.getByTestId("bot-dock"), home: (await bot.boundingBox())! };
+}
 
-  await page.mouse.move(home.x + home.width / 2, home.y + home.height / 2);
+async function dragBy(page: Page, from: { x: number; y: number; width: number; height: number }, dx: number, dy: number) {
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
   await page.mouse.down();
-  await page.mouse.move(home.x - 300, home.y - 260, { steps: 8 });
+  await page.mouse.move(from.x + from.width / 2 + dx, from.y + from.height / 2 + dy, { steps: 8 });
+}
+
+test("the session bot can be dragged away and parachutes straight back into its corner", async ({ page }) => {
+  const { bot, dock, home } = await openWithBot(page, "brainy");
+  await dragBy(page, home, -300, -260);
   await expect(bot.locator(".bot-figure")).toHaveClass(/is-drag/);
   const away = (await bot.boundingBox())!;
   expect(home.x - away.x).toBeGreaterThan(250);
   expect(home.y - away.y).toBeGreaterThan(200);
   await page.mouse.up();
 
-  // Not a click: no card. On the way down it hangs under a parachute, then runs along the floor.
+  // Not a click: no card. It glides to the corner under a parachute and lands there, without a run.
   await expect(dock).toHaveAttribute("data-move", "chute");
-  await page.waitForTimeout(600);
+  const moves = new Set<string>();
+  const seen = setInterval(() => void dock.getAttribute("data-move").then((m) => m && moves.add(m)).catch(() => {}), 50);
+  await page.waitForTimeout(900);
+  const mid = (await bot.boundingBox())!;
+  expect(mid.x).toBeGreaterThan(away.x + 20); // drifting toward the corner, not just down
   await page.screenshot({ path: "test-results/session-bot-chute.png" });
   await expect(page.getByRole("dialog", { name: "Session bot" })).toHaveCount(0);
-  await expect(dock).toHaveAttribute("data-move", "run", { timeout: 5000 });
-  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 5000 });
+  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 6000 });
+  clearInterval(seen);
+  expect(moves.has("run")).toBe(false);
   const back = (await bot.boundingBox())!;
   expect(Math.abs(back.x - home.x)).toBeLessThan(1);
   expect(Math.abs(back.y - home.y)).toBeLessThan(1);
@@ -90,4 +101,19 @@ test("the session bot can be dragged away and comes back to its corner by parach
   // Back home it is an ordinary click target again.
   await bot.click();
   await expect(page.getByRole("dialog", { name: "Session bot" })).toContainText("This editor reads orders.");
+});
+
+test("the session bot rides a missile back from far along the floor", async ({ page }) => {
+  const { bot, dock, home } = await openWithBot(page, "mochi");
+  await dragBy(page, home, -600, -20);
+  await page.mouse.up();
+  await expect(dock).toHaveAttribute("data-move", "ignite");
+  await expect(bot.locator(".bot-missile")).toBeVisible();
+  await expect(dock).toHaveAttribute("data-move", "missile");
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: "test-results/session-bot-missile.png" });
+  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 5000 });
+  const back = (await bot.boundingBox())!;
+  expect(Math.abs(back.x - home.x)).toBeLessThan(1);
+  expect(Math.abs(back.y - home.y)).toBeLessThan(1);
 });
