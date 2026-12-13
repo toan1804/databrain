@@ -150,6 +150,21 @@ jobs:
           fi
           npm run ${{ matrix.script }} -- --target ${{ matrix.target }} "${extra[@]}"
 
+      # Without a Developer ID the bundle is still signed ad hoc as a whole
+      # (bundle.macOS.signingIdentity "-"). The linker's signature alone
+      # covers each binary but not the bundle, and macOS then refuses
+      # DataBrain's notifications ("Notifications are not allowed for this
+      # application", UNErrorDomain 1), so they came from Script Editor.
+      - name: Check the ad hoc signature
+        if: startsWith(matrix.os, 'macos') && env.MACOS_SIGN != 'true'
+        run: |
+          app="$(ls -d target/${{ matrix.target }}/release/bundle/macos/*.app | head -1)"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          info="$(codesign -dv "$app" 2>&1)"
+          echo "$info"
+          echo "$info" | grep -q '^Identifier=dev.databrain.app$' || { echo "::error::the app bundle isn't signed as dev.databrain.app"; exit 1; }
+          if echo "$info" | grep -q 'linker-signed'; then echo "::error::the app bundle has the linker's signature only"; exit 1; fi
+
       - name: Check the signature and notarization
         if: env.MACOS_SIGN == 'true'
         run: |
