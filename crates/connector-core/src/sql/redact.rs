@@ -83,6 +83,151 @@ const POSITIONAL_SECRETS: &[(&str, &[usize], usize)] = &[
     ("sp_setapprole", &[1], 2),
 ];
 
+/// ClickHouse functions on object storage whose argument after the secret
+/// key is a session token, unless it names a format:
+/// `s3(url, key, secret, token, format)` but `s3(url, key, secret, 'CSV')`.
+/// ClickHouse tells the two apart the same way (`FormatFactory::exists`).
+const SESSION_TOKEN_AFTER_SECRET: &[&str] = &[
+    "s3",
+    "gcs",
+    "oss",
+    "cosn",
+    "s3cluster",
+    "iceberg",
+    "icebergs3",
+    "deltalake",
+    "deltalakes3",
+    "hudi",
+    "icebergcluster",
+    "icebergs3cluster",
+    "deltalakecluster",
+    "deltalakes3cluster",
+    "hudicluster",
+];
+
+/// ClickHouse's format names (lower case; ClickHouse matches them without
+/// case), from its format list and `FormatFactory` registrations
+/// (2026-12), and `auto`. A format missing here is hidden as a session
+/// token would be: history shows `'***'` in its place, nothing leaks.
+const CLICKHOUSE_FORMATS: &[&str] = &[
+    "auto",
+    "arrow",
+    "arrowstream",
+    "avro",
+    "avroconfluent",
+    "bsoneachrow",
+    "buffers",
+    "capnproto",
+    "csv",
+    "csvwithnames",
+    "csvwithnamesandtypes",
+    "customseparated",
+    "customseparatedignorespaces",
+    "customseparatedignorespaceswithnames",
+    "customseparatedignorespaceswithnamesandtypes",
+    "customseparatedwithnames",
+    "customseparatedwithnamesandtypes",
+    "dwarf",
+    "form",
+    "geojson",
+    "hash",
+    "hivetext",
+    "json",
+    "jsonasobject",
+    "jsonasstring",
+    "jsoncolumns",
+    "jsoncolumnswithmetadata",
+    "jsoncompact",
+    "jsoncompactcolumns",
+    "jsoncompacteachrow",
+    "jsoncompacteachrowwithnames",
+    "jsoncompacteachrowwithnamesandtypes",
+    "jsoncompacteachrowwithprogress",
+    "jsoncompactstrings",
+    "jsoncompactstringseachrow",
+    "jsoncompactstringseachrowwithnames",
+    "jsoncompactstringseachrowwithnamesandtypes",
+    "jsoncompactstringseachrowwithprogress",
+    "jsoneachrow",
+    "jsoneachrowwithprogress",
+    "jsonl",
+    "jsonlines",
+    "jsonobjecteachrow",
+    "jsonstrings",
+    "jsonstringseachrow",
+    "jsonstringseachrowwithprogress",
+    "latex",
+    "lineasstring",
+    "lineasstringwithnames",
+    "lineasstringwithnamesandtypes",
+    "markdown",
+    "msgpack",
+    "mysqldump",
+    "mysqlwire",
+    "native",
+    "ndjson",
+    "npy",
+    "null",
+    "odbcdriver2",
+    "one",
+    "orc",
+    "parquet",
+    "parquetmetadata",
+    "png",
+    "postgresqlwire",
+    "pretty",
+    "prettycompact",
+    "prettycompactmonoblock",
+    "prettycompactnoescapes",
+    "prettycompactnoescapesmonoblock",
+    "prettyjsoneachrow",
+    "prettymonoblock",
+    "prettynoescapes",
+    "prettynoescapesmonoblock",
+    "prettyspace",
+    "prettyspacemonoblock",
+    "prettyspacenoescapes",
+    "prettyspacenoescapesmonoblock",
+    "prometheus",
+    "protobuf",
+    "protobuflist",
+    "protobufsingle",
+    "puffin",
+    "puffinmetadata",
+    "raw",
+    "rawblob",
+    "rawwithnames",
+    "rawwithnamesandtypes",
+    "regexp",
+    "rowbinary",
+    "rowbinarywithdefaults",
+    "rowbinarywithnames",
+    "rowbinarywithnamesandtypes",
+    "rowbinarywithnamesandtypesanddefaults",
+    "sqlinsert",
+    "sqlite",
+    "tabseparated",
+    "tabseparatedraw",
+    "tabseparatedrawwithnames",
+    "tabseparatedrawwithnamesandtypes",
+    "tabseparatedwithnames",
+    "tabseparatedwithnamesandtypes",
+    "template",
+    "templateignorespaces",
+    "tskv",
+    "tsv",
+    "tsvraw",
+    "tsvrawwithnames",
+    "tsvrawwithnamesandtypes",
+    "tsvwithnames",
+    "tsvwithnamesandtypes",
+    "values",
+    "vertical",
+    "vortex",
+    "xlsx",
+    "xml",
+];
+
 /// `sql` with passwords and keys replaced by `***`, for what DataBrain keeps
 /// (query history, job run logs, the AI audit log):
 /// `CREATE USER u IDENTIFIED BY pw`, `IDENTIFIED WITH plugin BY 'pw'`,
@@ -613,6 +758,8 @@ fn positional_secrets(lx: &Lexer) -> Vec<Span> {
     struct Call {
         secret: &'static [usize],
         min: usize,
+        /// A session token's place, unless a format is there ([`SESSION_TOKEN_AFTER_SECRET`]).
+        token: Option<usize>,
         parens: bool,
         args: Vec<(usize, usize)>,
         start: usize,
@@ -627,18 +774,29 @@ fn positional_secrets(lx: &Lexer) -> Vec<Span> {
         if c.named || c.args.len() < c.min {
             return;
         }
-        for &k in c.secret {
-            let Some(&(s, e)) = c.args.get(k) else { continue };
+        // The quoted argument `k`: its span and its text.
+        let quoted = |k: usize| {
+            let &(s, e) = c.args.get(k)?;
             let mut a = s;
             // Past spaces and comments (`NULL, /* user */ 'u', -- pw\n 'pw'`).
             while a < e && matches!(lx.at(a).kind, Kind::Space { .. } | Kind::Comment) {
                 a = lx.at(a).end;
             }
-            if a < e
-                && let Kind::Quoted { quote: quote @ (b'\'' | b'"'), open } = lx.at(a).kind
-            {
-                out.push((open, lx.at(a).end, Some(quote)));
+            if a >= e {
+                return None;
             }
+            let t = lx.at(a);
+            let Kind::Quoted { quote: quote @ (b'\'' | b'"'), open } = t.kind else { return None };
+            let close = if t.end > open + 1 && lx.b[t.end - 1] == quote { t.end - 1 } else { t.end };
+            Some(((open, t.end, Some(quote)), &lx.b[open + 1..close]))
+        };
+        for &k in c.secret {
+            out.extend(quoted(k).map(|(span, _)| span));
+        }
+        if let Some((span, text)) = c.token.and_then(quoted)
+            && !CLICKHOUSE_FORMATS.iter().any(|f| f.as_bytes().eq_ignore_ascii_case(text))
+        {
+            out.push(span);
         }
     };
     // The calls open at this point, the innermost last: a call in an
@@ -678,7 +836,8 @@ fn positional_secrets(lx: &Lexer) -> Vec<Span> {
                     j += 1;
                     paren_calls += 1;
                 }
-                open.push(Call { secret, min, parens, args: Vec::new(), start: j, depth: 0, named: false });
+                let token = SESSION_TOKEN_AFTER_SECRET.contains(&name.as_ref()).then(|| secret[0] + 1);
+                open.push(Call { secret, min, token, parens, args: Vec::new(), start: j, depth: 0, named: false });
                 i = j;
             }
             // A procedure's arguments end with the line, and what is open
@@ -762,8 +921,23 @@ fn dollar_literal(sql: &str, i: usize) -> Option<(usize, usize, usize)> {
 /// (`u:1234?a=b@h/db`), a port and query otherwise (`h:5432?mail=a@b.com`).
 /// When in doubt the text is hidden: `https://h:8443/a@b` loses `8443/a`.
 pub fn redact_url_passwords(text: &str) -> String {
-    let stop = |c: char| matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')');
     let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (start, end) in url_password_spans(text) {
+        out.push_str(&text[from..start]);
+        out.push_str("***");
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// Where [`redact_url_passwords`] finds the passwords of `text`'s URLs: the
+/// byte range from after the user's colon to the `@` that ends the
+/// password, in order.
+pub fn url_password_spans(text: &str) -> Vec<(usize, usize)> {
+    let stop = |c: char| matches!(c, '\'' | '"' | '`' | '<' | '>' | '(' | ')');
+    let mut out = Vec::new();
     let mut rest = text;
     // The next `@`, `://` and line end from a point on, remembered: the
     // point only moves on, so the text is searched once (searching from each
@@ -771,15 +945,16 @@ pub fn redact_url_passwords(text: &str) -> String {
     let (mut next_at, mut next_scheme, mut next_line) = (Next::default(), Next::default(), Next::default());
     while let Some(i) = rest.find("://") {
         let start = i + 3;
-        out.push_str(&rest[..start]);
         rest = &rest[start..];
+        // Where `rest` starts in `text`.
+        let base = text.len() - rest.len();
         // The URL as written in the text: up to a space, a quote or a bracket.
         let token = rest.find(|c: char| stop(c) || c.is_whitespace()).unwrap_or(rest.len());
         let Some(colon) = userinfo_colon(&rest[..token]) else { continue };
         let after = &rest[colon + 1..token];
         // JDBC URLs (`jdbc:sqlserver://host:1433;user=me@corp`) put `;key=value`
         // parameters after the port.
-        let scheme = out[..out.len() - 3].rsplit(|c: char| c.is_whitespace() || stop(c)).next().unwrap_or("");
+        let scheme = text[..base - 3].rsplit(|c: char| c.is_whitespace() || stop(c)).next().unwrap_or("");
         let jdbc = scheme.to_ascii_lowercase().starts_with("jdbc:");
         // `host:5432`, `host:5432/db`, `host:5432?x`, JDBC `host:1433;db=x`,
         // or a port ending a sentence (`localhost:8080, or …`) when the next
@@ -827,7 +1002,6 @@ pub fn redact_url_passwords(text: &str) -> String {
             // `u:pa ss@h`: a password with a space in it, up to the next `@`
             // on the line (the last `@` of that word), not into another URL.
             None if !port => {
-                let base = text.len() - rest.len();
                 let from = base + token;
                 let line = next_line.find(text, from, |s| s.find(|c: char| stop(c) || matches!(c, '\n' | '\r'))).unwrap_or(text.len()) - base;
                 let more = &rest[token..line];
@@ -850,12 +1024,10 @@ pub fn redact_url_passwords(text: &str) -> String {
             None => None,
         };
         if let Some(at) = at {
-            out.push_str(&rest[..colon + 1]);
-            out.push_str("***");
+            out.push((base + colon + 1, base + at));
             rest = &rest[at..];
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -1312,6 +1484,57 @@ mod redaction_tests {
         ] {
             assert_eq!(redact_text(keep), keep);
         }
+    }
+
+    /// ClickHouse `s3(url, key, secret, session_token, …)`: the token is
+    /// told from a format in that place by ClickHouse's format names.
+    #[test]
+    fn redacts_an_s3_session_token_but_not_a_format() {
+        for (sql, want) in [
+            ("select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'tok1', 'CSV')", "select * from s3('https://b.s3/k.csv', 'AKIA', '***', '***', 'CSV')"),
+            ("select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'tok1')", "select * from s3('https://b.s3/k.csv', 'AKIA', '***', '***')"),
+            (
+                "select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'tok1', 'CSV', 'a Int32', 'gzip')",
+                "select * from s3('https://b.s3/k.csv', 'AKIA', '***', '***', 'CSV', 'a Int32', 'gzip')",
+            ),
+            (
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', 'sk', 'tok1', 'Parquet')",
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', '***', '***', 'Parquet')",
+            ),
+            ("select * from icebergS3('https://b.s3/t/', 'AKIA', 'sk', \"tok1\")", "select * from icebergS3('https://b.s3/t/', 'AKIA', '***', \"***\")"),
+            (
+                "select * from gcs('https://storage.googleapis.com/b/k', 'hk', 'hs', /* t */ 'tok1')",
+                "select * from gcs('https://storage.googleapis.com/b/k', 'hk', '***', /* t */ '***')",
+            ),
+            // A format ClickHouse added after the list: hidden, never shown in place of a token.
+            ("select * from s3('https://b.s3/k', 'AKIA', 'sk', 'FutureFormat')", "select * from s3('https://b.s3/k', 'AKIA', '***', '***')"),
+            // A token that is a format's name and more.
+            ("select * from s3('https://b.s3/k', 'AKIA', 'sk', 'CSVx')", "select * from s3('https://b.s3/k', 'AKIA', '***', '***')"),
+        ] {
+            assert_eq!(redact_text(sql), want, "{sql}");
+        }
+        // Kept: a format (any case) or `auto` after the secret, and what follows it.
+        for (sql, want) in [
+            ("select * from s3('https://b.s3/k.csv', 'AKIA', 'sk', 'CSV')", "select * from s3('https://b.s3/k.csv', 'AKIA', '***', 'CSV')"),
+            (
+                "select * from s3('https://b.s3/k', 'AKIA', 'sk', 'parquet', 'a Int32')",
+                "select * from s3('https://b.s3/k', 'AKIA', '***', 'parquet', 'a Int32')",
+            ),
+            (
+                "select * from s3('https://b.s3/k', 'AKIA', 'sk', 'auto', 'auto', 'zstd')",
+                "select * from s3('https://b.s3/k', 'AKIA', '***', 'auto', 'auto', 'zstd')",
+            ),
+            (
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', 'sk', 'JSONEachRow')",
+                "select * from s3Cluster('c', 'https://b.s3/k', 'AKIA', '***', 'JSONEachRow')",
+            ),
+            ("select * from s3('https://b.s3/k', 'AKIA', 'sk', TSV)", "select * from s3('https://b.s3/k', 'AKIA', '***', TSV)"),
+            // Other functions' argument after the secret isn't a token.
+            ("SELECT * FROM mysql('h:3306', 'db', 't', 'u', 'pw', 'x')", "SELECT * FROM mysql('h:3306', 'db', 't', 'u', '***', 'x')"),
+        ] {
+            assert_eq!(redact_text(sql), want, "{sql}");
+        }
+        assert!(CLICKHOUSE_FORMATS.iter().all(|f| f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())), "the formats are matched as lower case");
     }
 
     /// ClickHouse table functions that take credentials, by position or
