@@ -8,6 +8,7 @@ import { useStore } from "../store";
 import { BOT_KINDS, BOT_NAMES, type BotChoice, type BotEffect } from "../lib/botMotion";
 import { packKind, type BotPack } from "../lib/botPack";
 import { BotFigure } from "./BotCharacter";
+import { BotPackList } from "./BotPacks";
 
 /** Settings → Editor: Vim keys, the session bot, inline AI completion and SQL snippets. */
 export function EditorSettings() {
@@ -105,6 +106,7 @@ export function EditorSettings() {
           );
         })}
       </div>
+      <BotPackList />
       <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1.5 pt-1 text-[12px]">
         <label htmlFor="bot-effect" className="text-muted">
           When clicked

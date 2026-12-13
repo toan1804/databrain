@@ -26,6 +26,9 @@ export function trapTab(e: ReactKeyboardEvent, root: HTMLElement | null) {
   }
 }
 
+/** The dialogs open now, the last on top. */
+const openModals: object[] = [];
+
 export function Modal({
   title,
   onClose,
@@ -47,8 +50,12 @@ export function Modal({
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
+    // Escape closes the dialog on top only (one opened from Settings closes, Settings stays).
+    const me = {};
+    openModals.push(me);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (openModals[openModals.length - 1] !== me) return;
         // An open suggestion list (ComboInput) closes first, not the dialog.
         const t = e.target as HTMLElement | null;
         if (t?.getAttribute?.("role") === "combobox" && t.getAttribute("aria-expanded") === "true") return;
@@ -57,7 +64,10 @@ export function Modal({
       }
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      openModals.splice(openModals.indexOf(me), 1);
+    };
   }, []);
   // Focus once when opened: an autoFocus field, else the first field in the body.
   // Closing gives focus back to what had it (the button that opened the dialog).
