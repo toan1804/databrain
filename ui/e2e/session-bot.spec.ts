@@ -287,3 +287,32 @@ test("Make one with AI: the provider draws a bot from a description, shown befor
   await maker.getByRole("button", { name: "Add bot" }).click();
   await expect(page.getByRole("radio", { name: "Whiskers" })).toHaveAttribute("aria-checked", "true");
 });
+
+test("New bot: write the drawing and animations next to a live preview, then add it", async ({ page }) => {
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "brainy", effect: "none", tips: false } },
+      session_brief: { ...BRIEF, last_failure: null },
+    }),
+  );
+  await page.getByRole("button", { name: "Settings" }).first().click();
+  await page.getByRole("button", { name: /^Editor$/ }).or(page.getByRole("tab", { name: /Editor/ })).first().click();
+  await page.getByRole("button", { name: /New bot/ }).click();
+  const editor = page.getByRole("dialog", { name: "New bot" });
+  await editor.getByRole("tab", { name: "Animations (CSS)" }).click();
+  const css = editor.getByRole("tabpanel", { name: "Animations (CSS)" });
+  await css.fill((await css.inputValue()).replace("animation: sway 2s", "animation: sway .6s") + "\n.antenna { fill: rgb(244, 63, 94); }");
+  const antenna = editor.getByTestId("bot-preview").locator("circle.antenna");
+  await expect(antenna).toHaveCSS("fill", "rgb(244, 63, 94)");
+  await editor.getByRole("group", { name: "Mood" }).getByRole("button", { name: "Thinking" }).click();
+  await page.waitForTimeout(300);
+  await editor.screenshot({ path: "test-results/bot-editor.png" });
+  await editor.getByRole("tab", { name: "Details" }).click();
+  await editor.getByLabel("Name").fill("Zip");
+  await editor.getByRole("button", { name: "Add bot" }).click();
+  await expect(page.getByRole("list", { name: "Your bots" })).toContainText("Zip");
+  // Escape closed only the editor before; Settings is still open.
+  await expect(page.getByRole("radio", { name: "Zip" })).toBeVisible();
+});
