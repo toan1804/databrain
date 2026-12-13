@@ -7,6 +7,7 @@ pub mod cli;
 mod commands;
 pub mod conn_io;
 pub mod dbr_install;
+pub mod diagnostics;
 pub mod events;
 pub mod handoff;
 pub mod jobs;
@@ -494,6 +495,7 @@ pub fn run() {
             commands::jobs::run_job,
             commands::jobs::resume_job,
             commands::system::reveal_logs,
+            commands::system::diagnostics,
             commands::jobs::cancel_job,
             commands::jobs::notify_job_run,
             commands::jobs::take_job_run_opens,

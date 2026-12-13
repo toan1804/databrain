@@ -101,7 +101,7 @@ export function SettingsDialog() {
           {item("security", <ShieldCheck size={14} />, "Passwords")}
           {item("mcp", <Plug size={14} />, "MCP")}
           {item("audit", <ScrollText size={14} />, "AI audit log")}
-          {item("updates", <Download size={14} />, "Updates")}
+          {item("updates", <Download size={14} />, "Updates and logs")}
         </div>
         <div className="min-w-0 flex-1">
           {section === "providers" && <Providers />}

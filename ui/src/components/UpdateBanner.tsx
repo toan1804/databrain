@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download, Loader2, X } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, isTauri, onUpdateEvent, toError } from "../lib/api";
 import type { UpdateInfo } from "../lib/types";
 import { readStored } from "../lib/storage";
@@ -204,9 +205,75 @@ export function UpdateSettings() {
       )}
       <h3 className="pt-3 text-[13px] font-medium">Diagnostic log</h3>
       <p className="text-[11.5px] text-muted">What DataBrain did (connections, runs, jobs, assistant tool calls, errors), one file a day for a week. It holds no query text, results or passwords.</p>
-      <button className="btn-ghost border border-line" onClick={() => void api.revealLogs().catch((e) => toast(toError(e).message, "error"))}>
-        Show log files
-      </button>
+      <div className="flex gap-2">
+        <button className="btn-ghost border border-line" onClick={() => void api.revealLogs().catch((e) => toast(toError(e).message, "error"))}>
+          Show log files
+        </button>
+      </div>
+      <Diagnostics />
     </div>
+  );
+}
+
+/**
+ * "Copy diagnostics": the version, system, connection types, a few settings
+ * and the recent warnings and errors, shown to read before copying (for a
+ * bug report).
+ */
+export function Diagnostics() {
+  const toast = useStore((s) => s.toast);
+  const [text, setText] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = async () => {
+    setBusy(true);
+    try {
+      setText(await api.diagnostics());
+    } catch (e) {
+      toast(`Diagnostics could not be read: ${toError(e).message}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const copy = async () => {
+    if (text === null) return;
+    try {
+      await writeText(text);
+      toast("Diagnostics copied", "success");
+    } catch (e) {
+      toast(`Could not copy: ${toError(e).message}`, "error");
+    }
+  };
+  return (
+    <>
+      <h3 className="pt-3 text-[13px] font-medium">Diagnostics for a bug report</h3>
+      <p className="text-[11.5px] text-muted">
+        DataBrain's version, the system, how many connections of each database type (not their names or hosts), a few settings and the last week's
+        warnings and errors from the log, with passwords hidden and your home folder shown as <code>~</code>. Read it before you share it: an error
+        can name a table, a user or a host.
+      </p>
+      {text === null ? (
+        <button className="btn-ghost border border-line" disabled={busy} onClick={() => void load()}>
+          {busy && <Loader2 size={13} className="animate-spin" />} Show diagnostics
+        </button>
+      ) : (
+        <>
+          <textarea
+            aria-label="Diagnostics"
+            className="field h-56 w-full resize-y font-mono text-[11px] leading-snug"
+            readOnly
+            spellCheck={false}
+            value={text}
+          />
+          <div className="flex gap-2">
+            <button className="btn-primary" onClick={() => void copy()}>
+              Copy diagnostics
+            </button>
+            <button className="btn-ghost border border-line" disabled={busy} onClick={() => void load()}>
+              Read again
+            </button>
+          </div>
+        </>
+      )}
+    </>
   );
 }

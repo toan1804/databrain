@@ -6,6 +6,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Added
 
+- **Diagnostics for a bug report** (Settings → Updates and logs → Show diagnostics): the version, system, connection types and the last week's warnings and errors, with secrets hidden, shown to read and then copy.
 - **Try DataBrain with sample data:** with no connections yet, the explorer offers "Try with sample data", which adds a small SQLite shop database (customers, orders, products) as the connection "Sample shop" and opens a query on it. Also on the explorer's right-click menu. The database adds about 0.2 MB to the download.
 - **Vim keys in the SQL editor** (Settings → Editor → Keys): normal, insert and visual modes in query tabs and notebook cells, with the mode and `:` commands shown under the editor. Off by default; its code (39 KB gzipped) loads only when turned on.
 
