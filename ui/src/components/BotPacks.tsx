@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Download, ExternalLink, Sparkles, Trash2, Upload } from "lucide-react";
+import { Download, ExternalLink, Pencil, Plus, Sparkles, Trash2, Upload } from "lucide-react";
 import { api, toError } from "../lib/api";
 import { MAX_PACKS, checkPack, packFile, packKind, type BotPack, type CheckedPack } from "../lib/botPack";
 import { useStore } from "../store";
@@ -8,6 +8,7 @@ import { BotFigure } from "./BotCharacter";
 import { Modal } from "./ui";
 import { BOT_PACKS_DOC, BotPreview, RemovedList } from "./BotPreview";
 import { BotMaker } from "./BotMaker";
+import { BotEditor, STARTER, draftOf } from "./BotEditor";
 
 export { BotPreview, RemovedList };
 
@@ -81,6 +82,8 @@ export function BotPackList() {
   const packs = useStore((s) => s.botPacks);
   const [checked, setChecked] = useState<{ checked: CheckedPack; replaces?: BotPack } | null>(null);
   const [making, setMaking] = useState(false);
+  /** The editor: a pack to change, or a new one. */
+  const [editing, setEditing] = useState<{ pack?: BotPack } | null>(null);
 
   const importFile = async () => {
     try {
@@ -132,6 +135,9 @@ export function BotPackList() {
                 {p.name}
                 {p.author && <span className="text-muted"> · by {p.author}</span>}
               </span>
+              <button className="icon-btn h-6 w-6" aria-label={`Edit ${p.name}`} title="Edit its drawing and animations" onClick={() => setEditing({ pack: p })}>
+                <Pencil size={13} />
+              </button>
               <button className="icon-btn h-6 w-6" aria-label={`Export ${p.name}`} title="Export to a file" onClick={() => void exportPack(p)}>
                 <Download size={13} />
               </button>
@@ -149,6 +155,14 @@ export function BotPackList() {
         <button className="btn-ghost border border-line" onClick={() => setMaking(true)}>
           <Sparkles size={13} className="text-accent" /> Make one with AI…
         </button>
+        <button
+          className="btn-ghost border border-line"
+          disabled={packs.length >= MAX_PACKS}
+          title={packs.length >= MAX_PACKS ? `You have ${MAX_PACKS} bots already: delete one first.` : undefined}
+          onClick={() => setEditing({})}
+        >
+          <Plus size={13} /> New bot…
+        </button>
       </div>
       <p className="text-[11.5px] text-muted">
         A bot is one JSON file with its drawing (SVG) and animations (CSS). DataBrain checks it when you add it and every time it shows it: nothing in a
@@ -159,6 +173,7 @@ export function BotPackList() {
       </p>
       {checked && <BotPackDialog checked={checked.checked} replaces={checked.replaces} onClose={() => setChecked(null)} />}
       {making && <BotMaker onClose={() => setMaking(false)} />}
+      {editing && <BotEditor start={editing.pack ? draftOf(editing.pack) : STARTER} editing={editing.pack} onClose={() => setEditing(null)} />}
     </div>
   );
 }

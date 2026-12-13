@@ -1,6 +1,6 @@
 # Bot packs
 
-A bot pack is a session bot character in one JSON file. Add one in Settings → Editor → Session bot → Import a bot…, or describe one under "Make one with AI…" and the AI panel's provider draws it. Export a bot to share it. [examples/whiskers.databrain-bot.json](examples/whiskers.databrain-bot.json) is a complete pack to start from. This page and the example are also what the AI is given to make one (`crates/ai/src/bot.rs`).
+A bot pack is a session bot character in one JSON file. Add one in Settings → Editor → Session bot → Import a bot…, or describe one under "Make one with AI…" and the AI panel's provider draws it. "New bot…" and each bot's Edit button open an editor with the drawing and CSS next to a live preview. Export a bot to share it. [examples/whiskers.databrain-bot.json](examples/whiskers.databrain-bot.json) is a complete pack to start from. This page and the example are also what the AI is given to make one (`crates/ai/src/bot.rs`).
 
 A pack only draws and animates itself. DataBrain checks it when it is added and again every time it is drawn (`ui/src/lib/botPack.ts`). Anything else is taken out, and the import dialog lists what was removed.
 
@@ -91,7 +91,7 @@ What the CSS can use:
 
 Keyframe names and ids get the pack's prefix in the page. The app's own keyframes (`bot-float`, `bot-blink`, …) can be used as they are.
 
-The import dialog plays every mood and move of the pack, and lists anything the check took out. What is taken out is gone from the pack DataBrain keeps, and from the file you export.
+The import dialog plays every mood and move of the pack, and lists anything the check took out. What is taken out is gone from the pack DataBrain keeps, and from the file you export. The CSS is kept as the check reads it: one rule per line, without comments.
 
 ## What the drawing can't have
 
