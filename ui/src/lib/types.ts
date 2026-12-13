@@ -153,6 +153,7 @@ import type { JoinStatus } from "./bindings/JoinStatus";
 import type { LearnedJoin } from "./bindings/LearnedJoin";
 import type { LearnedJoinView } from "./bindings/LearnedJoinView";
 import type { LearnedView } from "./bindings/LearnedView";
+import type { SessionBrief } from "./bindings/SessionBrief";
 import type { LearnReport } from "./bindings/LearnReport";
 import type { LearnState } from "./bindings/LearnState";
 import type { TableUsage } from "./bindings/TableUsage";
@@ -353,6 +354,7 @@ export type {
   LearnedJoin,
   LearnedJoinView,
   LearnedView,
+  SessionBrief,
   LearnReport,
   LearnState,
   TableUsage,

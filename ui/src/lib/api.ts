@@ -124,6 +124,7 @@ import type {
   HistoryClear,
   JoinStatus,
   LearnedView,
+  SessionBrief,
   LearnReport,
   DuckdbEngineStatus,
   TerminalLaunch,
@@ -586,6 +587,8 @@ export const api = {
   knSaveNote: (note: KnNote) => call<KnNote>("kn_save_note", { note }),
   knDeleteNote: (id: string) => call<void>("kn_delete_note", { id }),
   knLearned: (connectionId: string) => call<LearnedView>("kn_learned", { connectionId }),
+  /** The session bot's brief of the tab in front: its tables, recent and most used ones, the last failed run (local data only). */
+  sessionBrief: (connectionId: string, sql: string) => call<SessionBrief>("session_brief", { connectionId, sql }),
   knSetJoinStatus: (id: number, status: JoinStatus) => call<void>("kn_set_join_status", { id, status }),
   knReviewJoin: (id: number, approve: boolean) => call<void>("kn_review_join", { id, approve }),
   knJoinEvidence: (joinId: number) => call<HistoryEntry[]>("kn_join_evidence", { joinId }),

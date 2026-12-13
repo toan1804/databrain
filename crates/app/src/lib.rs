@@ -583,6 +583,7 @@ pub fn run() {
             commands::ai::kn_cancel,
             commands::ai::kn_save_note,
             commands::ai::kn_learned,
+            commands::ai::session_brief,
             commands::ai::kn_set_join_status,
             commands::ai::kn_review_join,
             commands::ai::kn_join_evidence,

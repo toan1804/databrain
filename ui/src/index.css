@@ -425,6 +425,111 @@ textarea,
   }
 }
 
+/* The session bot (SessionBot.tsx): it floats and blinks while idle, hops
+   when clicked, sends sparks across the window and pops its card open. */
+@keyframes bot-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+@keyframes bot-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.1);
+  }
+}
+@keyframes bot-hop {
+  0% {
+    transform: translateY(0) rotate(0) scale(1);
+  }
+  35% {
+    transform: translateY(-14px) rotate(-12deg) scale(1.12);
+  }
+  65% {
+    transform: translateY(-6px) rotate(10deg) scale(1.05);
+  }
+  100% {
+    transform: translateY(0) rotate(0) scale(1);
+  }
+}
+@keyframes bot-spark {
+  0% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(0.2);
+    opacity: 0;
+  }
+}
+@keyframes bot-ring {
+  0% {
+    transform: translate(-50%, -50%) scale(0.3);
+    opacity: 0.7;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(5);
+    opacity: 0;
+  }
+}
+@keyframes bot-card {
+  from {
+    transform: translateY(12px) scale(0.92);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+/* The face floats inside a button that stays put (a still click target). */
+.bot-face {
+  animation: bot-float 3.2s ease-in-out infinite;
+}
+.bot-button.bot-hop {
+  animation: bot-hop 0.55s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+.bot-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-blink 4.5s infinite;
+}
+.bot-spark {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  animation: bot-spark 0.8s ease-out forwards;
+}
+.bot-ring {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  border-radius: 9999px;
+  border: 2px solid var(--accent);
+  animation: bot-ring 0.7s ease-out forwards;
+}
+.bot-card {
+  transform-origin: bottom right;
+  animation: bot-card 0.22s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .bot-face,
+  .bot-button.bot-hop,
+  .bot-eyes,
+  .bot-card {
+    animation: none;
+  }
+}
+
 /* `:name` parameters in the SQL editor */
 .cm-param {
   color: var(--accent);

@@ -6,7 +6,7 @@ import { kbd } from "../lib/platform";
 import { BUILTIN_SNIPPETS, snippetPreview, type Snippet } from "../lib/snippets";
 import { useStore } from "../store";
 
-/** Settings → Editor: Vim keys, inline AI completion and SQL snippets. */
+/** Settings → Editor: Vim keys, the session bot, inline AI completion and SQL snippets. */
 export function EditorSettings() {
   const inline = useStore((s) => s.inlineAiCompletion);
   const setInline = useStore((s) => s.setInlineAiCompletion);
@@ -36,6 +36,8 @@ export function EditorSettings() {
   const defaultModel = chosenView?.config.fast_model || chosenView?.config.default_model || "";
   const vimKeys = useStore((s) => s.vimKeys);
   const setVimKeys = useStore((s) => s.setVimKeys);
+  const sessionBot = useStore((s) => s.sessionBot);
+  const setSessionBot = useStore((s) => s.setSessionBot);
   const snippets = useStore((s) => s.sqlSnippets);
   const setSnippets = useStore((s) => s.setSqlSnippets);
   const [draft, setDraft] = useState<Snippet>({ prefix: "", body: "", description: "" });
@@ -57,6 +59,16 @@ export function EditorSettings() {
         Normal, insert and visual modes in query tabs and notebook cells, with the mode and <code>:</code> commands in a line under the editor. Editors
         start in normal mode. {kbd("Esc")} first dismisses an inline AI suggestion, then leaves insert mode. {kbd("⌘↵")} and the other run keys work in
         every mode.
+      </p>
+
+      <h3 className="pt-3 text-[13px] font-medium">Session bot</h3>
+      <label className="flex items-center gap-2 text-[12px]">
+        <input type="checkbox" checked={sessionBot} onChange={(e) => setSessionBot(e.target.checked)} /> Show the session bot
+      </label>
+      <p className="text-[11.5px] text-muted">
+        A small robot in the corner of the editor area. Click it for what DataBrain knows about the tab in front: the tables its SQL names, the tables
+        you used lately and most, and your last error. That comes from this computer (history, the explorer cache and the knowledge index); only a
+        question you pick under "Ask AI" goes to the assistant.
       </p>
 
       <h3 className="pt-3 text-[13px] font-medium">Inline AI completion</h3>

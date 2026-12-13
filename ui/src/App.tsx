@@ -14,6 +14,7 @@ import { ConfirmDialog, Toasts } from "./components/ui";
 import { CompareDialogHost } from "./components/OutputChip";
 import { TestDataDialogHost } from "./components/TestDataDialog";
 import { AiPanel } from "./components/AiPanel";
+import { SessionBot } from "./components/SessionBot";
 import { ExcelSheetDialog } from "./components/ExcelSheetDialog";
 import { SchemaPickerDialog } from "./components/SchemaPickerDialog";
 import { SplitHandle } from "./components/SplitHandle";
@@ -199,8 +200,9 @@ export default function App() {
           onCommit={save("db.sidebar")}
           onReset={() => (setSidebarW(300), save("db.sidebar")(300))}
         />
-        <div className="min-w-0 flex-1">
+        <div className="relative min-w-0 flex-1">
           <EditorPane />
+          <SessionBot />
         </div>
         {aiOpen && (
           <>

@@ -206,6 +206,13 @@ pub(crate) async fn kn_cancel(state: State<'_, AppState>, connection_id: String)
     Ok(ai_api::cancel_index(&state, &connection_id))
 }
 
+/// What the session bot shows about the editor in front: its tables, the
+/// user's recent ones, the most used ones and the last failed run.
+#[tauri::command]
+pub(crate) async fn session_brief(state: State<'_, AppState>, connection_id: String, sql: String) -> R<databrain_ai::brief::SessionBrief> {
+    ai_api::session_brief(&state, &connection_id, &sql)
+}
+
 #[tauri::command]
 pub(crate) async fn kn_learned(state: State<'_, AppState>, connection_id: String) -> R<ai_api::LearnedView> {
     ai_api::learned(&state, &connection_id)
