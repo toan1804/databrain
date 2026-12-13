@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Vim keys in the SQL editor** (Settings → Editor → Keys): normal, insert and visual modes in query tabs and notebook cells, with the mode and `:` commands shown under the editor. Off by default; its code (39 KB gzipped) loads only when turned on.
+
 ### Fixed
 
 - **A job notification on macOS still came from Script Editor, and a click on it opened Script Editor** instead of the job's run in DataBrain. The downloaded app's binaries were signed by the linker only, not the app as a whole, and macOS refuses notifications from such an app ("Notifications are not allowed for this application"), so DataBrain fell back to Script Editor's. The app is now signed ad hoc as a whole, so its notifications are DataBrain's: macOS asks once whether to allow them, and a click opens the run.

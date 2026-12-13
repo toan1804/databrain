@@ -31,6 +31,8 @@ export default defineConfig({
           if (/[\\/]node_modules[\\/](@codemirror|@lezer|style-mod|w3c-keyname|crelt)[\\/]/.test(id)) return "codemirror";
           if (/[\\/]node_modules[\\/]@glideapps[\\/]/.test(id)) return "grid";
           if (/[\\/]node_modules[\\/]sql-formatter[\\/]/.test(id)) return undefined;
+          // Vim keys: loaded when turned on (sqlEditorSetup's loadVim).
+          if (/[\\/]node_modules[\\/]@replit[\\/]/.test(id)) return undefined;
           return "vendor";
         },
       },

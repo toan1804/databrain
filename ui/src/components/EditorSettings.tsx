@@ -6,7 +6,7 @@ import { kbd } from "../lib/platform";
 import { BUILTIN_SNIPPETS, snippetPreview, type Snippet } from "../lib/snippets";
 import { useStore } from "../store";
 
-/** Settings → Editor: inline AI completion and SQL snippets. */
+/** Settings → Editor: Vim keys, inline AI completion and SQL snippets. */
 export function EditorSettings() {
   const inline = useStore((s) => s.inlineAiCompletion);
   const setInline = useStore((s) => s.setInlineAiCompletion);
@@ -34,6 +34,8 @@ export function EditorSettings() {
   }, [chosenId, loadModels]);
   const chosenView = chosen ? capable.find((p) => p.id === chosen.provider_id) : undefined;
   const defaultModel = chosenView?.config.fast_model || chosenView?.config.default_model || "";
+  const vimKeys = useStore((s) => s.vimKeys);
+  const setVimKeys = useStore((s) => s.setVimKeys);
   const snippets = useStore((s) => s.sqlSnippets);
   const setSnippets = useStore((s) => s.setSqlSnippets);
   const [draft, setDraft] = useState<Snippet>({ prefix: "", body: "", description: "" });
@@ -47,7 +49,17 @@ export function EditorSettings() {
   };
   return (
     <div className="max-w-xl space-y-2 text-[12.5px]">
-      <h3 className="text-[13px] font-medium">Inline AI completion</h3>
+      <h3 className="text-[13px] font-medium">Keys</h3>
+      <label className="flex items-center gap-2 text-[12px]">
+        <input type="checkbox" checked={vimKeys} onChange={(e) => setVimKeys(e.target.checked)} /> Vim keys
+      </label>
+      <p className="text-[11.5px] text-muted">
+        Normal, insert and visual modes in query tabs and notebook cells, with the mode and <code>:</code> commands in a line under the editor. Editors
+        start in normal mode. {kbd("Esc")} first dismisses an inline AI suggestion, then leaves insert mode. {kbd("⌘↵")} and the other run keys work in
+        every mode.
+      </p>
+
+      <h3 className="pt-3 text-[13px] font-medium">Inline AI completion</h3>
       <label className="flex items-center gap-2 text-[12px]">
         <input type="checkbox" checked={inline} onChange={(e) => setInline(e.target.checked)} /> Suggest how the SQL goes on while I type
       </label>

@@ -7,7 +7,7 @@ import { closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirro
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import { StateEffect, StateField, type Compartment, type Extension } from "@codemirror/state";
+import { Compartment, StateEffect, StateField, type Extension } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -17,6 +17,7 @@ import {
   keymap,
   lineNumbers,
   placeholder,
+  ViewPlugin,
   type DecorationSet,
   type KeyBinding,
 } from "@codemirror/view";
@@ -81,6 +82,49 @@ export const errorField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+// ---- Vim keys ---------------------------------------------------------------
+
+type VimModule = typeof import("@replit/codemirror-vim");
+let vimModule: Promise<VimModule> | null = null;
+/** The Vim keymap, loaded the first time it is turned on. */
+export function loadVim(): Promise<VimModule> {
+  vimModule ??= import("@replit/codemirror-vim").catch((e: unknown) => {
+    vimModule = null;
+    throw e;
+  });
+  return vimModule;
+}
+
+/**
+ * Vim keys while Settings → Editor → "Vim keys" is on, in every SQL editor:
+ * turned on and off in open editors too. The keymap goes before the editor's
+ * other keys (Vim's own rule); the run keys (⌘↵…) still reach the editor.
+ */
+export function vimKeys(): Extension {
+  const slot = new Compartment();
+  const apply = (view: EditorView, on: boolean) => {
+    if (!on) {
+      view.dispatch({ effects: slot.reconfigure([]) });
+      return;
+    }
+    loadVim()
+      .then((m) => {
+        // Turned off, or the editor closed, while it loaded.
+        if (!useStore.getState().vimKeys || !view.dom.isConnected) return;
+        view.dispatch({ effects: slot.reconfigure(m.vim({ status: true })) });
+      })
+      .catch(() => useStore.getState().toast("Vim keys could not be loaded", "error"));
+  };
+  const follow = ViewPlugin.define((view) => {
+    if (useStore.getState().vimKeys) apply(view, true);
+    const stop = useStore.subscribe((s, prev) => {
+      if (s.vimKeys !== prev.vimKeys) apply(view, s.vimKeys);
+    });
+    return { destroy: stop };
+  });
+  return [slot.of([]), follow];
+}
+
 /** Highlighting for the connection's dialect (completion comes from sqlAssist). */
 export function langExtension(kind: ConnectorKind | undefined): Extension {
   return sqlLanguage(kind);
@@ -117,6 +161,8 @@ export function sqlEditorExtensions(o: SqlEditorSetup): Extension[] {
     return useStore.getState().connections.find((c) => c.id === id)?.config.kind;
   };
   return [
+    // First: Vim's keymap must come before the others.
+    vimKeys(),
     o.gutters ? [lineNumbers(), highlightActiveLineGutter()] : [],
     sqlFolding(),
     // Combined queries: each part marked in its connection's colour (query
