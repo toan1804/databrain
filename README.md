@@ -76,7 +76,7 @@ Without `-i`, the running DataBrain (started when it isn't) opens each file or S
 
 Requirements:
 
-- Rust 1.92+ and Node 22.22+ (Go 1.27+ only to build the Oracle driver helper)
+- Rust 1.94+ and Node 22.22+ (Go 1.27+ only to build the Oracle driver helper)
 - macOS: Xcode Command Line Tools · Linux: [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) · Windows: WebView2 and MSVC build tools
 
 ```sh
@@ -93,7 +93,7 @@ npm run app:build:no-duckdb   # bundle that uses the computer's DuckDB
 cargo fmt --all -- --check                        # rustfmt.toml: 160 columns
 cargo test --workspace
 cargo clippy --workspace --all-targets
-cargo +1.92 check --workspace --all-targets          # the minimum Rust version
+cargo +1.94 check --workspace --all-targets          # the minimum Rust version
 cargo run --release -p databrain-bench -- engine/   # speed of the critical paths (docs/PERFORMANCE.md)
 cargo deny check                                  # advisories, licenses, sources (deny.toml)
 cd ui && npm run lint && npm test && npm run build
