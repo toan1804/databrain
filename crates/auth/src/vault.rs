@@ -90,7 +90,7 @@ impl VaultStore {
             return Ok(None);
         }
         let mut key = RawKey::default();
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, key.as_mut_slice());
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, key.as_mut_slice()).map_err(|e| Self::err(format!("no random key from the OS: {e}")))?;
         let text = Zeroizing::new(B64.encode(key.as_slice()));
         match write_private(&self.key_path, text.as_bytes()) {
             Ok(()) => Ok(Some(key)),

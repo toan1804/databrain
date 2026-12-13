@@ -311,14 +311,15 @@ const DBEAVER_KEY: [u8; 16] = [0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0
 /// Connection id → (user, password) from DBeaver's `credentials-config.json`
 /// (AES-128-CBC, the IV first). Empty when it is missing or can't be read.
 fn dbeaver_credentials(path: &Path) -> HashMap<String, (Option<String>, Option<String>)> {
-    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut out = HashMap::new();
     let Ok(bytes) = std::fs::read(path) else { return out };
     if bytes.len() < 32 {
         return out;
     }
     let (iv, data) = bytes.split_at(16);
-    let Ok(plain) = cbc::Decryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), iv.into()).decrypt_padded_vec_mut::<Pkcs7>(data) else { return out };
+    let Ok(iv) = <[u8; 16]>::try_from(iv) else { return out };
+    let Ok(plain) = cbc::Decryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into()).decrypt_padded_vec::<Pkcs7>(data) else { return out };
     let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(&plain) else { return out };
     for (id, v) in m {
         let c = v.get("#connection");
@@ -1192,11 +1193,11 @@ mod tests {
 
     #[test]
     fn reads_dbeaver_credentials() {
-        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
         let dir = tempfile::tempdir().unwrap();
         let plain = br##"{"postgres-1":{"#connection":{"user":"app","password":"s3cret"}}}"##;
         let iv = [7u8; 16];
-        let enc = cbc::Encryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let enc = cbc::Encryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plain);
         let f = dir.path().join("credentials-config.json");
         std::fs::write(&f, [iv.as_slice(), &enc].concat()).unwrap();
         let creds = dbeaver_credentials(&f);
