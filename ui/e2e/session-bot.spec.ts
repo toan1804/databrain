@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { expect, test, type Page } from "@playwright/test";
 import { answer, backend, calls, openApp } from "./app";
@@ -205,4 +206,35 @@ test("a bot pack from the settings is drawn checked: no script runs, it paints a
   expect(await page.evaluate(() => document.elementFromPoint(20, 200)?.closest("[data-testid=bot-dock]") ?? null)).toBeNull();
   // Nothing was fetched from outside.
   expect(outside).toEqual([]);
+});
+
+test("Settings → Editor imports a bot file, previews it and makes it the session bot", async ({ page }) => {
+  const text = readFileSync(new URL("../../docs/examples/whiskers.databrain-bot.json", import.meta.url), "utf8");
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "brainy", effect: "none", tips: false } },
+      session_brief: { ...BRIEF, last_failure: null },
+      "plugin:dialog|open": "/Users/me/whiskers.databrain-bot.json",
+      read_sql_file: { path: "/Users/me/whiskers.databrain-bot.json", text, mtime_ms: 0 },
+    }),
+  );
+  await page.getByRole("button", { name: "Settings" }).first().click();
+  await page.getByRole("button", { name: /^Editor$/ }).or(page.getByRole("tab", { name: /Editor/ })).first().click();
+  await page.getByRole("button", { name: /Import a bot/ }).click();
+  const add = page.getByRole("dialog", { name: "Add Whiskers" });
+  await expect(add).toContainText("An orange cat");
+  await add.getByRole("group", { name: "Way home" }).getByRole("button", { name: "Parachute" }).click();
+  await expect(add.getByTestId("bot-preview")).toHaveAttribute("data-move", "chute");
+  await page.waitForTimeout(300);
+  await add.screenshot({ path: "test-results/bot-pack-import.png" });
+  await add.getByRole("button", { name: "Add bot" }).click();
+  await expect(page.getByRole("list", { name: "Your bots" })).toContainText("Whiskers");
+  await expect(page.getByRole("radio", { name: "Whiskers" })).toHaveAttribute("aria-checked", "true");
+  expect(await calls(page, "set_setting")).toContainEqual({ key: "session_bot_packs", value: [expect.objectContaining({ id: "whiskers" })] });
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Session bot" }).locator(".bot-figure")).toHaveAttribute("data-kind", "custom:whiskers");
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: "test-results/bot-pack-corner.png" });
 });

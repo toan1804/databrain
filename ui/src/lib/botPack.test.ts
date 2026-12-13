@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { MAX_ELEMENTS, MAX_PACKS, MAX_PACK_BYTES, checkPack, cleanSvg, drawPack, packFile, packId, packScope, parseStoredPacks, readStoredPacks, scopeCss } from "./botPack";
 
@@ -311,5 +312,16 @@ describe("drawPack", () => {
     // Memoized per content: the same pack gives the same text.
     expect(drawPack(evil)).toEqual(d);
     expect(drawPack({ ...evil, css: ".c { opacity: 0 }" }).css).toBe(`${IN} .c { opacity: 0 }`);
+  });
+});
+
+describe("the example in docs/examples", () => {
+  it("is a pack the check keeps whole", () => {
+    const { pack, removed } = checkPack(readFileSync(`${process.cwd()}/../docs/examples/whiskers.databrain-bot.json`, "utf8"));
+    expect(removed).toEqual([]);
+    expect(pack).toMatchObject({ id: "whiskers", name: "Whiskers", moves: { down: "chute", floor: "run" }, jetTop: 90 });
+    const d = drawPack(pack);
+    for (const cls of ["eyes-open", "eyes-happy", "eyes-closed", "m-smile", "m-o", "m-worry", "bot-tint", "bot-look", "bot-floaty", "bot-shadow"]) expect(d.body).toContain(cls);
+    expect(d.css).toContain("@keyframes bp-whiskers_wag");
   });
 });
