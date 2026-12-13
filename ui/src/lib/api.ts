@@ -231,6 +231,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 export const api = {
   listConnectors: () => call<ConnectorInfo[]>("list_connectors"),
   listConnections: () => call<ConnectionView[]>("list_connections"),
+  /** The sample "shop" database as a SQLite connection (the same one when asked again). */
+  addSampleConnection: () => call<ConnectionProfile>("add_sample_connection"),
   /** `extraSecrets`: keychain slots (`ssh`, `client_secret`, `passphrase`); "" deletes. */
   saveConnection: (
     profile: ConnectionProfile,

@@ -19,6 +19,13 @@ pub(crate) async fn save_connection(state: State<'_, AppState>, args: SaveConnec
     api::save_connection(&state, args)
 }
 
+/// The sample "shop" database as a connection (written on first use).
+#[tauri::command]
+pub(crate) async fn add_sample_connection(app: AppHandle, state: State<'_, AppState>) -> R<ConnectionProfile> {
+    let dir = app.path().app_data_dir().map_err(|e| EngineError::new("internal", e.to_string()))?;
+    api::add_sample_connection(&state, &dir)
+}
+
 #[tauri::command]
 pub(crate) async fn delete_connection(state: State<'_, AppState>, id: String) -> R<()> {
     api::delete_connection(&state, &id)
