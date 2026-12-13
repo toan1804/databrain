@@ -65,6 +65,17 @@ pub fn like(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Whether `schema` (`sales`, `db.sales`) is (the tail of) the connection's
+/// `defaults`: where an unqualified name is looked up.
+pub fn is_default_schema(defaults: &[Option<String>], schema: &str) -> bool {
+    let parts: Vec<&str> = schema.split('.').collect();
+    if parts.len() > defaults.len() {
+        return false;
+    }
+    let tail = &defaults[defaults.len() - parts.len()..];
+    parts.iter().zip(tail).all(|(p, d)| d.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(p)))
+}
+
 /// What the server said an unqualified name resolves to, per connection id
 /// ([`learn_defaults`]).
 static LEARNED: std::sync::LazyLock<parking_lot::RwLock<std::collections::HashMap<String, Learned>>> = std::sync::LazyLock::new(Default::default);
@@ -112,7 +123,7 @@ fn remember(connection_id: &str, learned: Learned) {
 /// Levels of names on this engine (table included) and the defaults that
 /// complete an unqualified name, outermost first (`None` = not known):
 /// what the server said ([`learn_defaults`]), else the engine's usual ones.
-pub(crate) fn defaults(profile: &ConnectionProfile) -> Vec<Option<String>> {
+pub fn defaults(profile: &ConnectionProfile) -> Vec<Option<String>> {
     let usual = usual_defaults(profile);
     let Some(learned) = LEARNED.read().get(&profile.id).cloned() else { return usual };
     let mut d = if learned.levels.len() == usual.len() { learned.levels.into_iter().zip(usual).map(|(l, u)| l.or(u)).collect() } else { usual };

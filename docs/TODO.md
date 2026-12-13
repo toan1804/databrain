@@ -45,6 +45,17 @@ Found in reviews and left for a later release on purpose. Each says what goes wr
 - `run_and_watch` handed a token that is already cancelled still starts the run, and a quick statement can finish before the stop reaches it. `dbr` checks its token first; the assistant, MCP and job steps don't (they only stop a little late).
 - The chat can stop only queries of assistant chats in the app; MCP's queries are stopped from History.
 
+## Lineage (review of 2026-11-13; see [LINEAGE.md](LINEAGE.md))
+
+Every finding of the review was fixed on 2026-11-13: columns traced only in part are `untraced` and PII masking treats them like untraced ones; `* EXCLUDE / REPLACE / RENAME`, `PIVOT` / `UNPIVOT`, table functions, `LATERAL VIEW` and `APPLY` keep edges from what they read; column lists rename their edges; pseudo-columns, `HAVING` / `QUALIFY` aliases, lambda parameters, `INSERT` without a column list, session statements, `USE` / `search_path`, view schemas, quoted names, `CONNECT BY`, re-created tables and CTEs of untraced statements; edge and warning sets and a bit-set `mark_used` (400 chained `CREATE TABLE … AS` statements: 11.5 s → 0.4 s in a debug build); the app traces on a blocking thread and reads bare names from the connection's default schema; fingerprints fold signs and `VALUES` rows; a `lineage` fuzz target and seeded invariants test. Its review on 2026-12-13 found masking regressions in the new schema lookup, fixed then: a bare name stays bare when several schemas were chosen, a Postgres view's bare names are the catalog's, and `*` over a partly traced table function and a PIVOT with a column list are untraced.
+
+Left:
+
+- **Catalog case**: the explorer cache matches table names case-insensitively (`meta_get`, `tables_named`), so on Postgres, Oracle and Snowflake a cached `"Orders"` and `orders` can still be read as one table's columns. Lineage keeps them apart only when neither is cached.
+- **Database-level `USE`** (SQL Server, Snowflake's `USE db`) doesn't change where bare names are looked up: the schema inside the new database isn't known without the server.
+- **`* ILIKE 'pattern'`** (Snowflake) keeps every column of the source: only over-masks.
+- `add_out` compares each new output name with the node's others (four CTEs over a 1,500-column table: 0.3 s in a debug build).
+
 ## Connector core (review of 2026-11-12; see [CONNECTOR_CORE.md](CONNECTOR_CORE.md))
 
 - **Function allow-list for reads** (medium; a product decision). Unparsed text, hidden statements and the acting-function list are covered; left is treating a SELECT that calls a function outside the built-in list as `Unknown`. Only SQL Server (functions can run extended procedures) and Oracle (autonomous-transaction functions) need it, and there it would refuse many ordinary reads on read-only connections (`regexp_count`, `sys_context`, `dbms_lob.substr`, any user function) until the built-in lists are complete. The AI path already asks about such functions (`unknown_functions`).
