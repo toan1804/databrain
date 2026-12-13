@@ -429,8 +429,9 @@ textarea,
    blink, follow the pointer with their eyes and change face with their mood
    (`.is-think`, `.is-alert`, `.is-happy`, `.is-sleep`, `.is-drag`). Dragged
    away, they come back to their corner: `data-move` on `.bot-dock` says how
-   (fall, chute, jet, land, run, hop, roll). The button stays still while idle
-   (a stable click target); only what is inside it moves. */
+   (chute, jet, ignite, missile, fall, land, run, hop, roll). The button
+   stays still while idle (a stable click target); only what is inside it
+   moves. */
 .bot-figure {
   position: relative;
   flex: none;
@@ -969,6 +970,104 @@ textarea,
   animation-delay: 0.4s;
   width: 5px;
   height: 5px;
+}
+
+/* The missile home (far along the floor): it appears under the bot, roars, and flies. */
+.bot-missile {
+  position: absolute;
+  top: 56%;
+  left: -45%;
+  width: 190%;
+  opacity: 0;
+  transform: scale(0.3);
+  transition:
+    opacity 0.2s,
+    transform 0.3s cubic-bezier(0.3, 1.6, 0.5, 1);
+  pointer-events: none;
+}
+.bot-dock[data-dir="left"] {
+  --bot-flip: -1;
+}
+.bot-dock[data-move="ignite"] .bot-missile,
+.bot-dock[data-move="missile"] .bot-missile {
+  opacity: 1;
+  transform: scaleX(var(--bot-flip, 1));
+}
+.bot-missile-flame {
+  transform-box: fill-box;
+  transform-origin: 100% 50%;
+  animation: bot-thrust 0.08s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="ignite"] .bot-missile-flame {
+  scale: 0.45 1;
+}
+.bot-dock[data-move="missile"] .bot-missile-flame {
+  scale: 1.6 1.1;
+}
+.bot-dock[data-move="missile"] .bot-figure {
+  rotate: var(--bot-tilt, 0deg);
+}
+.bot-dock[data-move="missile"] .eyes-open {
+  opacity: 0;
+}
+.bot-dock[data-move="missile"] .eyes-happy,
+.bot-dock[data-move="ignite"] .m-o {
+  opacity: 1;
+}
+.bot-dock[data-move="ignite"] .m-smile {
+  opacity: 0;
+}
+.bot-smoke {
+  position: absolute;
+  top: 60%;
+  left: -50%;
+  width: 20%;
+  height: 30%;
+  opacity: 0;
+  pointer-events: none;
+}
+.bot-dock[data-dir="left"] .bot-smoke {
+  left: auto;
+  right: -50%;
+  transform: scaleX(-1);
+}
+.bot-dock[data-move="ignite"] .bot-smoke,
+.bot-dock[data-move="missile"] .bot-smoke {
+  opacity: 1;
+}
+.bot-smoke i {
+  position: absolute;
+  top: 20%;
+  right: 0;
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  animation: bot-smoke 0.5s ease-out infinite;
+}
+.bot-smoke i:nth-child(2) {
+  animation-delay: 0.17s;
+}
+.bot-smoke i:nth-child(3) {
+  animation-delay: 0.34s;
+}
+@keyframes bot-thrust {
+  from {
+    transform: scaleX(0.8);
+  }
+  to {
+    transform: scaleX(1.15);
+  }
+}
+@keyframes bot-smoke {
+  0% {
+    transform: translate(0, 0) scale(0.4);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-34px, 4px) scale(1.9);
+    opacity: 0;
+  }
 }
 
 /* The tip next to the bot */

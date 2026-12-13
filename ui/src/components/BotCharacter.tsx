@@ -311,6 +311,32 @@ function Jets() {
   );
 }
 
+/** A missile the bot rides home on (pointing right; flipped by CSS to fly left), with its smoke trail. */
+function Missile() {
+  return (
+    <>
+      <span className="bot-smoke" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+      </span>
+      <svg className="bot-missile" viewBox="0 0 120 44" aria-hidden="true">
+        <g className="bot-missile-flame">
+          <path d="M24 15L1 22L24 29Z" fill="#fb923c" />
+          <path d="M24 18L9 22L24 26Z" fill="#fde68a" />
+        </g>
+        <path d="M32 14L22 3L44 14Z" fill="#ef4444" />
+        <path d="M32 30L22 41L44 30Z" fill="#ef4444" />
+        <rect x="24" y="14" width="70" height="16" rx="8" fill="#e2e8f0" stroke="#94a3b8" strokeWidth="1.2" />
+        <rect x="46" y="14" width="6" height="16" fill="#ef4444" />
+        <rect x="28" y="16" width="62" height="3" rx="1.5" fill="#fff" opacity=".7" />
+        <circle cx="76" cy="22" r="3.6" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
+        <path d="M92 14Q112 14 118 22Q112 30 92 30Z" fill="#ef4444" />
+      </svg>
+    </>
+  );
+}
+
 /** Puffs of dust behind the bot while it runs. */
 function Dust() {
   return (
@@ -351,6 +377,7 @@ export const BotFigure = forwardRef<HTMLDivElement, { kind: BotKind; mood: BotMo
       </div>
       {!mini && (
         <>
+          <Missile />
           <Dust />
           <span className="bot-badge" aria-hidden="true">
             !

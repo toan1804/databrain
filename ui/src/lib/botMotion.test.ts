@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BOT_KINDS, CHUTE_ABOVE, DEFAULT_BOT_LOOK, botKind, botMood, clampDrag, legAt, parseBotLook, returnPath, type Leg } from "./botMotion";
+import { BOT_KINDS, CHUTE_ABOVE, DEFAULT_BOT_LOOK, MISSILE_AFTER, botKind, botMood, clampDrag, legAt, missileArc, parseBotLook, returnPath, type Leg } from "./botMotion";
 
 describe("parseBotLook", () => {
   it("keeps a saved look and puts anything unknown back to its default", () => {
@@ -43,25 +43,44 @@ describe("returnPath", () => {
     expect(returnPath({ x: -3, y: -2 }, "brainy")).toEqual([]);
   });
 
-  it("parachutes from high up, lands, then runs home", () => {
+  it("parachutes from high up straight into the corner", () => {
     const legs = returnPath({ x: -400, y: -300 }, "brainy");
-    expect(modes(legs)).toEqual(["chute", "land", "run"]);
-    expect(legs[0]).toMatchObject({ from: { x: -400, y: -300 }, to: { x: -400, y: 0 } });
-    expect(legs[2]).toMatchObject({ from: { x: -400, y: 0 }, to: { x: 0, y: 0 } });
-    expect(legs[0].ms).toBe(2500);
+    expect(modes(legs)).toEqual(["chute", "land"]);
+    expect(legs[0]).toMatchObject({ from: { x: -400, y: -300 }, to: { x: 0, y: 0 } });
+    expect(legs[1]).toMatchObject({ from: { x: 0, y: 0 }, to: { x: 0, y: 0 } });
+    expect(legs[0].ms).toBe(3200); // 500 px at 120 px/s, at most 3.2 s
+    expect(returnPath({ x: -150, y: -200 }, "brainy")[0].ms).toBe(2083);
+    for (const k of ["mochi", "nova", "dibi"] as const) expect(modes(returnPath({ x: -600, y: -300 }, k))).toEqual(["chute", "land"]);
   });
 
-  it("gives Bolt rockets, Mochi hops and Nova a roll", () => {
-    expect(modes(returnPath({ x: -200, y: -300 }, "bolt"))).toEqual(["jet", "land", "run"]);
-    expect(modes(returnPath({ x: -200, y: -300 }, "mochi"))).toEqual(["chute", "land", "hop"]);
-    expect(modes(returnPath({ x: -200, y: -300 }, "nova"))).toEqual(["chute", "land", "roll"]);
-    expect(modes(returnPath({ x: -200, y: -300 }, "dibi"))).toEqual(["chute", "land", "run"]);
+  it("gives Bolt rockets to the corner instead of a parachute", () => {
+    const legs = returnPath({ x: -200, y: -300 }, "bolt");
+    expect(modes(legs)).toEqual(["jet", "land"]);
+    expect(legs[0].to).toEqual({ x: 0, y: 0 });
   });
 
-  it("drops from low down, and goes straight down or straight across", () => {
+  it("takes a missile from far along the floor", () => {
+    for (const from of [
+      { x: -(MISSILE_AFTER + 1), y: 0 },
+      { x: -700, y: -CHUTE_ABOVE },
+    ]) {
+      const legs = returnPath(from, "mochi");
+      expect(modes(legs)).toEqual(["ignite", "missile", "land"]);
+      expect(legs[0]).toMatchObject({ from, to: from, ms: 450 });
+      expect(legs[1]).toMatchObject({ from, to: { x: 0, y: 0 } });
+      expect(legs[1].ms).toBeGreaterThanOrEqual(600);
+      expect(legs[1].ms).toBeLessThanOrEqual(1600);
+    }
+  });
+
+  it("runs, hops or rolls home when near the corner, after a drop if it is off the floor", () => {
+    expect(modes(returnPath({ x: -MISSILE_AFTER, y: 0 }, "brainy"))).toEqual(["run"]);
     expect(modes(returnPath({ x: -200, y: -CHUTE_ABOVE }, "brainy"))).toEqual(["fall", "land", "run"]);
+    expect(modes(returnPath({ x: -200, y: -40 }, "bolt"))).toEqual(["fall", "land", "run"]);
+    expect(modes(returnPath({ x: -200, y: 0 }, "mochi"))).toEqual(["hop"]);
+    expect(modes(returnPath({ x: -200, y: 0 }, "nova"))).toEqual(["roll"]);
+    expect(modes(returnPath({ x: 0, y: -60 }, "brainy"))).toEqual(["fall", "land"]);
     expect(modes(returnPath({ x: 0, y: -300 }, "brainy"))).toEqual(["chute", "land"]);
-    expect(modes(returnPath({ x: -300, y: 0 }, "brainy"))).toEqual(["run"]);
   });
 
   it("keeps every leg's time within bounds", () => {
@@ -82,9 +101,14 @@ describe("legAt", () => {
   const leg = (mode: Leg["mode"], from = { x: -300, y: -200 }, to = { x: -300, y: 0 }): Leg => ({ mode, from, to, ms: 1000 });
 
   it("starts where the leg starts and ends where it ends", () => {
-    for (const m of ["fall", "chute", "jet"] as const) {
-      expect(legAt(leg(m), 0)).toMatchObject({ x: -300, y: -200 });
-      expect(legAt(leg(m), 1)).toMatchObject({ x: -300, y: 0 });
+    expect(legAt(leg("fall"), 0)).toMatchObject({ x: -300, y: -200 });
+    expect(legAt(leg("fall"), 1)).toMatchObject({ x: -300, y: 0 });
+    for (const m of ["chute", "jet", "missile"] as const) {
+      const l = leg(m, { x: -300, y: -200 }, { x: 0, y: 0 });
+      expect(legAt(l, 0).x).toBeCloseTo(-300);
+      expect(legAt(l, 0).y).toBeCloseTo(-200);
+      expect(legAt(l, 1).x).toBeCloseTo(0);
+      expect(legAt(l, 1).y).toBeCloseTo(0);
     }
     for (const m of ["run", "hop", "roll"] as const) {
       const l = leg(m, { x: -300, y: 0 }, { x: 0, y: 0 });
@@ -93,12 +117,29 @@ describe("legAt", () => {
       expect(legAt(l, 1).x).toBeCloseTo(0);
       expect(legAt(l, 1).y).toBeCloseTo(0);
     }
-    expect(legAt(leg("land", { x: -50, y: 0 }, { x: -50, y: 0 }), 0.5)).toEqual({ x: -50, y: 0, spin: 0 });
+    const ignite = leg("ignite", { x: -400, y: -10 }, { x: -400, y: -10 });
+    expect(legAt(ignite, 0)).toMatchObject({ x: -400, y: -10 });
+    expect(legAt(ignite, 1).x).toBeCloseTo(-400);
+    expect(Math.abs(legAt(ignite, 0.5).x + 400)).toBeLessThanOrEqual(2);
+    expect(legAt(leg("land", { x: -50, y: 0 }, { x: -50, y: 0 }), 0.5)).toEqual({ x: -50, y: 0, spin: 0, tilt: 0 });
+  });
+
+  it("flies a missile up in an arc and noses down into the corner", () => {
+    const l = leg("missile", { x: -500, y: 0 }, { x: 0, y: 0 });
+    expect(missileArc(l)).toEqual({ x: -250, y: -125 });
+    const ys = [0.25, 0.5, 0.75].map((t) => legAt(l, t).y);
+    for (const y of ys) expect(y).toBeLessThan(0);
+    expect(legAt(l, 0.1).tilt).toBeLessThan(0); // nose up going right
+    expect(legAt(l, 0.9).tilt).toBeGreaterThan(0); // nose down into the corner
+    for (const t of [0, 0.1, 0.5, 0.9, 1]) expect(Math.abs(legAt(l, t).tilt)).toBeLessThanOrEqual(35);
+    // Flying left (from right of the corner), the nose still points up first: tilt flips with the missile.
+    expect(legAt(leg("missile", { x: 500, y: 0 }, { x: 0, y: 0 }), 0.1).tilt).toBeGreaterThan(0);
+    expect(missileArc(leg("missile", { x: -2000, y: -50 }, { x: 0, y: 0 })).y).toBe(-190); // the lift is at most 140 px
   });
 
   it("falls faster as it goes, and the parachute slows it near the floor", () => {
     expect(legAt(leg("fall"), 0.5).y).toBeCloseTo(-150); // a quarter of the way: -200 + 200 * 0.25
-    const chute = leg("chute");
+    const chute = leg("chute", { x: -300, y: -200 }, { x: 0, y: 0 });
     const early = legAt(chute, 0.1).y - legAt(chute, 0).y;
     const late = legAt(chute, 1).y - legAt(chute, 0.9).y;
     expect(late).toBeLessThan(early);
@@ -115,6 +156,7 @@ describe("legAt", () => {
 
   it("clamps t outside 0..1", () => {
     expect(legAt(leg("fall"), -1)).toMatchObject({ y: -200 });
+    expect(legAt(leg("missile", { x: -300, y: 0 }, { x: 0, y: 0 }), 5)).toMatchObject({ x: 0, y: 0 });
     expect(legAt(leg("fall"), 2)).toMatchObject({ y: 0 });
   });
 });

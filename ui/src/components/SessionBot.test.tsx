@@ -210,13 +210,17 @@ describe("SessionBot", () => {
     expect(figure().className).toContain("is-idle");
   });
 
-  it("can be dragged away, is not clicked by the drag, and parachutes and runs back to its corner", () => {
-    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "brainy" } });
+  const playFrames = () => {
     const frames: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
     vi.spyOn(performance, "now").mockReturnValue(0);
-    const tick = (t: number) => act(() => frames.splice(0).forEach((cb) => cb(t)));
+    return (t: number) => act(() => frames.splice(0).forEach((cb) => cb(t)));
+  };
+
+  it("can be dragged away, is not clicked by the drag, and parachutes straight into its corner", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "brainy" } });
+    const tick = playFrames();
     render(<SessionBot />);
     const bot = screen.getByRole("button", { name: "Session bot" });
 
@@ -233,15 +237,42 @@ describe("SessionBot", () => {
 
     tick(100);
     expect(dock().dataset.move).toBe("chute");
-    tick(2600); // the chute takes 2.5 s from 300 px up
+    const [, x, y] = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(dock().style.transform)!.map(Number);
+    expect(x).toBeGreaterThan(-300); // gliding toward the corner, not just down
+    expect(y).toBeGreaterThan(-300);
+    tick(3250); // 424 px of glide: the longest chute, 3.2 s
     expect(dock().dataset.move).toBe("land");
-    tick(3000);
-    expect(dock().dataset.move).toBe("run");
-    expect(dock().dataset.dir).toBe("right");
+    expect(dock().style.transform).toBe(""); // landed in the corner: no run
     tick(10_000);
     expect(dock().dataset.move).toBeUndefined();
     expect(dock().style.transform).toBe("");
     expect(figure().className).toContain("is-happy");
+  });
+
+  it("rides a missile home from far along the floor", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    const tick = playFrames();
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 900, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 490 });
+    fireEvent.pointerUp(window);
+
+    tick(100);
+    expect(dock().dataset.move).toBe("ignite");
+    expect(dock().dataset.dir).toBe("right");
+    expect(figure().querySelector(".bot-missile")).toBeTruthy();
+    tick(700);
+    expect(dock().dataset.move).toBe("missile");
+    const [, , y] = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(dock().style.transform)!.map(Number);
+    expect(y).toBeLessThan(-10); // up in its arc
+    expect(dock().style.getPropertyValue("--bot-tilt")).toMatch(/deg$/);
+    tick(1500); // 450 ms to start, 923 ms to fly 600 px
+    expect(dock().dataset.move).toBe("land");
+    expect(dock().style.transform).toBe("");
+    tick(10_000);
+    expect(dock().dataset.move).toBeUndefined();
+    expect(dock().style.transform).toBe("");
   });
 
   it("goes straight back to its corner with reduced motion", () => {

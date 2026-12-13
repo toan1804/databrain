@@ -134,7 +134,8 @@ function TableList({ title, tables, i }: { title: string; tables: BriefTable[]; 
  * busy while the tab runs, worried after a failed run, happy after a good
  * one, and dozes off when left alone. Clicking it plays an effect and opens
  * a card with that brief (local data only) and questions it hands to the
- * assistant. Dragged away, it finds its way back to the corner.
+ * assistant. Dragged away, it finds its way back to the corner (by
+ * parachute, rockets or missile, or along the floor).
  */
 export function SessionBot() {
   const enabled = useStore((s) => s.sessionBot);
@@ -340,7 +341,7 @@ export function SessionBot() {
     }
   };
 
-  /** Back to the corner from where the user let go: down by parachute, rockets or a drop, then running, hopping or rolling home. */
+  /** Back to the corner from where the user let go: by parachute or rockets from high up, by missile from far along the floor, else a drop and a run, hop or roll. */
   const goHome = (from: Pt) => {
     settle();
     const legs = reducedMotion() ? [] : returnPath(from, kind);
@@ -350,6 +351,7 @@ export function SessionBot() {
     }
     let i = 0;
     let start = performance.now();
+    if (dock.current) dock.current.dataset.dir = from.x <= 0 ? "right" : "left";
     const step = (now: number) => {
       let leg = legs[i];
       let t = (now - start) / leg.ms;
@@ -364,6 +366,7 @@ export function SessionBot() {
       d.dataset.move = leg.mode;
       if (leg.to.x !== leg.from.x) d.dataset.dir = leg.to.x > leg.from.x ? "right" : "left";
       d.style.setProperty("--bot-spin", `${p.spin.toFixed(1)}deg`);
+      d.style.setProperty("--bot-tilt", `${p.tilt.toFixed(1)}deg`);
       place(t >= 1 ? leg.to : p);
       if (t >= 1) {
         settle();
