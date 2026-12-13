@@ -86,7 +86,7 @@ export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) 
         slowQuerySeconds,
         inlineAiCompletion: settings.inline_ai_completion === true,
         vimKeys: settings.vim_keys === true,
-        sessionBot: settings.session_bot !== false,
+        sessionBot: settings.session_bot === true,
         inlineAiProvider: parseInlineAiProvider(settings.inline_ai_provider),
         testDataAi: parseTestDataAi(settings.test_data_ai),
         testDataPatterns: parseStoredPatterns(settings.test_data_patterns),
