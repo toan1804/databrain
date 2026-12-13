@@ -11,6 +11,7 @@ use databrain_connector_core::tables::table_refs;
 use databrain_workspace::{ConnectionProfile, HistoryQuery, NoteStatus, Origin, RunStatus, TableUsage, Workspace, target_mentions};
 use serde::Serialize;
 
+use crate::catalog::AiTables;
 use crate::learn::Resolver;
 use crate::types::Result;
 
@@ -84,18 +85,23 @@ fn cut(s: &str, max: usize) -> String {
 pub fn session_brief(ws: &Workspace, profile: &ConnectionProfile, sql: &str) -> Result<SessionBrief> {
     let kind = profile.config.kind;
     let names = Resolver::new(ws, profile);
+    // Facts through the AI's view of the tables (its scope and table rules):
+    // the brief's tables can go to the assistant from its "Ask AI" questions.
+    let facts = AiTables::with_profile(ws, profile);
     let notes: Vec<String> = ws.kn_notes(&profile.id)?.into_iter().filter(|n| n.status == NoteStatus::Approved).filter_map(|n| n.target).collect();
     let table = |parts: &[String], written: bool, last_used: Option<i64>| -> BriefTable {
         match names.lookup(parts) {
             Some((schema, name)) => {
-                let o = ws.meta_object(&profile.id, &schema, &name).ok().flatten();
+                let o = facts.get(&format!("{schema}.{name}")).ok().flatten();
+                // Notes count only for a table the AI may see.
+                let noted = if o.is_some() { notes.iter().filter(|t| target_mentions(t, &schema, &name)).count() } else { 0 };
                 BriefTable {
                     name: format!("{schema}.{name}"),
                     known: true,
-                    kind: o.as_ref().map(|o| o.kind.as_str().to_string()),
+                    kind: o.as_ref().map(|o| o.kind.clone()),
                     comment: o.as_ref().and_then(|o| o.comment.clone()).filter(|c| !c.trim().is_empty()),
                     row_estimate: o.and_then(|o| o.row_estimate),
-                    notes: notes.iter().filter(|t| target_mentions(t, &schema, &name)).count(),
+                    notes: noted,
                     written,
                     last_used,
                 }
@@ -197,6 +203,29 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_table_the_ai_may_not_read_shows_no_facts_or_notes() {
+        let (ws, mut p) = setup();
+        p.ai_policy.read_deny = vec!["sales.orders".into()];
+        let p = ws.save_connection(p).unwrap();
+        ws.kn_save_note(KnNote {
+            id: String::new(),
+            connection_id: p.id.clone(),
+            target: Some("sales.orders".into()),
+            body: "private".into(),
+            author: "me".into(),
+            status: NoteStatus::Approved,
+            created_at: 0,
+            replaces: None,
+        })
+        .unwrap();
+        let b = session_brief(&ws, &p, "select * from sales.orders join sales.customers using (id)").unwrap();
+        let (orders, customers) = (&b.editor[0], &b.editor[1]);
+        assert_eq!(orders.name, "sales.orders");
+        assert_eq!((orders.comment.as_deref(), orders.row_estimate, orders.notes, orders.kind.as_deref()), (None, None, 0, None), "denied: nothing of it");
+        assert_eq!((customers.row_estimate, customers.kind.as_deref()), (Some(42), Some("table")), "allowed: as before");
     }
 
     #[test]
