@@ -195,6 +195,15 @@ fn redaction(s: &mut Suite) {
         let text = piece.repeat(100 * 1024 / piece.len());
         s.add(&format!("hostile_{name}"), "100 KB built to be slow stays linear", 300, Some((100.0, "KB")), move || sql::redact_secrets(&text));
     }
+    // Distinct `$tag$` openers, none closed: each searched the rest of the text in the readings without dollar quotes.
+    let mut tags = String::new();
+    for i in 0.. {
+        if tags.len() >= 100 * 1024 {
+            break;
+        }
+        tags.push_str(&format!("$t{i}$ "));
+    }
+    s.add("hostile_repeat_dollar_tags", "100 KB built to be slow stays linear", 300, Some((100.0, "KB")), move || sql::redact_secrets(&tags));
     let url = "connect with postgres://app:pa/ss@db.internal:5432/sales?sslmode=require or Server=h;Password=pw; then run it ".repeat(100);
     s.add("urls_and_key_values", "an AI message with connection strings is saved", 20, Some((url.len() as f64 / 1024.0, "KB")), move || sql::redact_text(&url));
 }
