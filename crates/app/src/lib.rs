@@ -15,6 +15,8 @@ pub mod meta_writer;
 #[cfg(target_os = "macos")]
 mod notify_mac;
 pub mod paths;
+#[cfg(target_os = "macos")]
+mod quit_mac;
 pub mod sql_files;
 pub mod sysmem;
 pub mod updates;
@@ -129,12 +131,50 @@ fn bundle_in_downloads() -> Option<std::path::PathBuf> {
     bundle.starts_with(&downloads).then_some(bundle)
 }
 
+/// Quit requests the UI hasn't yet said it heard ([`ask_to_quit`],
+/// `quit_heard`): a count of each.
+#[cfg(target_os = "macos")]
+pub(crate) static QUIT_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+pub(crate) static QUIT_HEARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long the UI has to say it heard a quit before the app quits anyway
+/// (a hung page or a dead web content process would otherwise keep it open).
+#[cfg(target_os = "macos")]
+const QUIT_HEARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Quit as closing the window does: the UI saves and asks first (`quit.ts`).
+/// The window's close request reaches the UI; without a window, or when the
+/// UI doesn't answer it within [`QUIT_HEARD_LIMIT`], the app ends (its
+/// `RunEvent::Exit` still keeps the results and removes the spill folders).
+#[cfg(target_os = "macos")]
+fn ask_to_quit(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    tracing::info!("quit asked: the window is asked to close");
+    let Some(w) = app.get_webview_window("main") else { return app.exit(0) };
+    let asked = QUIT_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Err(e) = w.close() {
+        tracing::warn!(error = %e, "quit: the window didn't take the close request");
+        return app.exit(0);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_HEARD_LIMIT);
+        if QUIT_HEARD.load(Ordering::SeqCst) < asked {
+            tracing::warn!("quit: the window didn't answer the close request; quitting");
+            app.exit(0);
+        }
+    });
+}
+
 /// macOS menu bar. The default Tauri menu binds ⌘W to "Close Window"; the
 /// app uses ⌘W to close editor tabs, so the window item is left out. The Edit
-/// menu is required for copy/paste shortcuts in text inputs on macOS.
+/// menu is required for copy/paste shortcuts in text inputs on macOS. Quit
+/// is DataBrain's own item: the predefined one ends the app without the
+/// window being asked ([`quit_mac`]).
 #[cfg(target_os = "macos")]
 fn macos_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as P, Submenu};
     let app_menu = Submenu::with_items(
         app,
         "DataBrain",
@@ -146,7 +186,7 @@ fn macos_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
             &P::hide_others(app, None)?,
             &P::show_all(app, None)?,
             &P::separator(app)?,
-            &P::quit(app, None)?,
+            &MenuItem::with_id(app, quit_mac::QUIT_MENU_ID, "Quit DataBrain", true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -305,7 +345,17 @@ pub fn run() {
                 tauri::async_runtime::spawn(crate::ai_api::learn_loop(ws, ui));
             }
             #[cfg(target_os = "macos")]
-            app.set_menu(macos_menu(app.handle())?)?;
+            {
+                app.set_menu(macos_menu(app.handle())?)?;
+                app.on_menu_event(|app, e| {
+                    if e.id() == quit_mac::QUIT_MENU_ID {
+                        ask_to_quit(app);
+                    }
+                });
+                // The Dock's Quit and logging out: asked as ⌘Q is.
+                let h = app.handle().clone();
+                quit_mac::install(move || ask_to_quit(&h));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -483,6 +533,7 @@ pub fn run() {
             commands::ai::ai_provider_usage,
             commands::system::open_link,
             commands::system::take_dbr_opens,
+            commands::system::quit_heard,
             commands::system::app_in_downloads,
             commands::system::check_for_update,
             commands::system::install_update,
