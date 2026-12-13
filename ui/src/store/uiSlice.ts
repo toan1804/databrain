@@ -194,8 +194,10 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   },
   deleteBotPack: (id) => {
     const botPacks = get().botPacks.filter((p) => p.id !== id);
-    set({ botPacks });
-    if (isTauri()) api.setSetting("session_bot_packs", [...botPacks, ...get().botPackLeftovers]).catch(() => {});
+    // A copy with the same id left over would come back under that id after a restart.
+    const botPackLeftovers = get().botPackLeftovers.filter((v) => !(v && typeof v === "object" && (v as { id?: unknown }).id === id));
+    set({ botPacks, botPackLeftovers });
+    if (isTauri()) api.setSetting("session_bot_packs", [...botPacks, ...botPackLeftovers]).catch(() => {});
     if (get().sessionBotLook.character === packKind(id)) get().setSessionBotLook({ character: "random" });
   },
   setInlineAiProvider: (inlineAiProvider) => {

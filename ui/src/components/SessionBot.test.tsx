@@ -383,6 +383,10 @@ describe("SessionBot", () => {
       expect(useStore.getState().botPacks.map((p) => p.name)).toEqual(["Tom"]);
       useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...PACK, id: `c${i}` })) });
       expect(() => useStore.getState().saveBotPack({ ...PACK, id: "one-more" })).toThrow("20 bots already");
+      // Deleting a pack also drops a left-over copy with its id (it would come back under that id).
+      useStore.setState({ botPacks: [PACK], botPackLeftovers: [{ ...PACK, name: "Copy" }, future] });
+      useStore.getState().deleteBotPack("cat");
+      expect(saved).toHaveBeenLastCalledWith("session_bot_packs", [future]);
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }

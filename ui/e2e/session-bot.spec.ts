@@ -131,6 +131,9 @@ function pixels(png: Buffer): [number, number, number][] {
     const body = png.subarray(at + 8, at + 8 + len);
     if (type === "IHDR") {
       width = body.readUInt32BE(0);
+      // 8-bit RGB or RGBA, not interlaced: what this reads (fail loudly on anything else).
+      expect([body[8], body[12]]).toEqual([8, 0]);
+      expect([2, 6]).toContain(body[9]);
       channels = body[9] === 6 ? 4 : 3;
     } else if (type === "IDAT") data.push(body);
     at += 12 + len;
@@ -162,13 +165,16 @@ test("a bot pack from the settings is drawn checked: no script runs, it paints a
     version: 1,
     id: "cat",
     name: "Whiskers",
-    svg: `<svg viewBox="0 0 100 100" onload="window.__pwned = 1"><script>window.__pwned = 2</script><circle class="head" cx="50" cy="50" r="30" onmouseover="window.__pwned = 3"/><foreignObject width="100" height="100"><img src="x" onerror="window.__pwned = 4"></foreignObject><circle class="huge" cx="50" cy="50" r="5000"/></svg>`,
+    svg: `<svg viewBox="0 0 100 100" onload="window.__pwned = 1"><script>window.__pwned = 2</script><circle class="head" cx="50" cy="50" r="30" onmouseover="window.__pwned = 3"/><foreignObject width="100" height="100"><img src="x" onerror="window.__pwned = 4"></foreignObject><circle class="huge" cx="50" cy="50" r="5000"/><rect mask="image-set('https://evil.example/x' 1x)" width="1" height="1"/></svg>`,
     // Each of these covered the window or took its clicks before the selectors were kept inside the drawing.
     css: `.head { fill: rgb(251, 146, 60) } .huge { fill: rgb(0, 200, 0) } .x { position: fixed }
       :scope { filter: drop-shadow(0 0 3000px rgb(0, 200, 0)) } .bot-rig { scale: 60 } .bot-custom { display: contents }
-      *:not(:scope) { visibility: hidden } .a[x="["], body * { opacity: .1 }`,
+      *:not(:scope) { visibility: hidden } .a[x="["], body * { opacity: .1 }
+      :is(url([)), body * { opacity: .1 } :where(url(()), .bot-rig { scale: 60 } .a:not(url([)), .bot-custom { display: contents }`,
     moves: { down: "chute", floor: "run" },
   };
+  const outside: string[] = [];
+  page.on("request", (r) => !/^(http:\/\/localhost|data:|blob:)/.test(r.url()) && outside.push(r.url()));
   await openApp(
     page,
     backend({
@@ -197,4 +203,6 @@ test("a bot pack from the settings is drawn checked: no script runs, it paints a
   await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Run", exact: true })).toHaveCSS("opacity", "1");
   expect(await page.evaluate(() => document.elementFromPoint(20, 200)?.closest("[data-testid=bot-dock]") ?? null)).toBeNull();
+  // Nothing was fetched from outside.
+  expect(outside).toEqual([]);
 });

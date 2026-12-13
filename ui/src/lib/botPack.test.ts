@@ -72,6 +72,13 @@ describe("cleanSvg: what a drawing can't have", () => {
     expect(body).toContain("<circle");
   });
 
+  it("removes quotes and image functions in attributes (they name files without url())", () => {
+    const { body, removed } = clean(`<rect mask="image-set('https://evil.example/x' 1x)" width="1" height="1"/><rect filter="cross-fade(a, b)" width="1" height="1"/><text font-family="'Comic Sans'">hi</text>`);
+    expect(body).not.toMatch(/evil|image-set|cross-fade|Comic/);
+    expect(body).toContain("<text>hi</text>");
+    expect(removed.join(" ")).toMatch(/image function/);
+  });
+
   it("removes CSS escapes in attributes (u\\72l( is url()", () => {
     const { body, removed } = clean(`<rect fill="u\\72l(https://evil.example/x.svg#g)" width="1" height="1"/><rect fill="r\\65d" width="1" height="1"/>`);
     expect(body).not.toMatch(/evil|\\/);
@@ -125,8 +132,8 @@ describe("scopeCss: what a stylesheet keeps", () => {
   });
 
   it("scopes each part of a selector list, and selectors that name the page (they match nothing inside)", () => {
-    const { css } = scopeCss("html, body .x, :is(.a, .b) > .c { opacity: 0 }", SCOPE, P);
-    expect(css).toBe(`${IN} html, ${IN} body .x, ${IN} :is(.a, .b) > .c { opacity: 0 }`);
+    const { css } = scopeCss("html, body .x, g > .c:nth-child(2n+1), .a:not(.b) [data-x=y], .e:first-child, .f:hover { opacity: 0 }", SCOPE, P);
+    expect(css).toBe(`${IN} html, ${IN} body .x, ${IN} g > .c:nth-child(2n+1), ${IN} .a:not(.b) [data-x=y], ${IN} .e:first-child, ${IN} .f:hover { opacity: 0 }`);
   });
 });
 
@@ -139,6 +146,16 @@ describe("scopeCss: what a stylesheet can't have", () => {
       `:scope.is-idle { display: contents }`,
       `:scope:not(.x) .y, :root * { opacity: 0 }`,
       `.a[x="["], body * { opacity: .1 }`,
+      // url( in a selector: the browser ignores brackets inside it, a checker counting them splits the list elsewhere.
+      `:is(url([)), body * { opacity: .1 }`,
+      `:where(url(()), .bot-rig { scale: 60 }`,
+      `.a:not(url([)), .bot-custom { display: contents }`,
+      // Looking at the page around the bot.
+      `:is(:root:has(.secret) *) .a { opacity: 0 }`,
+      `.a:has(.b), .c { opacity: 0 }`,
+      `:root .a { opacity: 0 }`,
+      `.a:not(.b, .c) { opacity: 0 }`,
+      `[x="y"] { opacity: 0 }`,
     ]) {
       const { css } = scopeCss(attack, SCOPE, P);
       expect(css, attack).toBe("");
@@ -184,6 +201,7 @@ describe("scopeCss: what a stylesheet can't have", () => {
     const ok = scopeCss(`.a { fill: url(https://evil.example/x.svg#g); stroke: url(#x); filter: drop-shadow(0 0 2px #000) }`, SCOPE, P);
     expect(ok.css).toBe(`${IN} .a { stroke: url(#${P}x); filter: drop-shadow(0 0 2px #000) }`);
     expect(ok.removed.join(" ")).toMatch(/url\(\) out of the drawing/);
+    expect(scopeCss(`.a { mask: image-set(a 1x); fill: cross-fade(a, b); opacity: 1 }`, SCOPE, P).css).toBe(`${IN} .a { opacity: 1 }`);
     const quoted = scopeCss(`.a { font-family: "x"; opacity: 1 }`, SCOPE, P);
     expect(quoted.css).toBe(`${IN} .a { opacity: 1 }`);
   });

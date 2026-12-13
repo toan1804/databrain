@@ -97,6 +97,8 @@ export function packId(wanted: string, taken: Iterable<string>): string {
 // ---------------------------------------------------------------- SVG
 
 const LOCAL_REF = /^\s*#[\w-]+\s*$/;
+/** CSS functions that load an image without url(). */
+const IMAGE_FN = /(image-set|image|cross-fade|element|paint|src)\s*\(/i;
 const LOCAL_URL = /^url\(\s*#[\w-]+\s*\)$/i;
 
 let purifier: ReturnType<typeof DOMPurify> | null = null;
@@ -110,10 +112,11 @@ function purify() {
     const name = data.attrName.toLowerCase();
     const value = data.attrValue;
     const where = `${data.attrName} on <${node.nodeName.toLowerCase()}>`;
-    // A backslash is a CSS escape in presentation attributes (`u\72l(…)` is `url(…)`): none.
-    if (value.includes("\\")) {
+    // A backslash is a CSS escape in presentation attributes (`u\72l(…)` is `url(…)`), and quotes or
+    // image functions can name a file without url() (`mask="image-set('https://…' 1x)"`): none of them.
+    if (/[\\"']/.test(value) || IMAGE_FN.test(value)) {
       data.keepAttr = false;
-      notes.push(`a backslash in ${where}`);
+      notes.push(`a backslash, quote or image function in ${where}`);
       return;
     }
     if (name === "href" || name === "xlink:href") {
@@ -321,8 +324,24 @@ function splitTop(s: string): string[] {
 
 /** What `:scope` may say about the figure: its mood and its move (`:scope.is-think`, `:scope[data-move="run"]`). */
 const SCOPE_STATE = /^:scope((?:\.is-[a-z]+|\[data-move(?:=(?:"[a-z]+"|[a-z]+))?\])*)\s+(\S[\s\S]*)$/;
-/** The rest of a selector: no quotes, no `:scope`. */
-const SELECTOR_REST = /^[\w\s.#:\-[\]=>+~*(),|^$]+$/;
+/** The functional pseudo-classes a selector may use, with plain arguments (no nesting, no lists, no url()). */
+const NTH = /:nth-(?:last-)?(?:child|of-type)\(\s*(?:odd|even|[+-]?\d*n?\s*(?:[+-]\s*\d+)?)\s*\)/gi;
+const NOT = /:not\(\s*[\w.#-]+\s*\)/g;
+/** Attribute selectors: a name, and a plain value. */
+const ATTR = /\[[\w-]+(?:[~|^$*]?=[\w-]+)?\]/g;
+/**
+ * The rest of a selector once its allowed parts are taken out: names,
+ * classes, ids, simple pseudo-classes and combinators. No parentheses or
+ * brackets are left, so the selector list splits where the browser splits
+ * it (a `url(` or a quote in a selector made them disagree), and nothing
+ * can look at the page around the bot (`:has()`, `:is()`, `:root`).
+ */
+const SELECTOR_REST = /^[\w\s.#:>+~*-]+$/;
+const SELECTOR_PSEUDO = /:(?!(?:hover|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty)\b)[\w-]+/;
+function plainSelector(rest: string): boolean {
+  const left = rest.replace(NTH, "").replace(NOT, "").replace(ATTR, "");
+  return SELECTOR_REST.test(left) && !SELECTOR_PSEUDO.test(left);
+}
 
 /**
  * A pack's CSS as it may go into the page: scoped to the pack's figure
@@ -369,7 +388,7 @@ export function scopeCss(css: string, scope: string, prefix: string): { css: str
         removed.push(`${prop}: ${value.slice(0, 40)} (${where}: a url() out of the drawing)`);
         continue;
       }
-      if (!VALUE.test(value)) {
+      if (!VALUE.test(value) || IMAGE_FN.test(value)) {
         removed.push(`${prop}: ${value.slice(0, 40)} (${where}: quotes or other characters a value can't have)`);
         continue;
       }
@@ -396,7 +415,7 @@ export function scopeCss(css: string, scope: string, prefix: string): { css: str
         state = m[1];
         rest = m[2];
       }
-      if (!SELECTOR_REST.test(rest) || rest.includes(":scope")) return null;
+      if (!plainSelector(rest)) return null;
       parts.push(`${inside}${state} .bot-custom > svg ${rest.replace(/#([\w-]+)/g, (_, id) => `#${prefix}${id}`)}`);
     }
     return parts.length ? parts.join(", ") : null;
