@@ -311,29 +311,49 @@ function Jets() {
   );
 }
 
-/** A missile the bot rides home on (pointing right; flipped by CSS to fly left), with its smoke trail. */
-function Missile() {
+/** One small rocket, held in a hand (pointing right; CSS flips the pair to fly left), with sparks, flame and smoke at its nozzle. */
+function Rocket({ side }: { side: "l" | "r" }) {
   return (
-    <>
-      <span className="bot-smoke" aria-hidden="true">
+    <span className={`bot-rocket bot-rocket-${side}`}>
+      <span className="bot-rocket-sparks">
+        <i />
+        <i />
+        <i />
         <i />
         <i />
         <i />
       </span>
-      <svg className="bot-missile" viewBox="0 0 120 44" aria-hidden="true">
-        <g className="bot-missile-flame">
-          <path d="M24 15L1 22L24 29Z" fill="#fb923c" />
-          <path d="M24 18L9 22L24 26Z" fill="#fde68a" />
+      <span className="bot-rocket-smoke">
+        <i />
+        <i />
+        <i />
+      </span>
+      <span className="bot-rocket-arm" />
+      <svg viewBox="0 0 64 26">
+        <g className="bot-rocket-flame">
+          <path d="M16 8.5L0 13L16 17.5Z" fill="#fb923c" />
+          <path d="M16 10.5L6 13L16 15.5Z" fill="#fde68a" />
         </g>
-        <path d="M32 14L22 3L44 14Z" fill="#ef4444" />
-        <path d="M32 30L22 41L44 30Z" fill="#ef4444" />
-        <rect x="24" y="14" width="70" height="16" rx="8" fill="#e2e8f0" stroke="#94a3b8" strokeWidth="1.2" />
-        <rect x="46" y="14" width="6" height="16" fill="#ef4444" />
-        <rect x="28" y="16" width="62" height="3" rx="1.5" fill="#fff" opacity=".7" />
-        <circle cx="76" cy="22" r="3.6" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
-        <path d="M92 14Q112 14 118 22Q112 30 92 30Z" fill="#ef4444" />
+        <path d="M23 7L16 1L29 7Z" fill="#ef4444" />
+        <path d="M23 19L16 25L29 19Z" fill="#ef4444" />
+        <rect x="14" y="9" width="4" height="8" rx="1" fill="#64748b" />
+        <rect x="17" y="7" width="32" height="12" rx="6" fill="#f1f5f9" stroke="#94a3b8" strokeWidth=".9" />
+        <rect x="24" y="7" width="3" height="12" fill="#ef4444" />
+        <circle cx="43" cy="13" r="2.4" fill="#38bdf8" stroke="#0369a1" strokeWidth=".7" />
+        <path d="M47 7Q60 7 63 13Q60 19 47 19Z" fill="#ef4444" />
+        <ellipse className="bot-rocket-hand" cx="34" cy="13" rx="5.6" ry="6.2" />
       </svg>
-    </>
+    </span>
+  );
+}
+
+/** Two small rockets the bot pulls out, lights, and lets push it home. */
+function HandRockets() {
+  return (
+    <span className="bot-rockets" aria-hidden="true">
+      <Rocket side="l" />
+      <Rocket side="r" />
+    </span>
   );
 }
 
@@ -377,7 +397,7 @@ export const BotFigure = forwardRef<HTMLDivElement, { kind: BotKind; mood: BotMo
       </div>
       {!mini && (
         <>
-          <Missile />
+          <HandRockets />
           <Dust />
           <span className="bot-badge" aria-hidden="true">
             !

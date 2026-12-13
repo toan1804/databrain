@@ -59,14 +59,14 @@ describe("returnPath", () => {
     expect(legs[0].to).toEqual({ x: 0, y: 0 });
   });
 
-  it("takes a missile from far along the floor", () => {
+  it("flies home on hand rockets from far along the floor", () => {
     for (const from of [
       { x: -(MISSILE_AFTER + 1), y: 0 },
       { x: -700, y: -CHUTE_ABOVE },
     ]) {
       const legs = returnPath(from, "mochi");
       expect(modes(legs)).toEqual(["ignite", "missile", "land"]);
-      expect(legs[0]).toMatchObject({ from, to: from, ms: 450 });
+      expect(legs[0]).toMatchObject({ from, to: from, ms: 750 });
       expect(legs[1]).toMatchObject({ from, to: { x: 0, y: 0 } });
       expect(legs[1].ms).toBeGreaterThanOrEqual(600);
       expect(legs[1].ms).toBeLessThanOrEqual(1600);
@@ -124,7 +124,7 @@ describe("legAt", () => {
     expect(legAt(leg("land", { x: -50, y: 0 }, { x: -50, y: 0 }), 0.5)).toEqual({ x: -50, y: 0, spin: 0, tilt: 0 });
   });
 
-  it("flies a missile up in an arc and noses down into the corner", () => {
+  it("flies the hand rockets up in an arc and noses down into the corner", () => {
     const l = leg("missile", { x: -500, y: 0 }, { x: 0, y: 0 });
     expect(missileArc(l)).toEqual({ x: -250, y: -125 });
     const ys = [0.25, 0.5, 0.75].map((t) => legAt(l, t).y);
@@ -132,7 +132,7 @@ describe("legAt", () => {
     expect(legAt(l, 0.1).tilt).toBeLessThan(0); // nose up going right
     expect(legAt(l, 0.9).tilt).toBeGreaterThan(0); // nose down into the corner
     for (const t of [0, 0.1, 0.5, 0.9, 1]) expect(Math.abs(legAt(l, t).tilt)).toBeLessThanOrEqual(35);
-    // Flying left (from right of the corner), the nose still points up first: tilt flips with the missile.
+    // Flying left (from right of the corner), the noses still point up first: tilt flips with the rockets.
     expect(legAt(leg("missile", { x: 500, y: 0 }, { x: 0, y: 0 }), 0.1).tilt).toBeGreaterThan(0);
     expect(missileArc(leg("missile", { x: -2000, y: -50 }, { x: 0, y: 0 })).y).toBe(-190); // the lift is at most 140 px
   });
