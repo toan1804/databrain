@@ -26,8 +26,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const box = (name: string) => screen.getByRole("tabpanel", { name }) as HTMLTextAreaElement;
-const previewStyle = () => document.head.querySelector('style[data-bot-pack="editing"]')?.textContent ?? "";
+const box = (name: string) => screen.getByRole("textbox", { name }) as HTMLTextAreaElement;
+const previewStyle = () => document.head.querySelector('style[data-bot-pack="-editing"]')?.textContent ?? "";
 
 describe("BotEditor", () => {
   it("edits an added bot's CSS with a live preview, and saves it under its own id", async () => {
@@ -39,7 +39,7 @@ describe("BotEditor", () => {
     fireEvent.click(within(dialog).getByRole("tab", { name: "Animations (CSS)" }));
     fireEvent.change(box("Animations (CSS)"), { target: { value: `${pack().css}\n.whiskers { opacity: .4 }` } });
     // The preview has its own id: the bot being edited keeps its own styles where it is shown.
-    await waitFor(() => expect(previewStyle()).toContain('.bot-figure[data-kind="custom:editing"] .bot-custom > svg .whiskers { opacity: .4 }'));
+    await waitFor(() => expect(previewStyle()).toContain('.bot-figure[data-kind="custom:-editing"] .bot-custom > svg .whiskers { opacity: .4 }'));
     expect(within(dialog).getByText("Not saved")).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     const saved = useStore.getState().botPacks;
@@ -81,6 +81,8 @@ describe("BotEditor", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Add bot" }));
     const [zip] = useStore.getState().botPacks;
     expect(zip).toMatchObject({ id: "zip", name: "Zip", moves: { down: "jet", floor: "hop" }, jetTop: 88 });
+    // A new bot is picked, as an imported one is.
+    expect(useStore.getState().sessionBotLook.character).toBe("custom:zip");
   });
 
   it("asks before closing with changes, and closes at once without", () => {
@@ -108,12 +110,83 @@ describe("BotEditor", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it("indents with Tab in the code box", () => {
-    render(<BotEditor start={{ ...STARTER, css: "ab" }} onClose={() => {}} />);
+  it("indents with Tab at the cursor, and never replaces selected text", () => {
+    render(<BotEditor start={{ ...STARTER, css: "line1\nline2" }} onClose={() => {}} />);
     fireEvent.click(screen.getByRole("tab", { name: "Animations (CSS)" }));
     const css = box("Animations (CSS)");
     css.setSelectionRange(1, 1);
     fireEvent.keyDown(css, { key: "Tab" });
-    expect(box("Animations (CSS)").value).toBe("a  b");
+    expect(box("Animations (CSS)").value).toBe("l  ine1\nline2");
+    box("Animations (CSS)").setSelectionRange(0, 8);
+    fireEvent.keyDown(box("Animations (CSS)"), { key: "Tab" });
+    expect(box("Animations (CSS)").value).toBe("l  ine1\nline2");
+  });
+
+  it("never restyles a real bot whose id is the preview's word", async () => {
+    // A bot named "Editing" gets the id `editing`; the preview's is `-editing`.
+    const real = checkPack({ ...JSON.parse(EXAMPLE), id: "editing", name: "Editing" }).pack;
+    const { BotFigure } = await import("./BotCharacter");
+    render(
+      <>
+        <BotFigure kind="custom:editing" pack={real} mood="idle" size={56} />
+        <BotEditor start={{ ...draftOf(real), css: ".tail { opacity: 0 }" }} editing={real} onClose={() => {}} />
+      </>,
+    );
+    await waitFor(() => expect(previewStyle()).toContain(".tail { opacity: 0 }"));
+    const own = document.head.querySelector('style[data-bot-pack="editing"]')!.textContent!;
+    expect(own).toContain("@keyframes bp-editing_wag");
+    expect(own).not.toContain("opacity: 0");
+  });
+
+  it("keeps an edited bot's id when it is renamed, and Save waits for a change", () => {
+    useStore.setState({ botPacks: [pack()] });
+    render(<BotEditor start={draftOf(pack())} editing={pack()} onClose={() => {}} />);
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Tom" } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(useStore.getState().botPacks.map((p) => [p.id, p.name])).toEqual([["whiskers", "Tom"]]);
+  });
+
+  it("takes an empty jets place as the default and keeps one out of range within 40 to 100", () => {
+    const first = render(<BotEditor start={{ ...STARTER, jetTop: "" }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add bot" }));
+    expect(useStore.getState().botPacks[0].jetTop).toBeUndefined();
+    first.unmount();
+    for (const [typed, kept] of [
+      ["500", 100],
+      ["10", 40],
+    ] as const) {
+      const r = render(<BotEditor start={{ ...STARTER, name: `Bot ${typed}` }} onClose={() => {}} />);
+      fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+      fireEvent.change(screen.getByLabelText("Jets at (40–100 %)"), { target: { value: typed } });
+      fireEvent.click(screen.getByRole("button", { name: "Add bot" }));
+      expect(useStore.getState().botPacks.at(-1)!.jetTop).toBe(kept);
+      r.unmount();
+    }
+  });
+
+  it("can't start a new bot with 20 already", () => {
+    useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...pack(), id: `c${i}` })) });
+    render(<BotPackList />);
+    expect(screen.getByRole("button", { name: /New bot/ })).toBeDisabled();
+  });
+
+  it("Escape asks first with changes, and Escape on the question closes only the question", () => {
+    const onClose = vi.fn();
+    render(
+      <>
+        <BotEditor start={draftOf(pack())} editing={pack()} onClose={onClose} />
+        <ConfirmDialog />
+      </>,
+    );
+    fireEvent.change(box("Drawing (SVG)"), { target: { value: "<svg></svg>" } });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "Close without saving?" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Close without saving?" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Edit Whiskers" })).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

@@ -155,7 +155,12 @@ export function BotPackList() {
         <button className="btn-ghost border border-line" onClick={() => setMaking(true)}>
           <Sparkles size={13} className="text-accent" /> Make one with AI…
         </button>
-        <button className="btn-ghost border border-line" onClick={() => setEditing({})}>
+        <button
+          className="btn-ghost border border-line"
+          disabled={packs.length >= MAX_PACKS}
+          title={packs.length >= MAX_PACKS ? `You have ${MAX_PACKS} bots already: delete one first.` : undefined}
+          onClick={() => setEditing({})}
+        >
           <Plus size={13} /> New bot…
         </button>
       </div>

@@ -91,7 +91,7 @@ What the CSS can use:
 
 Keyframe names and ids get the pack's prefix in the page. The app's own keyframes (`bot-float`, `bot-blink`, …) can be used as they are.
 
-The import dialog plays every mood and move of the pack, and lists anything the check took out. What is taken out is gone from the pack DataBrain keeps, and from the file you export.
+The import dialog plays every mood and move of the pack, and lists anything the check took out. What is taken out is gone from the pack DataBrain keeps, and from the file you export. The CSS is kept as the check reads it: one rule per line, without comments.
 
 ## What the drawing can't have
 

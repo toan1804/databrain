@@ -302,7 +302,7 @@ test("New bot: write the drawing and animations next to a live preview, then add
   await page.getByRole("button", { name: /New bot/ }).click();
   const editor = page.getByRole("dialog", { name: "New bot" });
   await editor.getByRole("tab", { name: "Animations (CSS)" }).click();
-  const css = editor.getByRole("tabpanel", { name: "Animations (CSS)" });
+  const css = editor.getByRole("textbox", { name: "Animations (CSS)" });
   await css.fill((await css.inputValue()).replace("animation: sway 2s", "animation: sway .6s") + "\n.antenna { fill: rgb(244, 63, 94); }");
   const antenna = editor.getByTestId("bot-preview").locator("circle.antenna");
   await expect(antenna).toHaveCSS("fill", "rgb(244, 63, 94)");
@@ -313,6 +313,6 @@ test("New bot: write the drawing and animations next to a live preview, then add
   await editor.getByLabel("Name").fill("Zip");
   await editor.getByRole("button", { name: "Add bot" }).click();
   await expect(page.getByRole("list", { name: "Your bots" })).toContainText("Zip");
-  // Escape closed only the editor before; Settings is still open.
-  await expect(page.getByRole("radio", { name: "Zip" })).toBeVisible();
+  // Settings is still open, with the new bot picked.
+  await expect(page.getByRole("radio", { name: "Zip" })).toHaveAttribute("aria-checked", "true");
 });
