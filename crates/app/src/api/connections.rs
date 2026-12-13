@@ -60,8 +60,8 @@ pub(crate) fn store_connection(state: &AppState, mut args: SaveConnectionArgs) -
     // Nothing else that holds a secret is kept in workspace.db: options
     // named for one (`token`, `client_secret`: no connector reads such an
     // option, the keychain slots hold them) and a password in any other
-    // option's URL (`scheme://user:pass@…`; one whose password has a `/`,
-    // `?` or `@` in it, which only the redaction reads whole, keeps `***`).
+    // option's URL (`scheme://user:pass@…`, dropped as far as the redaction
+    // reads it; what only the redaction finds keeps `***`).
     args.profile.config = crate::conn_io::shareable(args.profile.config);
     for v in args.profile.config.options.values_mut() {
         if v.contains("://") {

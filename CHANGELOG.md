@@ -6,10 +6,13 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- **⌘Q quit without saving or asking on macOS:** quitting from the app menu, the Dock or by logging out ended DataBrain at once, so text typed in the last moment, a notebook or job waiting to save, and open transactions, unsaved files and grid changes were lost without the question closing the window asks. Each now goes through the window's close: DataBrain saves, asks when something would be lost, and brings the window forward to ask.
+- **A MongoDB or Neo4j connection string whose password has `/`, `?` or `#` not percent-encoded** (`mongodb://ann:pa/ss@h/db`) kept `***` in place of the password on save, so the connection failed to sign in until the password was typed in its field. The password now goes to the keychain whole, as other connection-string passwords do.
 - **A job deleted while its tab was open came back** when that tab saved its last edits (the assistant, another window or the MCP server deleted it): the save created it again, without its runs. That save is now refused with "was deleted since it was opened: nothing was saved".
 
 ### Security
 
+- **ClickHouse `s3(url, key, secret, session_token, …)` kept the session token** in query history, job run logs and the AI audit log (the secret key was hidden). The token is now hidden too, in `s3`, `s3Cluster`, `gcs` and the Iceberg, Delta Lake and Hudi functions; a format name in that place (`'CSV'`, `'auto'`) stays as written, as ClickHouse reads it as one.
 - p521 updated to 0.14.1 and ecdsa to 0.17.1 (RUSTSEC-2026-0662): the old versions could reveal a P-521 private key signed with on a long prehash. DataBrain's SSH tunnel signs with SHA-512 (64 bytes), which isn't affected, so P-521 SSH keys used with it don't need replacing. serde moves from 1.0.229, which was yanked, to 1.0.230.
 
 ## 0.5.7 - 2026-12-08

@@ -619,6 +619,8 @@ export const api = {
   setSetting: (key: string, value: unknown) => call<void>("set_setting", { key, value }),
   /** What `dbr` asked to open since the last call (each handed once). */
   takeDbrOpens: () => call<DbrOpen[]>("take_dbr_opens"),
+  /** The window's close request was heard: a quit from the menu or the Dock waits for the guard (macOS). */
+  quitHeard: () => call<void>("quit_heard"),
   /** Job runs whose notification was clicked, since the last call. */
   takeJobRunOpens: () => call<JobRunRef[]>("take_job_run_opens"),
 };
