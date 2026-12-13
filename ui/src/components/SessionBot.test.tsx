@@ -5,7 +5,8 @@ import type { SessionBrief } from "../lib/bindings/SessionBrief";
 const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
-const { SessionBot } = await import("./SessionBot");
+const { SessionBot, SLEEP_AFTER_MS } = await import("./SessionBot");
+const { BOT_KINDS, DEFAULT_BOT_LOOK } = await import("../lib/botMotion");
 
 const BRIEF: SessionBrief = {
   connection_name: "Sample shop",
@@ -31,7 +32,15 @@ beforeEach(() => {
 afterEach(() => {
   useStore.setState(initial, true);
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
+
+const figure = () => screen.getByRole("button", { name: "Session bot" }).querySelector(".bot-figure") as HTMLElement;
+const dock = () => screen.getByTestId("bot-dock");
+const reduceMotion = (on: boolean) =>
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (q: string) => ({ matches: on && q.includes("reduce"), media: q, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList,
+  );
 
 describe("SessionBot", () => {
   it("opens with a burst and shows the brief of the tab in front", async () => {
@@ -40,7 +49,7 @@ describe("SessionBot", () => {
     const bot = screen.getByRole("button", { name: "Session bot" });
     fireEvent.click(bot);
     expect(screen.getByTestId("bot-burst")).toBeTruthy();
-    expect(bot.className).toContain("bot-hop");
+    expect(bot.querySelector(".bot-figure")!.className).toContain("is-hop");
     const card = await screen.findByRole("dialog", { name: "Session bot" });
     await waitFor(() => expect(card.textContent).toContain("This editor reads orders."));
     expect(read).toHaveBeenCalledWith("c1", "select * from orders");
@@ -124,5 +133,149 @@ describe("SessionBot", () => {
     expect(useStore.getState().sessionBot).toBe(false);
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("Settings → Editor"), "info");
     expect(screen.queryByRole("button", { name: "Session bot" })).toBeNull();
+  });
+
+  it("draws the character from Settings, and a random one when asked", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "dibi" } });
+    const { rerender } = render(<SessionBot />);
+    expect(figure().dataset.kind).toBe("dibi");
+    act(() => useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "random" } }));
+    rerender(<SessionBot />);
+    const first = figure().dataset.kind;
+    expect(BOT_KINDS).toContain(first);
+    // Random stays the same character while the app runs.
+    rerender(<SessionBot />);
+    expect(figure().dataset.kind).toBe(first);
+  });
+
+  it("plays the click effect from Settings, or none", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, effect: "confetti" } });
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.click(bot);
+    expect(screen.getByTestId("bot-burst").dataset.effect).toBe("confetti");
+    expect(screen.getByTestId("bot-burst").querySelectorAll(".bot-fx-confetti").length).toBeGreaterThan(10);
+    fireEvent.click(bot);
+    act(() => useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, effect: "none" } }));
+    fireEvent.click(bot);
+    expect(screen.queryByTestId("bot-burst")).toBeNull();
+  });
+
+  it("looks busy while the tab runs, cheers when it worked, and reads the brief again", async () => {
+    const read = vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    expect(figure().className).toContain("is-idle");
+    act(() => useStore.setState({ runs: { t1: { jobId: "j", running: true, startedAt: Date.now(), statements: [], activeIndex: null } } }));
+    expect(figure().className).toContain("is-think");
+    act(() => useStore.setState({ runs: { t1: { jobId: "j", running: false, startedAt: Date.now(), finishedStatus: "success", statements: [], activeIndex: null } } }));
+    expect(figure().className).toContain("is-happy");
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  });
+
+  it("looks worried after a failed run and says so once in a bubble", async () => {
+    const failure = { sql: "select x", error: "no such column: x", at: Date.now() };
+    vi.spyOn(api, "sessionBrief").mockResolvedValue({ ...BRIEF, last_failure: failure });
+    const first = render(<SessionBot />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Your last run failed");
+    expect(figure().className).toContain("is-alert");
+    first.unmount();
+    // The same failure: no second bubble.
+    render(<SessionBot />);
+    await waitFor(() => expect(figure().className).toContain("is-alert"));
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("keeps quiet about a failure when tips are off", async () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue({ ...BRIEF, last_failure: { sql: "select y", error: "boom", at: Date.now() + 1 } });
+    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, tips: false } });
+    render(<SessionBot />);
+    await waitFor(() => expect(figure().className).toContain("is-alert"));
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("dozes off when left alone and wakes up on a key", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    act(() => vi.advanceTimersByTime(SLEEP_AFTER_MS - 10_000));
+    expect(figure().className).not.toContain("is-sleep");
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(figure().className).toContain("is-sleep");
+    act(() => void fireEvent.keyDown(window, { key: "a" }));
+    expect(figure().className).toContain("is-happy");
+    act(() => vi.advanceTimersByTime(1000));
+    expect(figure().className).toContain("is-idle");
+  });
+
+  it("can be dragged away, is not clicked by the drag, and parachutes and runs back to its corner", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "brainy" } });
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const tick = (t: number) => act(() => frames.splice(0).forEach((cb) => cb(t)));
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+
+    fireEvent.pointerDown(bot, { button: 0, clientX: 500, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 498, clientY: 499 });
+    expect(dock().style.transform).toBe(""); // a few pixels: still a click
+    fireEvent.pointerMove(window, { clientX: 200, clientY: 200 });
+    expect(dock().style.transform).toBe("translate(-300px, -300px)");
+    expect(figure().className).toContain("is-drag");
+    fireEvent.pointerUp(window);
+    fireEvent.click(bot);
+    expect(screen.queryByRole("dialog", { name: "Session bot" })).toBeNull();
+    expect(screen.queryByTestId("bot-burst")).toBeNull();
+
+    tick(100);
+    expect(dock().dataset.move).toBe("chute");
+    tick(2600); // the chute takes 2.5 s from 300 px up
+    expect(dock().dataset.move).toBe("land");
+    tick(3000);
+    expect(dock().dataset.move).toBe("run");
+    expect(dock().dataset.dir).toBe("right");
+    tick(10_000);
+    expect(dock().dataset.move).toBeUndefined();
+    expect(dock().style.transform).toBe("");
+    expect(figure().className).toContain("is-happy");
+  });
+
+  it("goes straight back to its corner with reduced motion", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    reduceMotion(true);
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 500, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 400 });
+    expect(dock().style.transform).toBe("translate(-200px, -100px)");
+    fireEvent.pointerUp(window);
+    expect(dock().style.transform).toBe("");
+    expect(dock().dataset.move).toBeUndefined();
+    // No effect either.
+    fireEvent.click(bot);
+    expect(screen.queryByTestId("bot-burst")).toBeNull();
+  });
+
+  it("Settings → Editor picks the character, the click effect and the tips, and saves them", async () => {
+    useStore.setState(initial, true);
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const saved = vi.spyOn(api, "setSetting").mockResolvedValue(undefined as never);
+    const { EditorSettings } = await import("./EditorSettings");
+    try {
+      render(<EditorSettings />);
+      expect(screen.getByRole("radio", { name: "Random" })).toHaveAttribute("aria-checked", "true");
+      fireEvent.click(screen.getByRole("radio", { name: "Mochi" }));
+      expect(screen.getByRole("radio", { name: "Mochi" })).toHaveAttribute("aria-checked", "true");
+      fireEvent.change(screen.getByLabelText("When clicked"), { target: { value: "ripple" } });
+      fireEvent.click(screen.getByRole("checkbox", { name: "Say so in a bubble when a run fails" }));
+      expect(useStore.getState().sessionBotLook).toEqual({ character: "mochi", effect: "ripple", tips: false });
+      expect(saved.mock.calls.filter(([k]) => k === "session_bot_look").at(-1)).toEqual(["session_bot_look", { character: "mochi", effect: "ripple", tips: false }]);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
   });
 });

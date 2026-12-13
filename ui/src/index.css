@@ -425,64 +425,1014 @@ textarea,
   }
 }
 
-/* The session bot (SessionBot.tsx): it floats and blinks while idle, hops
-   when clicked, sends sparks across the window and pops its card open. */
+/* The session bot (SessionBot.tsx, BotCharacter.tsx). The characters float,
+   blink, follow the pointer with their eyes and change face with their mood
+   (`.is-think`, `.is-alert`, `.is-happy`, `.is-sleep`, `.is-drag`). Dragged
+   away, they come back to their corner: `data-move` on `.bot-dock` says how
+   (fall, chute, jet, land, run, hop, roll). The button stays still while idle
+   (a stable click target); only what is inside it moves. */
+.bot-figure {
+  position: relative;
+  flex: none;
+}
+.bot-hopper,
+.bot-rig {
+  width: 100%;
+  height: 100%;
+  transform-origin: 50% 92%;
+}
+.bot-rig {
+  transition:
+    scale 0.25s cubic-bezier(0.3, 1.6, 0.5, 1),
+    rotate 0.25s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+.bot-art {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.bot-button:hover .bot-rig,
+.bot-button:focus-visible .bot-rig {
+  scale: 1.1;
+  rotate: -5deg;
+}
+.bot-button:active .bot-rig {
+  scale: 0.92;
+}
+.bot-button::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 35%, transparent), transparent 70%);
+  opacity: 0;
+  transition: opacity 0.25s;
+}
+.bot-button:hover::before,
+.bot-button:focus-visible::before {
+  opacity: 1;
+}
+
+/* Expressions */
+.bot-figure .eyes-happy,
+.bot-figure .eyes-closed,
+.bot-figure .m-o,
+.bot-figure .m-worry,
+.bot-figure .bot-tint,
+.bot-figure .mochi-sweat,
+.bot-figure .dibi-bits {
+  opacity: 0;
+}
+.bot-figure .eyes-open,
+.bot-figure .eyes-happy,
+.bot-figure .eyes-closed,
+.bot-figure .m-smile,
+.bot-figure .m-o,
+.bot-figure .m-worry,
+.bot-figure .bot-tint,
+.bot-figure .mochi-sweat,
+.bot-figure .dibi-bits {
+  transition: opacity 0.2s;
+}
+.bot-figure.is-happy .eyes-open,
+.bot-figure.is-sleep .eyes-open {
+  opacity: 0;
+}
+.bot-figure.is-happy .eyes-happy,
+.bot-figure.is-sleep .eyes-closed {
+  opacity: 1;
+}
+.bot-figure.is-think .m-smile,
+.bot-figure.is-alert .m-smile,
+.bot-figure.is-sleep .m-smile,
+.bot-figure.is-drag .m-smile,
+.bot-dock[data-move="fall"] .m-smile,
+.bot-dock[data-move="chute"] .m-smile {
+  opacity: 0;
+}
+.bot-figure.is-think .m-o,
+.bot-figure.is-sleep .m-o,
+.bot-figure.is-drag .m-o,
+.bot-dock[data-move="fall"] .m-o,
+.bot-dock[data-move="chute"] .m-o {
+  opacity: 1;
+}
+.bot-figure.is-alert .m-worry,
+.bot-figure.is-alert .mochi-sweat {
+  opacity: 1;
+}
+.bot-figure.is-alert .bot-tint {
+  opacity: 0.42;
+}
+.bot-tint {
+  fill: #ef4444;
+}
+
+/* The eyes follow the pointer (--lx/--ly, -1..1, set from script). */
+.bot-look {
+  transform: translate(calc(var(--lx, 0) * 3.2px), calc(var(--ly, 0) * 2.6px));
+  transition: transform 0.14s ease-out;
+}
+.is-think .bot-look {
+  transform: translate(2.6px, -3px);
+}
+.is-sleep .bot-look {
+  transform: none;
+}
+.bot-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-blink 4.6s infinite;
+}
+.bot-floaty {
+  animation: bot-float 3.2s ease-in-out infinite;
+}
+.is-sleep .bot-floaty {
+  animation-duration: 5.5s;
+}
+.bot-shadow {
+  fill: #000;
+  opacity: 0.2;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-shadow 3.2s ease-in-out infinite;
+}
+.bot-figure.is-alert .bot-rig {
+  animation: bot-shake 2.6s ease-in-out infinite;
+}
+.bot-figure.is-hop .bot-hopper {
+  animation: bot-hop 0.8s cubic-bezier(0.3, 1.3, 0.5, 1);
+}
+.bot-figure.is-drag .bot-rig {
+  transform-origin: 50% 10%;
+  animation: bot-dangle 0.9s ease-in-out infinite;
+}
+
+/* Badge, thinking dots and z's */
+.bot-badge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  width: calc(var(--bot-size) * 0.26);
+  height: calc(var(--bot-size) * 0.26);
+  min-width: 14px;
+  min-height: 14px;
+  border-radius: 9999px;
+  background: #ef4444;
+  color: #fff;
+  font-size: max(9px, calc(var(--bot-size) * 0.17));
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: 0 0 0 2px var(--panel);
+  transform: scale(0);
+  transition: transform 0.3s cubic-bezier(0.3, 1.8, 0.5, 1);
+}
+.bot-badge::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: #ef4444;
+  animation: bot-ping 1.4s ease-out infinite;
+}
+.is-alert .bot-badge {
+  transform: scale(1);
+}
+.bot-dots {
+  position: absolute;
+  top: -6%;
+  right: -22%;
+  display: flex;
+  gap: 3px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--panel);
+  transform: scale(0);
+  transform-origin: bottom left;
+  transition: transform 0.3s cubic-bezier(0.3, 1.8, 0.5, 1);
+}
+.bot-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--accent);
+  animation: bot-dot 1s ease-in-out infinite;
+}
+.bot-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.bot-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.is-think .bot-dots {
+  transform: scale(1);
+}
+.bot-zz {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  color: var(--muted);
+  font-size: max(9px, calc(var(--bot-size) * 0.16));
+  font-weight: 700;
+  opacity: 0;
+  pointer-events: none;
+}
+.bot-zz span {
+  position: absolute;
+  animation: bot-zz 2.4s ease-out infinite;
+}
+.bot-zz span:nth-child(2) {
+  animation-delay: 0.8s;
+  font-size: 0.8em;
+}
+.bot-zz span:nth-child(3) {
+  animation-delay: 1.6s;
+  font-size: 0.65em;
+}
+.is-sleep .bot-zz {
+  opacity: 1;
+}
+
+/* Nova */
+.nova-aura {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-breathe 3s ease-in-out infinite;
+}
+.nova-orbit {
+  transform-origin: 50px 52px;
+  animation: bot-spin 9s linear infinite;
+}
+.is-think .nova-orbit {
+  animation-duration: 1.4s;
+}
+.is-alert .nova-aura {
+  animation-duration: 0.9s;
+}
+.nova-ball {
+  transform-origin: 50px 52px;
+}
+.bot-dock[data-move="roll"] .nova-ball {
+  transform: rotate(var(--bot-spin, 0deg));
+}
+
+/* Mochi */
+.mochi-jelly {
+  transform-origin: 50px 86px;
+  animation: bot-squish 2.6s ease-in-out infinite;
+}
+.mochi-leaf {
+  transform-origin: 50px 27px;
+  animation: bot-sway 2.4s ease-in-out infinite;
+}
+.is-think .mochi-jelly {
+  animation-duration: 1s;
+}
+.mochi-sweat {
+  animation: bot-drip 1.2s ease-in infinite;
+}
+
+/* Bolt */
+.bolt-bulb {
+  fill: #22d3ee;
+  animation: bot-pulse 1.6s ease-in-out infinite;
+}
+.is-alert .bolt-bulb {
+  fill: #f87171;
+  animation-duration: 0.45s;
+}
+.bolt-signal {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-signal 2.2s ease-out infinite;
+}
+.bolt-signal-2 {
+  animation-delay: 1.1s;
+}
+.is-think .bolt-signal {
+  animation-duration: 0.9s;
+}
+.is-alert .bolt-signal {
+  stroke: #f87171;
+}
+.bolt-scan {
+  animation: bot-scan 2.4s linear infinite;
+}
+.bolt-ear {
+  fill: var(--accent);
+}
+.bolt-glow {
+  --bot-eye: #67e8f9;
+}
+.is-alert .bolt-glow {
+  --bot-eye: #f87171;
+}
+.bolt-glow rect,
+.bolt-glow ellipse {
+  fill: var(--bot-eye);
+  transition: fill 0.3s;
+}
+.bolt-glow path {
+  stroke: var(--bot-eye);
+  transition: stroke 0.3s;
+}
+.bolt-heart {
+  fill: #f472b6;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-beat 1.3s ease-in-out infinite;
+}
+.bolt-arm-r {
+  transform-origin: 66px 82px;
+}
+.bolt-arm-l {
+  transform-origin: 34px 82px;
+}
+.is-happy .bolt-arm-r,
+.is-hop .bolt-arm-r {
+  animation: bot-wave 0.9s ease-in-out 2;
+}
+.is-drag .bolt-arm-r,
+.bot-dock[data-move="run"] .bolt-arm-r {
+  animation: bot-swing 0.3s ease-in-out infinite alternate;
+}
+.is-drag .bolt-arm-l,
+.bot-dock[data-move="run"] .bolt-arm-l {
+  animation: bot-swing 0.3s ease-in-out infinite alternate-reverse;
+}
+
+/* Dibi */
+.dibi-lid {
+  transform-origin: 50px 36px;
+  animation: bot-lid-bob 3.2s ease-in-out infinite;
+}
+.is-think .dibi-lid,
+.is-hop .dibi-lid,
+.is-drag .dibi-lid {
+  animation: bot-lid-pop 0.9s ease-in-out infinite;
+}
+.is-think .dibi-bits,
+.is-hop .dibi-bits {
+  opacity: 1;
+}
+.dibi-bits text {
+  font:
+    700 8px ui-monospace,
+    Menlo,
+    monospace;
+  fill: #93c5fd;
+  animation: bot-bits 1.3s ease-out infinite;
+}
+.dibi-bits text:nth-child(2) {
+  animation-delay: 0.4s;
+}
+.dibi-bits text:nth-child(3) {
+  animation-delay: 0.8s;
+}
+.dibi-led {
+  fill: #4ade80;
+  animation: bot-led 1.5s ease-in-out infinite;
+}
+.dibi-led:nth-of-type(2) {
+  animation-delay: 0.25s;
+}
+.dibi-led:nth-of-type(3) {
+  animation-delay: 0.5s;
+}
+.is-think .dibi-led {
+  animation-duration: 0.5s;
+}
+.is-alert .dibi-led {
+  fill: #f87171;
+  animation-duration: 0.4s;
+}
+.dibi-foot-l {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.dibi-foot-r {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.bot-dock[data-move="run"] .dibi-foot-l,
+.is-drag .dibi-foot-l {
+  animation: bot-step 0.26s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="run"] .dibi-foot-r,
+.is-drag .dibi-foot-r {
+  animation: bot-step 0.26s ease-in-out infinite alternate-reverse;
+}
+
+/* Brainy */
+.brainy-neurons path {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-dasharray: 4 60;
+  stroke-dashoffset: 5;
+  animation: bot-neuron 2.4s linear infinite;
+}
+.brainy-neurons path:nth-child(2) {
+  animation-delay: 0.5s;
+}
+.brainy-neurons path:nth-child(3) {
+  animation-delay: 0.9s;
+}
+.brainy-neurons path:nth-child(4) {
+  animation-delay: 1.3s;
+}
+.brainy-neurons path:nth-child(5) {
+  animation-delay: 1.7s;
+}
+.is-think .brainy-neurons path {
+  stroke: #fde047;
+  animation-duration: 0.8s;
+}
+.brainy-leg-l {
+  transform-origin: 42px 70px;
+}
+.brainy-leg-r {
+  transform-origin: 58px 70px;
+  animation: bot-tap 3s ease-in-out infinite;
+}
+.is-hop .brainy-leg-l,
+.is-happy .brainy-leg-l {
+  animation: bot-tap 0.5s ease-in-out 3;
+}
+.bot-dock[data-move="run"] .brainy-leg-l,
+.is-drag .brainy-leg-l {
+  animation: bot-stride 0.26s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="run"] .brainy-leg-r,
+.is-drag .brainy-leg-r {
+  animation: bot-stride 0.26s ease-in-out infinite alternate-reverse;
+}
+
+/* On the way home */
+.bot-chute,
+.bot-jets {
+  position: absolute;
+  left: -15%;
+  width: 130%;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s;
+  color: var(--text);
+}
+.bot-chute {
+  bottom: 72%;
+  transform: scale(0.4);
+  transform-origin: 50% 100%;
+  transition:
+    opacity 0.2s,
+    transform 0.35s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+.bot-jets {
+  top: 88%;
+  left: 15%;
+  width: 70%;
+}
+.bot-dock[data-move="chute"] .bot-chute {
+  opacity: 1;
+  transform: scale(1);
+}
+.bot-dock[data-move="chute"] .bot-figure {
+  transform-origin: 50% -60%;
+  animation: bot-sway 1.6s ease-in-out infinite;
+}
+.bot-dock[data-move="jet"] .bot-jets {
+  opacity: 1;
+}
+.bot-flame {
+  transform-box: fill-box;
+  transform-origin: 50% 0;
+  animation: bot-flame 0.12s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="fall"] .bot-rig {
+  transform: scale(0.92, 1.1);
+}
+.bot-dock[data-move="land"] .bot-hopper {
+  animation: bot-land 0.32s ease-out;
+}
+.bot-dock[data-move="run"] .bot-hopper {
+  animation: bot-bob 0.26s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="run"] .bot-rig,
+.bot-dock[data-move="hop"] .bot-rig {
+  rotate: 9deg;
+}
+.bot-dock[data-move="run"][data-dir="left"] .bot-rig,
+.bot-dock[data-move="hop"][data-dir="left"] .bot-rig {
+  rotate: -9deg;
+}
+.bot-dust {
+  position: absolute;
+  bottom: 2%;
+  left: -6%;
+  width: 30%;
+  height: 30%;
+  opacity: 0;
+  pointer-events: none;
+}
+.bot-dock[data-dir="left"] .bot-dust {
+  left: auto;
+  right: -6%;
+  transform: scaleX(-1);
+}
+.bot-dock[data-move="run"] .bot-dust,
+.bot-dock[data-move="roll"] .bot-dust,
+.bot-dock[data-move="land"] .bot-dust {
+  opacity: 1;
+}
+.bot-dust i {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
+  animation: bot-puff 0.6s ease-out infinite;
+}
+.bot-dust i:nth-child(2) {
+  animation-delay: 0.2s;
+  width: 7px;
+  height: 7px;
+}
+.bot-dust i:nth-child(3) {
+  animation-delay: 0.4s;
+  width: 5px;
+  height: 5px;
+}
+
+/* The tip next to the bot */
+.bot-peek {
+  transform-origin: bottom right;
+  animation: bot-peek 0.4s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+
+/* The card */
+.bot-card {
+  transform-origin: bottom right;
+  animation: bot-card 0.45s cubic-bezier(0.2, 1.35, 0.4, 1);
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+.bot-card::before {
+  content: "";
+  flex: none;
+  height: 3px;
+  background: linear-gradient(90deg, var(--accent), #f472b6, #fbbf24, #34d399, var(--accent));
+  background-size: 200% 100%;
+  animation: bot-shimmer 3s linear infinite;
+}
+.bot-card-body > * {
+  flex-shrink: 0;
+  animation: bot-item 0.4s ease-out backwards;
+  animation-delay: calc(var(--i, 0) * 60ms + 100ms);
+}
+.bot-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--success);
+  animation: bot-live 1.8s ease-out infinite;
+}
+.bot-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 1px;
+  vertical-align: -2px;
+  background: var(--accent);
+  animation: bot-caret 0.8s steps(1) infinite;
+}
+.bot-bar {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), #f472b6);
+  transform-origin: left;
+  animation: bot-grow 0.9s cubic-bezier(0.2, 0.9, 0.3, 1) 0.4s backwards;
+}
+.bot-ask {
+  position: relative;
+  overflow: hidden;
+}
+.bot-ask::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -50%;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 22%, transparent), transparent);
+  pointer-events: none;
+}
+.bot-ask:hover::after {
+  animation: bot-sweep 0.7s ease-out;
+}
+.bot-ask .bot-ask-star {
+  transition: rotate 0.4s;
+}
+.bot-ask:hover .bot-ask-star {
+  rotate: 180deg;
+}
+.bot-ask .bot-ask-arrow {
+  transition: translate 0.2s;
+}
+.bot-ask:hover .bot-ask-arrow {
+  translate: 3px 0;
+  color: var(--accent);
+}
+
+/* Click effects */
+.bot-fx > * {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  translate: -50% -50%;
+}
+.bot-fx-glow {
+  width: 160px;
+  height: 160px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 45%, transparent), transparent 65%);
+  animation: bot-glow 0.7s ease-out forwards;
+}
+.bot-fx-star {
+  color: var(--c);
+  font-size: var(--s);
+  line-height: 1;
+  text-shadow: 0 0 8px var(--c);
+  animation: bot-star 0.9s cubic-bezier(0.15, 0.7, 0.3, 1) var(--d) forwards;
+}
+.bot-fx-confetti {
+  width: 7px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--c);
+  animation: bot-confetti 1.4s cubic-bezier(0.2, 0.6, 0.4, 1) var(--d) forwards;
+}
+.bot-fx-ring {
+  width: 64px;
+  height: 64px;
+  border: 2px solid var(--accent);
+  border-radius: 9999px;
+  opacity: 0;
+  animation: bot-ring 0.9s ease-out var(--d) forwards;
+}
+
 @keyframes bot-float {
   0%,
   100% {
     transform: translateY(0);
   }
   50% {
-    transform: translateY(-3px);
+    transform: translateY(-3.5px);
+  }
+}
+@keyframes bot-shadow {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.2;
+  }
+  50% {
+    transform: scale(0.84);
+    opacity: 0.11;
   }
 }
 @keyframes bot-blink {
   0%,
-  92%,
+  90%,
   100% {
     transform: scaleY(1);
   }
-  96% {
-    transform: scaleY(0.1);
+  94% {
+    transform: scaleY(0.08);
+  }
+}
+@keyframes bot-shake {
+  0%,
+  14%,
+  100% {
+    transform: translateX(0) rotate(0);
+  }
+  2% {
+    transform: translateX(-3%) rotate(-4deg);
+  }
+  5% {
+    transform: translateX(3%) rotate(4deg);
+  }
+  8% {
+    transform: translateX(-2%) rotate(-2deg);
+  }
+  11% {
+    transform: translateX(2%) rotate(2deg);
   }
 }
 @keyframes bot-hop {
   0% {
-    transform: translateY(0) rotate(0) scale(1);
+    transform: translateY(0) scale(1, 1);
   }
-  35% {
-    transform: translateY(-14px) rotate(-12deg) scale(1.12);
+  14% {
+    transform: translateY(0) scale(1.16, 0.82);
   }
-  65% {
-    transform: translateY(-6px) rotate(10deg) scale(1.05);
+  40% {
+    transform: translateY(-22%) scale(0.9, 1.12) rotate(-8deg);
+  }
+  58% {
+    transform: translateY(-24%) scale(1, 1) rotate(8deg);
+  }
+  78% {
+    transform: translateY(0) scale(1.12, 0.88);
+  }
+  90% {
+    transform: translateY(-3%) scale(0.97, 1.03);
   }
   100% {
-    transform: translateY(0) rotate(0) scale(1);
+    transform: translateY(0) scale(1, 1);
   }
 }
-@keyframes bot-spark {
+@keyframes bot-dangle {
+  0%,
+  100% {
+    transform: rotate(-10deg);
+  }
+  50% {
+    transform: rotate(10deg);
+  }
+}
+@keyframes bot-land {
   0% {
-    transform: translate(-50%, -50%) scale(1);
+    transform: scale(1.18, 0.78);
+  }
+  55% {
+    transform: scale(0.94, 1.08);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+@keyframes bot-bob {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-9%);
+  }
+}
+@keyframes bot-stride {
+  from {
+    transform: rotate(-22deg);
+  }
+  to {
+    transform: rotate(22deg);
+  }
+}
+@keyframes bot-step {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-3px);
+  }
+}
+@keyframes bot-swing {
+  from {
+    transform: rotate(-30deg);
+  }
+  to {
+    transform: rotate(30deg);
+  }
+}
+@keyframes bot-flame {
+  from {
+    transform: scaleY(0.75);
+    opacity: 0.85;
+  }
+  to {
+    transform: scaleY(1.1);
+    opacity: 1;
+  }
+}
+@keyframes bot-puff {
+  0% {
+    transform: translate(0, 0) scale(0.5);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-18px, -8px) scale(1.4);
+    opacity: 0;
+  }
+}
+@keyframes bot-breathe {
+  0%,
+  100% {
+    transform: scale(0.9);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+@keyframes bot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes bot-squish {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  50% {
+    transform: scale(1.05, 0.95);
+  }
+}
+@keyframes bot-sway {
+  0%,
+  100% {
+    transform: rotate(-8deg);
+  }
+  50% {
+    transform: rotate(8deg);
+  }
+}
+@keyframes bot-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes bot-signal {
+  0% {
+    transform: scale(0.7);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+@keyframes bot-scan {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(34px);
+  }
+}
+@keyframes bot-beat {
+  0%,
+  30%,
+  100% {
+    transform: scale(1);
+  }
+  15% {
+    transform: scale(1.35);
+  }
+  45% {
+    transform: scale(1.2);
+  }
+}
+@keyframes bot-wave {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  25%,
+  75% {
+    transform: rotate(-55deg);
+  }
+  50% {
+    transform: rotate(-20deg);
+  }
+}
+@keyframes bot-lid-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-1.6px);
+  }
+}
+@keyframes bot-lid-pop {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0);
+  }
+  40% {
+    transform: translateY(-9px) rotate(-9deg);
+  }
+  60% {
+    transform: translateY(-7px) rotate(5deg);
+  }
+}
+@keyframes bot-bits {
+  0% {
+    transform: translateY(4px);
+    opacity: 0;
+  }
+  25% {
     opacity: 1;
   }
   100% {
-    transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(0.2);
+    transform: translateY(-20px);
     opacity: 0;
   }
 }
-@keyframes bot-ring {
+@keyframes bot-led {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes bot-neuron {
   0% {
-    transform: translate(-50%, -50%) scale(0.3);
+    stroke-dashoffset: 5;
+  }
+  65%,
+  100% {
+    stroke-dashoffset: -24;
+  }
+}
+@keyframes bot-tap {
+  0%,
+  70%,
+  90%,
+  100% {
+    transform: rotate(0);
+  }
+  80% {
+    transform: rotate(-14deg);
+  }
+}
+@keyframes bot-drip {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(6px);
+  }
+}
+@keyframes bot-ping {
+  0% {
+    transform: scale(1);
     opacity: 0.7;
   }
   100% {
-    transform: translate(-50%, -50%) scale(5);
+    transform: scale(2.3);
     opacity: 0;
   }
 }
-@keyframes bot-card {
+@keyframes bot-dot {
+  0%,
+  80%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  40% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+@keyframes bot-zz {
+  0% {
+    transform: translate(0, 0);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(14px, -24px);
+    opacity: 0;
+  }
+}
+@keyframes bot-peek {
   from {
-    transform: translateY(12px) scale(0.92);
+    transform: scale(0.3);
     opacity: 0;
   }
   to {
@@ -490,43 +1440,105 @@ textarea,
     opacity: 1;
   }
 }
-/* The face floats inside a button that stays put (a still click target). */
-.bot-face {
-  animation: bot-float 3.2s ease-in-out infinite;
+@keyframes bot-card {
+  from {
+    transform: translateY(18px) scale(0.86);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
 }
-.bot-button.bot-hop {
-  animation: bot-hop 0.55s cubic-bezier(0.3, 1.5, 0.5, 1);
+@keyframes bot-item {
+  from {
+    transform: translateY(8px);
+    opacity: 0;
+  }
 }
-.bot-eyes {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: bot-blink 4.5s infinite;
+@keyframes bot-shimmer {
+  to {
+    background-position: -200% 0;
+  }
 }
-.bot-spark {
-  position: absolute;
-  width: 8px;
-  height: 8px;
-  border-radius: 9999px;
-  animation: bot-spark 0.8s ease-out forwards;
+@keyframes bot-caret {
+  50% {
+    opacity: 0;
+  }
 }
-.bot-ring {
-  position: absolute;
-  width: 44px;
-  height: 44px;
-  border-radius: 9999px;
-  border: 2px solid var(--accent);
-  animation: bot-ring 0.7s ease-out forwards;
+@keyframes bot-grow {
+  from {
+    transform: scaleX(0);
+  }
 }
-.bot-card {
-  transform-origin: bottom right;
-  animation: bot-card 0.22s ease-out;
+@keyframes bot-sweep {
+  to {
+    left: 120%;
+  }
+}
+@keyframes bot-live {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 70%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 7px transparent;
+  }
+}
+@keyframes bot-glow {
+  0% {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+@keyframes bot-star {
+  0% {
+    transform: translate(0, 0) scale(0.2) rotate(0);
+    opacity: 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--dx), var(--dy)) scale(1) rotate(var(--r));
+    opacity: 0;
+  }
+}
+@keyframes bot-confetti {
+  0% {
+    transform: translate(0, 0) rotate(0);
+    opacity: 1;
+  }
+  35% {
+    transform: translate(calc(var(--dx) * 0.7), var(--dy)) rotate(calc(var(--r) * 0.4));
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--dx), calc(var(--dy) + 260px)) rotate(var(--r));
+    opacity: 0;
+  }
+}
+@keyframes bot-ring {
+  0% {
+    transform: scale(0.5);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(4);
+    opacity: 0;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .bot-face,
-  .bot-button.bot-hop,
-  .bot-eyes,
-  .bot-card {
-    animation: none;
+  .bot-figure *,
+  .bot-figure,
+  .bot-card,
+  .bot-card *,
+  .bot-peek {
+    animation: none !important;
+    transition: none !important;
   }
 }
 
