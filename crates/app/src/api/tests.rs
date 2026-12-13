@@ -3475,8 +3475,7 @@ async fn sample_connection_is_added_once() {
     assert_eq!(count("select count(*) from pragma_foreign_key_list('orders')").await, 1, "the ER diagram has its links");
     s.execute(databrain_connector_core::Statement::internal("create table mine (x int)"), Default::default()).await.unwrap().collect().await.unwrap();
     st.engine.disconnect(&p.id);
-    // The test's own handles keep the file open too (Windows will not delete an open file).
-    drop(count);
+    // The test's own handle keeps the file open too (Windows will not delete an open file).
     drop(s);
 
     let again = add_sample_connection(&st, dir.path()).unwrap();
