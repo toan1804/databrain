@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Database, FileSearch, FolderPlus, Plus, Upload, Download } from "lucide-react";
+import { Database, FileSearch, FolderPlus, Plus, ShoppingBasket, Upload, Download } from "lucide-react";
 import type { ConnectionView } from "../../lib/types";
 import { CatalogSearch } from "../CatalogSearch";
 import { FolderTree, createFolder } from "../FolderTree";
@@ -8,6 +8,7 @@ import { useStore } from "../../store";
 import { MenuItem, MenuSeparator, Popover } from "../ui";
 import { ConnectionNode } from "./ConnectionNode";
 import { queryLocalFile } from "./queryLocalFile";
+import { trySampleData } from "./sampleData";
 import { PanelHeader } from "./primitives";
 
 export function ConnectionsPanel() {
@@ -60,6 +61,10 @@ export function ConnectionsPanel() {
             <button className="btn-primary mx-auto mt-3" onClick={() => openDialog(null)}>
               <Plus size={14} /> Add connection
             </button>
+            <button className="btn-ghost mx-auto mt-2 border border-line" onClick={() => void trySampleData()}>
+              <ShoppingBasket size={14} /> Try with sample data
+            </button>
+            <p className="mx-auto mt-2 max-w-[15rem] text-[11.5px]">A small shop database (SQLite) with customers, orders and products, kept on this computer.</p>
           </div>
         ) : (
           <CatalogSearch tree={tree(connections, false)} connectionsTree={named.length ? tree(named, true) : null} />
@@ -72,6 +77,7 @@ export function ConnectionsPanel() {
           <MenuSeparator />
           <MenuItem icon={<FileSearch size={13} />} label="Query a local file…" onClick={() => (setBlankMenu(null), void queryLocalFile())} />
           <MenuItem icon={<Upload size={13} />} label="Import a file into a table…" onClick={() => (setBlankMenu(null), void queryLocalFile(true))} />
+          <MenuItem icon={<ShoppingBasket size={13} />} label="Add the sample database" onClick={() => (setBlankMenu(null), void trySampleData())} />
           <MenuSeparator />
           <MenuItem icon={<Download size={13} />} label="Import connections…" onClick={() => (setBlankMenu(null), useStore.getState().setImportConnectionsOpen(true))} />
           <MenuItem icon={<Upload size={13} />} label="Export connections…" onClick={() => (setBlankMenu(null), void exportConnections())} />

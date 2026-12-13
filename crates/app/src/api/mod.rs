@@ -27,6 +27,7 @@ mod outputs;
 mod queries;
 mod results;
 mod running;
+mod sample;
 mod trace_export;
 pub use connections::*;
 pub use drivers::*;
@@ -38,6 +39,7 @@ pub use outputs::*;
 pub use queries::*;
 pub use results::*;
 pub use running::*;
+pub use sample::*;
 pub use trace_export::*;
 
 /// Largest page the grid may request at once.

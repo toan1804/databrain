@@ -362,6 +362,7 @@ pub fn run() {
             commands::connections::list_connectors,
             commands::connections::list_connections,
             commands::connections::save_connection,
+            commands::connections::add_sample_connection,
             commands::connections::delete_connection,
             commands::connections::test_connection,
             commands::connections::cancel_test_connection,

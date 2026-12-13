@@ -3449,3 +3449,53 @@ async fn server_details_answer_for_a_database_without_a_server() {
     let d = server_details(&st, &p.id, req).await.unwrap();
     assert!(matches!(d, databrain_connector_core::ServerDetails::Unsupported { reason } if reason.contains("no server")));
 }
+
+/// The sample database: written on first use and saved as a SQLite
+/// connection with the shop's tables; asked again, the same connection and
+/// the user's changes to the file are kept; a deleted file is written again.
+#[tokio::test]
+async fn sample_connection_is_added_once() {
+    let (st, _sink, dir) = state();
+    let p = add_sample_connection(&st, dir.path()).unwrap();
+    assert_eq!(p.name, SAMPLE_NAME);
+    assert_eq!(p.config.kind, ConnectorKind::Sqlite);
+    let file = sample_path(dir.path());
+    assert_eq!(p.config.file_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+    let s = st.engine.session_for_tests(&p.id).await.unwrap();
+    let count = |sql: &'static str| {
+        let s = s.clone();
+        async move {
+            let c = s.execute(databrain_connector_core::Statement::internal(sql), Default::default()).await.unwrap().collect().await.unwrap();
+            let b = &c.batches[0];
+            databrain_connector_core::arrow::array::cast::as_primitive_array::<databrain_connector_core::arrow::datatypes::Int64Type>(b.column(0)).value(0)
+        }
+    };
+    assert_eq!(count("select count(*) from orders").await, 3000);
+    assert!(count("select count(*) from revenue_by_country").await > 0, "the view reads");
+    assert_eq!(count("select count(*) from pragma_foreign_key_list('orders')").await, 1, "the ER diagram has its links");
+    s.execute(databrain_connector_core::Statement::internal("create table mine (x int)"), Default::default()).await.unwrap().collect().await.unwrap();
+    st.engine.disconnect(&p.id);
+
+    let again = add_sample_connection(&st, dir.path()).unwrap();
+    assert_eq!(again.id, p.id, "one sample connection");
+    assert_eq!(st.workspace.list_connections().unwrap().len(), 1);
+    let s = st.engine.session_for_tests(&p.id).await.unwrap();
+    let c = s
+        .execute(databrain_connector_core::Statement::internal("select count(*) from sqlite_master where name = 'mine'"), Default::default())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        databrain_connector_core::arrow::array::cast::as_primitive_array::<databrain_connector_core::arrow::datatypes::Int64Type>(c.batches[0].column(0))
+            .value(0),
+        1,
+        "the user's table is kept"
+    );
+    st.engine.disconnect(&p.id);
+
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(add_sample_connection(&st, dir.path()).unwrap().id, p.id);
+    assert!(file.exists(), "written again");
+}
