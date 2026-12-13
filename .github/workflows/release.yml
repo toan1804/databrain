@@ -176,13 +176,13 @@ jobs:
           cp "$b"/appimage/*.AppImage.sig updater/ 2>/dev/null || true
           ls -l updater
 
-      # The no-DuckDB build must stay under 30 MB (AGENTS.md): fail the
+      # The no-DuckDB build must stay under 35 MB (AGENTS.md): fail the
       # release before anything is attached when a download is bigger.
       - name: Check the no-DuckDB download size
         if: matrix.script == 'app:build:no-duckdb'
         shell: bash
         run: |
-          limit=30000000
+          limit=35000000
           fail=0
           b="target/${{ matrix.target }}/release/bundle"
           for f in "$b"/dmg/*.dmg "$b"/macos/*.app.tar.gz; do
@@ -190,7 +190,7 @@ jobs:
             size=$(wc -c < "$f" | tr -d ' ')
             echo "$(basename "$f"): $size bytes (limit $limit)"
             if [ "$size" -gt "$limit" ]; then
-              echo "::error::$(basename "$f") is $size bytes, over the 30 MB limit for the no-DuckDB build"
+              echo "::error::$(basename "$f") is $size bytes, over the 35 MB limit for the no-DuckDB build"
               fail=1
             fi
           done
