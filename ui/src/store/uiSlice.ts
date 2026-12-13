@@ -28,7 +28,10 @@ export interface UiSlice {
   setInlineAiCompletion: (on: boolean) => void;
   /** Vim keys in the SQL editors (Settings → Editor). */
   vimKeys: boolean;
+  /** The session bot in the corner of the editor area (setting `session_bot`, on unless turned off). */
+  sessionBot: boolean;
   setVimKeys: (on: boolean) => void;
+  setSessionBot: (on: boolean) => void;
   /** Provider (and model) for inline completion; null = the AI panel's. */
   inlineAiProvider: InlineAiProvider | null;
   setInlineAiProvider: (p: InlineAiProvider | null) => void;
@@ -100,6 +103,7 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   slowQuerySeconds: DEFAULT_SLOW_QUERY_SECONDS,
   inlineAiCompletion: false,
   vimKeys: false,
+  sessionBot: true,
   inlineAiProvider: null,
   testDataAi: DEFAULT_TEST_DATA_AI,
   testDataPatterns: {},
@@ -154,6 +158,10 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   setVimKeys: (vimKeys) => {
     set({ vimKeys });
     if (isTauri()) api.setSetting("vim_keys", vimKeys).catch(() => {});
+  },
+  setSessionBot: (sessionBot) => {
+    set({ sessionBot });
+    if (isTauri()) api.setSetting("session_bot", sessionBot).catch(() => {});
   },
   setInlineAiProvider: (inlineAiProvider) => {
     set({ inlineAiProvider });

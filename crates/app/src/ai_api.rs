@@ -1040,6 +1040,12 @@ pub struct LearnedView {
     pub tables: Vec<TableUsage>,
 }
 
+/// The session bot's brief of the editor in front (local data only, see [`databrain_ai::brief`]).
+pub fn session_brief(state: &AppState, connection_id: &str, sql: &str) -> Result<databrain_ai::brief::SessionBrief> {
+    let p = state.workspace.get_connection(connection_id)?;
+    databrain_ai::brief::session_brief(&state.workspace, &p, sql).map_err(ai_err)
+}
+
 pub fn learned(state: &AppState, connection_id: &str) -> Result<LearnedView> {
     let ws = &state.workspace;
     let p = ws.get_connection(connection_id)?;
