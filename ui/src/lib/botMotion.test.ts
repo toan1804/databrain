@@ -10,6 +10,10 @@ describe("parseBotLook", () => {
     expect(parseBotLook({ character: "clippy", effect: "fireworks", tips: "yes" })).toEqual(DEFAULT_BOT_LOOK);
     expect(DEFAULT_BOT_LOOK).toEqual({ character: "random", effect: "sparkles", tips: true });
   });
+  it("keeps a pack's character, and nothing that only looks like one", () => {
+    expect(parseBotLook({ character: "custom:cat-2" }).character).toBe("custom:cat-2");
+    for (const bad of ["custom:", "custom:../x", "custom:Cat", "custom:a b", `custom:${"a".repeat(40)}`]) expect(parseBotLook({ character: bad }).character).toBe("random");
+  });
 });
 
 describe("botKind", () => {
@@ -20,6 +24,17 @@ describe("botKind", () => {
     const picked = new Set([0, 0.2, 0.4, 0.6, 0.8, 0.9999].map((r) => botKind("random", r)));
     expect([...picked].sort()).toEqual([...BOT_KINDS].sort());
     expect(botKind("random", 1)).toBe(BOT_KINDS[BOT_KINDS.length - 1]);
+  });
+});
+
+describe("botKind with packs", () => {
+  it("draws a chosen pack while it is installed, and random otherwise", () => {
+    expect(botKind("custom:cat", 0, ["custom:cat"])).toBe("custom:cat");
+    expect(BOT_KINDS).toContain(botKind("custom:gone", 0, ["custom:cat"]));
+  });
+  it("picks packs too for random", () => {
+    expect(botKind("random", 0.9999, ["custom:cat", "custom:dog"])).toBe("custom:dog");
+    expect(botKind("random", 0, ["custom:cat"])).toBe(BOT_KINDS[0]);
   });
 });
 
@@ -94,6 +109,14 @@ describe("returnPath", () => {
         expect(leg.ms).toBeLessThanOrEqual(3200);
       }
     }
+  });
+});
+
+describe("returnPath with a pack's moves", () => {
+  it("comes down and crosses the floor the way the pack says", () => {
+    expect(returnPath({ x: -200, y: -300 }, { down: "jet", floor: "roll" }).map((l) => l.mode)).toEqual(["jet", "land"]);
+    expect(returnPath({ x: -200, y: 0 }, { down: "jet", floor: "roll" }).map((l) => l.mode)).toEqual(["roll"]);
+    expect(returnPath({ x: -200, y: -300 }, { down: "chute", floor: "hop" }).map((l) => l.mode)).toEqual(["chute", "land"]);
   });
 });
 

@@ -6,6 +6,7 @@ import { kbd } from "../lib/platform";
 import { BUILTIN_SNIPPETS, snippetPreview, type Snippet } from "../lib/snippets";
 import { useStore } from "../store";
 import { BOT_KINDS, BOT_NAMES, type BotChoice, type BotEffect } from "../lib/botMotion";
+import { packKind, type BotPack } from "../lib/botPack";
 import { BotFigure } from "./BotCharacter";
 
 /** Settings → Editor: Vim keys, the session bot, inline AI completion and SQL snippets. */
@@ -42,6 +43,7 @@ export function EditorSettings() {
   const setSessionBot = useStore((s) => s.setSessionBot);
   const botLook = useStore((s) => s.sessionBotLook);
   const setBotLook = useStore((s) => s.setSessionBotLook);
+  const botPacks = useStore((s) => s.botPacks);
   const snippets = useStore((s) => s.sqlSnippets);
   const setSnippets = useStore((s) => s.setSqlSnippets);
   const [draft, setDraft] = useState<Snippet>({ prefix: "", body: "", description: "" });
@@ -75,27 +77,30 @@ export function EditorSettings() {
         a question you pick under "Ask AI" goes to the assistant. Drag it anywhere and it finds its way back to the corner.
       </p>
       <div role="radiogroup" aria-label="Character" className="flex flex-wrap gap-1.5 pt-1">
-        {[...BOT_KINDS, "random" as const].map((c: BotChoice) => {
-          const on = botLook.character === c;
-          const label = c === "random" ? "Random" : BOT_NAMES[c].name;
+        {[
+          ...BOT_KINDS.map((k) => ({ choice: k as BotChoice, label: BOT_NAMES[k].name, title: `${BOT_NAMES[k].name}, ${BOT_NAMES[k].what}` })),
+          ...botPacks.map((p) => ({ choice: packKind(p.id) as BotChoice, label: p.name, title: p.description ?? `${p.name}, a bot you added`, pack: p })),
+          { choice: "random" as BotChoice, label: "Random", title: "A different one each time DataBrain starts" },
+        ].map(({ choice, label, title, pack }: { choice: BotChoice; label: string; title: string; pack?: BotPack }) => {
+          const on = botLook.character === choice;
           return (
             <button
-              key={c}
+              key={choice}
               role="radio"
               aria-checked={on}
               aria-label={label}
-              title={c === "random" ? "A different one each time DataBrain starts" : `${BOT_NAMES[c].name}, ${BOT_NAMES[c].what}`}
+              title={title}
               className={`flex w-[68px] flex-col items-center gap-0.5 rounded-lg border px-1 pb-1 pt-1.5 text-[11px] transition ${on ? "border-accent bg-accent/10 text-fg" : "border-line text-muted hover:border-muted hover:text-fg"}`}
-              onClick={() => setBotLook({ character: c })}
+              onClick={() => setBotLook({ character: choice })}
             >
-              {c === "random" ? (
+              {choice === "random" ? (
                 <span className="grid h-10 w-10 place-items-center">
                   <Shuffle size={18} />
                 </span>
               ) : (
-                <BotFigure kind={c} mood={on ? "happy" : "idle"} size={40} mini />
+                <BotFigure kind={choice} pack={pack} mood={on ? "happy" : "idle"} size={40} mini />
               )}
-              {label}
+              <span className="w-full truncate text-center">{label}</span>
             </button>
           );
         })}

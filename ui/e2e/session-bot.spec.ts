@@ -1,3 +1,4 @@
+import { inflateSync } from "node:zlib";
 import { expect, test, type Page } from "@playwright/test";
 import { answer, backend, calls, openApp } from "./app";
 import type { SessionBrief } from "../src/lib/bindings/SessionBrief";
@@ -116,4 +117,92 @@ test("the session bot flies back on the jets under it from far along the floor",
   const back = (await bot.boundingBox())!;
   expect(Math.abs(back.x - home.x)).toBeLessThan(1);
   expect(Math.abs(back.y - home.y)).toBeLessThan(1);
+});
+
+/** The colors of a screenshot (an 8-bit RGB or RGBA PNG, as Playwright takes them): [r, g, b] per pixel. */
+function pixels(png: Buffer): [number, number, number][] {
+  let at = 8;
+  let width = 0;
+  let channels = 4;
+  const data: Buffer[] = [];
+  while (at < png.length) {
+    const len = png.readUInt32BE(at);
+    const type = png.toString("ascii", at + 4, at + 8);
+    const body = png.subarray(at + 8, at + 8 + len);
+    if (type === "IHDR") {
+      width = body.readUInt32BE(0);
+      // 8-bit RGB or RGBA, not interlaced: what this reads (fail loudly on anything else).
+      expect([body[8], body[12]]).toEqual([8, 0]);
+      expect([2, 6]).toContain(body[9]);
+      channels = body[9] === 6 ? 4 : 3;
+    } else if (type === "IDAT") data.push(body);
+    at += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(data));
+  const stride = width * channels;
+  const out: [number, number, number][] = [];
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y * (stride + 1) < raw.length; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    for (let i = 0; i < stride; i++) {
+      const left = i >= channels ? line[i - channels] : 0;
+      const up = prev[i];
+      const upLeft = i >= channels ? prev[i - channels] : 0;
+      const p = left + up - upLeft;
+      const paeth = Math.abs(p - left) <= Math.abs(p - up) && Math.abs(p - left) <= Math.abs(p - upLeft) ? left : Math.abs(p - up) <= Math.abs(p - upLeft) ? up : upLeft;
+      line[i] = (line[i] + [0, left, up, (left + up) >> 1, paeth][filter]) & 255;
+    }
+    for (let x = 0; x < width; x++) out.push([line[x * channels], line[x * channels + 1], line[x * channels + 2]]);
+    prev = line;
+  }
+  return out;
+}
+
+test("a bot pack from the settings is drawn checked: no script runs, it paints and takes clicks only in its box", async ({ page }) => {
+  const pack = {
+    format: "databrain-bot",
+    version: 1,
+    id: "cat",
+    name: "Whiskers",
+    svg: `<svg viewBox="0 0 100 100" onload="window.__pwned = 1"><script>window.__pwned = 2</script><circle class="head" cx="50" cy="50" r="30" onmouseover="window.__pwned = 3"/><foreignObject width="100" height="100"><img src="x" onerror="window.__pwned = 4"></foreignObject><circle class="huge" cx="50" cy="50" r="5000"/><rect mask="image-set('https://evil.example/x' 1x)" width="1" height="1"/></svg>`,
+    // Each of these covered the window or took its clicks before the selectors were kept inside the drawing.
+    css: `.head { fill: rgb(251, 146, 60) } .huge { fill: rgb(0, 200, 0) } .x { position: fixed }
+      :scope { filter: drop-shadow(0 0 3000px rgb(0, 200, 0)) } .bot-rig { scale: 60 } .bot-custom { display: contents }
+      *:not(:scope) { visibility: hidden } .a[x="["], body * { opacity: .1 }
+      :is(url([)), body * { opacity: .1 } :where(url(()), .bot-rig { scale: 60 } .a:not(url([)), .bot-custom { display: contents }`,
+    moves: { down: "chute", floor: "run" },
+  };
+  const outside: string[] = [];
+  page.on("request", (r) => !/^(http:\/\/localhost|data:|blob:)/.test(r.url()) && outside.push(r.url()));
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "custom:cat", effect: "none", tips: false }, session_bot_packs: [pack] },
+      session_brief: { ...BRIEF, last_failure: null },
+    }),
+  );
+  const bot = page.getByRole("button", { name: "Session bot" });
+  const fig = bot.locator(".bot-figure");
+  await expect(fig).toHaveAttribute("data-kind", "custom:cat");
+  const head = fig.locator(".bot-custom circle.head");
+  await expect(head).toHaveCSS("fill", "rgb(251, 146, 60)");
+  await head.hover({ force: true });
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  expect(await fig.locator("script, foreignObject, img").count()).toBe(0);
+
+  // The huge green circle is painted inside the pack's box only.
+  const box = (await fig.locator(".bot-custom").boundingBox())!;
+  const inBox = pixels(await page.screenshot({ clip: { x: box.x + box.width / 2 - 2, y: box.y + 4, width: 4, height: 4 } }));
+  expect(inBox.some(([r, g, b]) => g > 150 && r < 80 && b < 80)).toBe(true);
+  const far = pixels(await page.screenshot({ clip: { x: 20, y: 200, width: 8, height: 8 } }));
+  expect(far.some(([r, g, b]) => g > 150 && r < 80 && b < 80)).toBe(false);
+  // The app is still there and takes its own clicks.
+  await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run", exact: true })).toHaveCSS("opacity", "1");
+  expect(await page.evaluate(() => document.elementFromPoint(20, 200)?.closest("[data-testid=bot-dock]") ?? null)).toBeNull();
+  // Nothing was fetched from outside.
+  expect(outside).toEqual([]);
 });

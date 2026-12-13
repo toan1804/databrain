@@ -11,6 +11,7 @@ import type { CompareSource, OutputInfo } from "../lib/types";
 import type { InlineAiProvider } from "../lib/inlineAi";
 import { DEFAULT_TEST_DATA_AI, type TestDataAiSettings } from "../lib/testDataAi";
 import { DEFAULT_BOT_LOOK, type BotLook } from "../lib/botMotion";
+import { MAX_PACKS, packKind, type BotPack } from "../lib/botPack";
 
 let appearanceSave: ReturnType<typeof setTimeout> | undefined;
 
@@ -36,6 +37,14 @@ export interface UiSlice {
   setVimKeys: (on: boolean) => void;
   setSessionBot: (on: boolean) => void;
   setSessionBotLook: (patch: Partial<BotLook>) => void;
+  /** Characters the user added (setting `session_bot_packs`, checked by lib/botPack.ts). */
+  botPacks: BotPack[];
+  /** Entries of `session_bot_packs` this version can't show: written back as they were. */
+  botPackLeftovers: unknown[];
+  /** Adds a pack, or replaces the one with its id. Throws when MAX_PACKS are already there. */
+  saveBotPack: (pack: BotPack) => void;
+  /** Removes a pack; a bot showing it goes back to Random. */
+  deleteBotPack: (id: string) => void;
   /** Provider (and model) for inline completion; null = the AI panel's. */
   inlineAiProvider: InlineAiProvider | null;
   setInlineAiProvider: (p: InlineAiProvider | null) => void;
@@ -109,6 +118,8 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
   vimKeys: false,
   sessionBot: false,
   sessionBotLook: DEFAULT_BOT_LOOK,
+  botPacks: [],
+  botPackLeftovers: [],
   inlineAiProvider: null,
   testDataAi: DEFAULT_TEST_DATA_AI,
   testDataPatterns: {},
@@ -172,6 +183,22 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
     const sessionBotLook = { ...get().sessionBotLook, ...patch };
     set({ sessionBotLook });
     if (isTauri()) api.setSetting("session_bot_look", sessionBotLook).catch(() => {});
+  },
+  saveBotPack: (pack) => {
+    const now = get().botPacks;
+    const replaces = now.some((p) => p.id === pack.id);
+    if (!replaces && now.length >= MAX_PACKS) throw new Error(`You have ${MAX_PACKS} bots already: delete one first.`);
+    const botPacks = replaces ? now.map((p) => (p.id === pack.id ? pack : p)) : [...now, pack];
+    set({ botPacks });
+    if (isTauri()) api.setSetting("session_bot_packs", [...botPacks, ...get().botPackLeftovers]).catch(() => {});
+  },
+  deleteBotPack: (id) => {
+    const botPacks = get().botPacks.filter((p) => p.id !== id);
+    // A copy with the same id left over would come back under that id after a restart.
+    const botPackLeftovers = get().botPackLeftovers.filter((v) => !(v && typeof v === "object" && (v as { id?: unknown }).id === id));
+    set({ botPacks, botPackLeftovers });
+    if (isTauri()) api.setSetting("session_bot_packs", [...botPacks, ...botPackLeftovers]).catch(() => {});
+    if (get().sessionBotLook.character === packKind(id)) get().setSessionBotLook({ character: "random" });
   },
   setInlineAiProvider: (inlineAiProvider) => {
     set({ inlineAiProvider });
