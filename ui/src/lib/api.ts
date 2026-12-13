@@ -461,6 +461,8 @@ export const api = {
   revealJobFile: (jobId: string, nodeId: string) => call<void>("reveal_job_file", { jobId, nodeId }),
   /** Show the folder of the diagnostic log files. */
   revealLogs: () => call<void>("reveal_logs"),
+  /** The text of a bug report: version, system, connection types, recent warnings and errors (redacted). */
+  diagnostics: () => call<string>("diagnostics"),
   /** Log of one run of a job, oldest first. */
   jobRunLog: (id: string, runId: number) => call<RunLogEntry[]>("job_run_log", { id, runId }),
   jobWatermark: (id: string, nodeId: string, column: string) => call<Watermark | null>("job_watermark", { id, nodeId, column }),

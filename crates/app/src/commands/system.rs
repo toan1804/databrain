@@ -151,6 +151,43 @@ pub(crate) async fn app_in_downloads() -> R<Option<String>> {
     Ok(bundle_in_downloads().map(|p| p.to_string_lossy().into_owned()))
 }
 
+/// "Copy diagnostics": the text of a bug report, for the user to read and copy.
+#[tauri::command]
+pub(crate) async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> R<String> {
+    let dir = app.path().app_data_dir().map_err(|e| EngineError::new("internal", e.to_string()))?;
+    let home = app.path().home_dir().ok();
+    let version = app.package_info().version.to_string();
+    let ws = state.workspace.clone();
+    #[cfg(feature = "duckdb-engine")]
+    let duckdb = {
+        let s = databrain_connector_duckdb::engine_status();
+        match (s.bundled, s.version) {
+            (true, _) => "bundled".to_string(),
+            (false, Some(v)) => format!("the computer's library, {v}"),
+            (false, None) => "not loaded (no DuckDB library found)".to_string(),
+        }
+    };
+    #[cfg(not(feature = "duckdb-engine"))]
+    let duckdb = "not built in".to_string();
+    // Reads the log files: off the async runtime.
+    tokio::task::spawn_blocking(move || {
+        let facts = crate::diagnostics::Facts {
+            version,
+            system: crate::diagnostics::system(),
+            duckdb,
+            connection_kinds: ws.list_connections().unwrap_or_default().iter().map(|c| c.config.kind.traits().name.to_string()).collect(),
+            background_jobs: crate::background::enabled(&ws),
+            credential_store: match api::saved_store_kind(&ws) {
+                databrain_auth::StoreKind::Keychain => "the OS keychain".into(),
+                databrain_auth::StoreKind::Vault => "the encrypted vault file".into(),
+            },
+        };
+        crate::diagnostics::report(&facts, &logging::dir(&dir), home.as_deref())
+    })
+    .await
+    .map_err(|e| EngineError::new("internal", e.to_string()))
+}
+
 /// The latest DataBrain release compared with this app (None: no release found).
 #[tauri::command]
 pub(crate) async fn reveal_logs(app: AppHandle) -> R<()> {
