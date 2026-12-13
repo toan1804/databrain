@@ -4021,3 +4021,74 @@ async fn making_a_bot_sends_the_description_only_and_returns_the_pack() {
     assert!(databrain_ai::bot::make(&f.ws, f.secrets.clone(), &empty, &Default::default()).await.is_err());
     assert_eq!(requests.lock().len(), 1);
 }
+
+/// The model asked for is used, a retry sends the refused answer and why,
+/// and the output limit stays within the provider's own setting.
+#[tokio::test]
+async fn making_a_bot_uses_the_model_asked_for_sends_a_retry_and_keeps_the_output_limit() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |_| sse(&[json!({"choices": [{"delta": {"content": "{\"a\": 1}"}, "finish_reason": "stop"}]})])).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let mut rec = f.ws.get_ai_provider(&f.provider).unwrap();
+    let mut cfg: ProviderConfig = serde_json::from_value(rec.config.clone()).unwrap();
+    cfg.max_output_tokens = Some(4_096);
+    rec.config = serde_json::to_value(cfg).unwrap();
+    f.ws.save_ai_provider(rec).unwrap();
+    let req = databrain_ai::bot::BotRequest {
+        provider_id: Some(f.provider.clone()),
+        model: Some("mock-2".into()),
+        description: "a frog".into(),
+        retry: Some(databrain_ai::bot::BotRetry { answer: "{\"format\": \"frog\"}".into(), problem: "Not a DataBrain bot".into() }),
+    };
+    assert_eq!(databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap(), "{\"a\": 1}");
+    let sent = requests.lock()[0].clone();
+    assert_eq!(sent["model"], "mock-2");
+    assert_eq!(sent["max_tokens"], 4_096);
+    let body = sent.to_string();
+    assert!(body.contains("was refused: Not a DataBrain bot") && body.contains("{\\\"format\\\": \\\"frog\\\"}"), "{body}");
+}
+
+/// An answer cut off at the output limit says so (it would only read as broken JSON).
+#[tokio::test]
+async fn making_a_bot_cut_off_at_the_output_limit_says_so() {
+    let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| {
+        sse(&[json!({"choices": [{"delta": {"content": "{\"format\": \"databrain-bot\", \"svg\": \"<svg"}, "finish_reason": "length"}]})])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let req = databrain_ai::bot::BotRequest { provider_id: Some(f.provider.clone()), model: None, description: "a frog".into(), retry: None };
+    let e = databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap_err();
+    assert!(e.to_string().contains("ran out of output tokens"), "{e}");
+}
+
+/// Stopped half way (the dialog's Stop): Cancelled, and what was used so far counts.
+#[tokio::test]
+async fn making_a_bot_stopped_half_way_is_cancelled_and_counted() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let first = format!("data: {}\n\n", json!({"choices": [{"delta": {"content": "{\"format\": "}}]}));
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(format!("{head}{first}").as_bytes()).await;
+                let _ = s.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+        }
+    });
+    let f = fixture(port, AiPolicy::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stop.cancel();
+    });
+    let req = databrain_ai::bot::BotRequest { provider_id: Some(f.provider.clone()), model: None, description: "a frog".into(), retry: None };
+    let r = databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &cancel).await;
+    assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
+    let (input, output) = f.ws.ai_token_totals(&f.provider, 0).unwrap();
+    assert!(input > 0 && output > 0, "estimated: {input}, {output}");
+}

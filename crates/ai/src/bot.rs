@@ -1,7 +1,8 @@
 //! "Make a bot with AI" (Settings → Editor → Session bot): one model call
 //! that writes a bot pack (docs/BOT_PACKS.md) from the user's description.
 //! Only the description goes to the provider (and, to fix an answer the UI
-//! refused, that answer and why): no connection, schema or data. What comes
+//! refused, that answer and why): no connection, schema or data. Kiro gets
+//! it as one tool-less prompt. What comes
 //! back is not trusted: the UI checks it like any imported pack
 //! (ui/src/lib/botPack.ts) and shows it before it is added.
 
@@ -96,13 +97,51 @@ pub fn user_prompt(req: &BotRequest) -> Result<String> {
     })
 }
 
-/// The JSON object in the model's answer: from the first `{` to the last `}`
-/// (models wrap it in fences or a sentence now and then). The UI checks it.
+/// The JSON object in the model's answer (models wrap it in a fence or a
+/// sentence now and then): a fenced ```json block's object if there is one,
+/// else the first complete `{…}` (strings skipped, so a brace in the SVG
+/// doesn't end it), else the text as it came. The UI checks it.
 pub fn extract(raw: &str) -> String {
-    match (raw.find('{'), raw.rfind('}')) {
-        (Some(a), Some(b)) if b > a => raw[a..=b].to_string(),
-        _ => raw.trim().to_string(),
+    let fenced = raw.find("```").and_then(|a| {
+        let body = &raw[a + 3..];
+        let body = body.split_once('\n').map(|(_, b)| b).unwrap_or(body);
+        body.find("```").map(|b| &body[..b])
+    });
+    for text in fenced.into_iter().chain([raw]) {
+        if let Some(obj) = first_object(text) {
+            return obj.to_string();
+        }
     }
+    raw.trim().to_string()
+}
+
+/// The first balanced `{…}` in `s`, skipping over JSON strings.
+fn first_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for (i, c) in s[start..].char_indices() {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Writes a bot pack for `req.description`. Returns the JSON text (checked by the UI).
@@ -113,27 +152,39 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
         None => ws.list_ai_providers()?.into_iter().next().ok_or_else(|| AiError::Config("add an AI provider first (AI panel → Providers)".into()))?,
     };
     let (provider, cfg, _) = provider_for(&rec, secrets)?;
-    if provider.as_kiro().is_some() {
-        return Err(AiError::Config("making a bot needs a model provider, and Kiro runs as an agent: choose another provider in the AI panel".into()));
-    }
     let some = |m: Option<&str>| m.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
-    let model = some(req.model.as_deref())
-        .or(some(cfg.default_model.as_deref()))
-        .ok_or_else(|| AiError::Config(format!("choose a model for \"{}\" in the AI panel", rec.name)))?;
+    let model = some(req.model.as_deref()).or(some(cfg.default_model.as_deref()));
+    let meter = crate::meter::Meter::default();
+    // Kiro has no model API: one tool-less prompt through kiro-cli (as test
+    // data asks it), billed in credits that go to `meter`.
+    if let Some(kiro) = provider.as_kiro() {
+        let prompt = format!("{}\n\n{user}", system_prompt());
+        let r = tokio::select! {
+            r = tokio::time::timeout(TIMEOUT, kiro.complete(prompt, model.as_deref(), &meter)) => r.map_err(|_| AiError::Network("Kiro took too long".into())).and_then(|r| r),
+            _ = cancel.cancelled() => Err(AiError::Cancelled),
+        };
+        let (i, o) = meter.tokens();
+        if let Err(e) = ws.record_ai_usage(&rec.id, "bot", i, o) {
+            tracing::warn!("couldn't record AI usage: {e}");
+        }
+        return answer(&r?, None);
+    }
+    let model = model.ok_or_else(|| AiError::Config(format!("choose a model for \"{}\" in the AI panel", rec.name)))?;
     let chat = ChatRequest {
         model,
         system: system_prompt(),
         messages: vec![Message::user(user)],
         tools: vec![],
         temperature: Some(0.7),
-        max_tokens: Some(MAX_TOKENS),
+        // Within what the provider is set to send back (Anthropic's default is 8,192).
+        max_tokens: Some(cfg.max_output_tokens.map_or(MAX_TOKENS, |m| m.min(MAX_TOKENS))),
     };
 
-    let meter = crate::meter::Meter::default();
     let run = async {
         let mut stream = provider.chat_stream(chat.clone()).await?;
         meter.sent(&chat);
         let mut text = String::new();
+        let mut stopped = None;
         while let Some(ev) = stream.next().await {
             let ev = ev.inspect_err(|e| {
                 if !matches!(e, AiError::Network(_)) {
@@ -148,11 +199,13 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
                     }
                 }
                 ChatEvent::Usage { input, output } => meter.reported(input, output),
+                // The first reason given (a closing [DONE] may say "stop" after "length").
+                ChatEvent::Done { stop_reason } if stopped.is_none() && !stop_reason.is_empty() => stopped = Some(stop_reason),
                 _ => {}
             }
         }
         meter.finished();
-        Ok::<_, AiError>(text)
+        Ok::<_, AiError>((text, stopped))
     };
     let r = tokio::select! {
         r = tokio::time::timeout(TIMEOUT, run) => r.map_err(|_| AiError::Network("the model took too long".into())).and_then(|r| r),
@@ -162,11 +215,23 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
     if let Err(e) = ws.record_ai_usage(&rec.id, "bot", i, o) {
         tracing::warn!("couldn't record AI usage: {e}");
     }
-    let text = r?;
-    if text.trim().is_empty() {
-        return Err(AiError::Network("the model sent no answer".into()));
+    let (text, stopped) = r?;
+    answer(&text, stopped.as_deref())
+}
+
+/// The pack out of the model's answer; an error for an empty one, or one cut
+/// off at the output limit (it would only read as broken JSON).
+fn answer(text: &str, stopped: Option<&str>) -> Result<String> {
+    if matches!(stopped.map(str::to_ascii_lowercase).as_deref(), Some("length" | "max_tokens")) {
+        return Err(AiError::Provider(
+            "the model ran out of output tokens before the bot was finished: raise the provider's max output tokens (AI panel → Providers) or ask for a simpler bot"
+                .into(),
+        ));
     }
-    Ok(extract(&text))
+    if text.trim().is_empty() {
+        return Err(AiError::Provider("the model sent no answer".into()));
+    }
+    Ok(extract(text))
 }
 
 #[cfg(test)]
@@ -208,5 +273,24 @@ mod tests {
         assert_eq!(extract("```json\n{\"a\": {\"b\": 1}}\n```"), "{\"a\": {\"b\": 1}}");
         assert_eq!(extract("Here it is: {\"a\": 1} Enjoy!"), "{\"a\": 1}");
         assert_eq!(extract("  no json  "), "no json");
+        // A note with a brace after the pack, and braces inside its strings.
+        assert_eq!(
+            extract("{\"css\": \".a { opacity: 0 }\", \"q\": \"\\\"}\"} Note: use {braces} well."),
+            "{\"css\": \".a { opacity: 0 }\", \"q\": \"\\\"}\"}"
+        );
+        // The fenced block wins over a brace in the sentence before it.
+        assert_eq!(extract("Sure {here}:\n```json\n{\"a\": 1}\n```\nDone."), "{\"a\": 1}");
+        // Not closed: the text as it came (the UI says it isn't JSON).
+        assert_eq!(extract("{\"a\": "), "{\"a\":");
+    }
+
+    #[test]
+    fn an_answer_cut_off_or_empty_is_an_error_that_says_so() {
+        let cut = answer("{\"format\": \"datab", Some("length")).unwrap_err();
+        assert!(matches!(&cut, AiError::Provider(m) if m.contains("ran out of output tokens")), "{cut:?}");
+        assert!(matches!(answer("x", Some("max_tokens")), Err(AiError::Provider(_))));
+        assert!(matches!(answer("  ", Some("stop")), Err(AiError::Provider(m)) if m.contains("no answer")));
+        assert_eq!(answer("ok {\"a\": 1}", Some("stop")).unwrap(), "{\"a\": 1}");
+        assert_eq!(answer("{\"a\": 1}", None).unwrap(), "{\"a\": 1}");
     }
 }

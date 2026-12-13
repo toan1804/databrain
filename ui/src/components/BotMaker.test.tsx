@@ -74,7 +74,7 @@ describe("BotMaker", () => {
     render(<BotMaker onClose={() => {}} />);
     describeBot("a cat");
     fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
-    expect((await screen.findByRole("alert")).textContent).toBe("The bot couldn't be made: The file isn't JSON.");
+    expect((await screen.findByRole("alert")).textContent).toBe("The AI's bot couldn't be used: The file isn't JSON.");
     expect(screen.queryByRole("button", { name: "Add bot" })).toBeNull();
     expect(screen.getByRole("button", { name: /Make it/ })).toBeEnabled();
   });
@@ -107,18 +107,78 @@ describe("BotMaker", () => {
     expect(cancel).toHaveBeenCalledTimes(2);
   });
 
-  it("can't make a bot without a provider, or with Kiro", () => {
+  it("can't make a bot without a provider, or with 20 bots already; Kiro can", async () => {
     useAi.setState({ providers: [] });
     const { unmount } = render(<BotMaker onClose={() => {}} />);
     describeBot("a cat");
     expect(screen.getByText("Add an AI provider in the AI panel first.")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Make it/ })).toBeDisabled();
     unmount();
-    useAi.setState({ providers: [provider({ kind: "kiro", name: "Kiro" })], providerId: "p1" });
+
+    useAi.setState({ providers: [provider()], providerId: "p1" });
+    const { checkPack } = await import("../lib/botPack");
+    const pack = checkPack(EXAMPLE).pack;
+    useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...pack, id: `c${i}` })) });
+    const made = vi.spyOn(api, "aiMakeBot").mockResolvedValue(EXAMPLE);
+    const second = render(<BotMaker onClose={() => {}} />);
+    describeBot("a cat");
+    expect(screen.getByText("You have 20 bots already: delete one first.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Make it/ })).toBeDisabled();
+    expect(made).not.toHaveBeenCalled();
+    second.unmount();
+
+    useStore.setState({ botPacks: [] });
+    useAi.setState({ providers: [provider({ kind: "kiro", name: "Kiro" })], providerId: "p1", model: null });
     render(<BotMaker onClose={() => {}} />);
     describeBot("a cat");
-    expect(screen.getByText(/Kiro runs as an agent and can't make a bot/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Make it/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
+    await screen.findByRole("button", { name: "Add bot" });
+    expect(made.mock.calls[0][1]).toMatchObject({ provider_id: "p1" });
+  });
+
+  it("makes one bot at a time: ⌘↵ while it works asks nothing more", async () => {
+    let answer!: (s: string) => void;
+    const made = vi.spyOn(api, "aiMakeBot").mockImplementation(() => new Promise((r) => (answer = r)));
+    render(<BotMaker onClose={() => {}} />);
+    describeBot("a cat");
+    fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
+    await screen.findByRole("status");
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Describe your bot" }), { key: "Enter", metaKey: true });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Describe your bot" }), { key: "Enter", ctrlKey: true });
+    expect(made).toHaveBeenCalledTimes(1);
+    await act(async () => answer(EXAMPLE));
+    expect(await screen.findByRole("button", { name: "Add bot" })).toBeTruthy();
+  });
+
+  it("adds the bot without making it the session bot when the box is cleared", async () => {
+    vi.spyOn(api, "aiMakeBot").mockResolvedValue(EXAMPLE);
+    render(<BotMaker onClose={() => {}} />);
+    describeBot("a cat");
+    fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Use it as the session bot" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add bot" }));
+    expect(useStore.getState().botPacks).toHaveLength(1);
+    expect(useStore.getState().sessionBotLook.character).toBe("random");
+  });
+
+  it("says why both tries failed when the fix round fails too", async () => {
+    vi.spyOn(api, "aiMakeBot").mockResolvedValueOnce(`{"format": "cat"}`).mockRejectedValueOnce({ kind: "provider", message: "rate limited" });
+    render(<BotMaker onClose={() => {}} />);
+    describeBot("a cat");
+    fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      'The AI\'s bot couldn\'t be used: rate limited (the first try: Not a DataBrain bot (its "format" must be "databrain-bot").)',
+    );
+  });
+
+  it("never gives the AI's bot the id of an entry kept for a later version", async () => {
+    useStore.setState({ botPackLeftovers: [{ format: "databrain-bot", version: 2, id: "whiskers" }] });
+    vi.spyOn(api, "aiMakeBot").mockResolvedValue(EXAMPLE);
+    render(<BotMaker onClose={() => {}} />);
+    describeBot("a cat");
+    fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add bot" }));
+    expect(useStore.getState().botPacks.map((p) => p.id)).toEqual(["whiskers-2"]);
   });
 
   it("uses the first provider with its own model when the panel has none chosen", async () => {

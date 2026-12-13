@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Sparkles } from "lucide-react";
 import { api, toError } from "../lib/api";
-import { checkPack, packKind, type CheckedPack } from "../lib/botPack";
+import { MAX_PACKS, checkPack, packKind, type CheckedPack } from "../lib/botPack";
 import { uid } from "../lib/util";
 import { useAi } from "../aiStore";
 import { useStore } from "../store";
@@ -48,11 +48,8 @@ export function BotMaker({ onClose }: { onClose: () => void }) {
     [],
   );
 
-  const blocked = !provider
-    ? "Add an AI provider in the AI panel first."
-    : provider.kind === "kiro"
-      ? "Kiro runs as an agent and can't make a bot: choose another provider in the AI panel."
-      : null;
+  const full = useStore((s) => s.botPacks.length >= MAX_PACKS);
+  const blocked = !provider ? "Add an AI provider in the AI panel first." : full ? `You have ${MAX_PACKS} bots already: delete one first.` : null;
 
   const ask = async (retry?: { answer: string; problem: string }) => {
     const rid = `bot-${uid()}`;
@@ -65,8 +62,10 @@ export function BotMaker({ onClose }: { onClose: () => void }) {
   };
 
   const make = async () => {
-    if (!description.trim() || blocked) return;
+    // One call at a time (⌘↵ while one runs would leave the first running, out of Stop's reach).
+    if (!description.trim() || blocked || running.current) return;
     const n = ++asked.current;
+    let first: string | null = null;
     setMaking(true);
     setError(null);
     setChecked(null);
@@ -78,7 +77,8 @@ export function BotMaker({ onClose }: { onClose: () => void }) {
         result = checkPack(answer, takenIds());
       } catch (e) {
         // One round of fixing: the model sees what was refused and why.
-        const fixed = await ask({ answer, problem: toError(e).message });
+        first = toError(e).message;
+        const fixed = await ask({ answer, problem: first });
         if (n !== asked.current) return;
         result = checkPack(fixed, takenIds());
       }
@@ -86,7 +86,8 @@ export function BotMaker({ onClose }: { onClose: () => void }) {
     } catch (e) {
       if (n !== asked.current) return;
       const err = toError(e);
-      setError(err.kind === "cancelled" ? null : `The bot couldn't be made: ${err.message}`);
+      const why = first && first !== err.message ? ` (the first try: ${first})` : "";
+      setError(err.kind === "cancelled" ? null : `The AI's bot couldn't be used: ${err.message}${why}`);
     } finally {
       if (n === asked.current) setMaking(false);
     }
