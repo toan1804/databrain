@@ -56,8 +56,8 @@ dirs = "7.0.0"
 # Gzipped DuckDB extensions in signed macOS bundles (seed_duckdb_extensions).
 flate2 = "1.1.10"
 # DBeaver's credentials-config.json (AES-128-CBC) and DataGrip's dataSources.xml.
-aes = "0.8.4"
-cbc = { version = "0.1.2", features = ["alloc"] }
+aes = "0.9.2"
+cbc = { version = "0.2.1", features = ["alloc"] }
 quick-xml = "0.42.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json"] }
 parking_lot = "0.12.5"
