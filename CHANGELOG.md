@@ -8,6 +8,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 - **Session bot tricks:** more ways home after a drag, picked in Settings → Editor → Session bot → Way home, or a different fitting one each time (the default): a grappling hook it swings on, a teleport, a slingshot, a skateboard, digging like a mole, a paper plane that loops the loop, a balloon that pops above the corner, and a belly slide, besides the parachute, jets and run. Each character has one of its own: Brainy lifts itself home by telekinesis, Nova goes through a portal, Mochi stretches to the corner, Bolt turns into a car and Dibi rolls home as a barrel. Thrown hard, the bot goes splat against the edge; shaken, it is dizzy; let go at the top edge, it hangs on by its hands. Landings wobble like a jelly. While idle in its corner it now and then yawns, stretches, sneezes, chases a fly, fishes, drinks a coffee, reads or juggles. It checks its watch during a long run, dances when a run works, lifts big results like a weight, goes up in a cartoon explosion when a run fails, carries off a parcel when an export finishes, turns its back when clicked too often, and Mochi hides its face when the pointer comes close. "Tricks" in the same settings turns off the acts and reactions; with "reduce motion" set in the system, none of it plays. Bot packs can animate their drawing along with the acts (`:scope[data-act="…"]`). The pack preview plays the new tricks and acts.
 
+### Fixed
+
+- Toasts no longer cover the session bot: while it sits in the window's bottom-right corner, they appear just left of it, so it can still be clicked and dragged.
+
 ## 0.5.8 - 2026-12-14
 
 ### Added

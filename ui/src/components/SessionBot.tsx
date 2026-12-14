@@ -36,6 +36,7 @@ import { packKind } from "../lib/botPack";
 import { onBotCue } from "../lib/botCue";
 import { formatCount } from "../lib/util";
 import { BotFigure, type BotGear } from "./BotCharacter";
+import { TOAST_MARGIN, TOAST_WIDTH } from "./ui";
 
 /** The character's size in the corner, and its distance from the editor area's edges (px). */
 const SIZE = 56;
@@ -45,6 +46,23 @@ const DRAG_PX = 5;
 /** Without a key or pointer move for this long, the bot dozes off. */
 export const SLEEP_AFTER_MS = 90_000;
 const TIP_MS = 6000;
+/** A bot this close to the window's bottom edge (px) sits where the toasts appear. */
+const TOAST_ZONE = 160;
+/** The gap the toasts keep from the bot (px). */
+const TOAST_GAP = 8;
+
+/**
+ * How far from the window's right edge the toasts go so they don't cover a
+ * bot whose editor area is `area` (null: where they always go). A bot
+ * outside their column or well above the window's bottom edge is not in
+ * the way.
+ */
+export function toastRight(area: { right: number; bottom: number }, win: { width: number; height: number }): number | null {
+  const right = area.right - MARGIN;
+  const bottom = area.bottom - MARGIN;
+  if (right <= win.width - TOAST_MARGIN - TOAST_WIDTH || win.height - bottom > TOAST_ZONE) return null;
+  return Math.max(TOAST_MARGIN, win.width - (right - SIZE) + TOAST_GAP);
+}
 
 /** "Random" picks once per app start, so the character stays the same while the app runs. */
 const LAUNCH_PICK = Math.random();
@@ -497,6 +515,28 @@ export function SessionBot() {
       window.removeEventListener("mousedown", down);
     };
   }, [open]);
+
+  // Toasts appear in the window's bottom-right corner: while the bot sits there, they keep to its left.
+  useEffect(() => {
+    const area = dock.current?.parentElement;
+    if (!shown || !area) return;
+    const root = document.documentElement;
+    const update = () => {
+      const at = toastRight(area.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight });
+      if (at == null) root.style.removeProperty("--bot-avoid");
+      else root.style.setProperty("--bot-avoid", `${at}px`);
+    };
+    update();
+    // The area changes with the sidebar and the assistant panel, and with the window.
+    const watch = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    watch?.observe(area);
+    window.addEventListener("resize", update);
+    return () => {
+      watch?.disconnect();
+      window.removeEventListener("resize", update);
+      root.style.removeProperty("--bot-avoid");
+    };
+  }, [shown]);
 
   // Off screen: no frame or drag listener is left behind.
   useEffect(

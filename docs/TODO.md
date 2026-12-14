@@ -271,4 +271,3 @@ Phases 1 and 2 (docs/design/cross-connection-queries.md), left at the edges: an 
 
 ## Session bot
 
-- Toasts appear in the bottom-right corner over the session bot; while one is shown, the bot can't be clicked or dragged there.
