@@ -200,6 +200,32 @@ function pixels(png: Buffer): [number, number, number][] {
   return out;
 }
 
+test("toasts keep to the left of the session bot, and go back to the corner when it is off", async ({ page }) => {
+  const { bot, home } = await openWithBot(page, "brainy");
+  // The app's own store (the dev server hands out the same module).
+  const toast = (message: string) =>
+    page.evaluate(async (m) => {
+      const store = "/src/store.ts";
+      const { useStore } = await import(/* @vite-ignore */ store);
+      useStore.getState().toast(m, "success");
+    }, message);
+  await toast("Exported 3 rows to orders.csv");
+  const shown = page.getByRole("status").filter({ hasText: "Exported 3 rows" });
+  await expect(shown).toBeVisible();
+  await page.waitForTimeout(300); // its slide to the left
+  const box = (await shown.boundingBox())!;
+  expect(box.x + box.width).toBeLessThanOrEqual(home.x);
+  // The bot still takes its clicks.
+  await bot.click();
+  await expect(page.getByRole("dialog", { name: "Session bot" })).toBeVisible();
+  await page.screenshot({ path: "test-results/bot-toast.png" });
+  await page.getByRole("dialog", { name: "Session bot" }).getByRole("button", { name: "Hide the bot" }).click();
+  await expect(bot).toHaveCount(0);
+  await page.waitForTimeout(300);
+  const after = (await page.getByRole("status").filter({ hasText: "The session bot is off" }).boundingBox())!;
+  expect(page.viewportSize()!.width - (after.x + after.width)).toBeLessThanOrEqual(17);
+});
+
 test("a bot pack from the settings is drawn checked: no script runs, it paints and takes clicks only in its box", async ({ page }) => {
   const pack = {
     format: "databrain-bot",

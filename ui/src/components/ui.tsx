@@ -634,11 +634,24 @@ export function ListPicker({
   );
 }
 
+/** The toasts' column in the window's bottom-right corner (px): its width, and its distance from the edges. */
+export const TOAST_WIDTH = 360;
+export const TOAST_MARGIN = 16;
+
+/**
+ * Messages in the window's bottom-right corner. The session bot sits there
+ * too: while it does, it sets `--bot-avoid` (SessionBot.tsx) and the
+ * toasts keep to its left.
+ */
 export function Toasts() {
   const toasts = useStore((s) => s.toasts);
   const dismiss = useStore((s) => s.dismissToast);
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[360px] flex-col gap-2" aria-live="polite">
+    <div
+      className="pointer-events-none fixed z-[60] flex flex-col gap-2 transition-[right] duration-200"
+      style={{ bottom: TOAST_MARGIN, right: `var(--bot-avoid, ${TOAST_MARGIN}px)`, width: TOAST_WIDTH }}
+      aria-live="polite"
+    >
       {toasts.map((t) => (
         <div
           key={t.id}

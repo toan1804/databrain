@@ -5,7 +5,8 @@ import type { SessionBrief } from "../lib/bindings/SessionBrief";
 const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
-const { SessionBot, SLEEP_AFTER_MS } = await import("./SessionBot");
+const { SessionBot, SLEEP_AFTER_MS, toastRight } = await import("./SessionBot");
+const { Toasts } = await import("./ui");
 const { BOT_KINDS, DEFAULT_BOT_LOOK, HEAVY_ROWS, IDLE_ACTS, WAIT_AFTER_MS } = await import("../lib/botMotion");
 const { cueBot } = await import("../lib/botCue");
 /** The tests pick one character and one way home (the defaults are a different one each time, and each character moves its own way). */
@@ -716,6 +717,38 @@ describe("SessionBot", () => {
     expect(figure().dataset.act).toBe("shy");
     act(() => useStore.setState({ sessionBotLook: { ...LOOK, character: "mochi", tricks: false } }));
     expect(figure().dataset.act).toBeUndefined();
+  });
+
+  it("says how far left the toasts keep: only when it sits where they appear", () => {
+    const win = { width: 1400, height: 900 };
+    // In the window's corner: left of the bot (56 px, 12 px in), with a gap.
+    expect(toastRight({ right: 1400, bottom: 880 }, win)).toBe(1400 - (1400 - 12 - 56) + 8);
+    // The assistant panel is open: the bot is left of the toasts' column.
+    expect(toastRight({ right: 1000, bottom: 880 }, win)).toBeNull();
+    // Partly under the column.
+    expect(toastRight({ right: 1200, bottom: 880 }, win)).toBe(1400 - (1200 - 12 - 56) + 8);
+    // Well above the window's bottom edge.
+    expect(toastRight({ right: 1400, bottom: 600 }, win)).toBeNull();
+  });
+
+  it("moves the toasts left of it while shown, and back when it hides", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    const div = document.createElement("div");
+    document.body.appendChild(div);
+    vi.spyOn(div, "getBoundingClientRect").mockReturnValue({ right: window.innerWidth, bottom: window.innerHeight } as DOMRect);
+    act(() => useStore.getState().toast("Exported 3 rows", "success"));
+    render(<Toasts />);
+    const column = () => screen.getByRole("status").parentElement as HTMLElement;
+    expect(column().style.right).toBe("var(--bot-avoid, 16px)");
+    const { unmount } = render(<SessionBot />, { container: div });
+    const avoid = () => document.documentElement.style.getPropertyValue("--bot-avoid");
+    expect(avoid()).toBe(`${12 + 56 + 8}px`);
+    act(() => useStore.setState({ sessionBot: false }));
+    expect(avoid()).toBe("");
+    act(() => useStore.setState({ sessionBot: true }));
+    expect(avoid()).toBe(`${12 + 56 + 8}px`);
+    unmount();
+    expect(avoid()).toBe("");
   });
 
   it("goes straight back to its corner with reduced motion", () => {
