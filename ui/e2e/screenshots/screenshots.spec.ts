@@ -1,9 +1,12 @@
 // README screenshots: the UI in Chromium against the mocked backend, with
 // sample data. `npm run screenshots` writes them to docs/screenshots/.
+import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { answer, backend, emit, openApp } from "../app";
 
 const OUT = "../docs/screenshots";
+/** The lineage example: its SQL, and the graph `databrain_lineage::analyze` drew of it (Postgres, no catalog). */
+const LINEAGE = JSON.parse(readFileSync(new URL("lineage.json", import.meta.url), "utf8")) as { sql: string; graph: unknown };
 
 const SQL = `-- Revenue per customer this month
 select c.name, count(*) as orders, sum(o.amount) as revenue, max(o.created_at) as last_order
@@ -124,10 +127,67 @@ test.describe("screenshots", () => {
       created_at: 1,
       updated_at: 1,
     };
-    await openApp(page, backend({ __jobs: [job] }));
+    await openApp(page, backend({ __jobs: [job], job_time_zones: ["Asia/Ho_Chi_Minh", "Europe/Paris", "UTC"] }));
     await page.getByRole("button", { name: /^Jobs/ }).click();
     await page.getByText("Daily revenue", { exact: true }).click();
     await expect(page.getByLabel("Job steps").locator("[data-node]")).toHaveCount(3);
     await shot(page, "job-canvas");
+  });
+  test("session bot", async ({ page }) => {
+    await openApp(
+      page,
+      backend({
+        load_tabs: [{ id: "tab-1", title: "Revenue", sql: SQL, connection_id: "conn-shop" }],
+        get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "nova", effect: "none", tips: false, way: "classic", tricks: false } },
+        session_brief: {
+          connection_name: "Shop",
+          kind: "postgres",
+          editor: [
+            { name: "public.orders", known: true, kind: "table", comment: "One row per order", row_estimate: 48210, notes: 2, written: false, last_used: null },
+            { name: "public.customers", known: true, kind: "table", comment: "People who ordered", row_estimate: 3120, notes: 0, written: false, last_used: null },
+          ],
+          recent: [{ name: "public.products", known: true, kind: "table", comment: null, row_estimate: 860, notes: 0, written: false, last_used: Date.now() - 600_000 }],
+          most_used: [
+            { table: "public.orders", queries: 31, days: 6, last_seen: 0 },
+            { table: "public.customers", queries: 14, days: 4, last_seen: 0 },
+          ],
+          last_failure: { sql: "select totl from orders", error: 'column "totl" does not exist', at: Date.now() - 120_000 },
+          indexed: true,
+        },
+      }),
+    );
+    await explorer(page);
+    const bot = page.getByRole("button", { name: "Session bot" });
+    await bot.click();
+    await expect(page.getByRole("dialog", { name: "Session bot" })).toContainText("31 queries");
+    await page.mouse.move(1000, 300); // the eyes look away from the card
+    await page.waitForTimeout(1200); // the greeting typed out
+    await shot(page, "session-bot");
+  });
+
+  test("bot characters", async ({ page }) => {
+    await openApp(page, backend({ load_tabs: [{ id: "tab-1", title: "Revenue", sql: SQL, connection_id: "conn-shop" }], get_settings: { active_tab: "tab-1", update_check: false, session_bot: true } }));
+    await page.getByRole("button", { name: "Settings" }).first().click();
+    await page.getByRole("button", { name: /^Editor$/ }).or(page.getByRole("tab", { name: /Editor/ })).first().click();
+    const picker = page.getByRole("radiogroup").filter({ has: page.getByRole("radio", { name: "Brainy" }) });
+    await picker.scrollIntoViewIfNeeded();
+    await expect(picker).toBeVisible();
+    await page.waitForTimeout(400);
+    await page.getByRole("dialog", { name: "Settings" }).screenshot({ path: `${OUT}/bot-characters.png` });
+  });
+
+  test("lineage", async ({ page }) => {
+    await openApp(
+      page,
+      backend({
+        load_tabs: [{ id: "tab-1", title: "Customer revenue", sql: LINEAGE.sql, connection_id: "conn-shop" }],
+        sql_lineage: { graph: LINEAGE.graph, checks: [{ index: 0, status: "ok" }], described: [], combined: [] },
+      }),
+    );
+    await page.getByRole("button", { name: "Lineage", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Fit" })).toBeVisible();
+    await page.getByRole("button", { name: "All columns" }).click();
+    await page.getByRole("button", { name: "Fit" }).click();
+    await shot(page, "lineage");
   });
 });
