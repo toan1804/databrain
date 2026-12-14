@@ -68,8 +68,8 @@ pub(crate) async fn delete_param_set(state: State<'_, AppState>, id: String) -> 
 }
 
 #[tauri::command]
-pub(crate) async fn resume_job(state: State<'_, AppState>, id: String) -> R<databrain_workspace::JobRun> {
-    api::resume_job(&state, &id)
+pub(crate) async fn resume_job(state: State<'_, AppState>, id: String, run_id: Option<i64>) -> R<databrain_workspace::JobRun> {
+    api::resume_job(&state, &id, run_id)
 }
 
 #[tauri::command]

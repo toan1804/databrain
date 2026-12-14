@@ -173,6 +173,7 @@ export function JobPanel({
   job,
   run,
   canResume,
+  running,
   onResume,
   onRunWith,
   onChange,
@@ -182,7 +183,10 @@ export function JobPanel({
   run?: JobRun;
   /** The newest run can be resumed (it failed or was stopped). */
   canResume: boolean;
-  onResume: () => void;
+  /** The job is running (no run can be resumed meanwhile). */
+  running?: boolean;
+  /** Resume the newest run, or the earlier one `runId` (for its day). */
+  onResume: (runId?: number) => void;
   /** Run now with other parameter values. */
   onRunWith: (params: RunParams) => void;
   onChange: (patch: Patch<Job>) => void;
@@ -260,7 +264,13 @@ export function JobPanel({
         {!current ? (
           <div className="text-muted">No runs yet. Use Run job above.</div>
         ) : (
-          <RunDetails job={job} run={current} newest={current === shown[0]} canResume={canResume} onResume={onResume} onSelect={onSelect} />
+          <RunDetails
+            job={job}
+            run={current}
+            canResume={current === shown[0] ? canResume : !running && resumable(current)}
+            onResume={() => onResume(current === shown[0] ? undefined : current.id)}
+            onSelect={onSelect}
+          />
         )}
         {shown.length > 1 && (
           <ul className="divide-y divide-line rounded-md border border-line" aria-label="Earlier runs">
@@ -294,8 +304,12 @@ const RUNS_SHOWN = 30;
 /** Runs the app keeps per job (`RUNS_KEPT` in crates/workspace). */
 const RUNS_KEPT = 200;
 
+/** An earlier run can be resumed for its day: it failed or was stopped, with a step that did not succeed. */
+const resumable = (r: JobRun) => (r.status === "error" || r.status === "cancelled") && r.nodes.some((n) => n.status !== "success");
+
 /** One run in full: outcome, its steps and its log. */
-function RunDetails({ job, run: r, newest, canResume, onResume, onSelect }: { job: Job; run: JobRun; newest: boolean; canResume: boolean; onResume: () => void; onSelect: (id: string) => void }) {
+function RunDetails({ job, run: r, canResume, onResume, onSelect }: { job: Job; run: JobRun; canResume: boolean; onResume: () => void; onSelect: (id: string) => void }) {
+  const day = r.params?.run_date?.value;
   const tone = r.status === "error" ? "border-danger/50 bg-danger/5" : r.status === "success" ? "border-success/40" : r.status === "running" ? "border-accent/50" : "border-line";
   const title = r.status === "running" ? "Running" : r.status === "success" ? "Succeeded" : r.status === "error" ? "Failed" : "Stopped";
   return (
@@ -307,8 +321,12 @@ function RunDetails({ job, run: r, newest, canResume, onResume, onSelect }: { jo
           {relativeTime(r.started_at)} · {triggerText(r.trigger)}
           {r.finished_at ? ` · ${formatDuration(r.finished_at - r.started_at)}` : ""}
         </span>
-        {newest && canResume && (
-          <button className="btn-primary shrink-0 py-0.5 text-[11.5px]" onClick={onResume} title="Run again the steps that did not succeed, and the steps after them">
+        {canResume && (
+          <button
+            className="btn-primary shrink-0 py-0.5 text-[11.5px]"
+            onClick={onResume}
+            title={`Run again the steps that did not succeed, and the steps after them${day ? `, for ${day} (this run's :run_date)` : ""}`}
+          >
             <RotateCcw size={12} /> Resume
           </button>
         )}

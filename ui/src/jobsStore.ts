@@ -56,7 +56,8 @@ interface JobsState {
   remove: (j: { id: string; name: string }) => void;
   run: (id: string, nodes?: string[], params?: RunParams) => Promise<void>;
   /** Run again the steps that did not succeed last time (after a fix). */
-  resume: (id: string) => Promise<void>;
+  /** `runId`: resume that run (for its day) instead of the newest. */
+  resume: (id: string, runId?: number) => Promise<void>;
   cancel: (id: string) => Promise<void>;
   /** Stop one running step (the others go on). */
   cancelStep: (id: string, nodeId: string) => Promise<void>;
@@ -337,9 +338,9 @@ export const useJobs = create<JobsState>((set, get) => ({
       useStore.getState().toast(toError(e).message, "error");
     }
   },
-  resume: async (id) => {
+  resume: async (id, runId) => {
     try {
-      const run = await api.resumeJob(id);
+      const run = await api.resumeJob(id, runId);
       set((s) => (s.runs[id] && s.runs[id].id >= run.id ? {} : { runs: { ...s.runs, [id]: run }, running: { ...s.running, [id]: true } }));
     } catch (e) {
       useStore.getState().toast(toError(e).message, "error");

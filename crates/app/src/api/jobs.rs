@@ -143,9 +143,10 @@ pub fn delete_param_set(state: &AppState, id: &str) -> Result<()> {
     Ok(state.workspace.delete_param_set(id)?)
 }
 
-/// Run again the steps that did not succeed last time (and what follows them).
-pub fn resume_job(state: &AppState, id: &str) -> Result<databrain_workspace::JobRun> {
-    crate::jobs::resume(&state.job_ctx(), id)
+/// Run again the steps that did not succeed last time (and what follows
+/// them), or in the run `run_id`, with that run's values.
+pub fn resume_job(state: &AppState, id: &str, run_id: Option<i64>) -> Result<databrain_workspace::JobRun> {
+    crate::jobs::resume(&state.job_ctx(), id, run_id)
 }
 
 /// What `:run_date` / `:run_time` are in a step's SQL for a run for `date`.
