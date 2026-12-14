@@ -220,6 +220,8 @@ export function SessionBot() {
   const cheerTimer = useRef<ReturnType<typeof setTimeout>>();
   const asleepNow = useRef(false);
   const lastInput = useRef(Date.now());
+  /** The pointer is down on the bot (held, maybe not dragged yet). */
+  const held = useRef(false);
   /** The way home in progress, and what it draws. */
   const [way, setWay] = useState<BotWay | null>(null);
   const [gear, setGear] = useState<BotGear[]>([]);
@@ -280,15 +282,22 @@ export function SessionBot() {
     (name: BotAct, label?: string) => {
       if (reducedMotion()) return;
       clearTimeout(actTimer.current);
+      const start = () => {
+        setAct({ name, label });
+        const ms = ACT_MS[name];
+        if (!ms) return;
+        actTimer.current = setTimeout(() => {
+          actNow.current = null;
+          setAct(null);
+          if (name === "grumpy") cheer(900);
+        }, ms);
+      };
+      const again = actNow.current === name;
       actNow.current = name;
-      setAct({ name, label });
-      const ms = ACT_MS[name];
-      if (!ms) return;
-      actTimer.current = setTimeout(() => {
-        actNow.current = null;
-        setAct(null);
-        if (name === "grumpy") cheer(900);
-      }, ms);
+      if (!again) return start();
+      // The same act again: off for a few frames, so its animations start over.
+      setAct(null);
+      actTimer.current = setTimeout(start, 40);
     },
     [cheer],
   );
@@ -300,6 +309,28 @@ export function SessionBot() {
     setAct(null);
   }, []);
   useEffect(() => () => clearTimeout(actTimer.current), []);
+  /** Sitting still in its corner: not held, dragged or on its way home (acts play only then). */
+  const atHome = useCallback(() => !held.current && !frame.current && !pos.current.x && !pos.current.y, []);
+  // Tricks turned off: the act playing stops too (shy and wait would never end).
+  useEffect(() => {
+    if (!look.tricks) stopAct();
+  }, [look.tricks, stopAct]);
+  // Another character: Mochi's shyness doesn't carry over.
+  useEffect(() => () => stopAct("shy"), [kind, stopAct]);
+  // Hidden (another kind of tab, or turned off), maybe on its way home: it is back in its corner when shown again.
+  useEffect(() => {
+    if (shown) return;
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
+    pos.current = { x: 0, y: 0 };
+    unlisten.current?.();
+    held.current = false;
+    setDragging(false);
+    setWay(null);
+    setGear((g) => (g.length ? [] : g));
+    setFast(false);
+    stopAct();
+  }, [shown, stopAct]);
 
   // Another tab or connection: the brief is read again (for the alert badge while closed).
   useEffect(() => {
@@ -319,17 +350,18 @@ export function SessionBot() {
   }, [open, load]);
 
   // A run of this tab ended: a cheer when it worked, and the brief read again (it is in the history now).
-  const wasRunning = useRef(false);
+  // Leaving a running tab is not the end of a run: the tab in front now gets no reaction.
+  const wasRunning = useRef<string | null>(null);
   useEffect(() => {
     if (running) {
-      wasRunning.current = true;
+      wasRunning.current = tabId;
       return;
     }
-    if (!wasRunning.current) return;
-    wasRunning.current = false;
-    if (!shown) return;
+    const was = wasRunning.current;
+    wasRunning.current = null;
+    if (!was || was !== tabId || !shown) return;
     if (run?.finishedStatus === "success") cheer(1600);
-    if (look.tricks && !frame.current) {
+    if (look.tricks && atHome()) {
       if (run?.finishedStatus === "success") {
         const rows = Math.max(0, ...(run.statements ?? []).map((st) => st.result?.total_rows ?? 0));
         if (rows >= HEAVY_ROWS) play("lift", `${formatCount(rows)} rows`);
@@ -338,19 +370,19 @@ export function SessionBot() {
     }
     const t = setTimeout(() => void load(), 400);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the run starts or ends
-  }, [running]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the run starts or ends, or another tab is in front
+  }, [running, tabId]);
 
   // A long run: a foot tap and a look at the watch, until it ends.
   useEffect(() => {
     if (!running || !shown || !look.tricks) return;
-    const t = setTimeout(() => !actNow.current && !frame.current && play("wait"), Math.max(0, WAIT_AFTER_MS - (Date.now() - (run?.startedAt ?? Date.now()))));
+    const t = setTimeout(() => !actNow.current && atHome() && play("wait"), Math.max(0, WAIT_AFTER_MS - (Date.now() - (run?.startedAt ?? Date.now()))));
     return () => {
       clearTimeout(t);
       stopAct("wait");
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- from when the run starts until it ends
-  }, [running, shown, look.tricks]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- from when the run starts until it ends (in the tab in front)
+  }, [running, shown, look.tricks, tabId]);
 
   // Now and then while it sits idle in its corner: a little act.
   useEffect(() => {
@@ -359,7 +391,7 @@ export function SessionBot() {
     let last: BotAct | null = null;
     const next = () => {
       t = setTimeout(() => {
-        if (idleNow.current && !actNow.current && !frame.current && !pos.current.x && !pos.current.y && document.visibilityState !== "hidden") {
+        if (idleNow.current && !actNow.current && atHome() && document.visibilityState !== "hidden") {
           last = nextIdleAct(last, Math.random());
           play(last);
         }
@@ -368,13 +400,13 @@ export function SessionBot() {
     };
     next();
     return () => clearTimeout(t);
-  }, [shown, look.tricks, play]);
+  }, [shown, look.tricks, play, atHome]);
 
   // An export finished: it carries the parcel off.
   useEffect(() => {
     if (!shown || !look.tricks) return;
-    return onBotCue((cue) => cue === "export" && !frame.current && play("parcel"));
-  }, [shown, look.tricks, play]);
+    return onBotCue((cue) => cue === "export" && atHome() && play("parcel"));
+  }, [shown, look.tricks, play, atHome]);
 
   // A new failure: a tip next to the bot, once.
   const failedAt = brief?.last_failure?.at ?? null;
@@ -403,12 +435,14 @@ export function SessionBot() {
       f.style.setProperty("--lx", (dx / n).toFixed(3));
       f.style.setProperty("--ly", (dy / n).toFixed(3));
       // Mochi is shy: it hides its face while the pointer is close.
-      if (kindNow.current !== "mochi" || !tricksNow.current) return;
       const near = Math.hypot(dx, dy) * 220;
-      const home = !pos.current.x && !pos.current.y;
-      if (near < 80 && home && idleNow.current && !actNow.current && !frame.current) play("shy");
-      else if (near > 110 && actNow.current === "shy") stopAct("shy");
+      if (actNow.current === "shy") {
+        if (near > 110 || kindNow.current !== "mochi" || !tricksNow.current || !atHome()) stopAct("shy");
+      } else if (near < 80 && kindNow.current === "mochi" && tricksNow.current && idleNow.current && !actNow.current && atHome()) play("shy");
     };
+    // The pointer left the window (the bot sits by its edge): nobody is close any more.
+    const out = (e: MouseEvent) => !e.relatedTarget && stopAct("shy");
+    const blur = () => stopAct("shy");
     const input = () => {
       lastInput.current = Date.now();
       if (asleepNow.current) {
@@ -435,6 +469,8 @@ export function SessionBot() {
     window.addEventListener("pointerdown", input);
     window.addEventListener("keydown", input);
     window.addEventListener("wheel", input, { passive: true });
+    document.addEventListener("mouseout", out);
+    window.addEventListener("blur", blur);
     return () => {
       cancelAnimationFrame(queued);
       clearInterval(check);
@@ -442,8 +478,10 @@ export function SessionBot() {
       window.removeEventListener("pointerdown", input);
       window.removeEventListener("keydown", input);
       window.removeEventListener("wheel", input);
+      document.removeEventListener("mouseout", out);
+      window.removeEventListener("blur", blur);
     };
-  }, [shown, cheer, play, stopAct]);
+  }, [shown, cheer, play, stopAct, atHome]);
 
   useEffect(() => {
     if (!open) return;
@@ -533,7 +571,12 @@ export function SessionBot() {
         t = (now - start) / leg.ms;
       }
       const d = dock.current;
-      if (!d) return;
+      if (!d) {
+        // Hidden on the way: back in its corner (the effect on `shown` clears the rest).
+        frame.current = 0;
+        pos.current = { x: 0, y: 0 };
+        return;
+      }
       const p = legAt(leg, t);
       d.dataset.move = leg.mode;
       // The last part: what a way brought along goes (the skateboard is kicked away).
@@ -573,6 +616,8 @@ export function SessionBot() {
   const pointerDown = (e: ReactPointerEvent) => {
     if (e.button !== 0) return;
     settle(); // caught on the way home: it stays where it is until let go
+    held.current = true;
+    stopAct("shy"); // caught
     const from = pos.current;
     const sx = e.clientX;
     const sy = e.clientY;
@@ -596,6 +641,7 @@ export function SessionBot() {
     };
     const up = () => {
       unlisten.current?.();
+      held.current = false;
       if (moved) {
         // The click that follows the release is not a click on the bot.
         skipClick.current = true;
@@ -627,11 +673,11 @@ export function SessionBot() {
       skipClick.current = false;
       return;
     }
-    // Clicked too often: it turns its back for a moment (and isn't listening).
+    // Clicked too often: it turns its back for a moment (and isn't listening, nor counting).
+    if (actNow.current === "grumpy") return;
     const now = Date.now();
     clicks.current = [...clicks.current.filter((t) => now - t <= 5000), now];
-    if (actNow.current === "grumpy") return;
-    if (look.tricks && clickSpam(clicks.current, now)) {
+    if (look.tricks && !reducedMotion() && clickSpam(clicks.current, now)) {
       clicks.current = [];
       settle();
       place({ x: 0, y: 0 });

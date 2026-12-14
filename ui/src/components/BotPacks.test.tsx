@@ -304,6 +304,29 @@ describe("BotPreview", () => {
     expect(fig().dataset.act).toBeUndefined();
   });
 
+  it("previews the tricks of the other ways home and after a drag, with what they draw", () => {
+    const pack = checkPack(EXAMPLE).pack;
+    render(<BotPreview kind="custom:whiskers" pack={pack} />);
+    const stage = screen.getByTestId("bot-preview");
+    const fig = () => stage.querySelector(".bot-figure") as HTMLElement;
+    const tricks = screen.getByRole("group", { name: "Tricks" });
+    fireEvent.click(within(tricks).getByRole("button", { name: "Skating" }));
+    expect(stage.dataset.move).toBe("skate");
+    expect(stage.dataset.way).toBe("skate");
+    expect(fig().dataset.move).toBe("skate");
+    expect(fig().querySelector(".bot-board")).toBeTruthy();
+    fireEvent.click(within(tricks).getByRole("button", { name: "Splat" }));
+    expect(stage.dataset.wall).toBe("right");
+    expect(stage.dataset.way).toBeUndefined();
+    expect(fig().querySelector(".bot-board")).toBeNull();
+    fireEvent.click(within(tricks).getByRole("button", { name: "Hanging" }));
+    expect(fig().dataset.move).toBe("hang");
+    expect(fig().querySelector(".bot-hands")).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Still" }));
+    expect(stage.dataset.move).toBeUndefined();
+    expect(fig().querySelector(".bot-hands")).toBeNull();
+  });
+
   it("plays a click once, keeping the move on the new figure", () => {
     const pack = checkPack(EXAMPLE).pack;
     render(<BotPreview kind="custom:whiskers" pack={pack} />);

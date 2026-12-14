@@ -208,7 +208,7 @@ test("a bot pack from the settings is drawn checked: no script runs, it paints a
     name: "Whiskers",
     svg: `<svg viewBox="0 0 100 100" onload="window.__pwned = 1"><script>window.__pwned = 2</script><circle class="head" cx="50" cy="50" r="30" onmouseover="window.__pwned = 3"/><foreignObject width="100" height="100"><img src="x" onerror="window.__pwned = 4"></foreignObject><circle class="huge" cx="50" cy="50" r="5000"/><rect mask="image-set('https://evil.example/x' 1x)" width="1" height="1"/></svg>`,
     // Each of these covered the window or took its clicks before the selectors were kept inside the drawing.
-    css: `.head { fill: rgb(251, 146, 60) } .huge { fill: rgb(0, 200, 0) } .x { position: fixed }
+    css: `.head { fill: rgb(251, 146, 60) } .huge { fill: rgb(0, 200, 0) } .x { position: fixed } :scope[data-act="grumpy"] .head { fill: rgb(37, 99, 235) }
       :scope { filter: drop-shadow(0 0 3000px rgb(0, 200, 0)) } .bot-rig { scale: 60 } .bot-custom { display: contents }
       *:not(:scope) { visibility: hidden } .a[x="["], body * { opacity: .1 }
       :is(url([)), body * { opacity: .1 } :where(url(()), .bot-rig { scale: 60 } .a:not(url([)), .bot-custom { display: contents }`,
@@ -246,6 +246,10 @@ test("a bot pack from the settings is drawn checked: no script runs, it paints a
   expect(await page.evaluate(() => document.elementFromPoint(20, 200)?.closest("[data-testid=bot-dock]") ?? null)).toBeNull();
   // Nothing was fetched from outside.
   expect(outside).toEqual([]);
+  // Its own CSS for an act: clicked too often, the cat turns blue.
+  for (let i = 0; i < 5; i++) await bot.click();
+  await expect(fig).toHaveAttribute("data-act", "grumpy");
+  await expect(head).toHaveCSS("fill", "rgb(37, 99, 235)");
 });
 
 test("Settings → Editor imports a bot file, previews it and makes it the session bot", async ({ page }) => {
