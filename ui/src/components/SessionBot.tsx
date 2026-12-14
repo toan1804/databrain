@@ -8,9 +8,34 @@ import { editorBridge } from "../editorBridge";
 import { useAi } from "../aiStore";
 import { useStore } from "../store";
 import { botGreeting, botQuestions, botTarget, shortName, tableFacts, type BotQuestion } from "../lib/sessionBot";
-import { botKind, botMood, clampDrag, isKind, legAt, returnPath, type BotEffect, type BotId, type Pt } from "../lib/botMotion";
+import {
+  ACT_MS,
+  HEAVY_ROWS,
+  WAIT_AFTER_MS,
+  botKind,
+  botMood,
+  clampDrag,
+  clickSpam,
+  dragBounds,
+  dropPath,
+  idleDelay,
+  isKind,
+  legAt,
+  nextIdleAct,
+  pickWay,
+  returnPath,
+  type BotAct,
+  type BotEffect,
+  type BotId,
+  type BotWay,
+  type Leg,
+  type Pt,
+  type Sample,
+} from "../lib/botMotion";
 import { packKind } from "../lib/botPack";
-import { BotFigure } from "./BotCharacter";
+import { onBotCue } from "../lib/botCue";
+import { formatCount } from "../lib/util";
+import { BotFigure, type BotGear } from "./BotCharacter";
 
 /** The character's size in the corner, and its distance from the editor area's edges (px). */
 const SIZE = 56;
@@ -30,6 +55,28 @@ const STARTED = Date.now();
 const tipped = new Set<number>();
 
 const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+/** What a way home draws besides the character (the rope and the slingshot are the dock's). */
+const WAY_GEAR: Record<BotWay, BotGear[]> = {
+  classic: [],
+  hook: [],
+  teleport: ["warp"],
+  sling: [],
+  skate: ["board"],
+  dig: ["dirt"],
+  plane: ["plane"],
+  balloon: ["balloon"],
+  slide: [],
+  float: ["waves"],
+  portal: ["portal"],
+  stretch: [],
+  drive: ["car"],
+  barrel: ["barrel"],
+};
+/** And what the parts before it (after a drag) draw. */
+const LEG_GEAR: Partial<Record<Leg["mode"], BotGear>> = { dizzy: "stars", hang: "hands" };
+/** Ways with speed lines behind (the dock's: they stay level while the bot leans or tumbles). */
+const FAST: ReadonlySet<BotWay> = new Set(["skate", "slide", "drive"]);
 const COLORS = ["var(--accent)", "#f472b6", "#fbbf24", "#34d399", "#60a5fa"];
 
 /** What flies out of the bot when clicked, across the window (pointer events pass through). */
@@ -173,6 +220,23 @@ export function SessionBot() {
   const cheerTimer = useRef<ReturnType<typeof setTimeout>>();
   const asleepNow = useRef(false);
   const lastInput = useRef(Date.now());
+  /** The pointer is down on the bot (held, maybe not dragged yet). */
+  const held = useRef(false);
+  /** The way home in progress, and what it draws. */
+  const [way, setWay] = useState<BotWay | null>(null);
+  const [gear, setGear] = useState<BotGear[]>([]);
+  const [fast, setFast] = useState(false);
+  /** The act playing (lib/botMotion.ts BotAct), and what the weight says. */
+  const [act, setAct] = useState<{ name: BotAct; label?: string } | null>(null);
+  const actNow = useRef<BotAct | null>(null);
+  const actTimer = useRef<ReturnType<typeof setTimeout>>();
+  /** The pointer during a drag (to tell a throw or a shake), and the last clicks (too many: grumpy). */
+  const samples = useRef<Sample[]>([]);
+  const clicks = useRef<number[]>([]);
+  /** For listeners set up once: whether it may play an idle act now, and its character and tricks setting. */
+  const idleNow = useRef(false);
+  const kindNow = useRef<BotId>("brainy");
+  const tricksNow = useRef(look.tricks);
 
   const customs = packs.map((p) => packKind(p.id));
   let kind = botKind(look.character, LAUNCH_PICK, customs);
@@ -213,6 +277,61 @@ export function SessionBot() {
   }, []);
   useEffect(() => () => clearTimeout(cheerTimer.current), []);
 
+  /** Plays an act (none with reduced motion); `wait` and `shy` last until stopped. Grumpy forgives with a smile. */
+  const play = useCallback(
+    (name: BotAct, label?: string) => {
+      if (reducedMotion()) return;
+      clearTimeout(actTimer.current);
+      const start = () => {
+        setAct({ name, label });
+        const ms = ACT_MS[name];
+        if (!ms) return;
+        actTimer.current = setTimeout(() => {
+          actNow.current = null;
+          setAct(null);
+          if (name === "grumpy") cheer(900);
+        }, ms);
+      };
+      const again = actNow.current === name;
+      actNow.current = name;
+      if (!again) return start();
+      // The same act again: off for a few frames, so its animations start over.
+      setAct(null);
+      actTimer.current = setTimeout(start, 40);
+    },
+    [cheer],
+  );
+  /** Stops the act playing (only `name`, if given). */
+  const stopAct = useCallback((name?: BotAct) => {
+    if (!actNow.current || (name && actNow.current !== name)) return;
+    clearTimeout(actTimer.current);
+    actNow.current = null;
+    setAct(null);
+  }, []);
+  useEffect(() => () => clearTimeout(actTimer.current), []);
+  /** Sitting still in its corner: not held, dragged or on its way home (acts play only then). */
+  const atHome = useCallback(() => !held.current && !frame.current && !pos.current.x && !pos.current.y, []);
+  // Tricks turned off: the act playing stops too (shy and wait would never end).
+  useEffect(() => {
+    if (!look.tricks) stopAct();
+  }, [look.tricks, stopAct]);
+  // Another character: Mochi's shyness doesn't carry over.
+  useEffect(() => () => stopAct("shy"), [kind, stopAct]);
+  // Hidden (another kind of tab, or turned off), maybe on its way home: it is back in its corner when shown again.
+  useEffect(() => {
+    if (shown) return;
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
+    pos.current = { x: 0, y: 0 };
+    unlisten.current?.();
+    held.current = false;
+    setDragging(false);
+    setWay(null);
+    setGear((g) => (g.length ? [] : g));
+    setFast(false);
+    stopAct();
+  }, [shown, stopAct]);
+
   // Another tab or connection: the brief is read again (for the alert badge while closed).
   useEffect(() => {
     setBrief(null);
@@ -231,20 +350,63 @@ export function SessionBot() {
   }, [open, load]);
 
   // A run of this tab ended: a cheer when it worked, and the brief read again (it is in the history now).
-  const wasRunning = useRef(false);
+  // Leaving a running tab is not the end of a run: the tab in front now gets no reaction.
+  const wasRunning = useRef<string | null>(null);
   useEffect(() => {
     if (running) {
-      wasRunning.current = true;
+      wasRunning.current = tabId;
       return;
     }
-    if (!wasRunning.current) return;
-    wasRunning.current = false;
-    if (!shown) return;
+    const was = wasRunning.current;
+    wasRunning.current = null;
+    if (!was || was !== tabId || !shown) return;
     if (run?.finishedStatus === "success") cheer(1600);
+    if (look.tricks && atHome()) {
+      if (run?.finishedStatus === "success") {
+        const rows = Math.max(0, ...(run.statements ?? []).map((st) => st.result?.total_rows ?? 0));
+        if (rows >= HEAVY_ROWS) play("lift", `${formatCount(rows)} rows`);
+        else play("dance");
+      } else if (run?.finishedStatus === "error") play("boom");
+    }
     const t = setTimeout(() => void load(), 400);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the run starts or ends
-  }, [running]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the run starts or ends, or another tab is in front
+  }, [running, tabId]);
+
+  // A long run: a foot tap and a look at the watch, until it ends.
+  useEffect(() => {
+    if (!running || !shown || !look.tricks) return;
+    const t = setTimeout(() => !actNow.current && atHome() && play("wait"), Math.max(0, WAIT_AFTER_MS - (Date.now() - (run?.startedAt ?? Date.now()))));
+    return () => {
+      clearTimeout(t);
+      stopAct("wait");
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- from when the run starts until it ends (in the tab in front)
+  }, [running, shown, look.tricks, tabId]);
+
+  // Now and then while it sits idle in its corner: a little act.
+  useEffect(() => {
+    if (!shown || !look.tricks) return;
+    let t: ReturnType<typeof setTimeout>;
+    let last: BotAct | null = null;
+    const next = () => {
+      t = setTimeout(() => {
+        if (idleNow.current && !actNow.current && atHome() && document.visibilityState !== "hidden") {
+          last = nextIdleAct(last, Math.random());
+          play(last);
+        }
+        next();
+      }, idleDelay(Math.random()));
+    };
+    next();
+    return () => clearTimeout(t);
+  }, [shown, look.tricks, play, atHome]);
+
+  // An export finished: it carries the parcel off.
+  useEffect(() => {
+    if (!shown || !look.tricks) return;
+    return onBotCue((cue) => cue === "export" && atHome() && play("parcel"));
+  }, [shown, look.tricks, play, atHome]);
 
   // A new failure: a tip next to the bot, once.
   const failedAt = brief?.last_failure?.at ?? null;
@@ -272,7 +434,15 @@ export function SessionBot() {
       const n = Math.max(1, Math.hypot(dx, dy));
       f.style.setProperty("--lx", (dx / n).toFixed(3));
       f.style.setProperty("--ly", (dy / n).toFixed(3));
+      // Mochi is shy: it hides its face while the pointer is close.
+      const near = Math.hypot(dx, dy) * 220;
+      if (actNow.current === "shy") {
+        if (near > 110 || kindNow.current !== "mochi" || !tricksNow.current || !atHome()) stopAct("shy");
+      } else if (near < 80 && kindNow.current === "mochi" && tricksNow.current && idleNow.current && !actNow.current && atHome()) play("shy");
     };
+    // The pointer left the window (the bot sits by its edge): nobody is close any more.
+    const out = (e: MouseEvent) => !e.relatedTarget && stopAct("shy");
+    const blur = () => stopAct("shy");
     const input = () => {
       lastInput.current = Date.now();
       if (asleepNow.current) {
@@ -292,12 +462,15 @@ export function SessionBot() {
         asleepNow.current = true;
         setAsleep(true);
         setTip(null);
+        if (tricksNow.current && !actNow.current) play("yawn");
       }
     }, 5000);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerdown", input);
     window.addEventListener("keydown", input);
     window.addEventListener("wheel", input, { passive: true });
+    document.addEventListener("mouseout", out);
+    window.addEventListener("blur", blur);
     return () => {
       cancelAnimationFrame(queued);
       clearInterval(check);
@@ -305,8 +478,10 @@ export function SessionBot() {
       window.removeEventListener("pointerdown", input);
       window.removeEventListener("keydown", input);
       window.removeEventListener("wheel", input);
+      document.removeEventListener("mouseout", out);
+      window.removeEventListener("blur", blur);
     };
-  }, [shown, cheer]);
+  }, [shown, cheer, play, stopAct, atHome]);
 
   useEffect(() => {
     if (!open) return;
@@ -333,6 +508,10 @@ export function SessionBot() {
   );
 
   const endBurst = useCallback(() => setBurst(null), []);
+  const mood = botMood({ dragging, cheering, running, asleep, failed: !!brief?.last_failure });
+  idleNow.current = mood === "idle" && !open && !dragging;
+  kindNow.current = kind;
+  tricksNow.current = look.tricks;
   if (!shown) return null;
 
   /** Puts the bot `p` away from its corner (the corner itself leaves no transform: a still button). */
@@ -348,21 +527,41 @@ export function SessionBot() {
     if (d) {
       delete d.dataset.move;
       delete d.dataset.dir;
+      delete d.dataset.wall;
+      delete d.dataset.end;
     }
     if (figure.current) delete figure.current.dataset.move;
+    setWay(null);
+    setGear((g) => (g.length ? [] : g));
+    setFast(false);
   };
 
-  /** Back to the corner from where the user let go: by parachute (Bolt on its jets) from high up, flying on its jets from far along the floor, else a drop and a run, hop or roll. */
-  const goHome = (from: Pt) => {
+  /**
+   * Back to the corner from `from`, after the parts `before` (thrown, dizzy,
+   * hanging): the way home Settings picks (lib/botMotion.ts pickWay), for
+   * example by parachute from high up, flying on its jets from far along the
+   * floor, or a drop and a run, hop or roll.
+   */
+  const goHome = (from: Pt, before: Leg[] = []) => {
     settle();
-    const legs = reducedMotion() ? [] : returnPath(from, isKind(kind) ? kind : (pack?.moves ?? "brainy"));
+    stopAct(); // no act on the way
+    if (reducedMotion()) {
+      place({ x: 0, y: 0 });
+      return;
+    }
+    const w = pickWay(look.way, from, kind, Math.random());
+    const legs = [...before, ...returnPath(from, isKind(kind) ? kind : (pack?.moves ?? "brainy"), w)];
     if (!legs.length) {
       place({ x: 0, y: 0 });
       return;
     }
+    setWay(w);
+    setGear([...new Set([...WAY_GEAR[w], ...legs.flatMap((l) => LEG_GEAR[l.mode] ?? [])])]);
+    setFast(FAST.has(w) || legs.some((l) => l.mode === "thrown"));
     let i = 0;
     let start = performance.now();
-    if (dock.current) dock.current.dataset.dir = from.x <= 0 ? "right" : "left";
+    const first = legs[0].from;
+    if (dock.current) dock.current.dataset.dir = first.x <= 0 ? "right" : "left";
     const step = (now: number) => {
       let leg = legs[i];
       let t = (now - start) / leg.ms;
@@ -372,15 +571,37 @@ export function SessionBot() {
         t = (now - start) / leg.ms;
       }
       const d = dock.current;
-      if (!d) return;
+      if (!d) {
+        // Hidden on the way: back in its corner (the effect on `shown` clears the rest).
+        frame.current = 0;
+        pos.current = { x: 0, y: 0 };
+        return;
+      }
       const p = legAt(leg, t);
       d.dataset.move = leg.mode;
+      // The last part: what a way brought along goes (the skateboard is kicked away).
+      if (i === legs.length - 1) d.dataset.end = "";
+      else delete d.dataset.end;
       // On the figure too: a pack's CSS sees its own figure only (`:scope[data-move="run"]`).
       if (figure.current) figure.current.dataset.move = leg.mode;
+      if (leg.wall) d.dataset.wall = leg.wall;
+      else delete d.dataset.wall;
       if (leg.to.x !== leg.from.x) d.dataset.dir = leg.to.x > leg.from.x ? "right" : "left";
       d.style.setProperty("--bot-spin", `${p.spin.toFixed(1)}deg`);
       d.style.setProperty("--bot-tilt", `${p.tilt.toFixed(1)}deg`);
-      place(t >= 1 ? leg.to : p);
+      d.style.setProperty("--bot-k", p.k.toFixed(3));
+      d.style.setProperty("--bot-stretch", p.stretch.toFixed(3));
+      const at = t >= 1 ? leg.to : p;
+      if (leg.via) {
+        // The rope to the hook's anchor, or the band to the slingshot: from the bot, in the dock's own px.
+        const ax = leg.via.x - at.x;
+        const ay = leg.via.y - at.y;
+        d.style.setProperty("--ax", `${ax.toFixed(1)}px`);
+        d.style.setProperty("--ay", `${ay.toFixed(1)}px`);
+        d.style.setProperty("--line-len", `${Math.hypot(ax, ay).toFixed(1)}px`);
+        d.style.setProperty("--line-angle", `${((Math.atan2(ay, ax) * 180) / Math.PI).toFixed(1)}deg`);
+      }
+      place(at);
       if (t >= 1) {
         settle();
         place({ x: 0, y: 0 });
@@ -395,31 +616,42 @@ export function SessionBot() {
   const pointerDown = (e: ReactPointerEvent) => {
     if (e.button !== 0) return;
     settle(); // caught on the way home: it stays where it is until let go
+    held.current = true;
+    stopAct("shy"); // caught
     const from = pos.current;
     const sx = e.clientX;
     const sy = e.clientY;
     let moved = false;
+    samples.current = [{ x: sx, y: sy, t: performance.now() }];
     const move = (m: PointerEvent) => {
       const dx = m.clientX - sx;
       const dy = m.clientY - sy;
+      samples.current.push({ x: m.clientX, y: m.clientY, t: performance.now() });
+      if (samples.current.length > 120) samples.current.splice(0, 40);
       if (!moved) {
         if (Math.hypot(dx, dy) < DRAG_PX) return;
         moved = true;
         setDragging(true);
         setOpen(false);
         setTip(null);
+        stopAct();
       }
       const area = dock.current?.parentElement;
       place(clampDrag({ x: from.x + dx, y: from.y + dy }, { width: area?.clientWidth ?? 0, height: area?.clientHeight ?? 0 }, SIZE + 8, MARGIN));
     };
     const up = () => {
       unlisten.current?.();
+      held.current = false;
       if (moved) {
         // The click that follows the release is not a click on the bot.
         skipClick.current = true;
         setTimeout(() => (skipClick.current = false), 0);
         setDragging(false);
-        goHome(pos.current);
+        // Thrown at an edge, shaken or let go at the top edge: that first (with tricks on).
+        const area = dock.current?.parentElement;
+        const bounds = dragBounds({ width: area?.clientWidth ?? 0, height: area?.clientHeight ?? 0 }, SIZE + 8, MARGIN);
+        const drop = look.tricks && !reducedMotion() ? dropPath(pos.current, samples.current, performance.now(), bounds) : { legs: [], end: pos.current };
+        goHome(drop.end, drop.legs);
       } else if (pos.current.x || pos.current.y) {
         goHome(pos.current);
       }
@@ -441,6 +673,19 @@ export function SessionBot() {
       skipClick.current = false;
       return;
     }
+    // Clicked too often: it turns its back for a moment (and isn't listening, nor counting).
+    if (actNow.current === "grumpy") return;
+    const now = Date.now();
+    clicks.current = [...clicks.current.filter((t) => now - t <= 5000), now];
+    if (look.tricks && !reducedMotion() && clickSpam(clicks.current, now)) {
+      clicks.current = [];
+      settle();
+      place({ x: 0, y: 0 });
+      setOpen(false);
+      play("grumpy");
+      return;
+    }
+    stopAct();
     settle();
     place({ x: 0, y: 0 });
     const r = button.current?.getBoundingClientRect();
@@ -474,7 +719,6 @@ export function SessionBot() {
   const greeting = brief ? botGreeting(brief) : null;
   const mostUsed = brief?.most_used ?? [];
   const top = Math.max(1, ...mostUsed.map((u) => u.queries));
-  const mood = botMood({ dragging, cheering, running, asleep, failed: !!brief?.last_failure });
 
   return (
     <>
@@ -566,7 +810,29 @@ export function SessionBot() {
           </div>
         </div>
       )}
-      <div ref={dock} className="bot-dock absolute bottom-3 right-3 z-30" data-testid="bot-dock">
+      <div ref={dock} className="bot-dock absolute bottom-3 right-3 z-30" data-testid="bot-dock" data-way={way ?? undefined}>
+        {(way === "hook" || way === "sling") && (
+          <span className={`bot-line bot-line-${way}`} aria-hidden="true">
+            {way === "hook" && (
+              <svg className="bot-claw" viewBox="0 0 20 20">
+                <path d="M4 10h8M12 10q6-6 4-9M12 10q6 6 4 9M12 10h6" stroke="#94a3b8" strokeWidth="2.4" fill="none" strokeLinecap="round" />
+              </svg>
+            )}
+          </span>
+        )}
+        {fast && (
+          <span className="bot-speed" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+        )}
+        {way === "sling" && (
+          <svg className="bot-fork" viewBox="0 0 40 50" aria-hidden="true">
+            <path d="M20 50V28M20 28L6 6M20 28L34 6" stroke="#92400e" strokeWidth="5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M20 50V28" stroke="#b45309" strokeWidth="2" />
+          </svg>
+        )}
         {tip && (
           <div
             role="status"
@@ -585,7 +851,7 @@ export function SessionBot() {
           onClick={click}
           onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}
         >
-          <BotFigure ref={figure} kind={kind} pack={pack} mood={mood} size={SIZE} className={hopping ? "is-hop" : ""} />
+          <BotFigure ref={figure} kind={kind} pack={pack} mood={mood} size={SIZE} className={hopping ? "is-hop" : ""} act={act?.name} label={act?.label} gear={gear} />
         </button>
       </div>
       {burst && <Burst key={burst.n} from={burst.from} effect={look.effect} onDone={endBurst} />}

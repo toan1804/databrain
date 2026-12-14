@@ -6,7 +6,10 @@ const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
 const { SessionBot, SLEEP_AFTER_MS } = await import("./SessionBot");
-const { BOT_KINDS, DEFAULT_BOT_LOOK } = await import("../lib/botMotion");
+const { BOT_KINDS, DEFAULT_BOT_LOOK, HEAVY_ROWS, IDLE_ACTS, WAIT_AFTER_MS } = await import("../lib/botMotion");
+const { cueBot } = await import("../lib/botCue");
+/** The tests of one way home pick it (the default is a different one each time). */
+const LOOK = { ...DEFAULT_BOT_LOOK, way: "classic" as const };
 const { checkPack } = await import("../lib/botPack");
 const { BotFigure } = await import("./BotCharacter");
 
@@ -39,6 +42,7 @@ beforeEach(() => {
     sessionBot: true,
     tabs: [{ id: "t1", title: "Query", sql: "select * from orders", connection_id: "c1" }],
     activeTabId: "t1",
+    sessionBotLook: LOOK,
   });
 });
 
@@ -150,10 +154,10 @@ describe("SessionBot", () => {
 
   it("draws the character from Settings, and a random one when asked", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "dibi" } });
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "dibi" } });
     const { rerender } = render(<SessionBot />);
     expect(figure().dataset.kind).toBe("dibi");
-    act(() => useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "random" } }));
+    act(() => useStore.setState({ sessionBotLook: { ...LOOK, character: "random" } }));
     rerender(<SessionBot />);
     const first = figure().dataset.kind;
     expect(BOT_KINDS).toContain(first);
@@ -164,14 +168,14 @@ describe("SessionBot", () => {
 
   it("plays the click effect from Settings, or none", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, effect: "confetti" } });
+    useStore.setState({ sessionBotLook: { ...LOOK, effect: "confetti" } });
     render(<SessionBot />);
     const bot = screen.getByRole("button", { name: "Session bot" });
     fireEvent.click(bot);
     expect(screen.getByTestId("bot-burst").dataset.effect).toBe("confetti");
     expect(screen.getByTestId("bot-burst").querySelectorAll(".bot-fx-confetti").length).toBeGreaterThan(10);
     fireEvent.click(bot);
-    act(() => useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, effect: "none" } }));
+    act(() => useStore.setState({ sessionBotLook: { ...LOOK, effect: "none" } }));
     fireEvent.click(bot);
     expect(screen.queryByTestId("bot-burst")).toBeNull();
   });
@@ -203,7 +207,7 @@ describe("SessionBot", () => {
 
   it("keeps quiet about a failure when tips are off", async () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue({ ...BRIEF, last_failure: { sql: "select y", error: "boom", at: Date.now() + 1 } });
-    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, tips: false } });
+    useStore.setState({ sessionBotLook: { ...LOOK, tips: false } });
     render(<SessionBot />);
     await waitFor(() => expect(figure().className).toContain("is-alert"));
     expect(screen.queryByRole("status")).toBeNull();
@@ -232,7 +236,7 @@ describe("SessionBot", () => {
 
   it("can be dragged away, is not clicked by the drag, and parachutes straight into its corner", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "brainy" } });
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "brainy" } });
     const tick = playFrames();
     render(<SessionBot />);
     const bot = screen.getByRole("button", { name: "Session bot" });
@@ -289,6 +293,431 @@ describe("SessionBot", () => {
     expect(dock().style.transform).toBe("");
   });
 
+  /** The editor area the bot lives in, with a size (jsdom lays nothing out). */
+  const area = (width = 800, height = 600) => {
+    const div = document.createElement("div");
+    Object.defineProperty(div, "clientWidth", { value: width });
+    Object.defineProperty(div, "clientHeight", { value: height });
+    document.body.appendChild(div);
+    return { container: div };
+  };
+  /** Frames and the clock both under the test's control. */
+  const clock = () => {
+    const frames: FrameRequestCallback[] = [];
+    let now = 0;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    return {
+      at: (t: number) => (now = t),
+      tick: (t: number) => {
+        now = t;
+        act(() => frames.splice(0).forEach((cb) => cb(t)));
+      },
+    };
+  };
+  const modes = (c: ReturnType<typeof clock>, from: number, to: number, step = 50) => {
+    const seen: string[] = [];
+    for (let t = from; t <= to; t += step) {
+      c.tick(t);
+      const m = dock().dataset.move ?? "";
+      if (seen.at(-1) !== m) seen.push(m);
+    }
+    return seen;
+  };
+
+  it("comes home the way Settings picks: teleport, with its pixels, then nothing left behind", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "brainy", way: "teleport" } });
+    const c = clock();
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 500, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 200, clientY: 300 });
+    fireEvent.pointerUp(window);
+    expect(dock().dataset.way).toBe("teleport");
+    expect(figure().querySelectorAll(".bot-warp i").length).toBeGreaterThan(5);
+    expect(modes(c, 10, 1400)).toEqual(["vanish", "appear", ""]);
+    expect(dock().style.transform).toBe("");
+    expect(dock().dataset.way).toBeUndefined();
+    expect(figure().querySelector(".bot-warp")).toBeNull();
+  });
+
+  it("swings home on a rope it shoots to an anchor above the corner", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "dibi", way: "hook" } });
+    const c = clock();
+    render(<SessionBot />);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 400, clientY: 500 });
+    fireEvent.pointerUp(window);
+    c.tick(100);
+    expect(dock().dataset.move).toBe("aim");
+    const rope = dock().querySelector(".bot-line-hook") as HTMLElement;
+    expect(rope.querySelector(".bot-claw")).toBeTruthy();
+    expect(parseFloat(dock().style.getPropertyValue("--line-len"))).toBeGreaterThan(300);
+    expect(parseFloat(dock().style.getPropertyValue("--line-angle"))).toBeLessThan(-45); // up and to the right
+    expect(modes(c, 150, 4000)).toEqual(["aim", "reel", "swing", "land", ""]);
+    expect(dock().querySelector(".bot-line")).toBeNull();
+  });
+
+  it("picks a different fitting way each time for random", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "bolt", way: "random" } });
+    const c = clock();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.999);
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    const throwOnce = () => {
+      fireEvent.pointerDown(bot, { button: 0, clientX: 900, clientY: 500 });
+      fireEvent.pointerMove(window, { clientX: 500, clientY: 500 });
+      fireEvent.pointerUp(window);
+    };
+    throwOnce();
+    // The last of those that fit 400 px along the floor: Bolt's own, its car.
+    expect(dock().dataset.way).toBe("drive");
+    expect(figure().querySelector(".bot-car")).toBeTruthy();
+    c.tick(10_000);
+    c.tick(20_000);
+    random.mockReturnValue(0);
+    throwOnce();
+    expect(dock().dataset.way).toBe("classic");
+  });
+
+  it("thrown hard at an edge, it goes splat there, then comes home from it", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    const c = clock();
+    render(<SessionBot />, area());
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
+    c.at(20);
+    fireEvent.pointerMove(window, { clientX: 860, clientY: 500 });
+    c.at(60);
+    fireEvent.pointerMove(window, { clientX: 760, clientY: 500 });
+    c.at(70);
+    fireEvent.pointerUp(window);
+    c.tick(80);
+    expect(dock().dataset.move).toBe("thrown");
+    expect(dock().querySelector(".bot-speed")).toBeTruthy(); // level speed lines, in the dock (the bot tumbles)
+    c.tick(400);
+    expect(dock().dataset.move).toBe("splat");
+    expect(dock().dataset.wall).toBe("left");
+    expect(dock().style.transform).toBe("translate(-712px, 0px)"); // flat against the left edge
+    c.tick(1700);
+    expect(dock().dataset.wall).toBeUndefined();
+    expect(["ignite", "fly"]).toContain(dock().dataset.move); // then home, far along the floor
+  });
+
+  it("is dizzy after a shake, and hangs on when let go at the top edge", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    const c = clock();
+    render(<SessionBot />, area());
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 900, clientY: 500 });
+    for (let i = 0; i < 10; i++) {
+      c.at(i * 60);
+      fireEvent.pointerMove(window, { clientX: i % 2 ? 640 : 700, clientY: 400 });
+    }
+    c.at(2000); // held still before letting go: not a throw
+    fireEvent.pointerUp(window);
+    c.tick(2010);
+    expect(dock().dataset.move).toBe("dizzy");
+    expect(figure().querySelectorAll(".bot-stars i")).toHaveLength(3);
+    c.tick(10_000);
+    c.tick(20_000);
+    expect(dock().dataset.move).toBeUndefined();
+
+    fireEvent.pointerDown(bot, { button: 0, clientX: 900, clientY: 600 });
+    c.at(20_100);
+    fireEvent.pointerMove(window, { clientX: 700, clientY: 0 });
+    c.at(21_000);
+    fireEvent.pointerUp(window);
+    c.tick(21_010);
+    expect(dock().dataset.move).toBe("hang");
+    expect(dock().style.transform).toBe("translate(-200px, -512px)");
+    expect(figure().querySelector(".bot-hands")).toBeTruthy();
+    c.tick(23_100);
+    expect(dock().dataset.move).toBe("chute"); // then down from up there
+  });
+
+  it("with tricks off, a throw or a shake is just a drag", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "brainy", tricks: false } });
+    const c = clock();
+    render(<SessionBot />, area());
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
+    c.at(20);
+    fireEvent.pointerMove(window, { clientX: 860, clientY: 500 });
+    c.at(60);
+    fireEvent.pointerMove(window, { clientX: 700, clientY: 500 });
+    fireEvent.pointerUp(window);
+    c.tick(70);
+    expect(dock().dataset.move).toBe("run");
+  });
+
+  it("plays a little act now and then while idle in its corner", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    act(() => vi.advanceTimersByTime(24_000));
+    expect(figure().dataset.act).toBeUndefined();
+    act(() => vi.advanceTimersByTime(1_500));
+    expect(figure().dataset.act).toBe(IDLE_ACTS[0]);
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(figure().dataset.act).toBeUndefined();
+    // Never the same one twice in a row (the next 25 s after the first one started).
+    act(() => vi.advanceTimersByTime(22_500));
+    expect(figure().dataset.act).toBe(IDLE_ACTS[1]);
+  });
+
+  it("plays no act with tricks off, or with reduced motion", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, tricks: false } });
+    const { unmount } = render(<SessionBot />);
+    act(() => vi.advanceTimersByTime(60_000));
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBeUndefined();
+    unmount();
+    reduceMotion(true);
+    useStore.setState({ sessionBotLook: LOOK });
+    render(<SessionBot />);
+    act(() => vi.advanceTimersByTime(60_000));
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBeUndefined();
+  });
+
+  it("reacts to runs: a watch on a long one, a dance when it worked, a weight for a big result, an explosion when it failed", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    const runs = (r: object) => act(() => useStore.setState({ runs: { t1: { jobId: "j", startedAt: Date.now(), statements: [], activeIndex: null, running: false, ...r } } }));
+    runs({ running: true });
+    act(() => vi.advanceTimersByTime(WAIT_AFTER_MS - 100));
+    expect(figure().dataset.act).toBeUndefined();
+    act(() => vi.advanceTimersByTime(200));
+    expect(figure().dataset.act).toBe("wait");
+    expect(figure().querySelector(".bot-watch")).toBeTruthy();
+    runs({ finishedStatus: "success" });
+    expect(figure().dataset.act).toBe("dance");
+
+    runs({ running: true });
+    const big = { plan: {}, status: "done", notices: [], result: { total_rows: HEAVY_ROWS + 2345 } };
+    runs({ finishedStatus: "success", statements: [big] });
+    expect(figure().dataset.act).toBe("lift");
+    expect(figure().querySelector(".bot-lift")).toHaveTextContent("12,345 rows");
+
+    runs({ running: true });
+    runs({ finishedStatus: "error" });
+    expect(figure().dataset.act).toBe("boom");
+    act(() => vi.advanceTimersByTime(3000));
+    expect(figure().dataset.act).toBeUndefined();
+  });
+
+  it("carries a parcel off when an export is done", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBe("parcel");
+    expect(figure().querySelector(".bot-parcel")).toBeTruthy();
+  });
+
+  it("turns its back when clicked too often, and isn't listening until it forgives", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    for (let i = 0; i < 4; i++) {
+      fireEvent.click(bot);
+      act(() => vi.advanceTimersByTime(300));
+    }
+    expect(figure().dataset.act).toBeUndefined();
+    fireEvent.click(bot);
+    expect(figure().dataset.act).toBe("grumpy");
+    expect(screen.queryByRole("dialog", { name: "Session bot" })).toBeNull();
+    fireEvent.click(bot);
+    expect(screen.queryByRole("dialog", { name: "Session bot" })).toBeNull();
+    act(() => vi.advanceTimersByTime(3700));
+    expect(figure().dataset.act).toBeUndefined();
+    expect(figure().className).toContain("is-happy");
+    fireEvent.click(bot);
+    expect(screen.getByRole("dialog", { name: "Session bot" })).toBeTruthy();
+  });
+
+  it("Mochi is shy while the pointer is close", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "mochi" } });
+    const tick = playFrames();
+    render(<SessionBot />);
+    // (jsdom puts the figure at 0, 0.)
+    fireEvent.pointerMove(window, { clientX: 30, clientY: 20 });
+    tick(16);
+    expect(figure().dataset.act).toBe("shy");
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 200 });
+    tick(32);
+    expect(figure().dataset.act).toBeUndefined();
+  });
+
+  it("hidden on its way home, it is back in its corner when shown again, with nothing left drawn, and acts again", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({
+      sessionBotLook: { ...LOOK, character: "brainy", way: "teleport" },
+      tabs: [
+        { id: "t1", title: "Query", sql: "select * from orders", connection_id: "c1" },
+        { id: "t2", title: "Notes", sql: "", connection_id: null },
+      ],
+    });
+    const c = clock();
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 500, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 200, clientY: 300 });
+    fireEvent.pointerUp(window);
+    c.tick(100);
+    expect(dock().dataset.move).toBe("vanish");
+    act(() => useStore.setState({ activeTabId: "t2" }));
+    expect(screen.queryByRole("button", { name: "Session bot" })).toBeNull();
+    c.tick(200); // a frame asked for before it hid
+    act(() => useStore.setState({ activeTabId: "t1" }));
+    expect(dock().style.transform).toBe("");
+    expect(dock().dataset.move).toBeUndefined();
+    expect(dock().dataset.way).toBeUndefined();
+    expect(figure().querySelector(".bot-warp")).toBeNull();
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBe("parcel");
+  });
+
+  it("plays no act while it is held, dragged or on its way home", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "brainy", way: "teleport" } });
+    const c = clock();
+    render(<SessionBot />);
+    const runs = (r: object) => act(() => useStore.setState({ runs: { t1: { jobId: "j", startedAt: Date.now(), statements: [], activeIndex: null, running: false, ...r } } }));
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    runs({ running: true });
+    fireEvent.pointerDown(bot, { button: 0, clientX: 500, clientY: 500 });
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBeUndefined(); // held
+    fireEvent.pointerMove(window, { clientX: 200, clientY: 300 });
+    runs({ finishedStatus: "success" });
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBeUndefined(); // dragged
+    fireEvent.pointerUp(window);
+    c.tick(100);
+    runs({ running: true });
+    runs({ finishedStatus: "error" });
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBeUndefined(); // on its way
+    expect(figure().querySelector(".bot-act")).toBeNull();
+    modes(c, 150, 1400);
+    expect(dock().style.transform).toBe("");
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBe("parcel");
+  });
+
+  it("doesn't react to the end of a run in a tab it left", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({
+      tabs: [
+        { id: "t1", title: "Query", sql: "select * from orders", connection_id: "c1" },
+        { id: "t2", title: "Query 2", sql: "select 1", connection_id: "c1" },
+      ],
+    });
+    const run = { jobId: "j", startedAt: Date.now(), statements: [], activeIndex: null };
+    act(() => useStore.setState({ runs: { t1: { ...run, running: true }, t2: { ...run, running: false, finishedStatus: "error" as const } } }));
+    render(<SessionBot />);
+    act(() => useStore.setState({ activeTabId: "t2" }));
+    expect(figure().dataset.act).toBeUndefined(); // t2's old failure is not news
+    act(() => useStore.setState({ activeTabId: "t1" }));
+    act(() => useStore.setState({ runs: { t1: { ...run, running: false, finishedStatus: "success" as const }, t2: { ...run, running: false, finishedStatus: "error" as const } } }));
+    expect(figure().dataset.act).toBe("dance");
+  });
+
+  it("plays the same act again from the start", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBe("parcel");
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => cueBot("export"));
+    expect(figure().dataset.act).toBeUndefined(); // off for a moment: its animations start over
+    act(() => vi.advanceTimersByTime(50));
+    expect(figure().dataset.act).toBe("parcel");
+    act(() => vi.advanceTimersByTime(2900));
+    expect(figure().dataset.act).toBe("parcel"); // its whole length again
+    act(() => vi.advanceTimersByTime(200));
+    expect(figure().dataset.act).toBeUndefined();
+  });
+
+  it("with tricks off, reacts to no run, gets no grumpy and Mochi isn't shy", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "mochi", tricks: false } });
+    const tick = playFrames();
+    render(<SessionBot />);
+    const runs = (r: object) => act(() => useStore.setState({ runs: { t1: { jobId: "j", startedAt: Date.now(), statements: [], activeIndex: null, running: false, ...r } } }));
+    runs({ running: true });
+    runs({ finishedStatus: "success" });
+    expect(figure().dataset.act).toBeUndefined();
+    runs({ running: true });
+    runs({ finishedStatus: "error" });
+    expect(figure().dataset.act).toBeUndefined();
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    for (let i = 0; i < 5; i++) fireEvent.click(bot);
+    expect(figure().dataset.act).toBeUndefined();
+    expect(screen.getByRole("dialog", { name: "Session bot" })).toBeTruthy(); // the fifth click opened it
+    fireEvent.click(bot);
+    fireEvent.pointerMove(window, { clientX: 30, clientY: 20 });
+    tick(16);
+    expect(figure().dataset.act).toBeUndefined();
+  });
+
+  it("with reduced motion, clicking often still opens and closes the card", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    reduceMotion(true);
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    for (let i = 0; i < 5; i++) fireEvent.click(bot);
+    expect(figure().dataset.act).toBeUndefined();
+    expect(screen.getByRole("dialog", { name: "Session bot" })).toBeTruthy();
+  });
+
+  it("doesn't count the clicks while grumpy toward the next sulk", () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    for (let i = 0; i < 5; i++) fireEvent.click(bot);
+    expect(figure().dataset.act).toBe("grumpy");
+    act(() => vi.advanceTimersByTime(3000));
+    for (let i = 0; i < 4; i++) {
+      fireEvent.click(bot);
+      act(() => vi.advanceTimersByTime(100));
+    }
+    act(() => vi.advanceTimersByTime(300)); // it forgives
+    expect(figure().dataset.act).toBeUndefined();
+    fireEvent.click(bot);
+    expect(figure().dataset.act).toBeUndefined();
+    expect(screen.getByRole("dialog", { name: "Session bot" })).toBeTruthy();
+  });
+
+  it("Mochi stops being shy when the pointer leaves the window, and when tricks are turned off", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "mochi" } });
+    const tick = playFrames();
+    render(<SessionBot />);
+    fireEvent.pointerMove(window, { clientX: 30, clientY: 20 });
+    tick(16);
+    expect(figure().dataset.act).toBe("shy");
+    fireEvent.mouseOut(document.body, { relatedTarget: null });
+    expect(figure().dataset.act).toBeUndefined();
+    fireEvent.pointerMove(window, { clientX: 31, clientY: 20 });
+    tick(32);
+    expect(figure().dataset.act).toBe("shy");
+    act(() => useStore.setState({ sessionBotLook: { ...LOOK, character: "mochi", tricks: false } }));
+    expect(figure().dataset.act).toBeUndefined();
+  });
+
   it("goes straight back to its corner with reduced motion", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
     reduceMotion(true);
@@ -305,7 +734,7 @@ describe("SessionBot", () => {
     expect(screen.queryByTestId("bot-burst")).toBeNull();
   });
 
-  it("Settings → Editor picks the character, the click effect and the tips, and saves them", async () => {
+  it("Settings → Editor picks the character, the click effect, the tips, the way home and the tricks, and saves them", async () => {
     useStore.setState(initial, true);
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     const saved = vi.spyOn(api, "setSetting").mockResolvedValue(undefined as never);
@@ -317,8 +746,12 @@ describe("SessionBot", () => {
       expect(screen.getByRole("radio", { name: "Mochi" })).toHaveAttribute("aria-checked", "true");
       fireEvent.change(screen.getByLabelText("When clicked"), { target: { value: "ripple" } });
       fireEvent.click(screen.getByRole("checkbox", { name: "Say so in a bubble when a run fails" }));
-      expect(useStore.getState().sessionBotLook).toEqual({ character: "mochi", effect: "ripple", tips: false });
-      expect(saved.mock.calls.filter(([k]) => k === "session_bot_look").at(-1)).toEqual(["session_bot_look", { character: "mochi", effect: "ripple", tips: false }]);
+      expect((screen.getByLabelText("Way home") as HTMLSelectElement).value).toBe("random");
+      fireEvent.change(screen.getByLabelText("Way home"), { target: { value: "balloon" } });
+      fireEvent.click(screen.getByRole("checkbox", { name: /^Tricks/ }));
+      const look = { character: "mochi", effect: "ripple", tips: false, way: "balloon", tricks: false };
+      expect(useStore.getState().sessionBotLook).toEqual(look);
+      expect(saved.mock.calls.filter(([k]) => k === "session_bot_look").at(-1)).toEqual(["session_bot_look", look]);
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }
@@ -346,7 +779,7 @@ describe("SessionBot", () => {
 
   it("shows the chosen pack in the corner and brings it home with the pack's moves", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ botPacks: [PACK], sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "custom:cat" } });
+    useStore.setState({ botPacks: [PACK], sessionBotLook: { ...LOOK, character: "custom:cat" } });
     const tick = playFrames();
     render(<SessionBot />);
     expect(figure().dataset.kind).toBe("custom:cat");
@@ -363,7 +796,7 @@ describe("SessionBot", () => {
 
   it("deleting the chosen pack puts the bot back to Random", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ botPacks: [PACK], sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "custom:cat" } });
+    useStore.setState({ botPacks: [PACK], sessionBotLook: { ...LOOK, character: "custom:cat" } });
     render(<SessionBot />);
     act(() => useStore.getState().deleteBotPack("cat"));
     expect(useStore.getState().botPacks).toEqual([]);
@@ -394,7 +827,7 @@ describe("SessionBot", () => {
 
   it("keeps the random pick when a pack is added or removed", () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    useStore.setState({ sessionBotLook: { ...DEFAULT_BOT_LOOK, character: "random" } });
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "random" } });
     const { rerender } = render(<SessionBot />);
     const first = figure().dataset.kind;
     for (let i = 0; i < 6; i++) {

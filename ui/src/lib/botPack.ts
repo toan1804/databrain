@@ -322,8 +322,8 @@ function splitTop(s: string): string[] {
   return out.map((x) => x.trim()).filter(Boolean);
 }
 
-/** What `:scope` may say about the figure: its mood and its move (`:scope.is-think`, `:scope[data-move="run"]`). */
-const SCOPE_STATE = /^:scope((?:\.is-[a-z]+|\[data-move(?:=(?:"[a-z]+"|[a-z]+))?\])*)\s+(\S[\s\S]*)$/;
+/** What `:scope` may say about the figure: its mood, its move and its act (`:scope.is-think`, `:scope[data-move="run"]`, `:scope[data-act="yawn"]`). */
+const SCOPE_STATE = /^:scope((?:\.is-[a-z]+|\[data-(?:move|act)(?:=(?:"[a-z]+"|[a-z]+))?\])*)\s+(\S[\s\S]*)$/;
 /** The functional pseudo-classes a selector may use, with plain arguments (no nesting, no lists, no url()). */
 const NTH = /:nth-(?:last-)?(?:child|of-type)\(\s*(?:odd|even|[+-]?\d*n?\s*(?:[+-]\s*\d+)?)\s*\)/gi;
 const NOT = /:not\(\s*[\w.#-]+\s*\)/g;

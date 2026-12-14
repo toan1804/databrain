@@ -1,5 +1,5 @@
 import { forwardRef, useId, useLayoutEffect, type ComponentType, type CSSProperties, type ReactNode } from "react";
-import { isKind, type BotId, type BotKind, type BotMood } from "../lib/botMotion";
+import { isKind, type BotAct, type BotId, type BotKind, type BotMood } from "../lib/botMotion";
 import { drawPack, type BotPack } from "../lib/botPack";
 
 // The session bot's characters: inline SVG (a few KB each, no images) moved
@@ -39,10 +39,10 @@ const dotEyes = (color: string, y: number) =>
   };
 
 const cheeks = (y: number, fill = "#f9a8d4", dx = 18) => (
-  <>
+  <g className="bot-cheeks">
     <ellipse cx={50 - dx} cy={y} rx="4.2" ry="2.5" fill={fill} opacity=".7" />
     <ellipse cx={50 + dx} cy={y} rx="4.2" ry="2.5" fill={fill} opacity=".7" />
-  </>
+  </g>
 );
 
 function Brainy({ u }: { u: string }) {
@@ -205,11 +205,13 @@ function Bolt({ u }: { u: string }) {
         <circle className="bolt-bulb" cx="50" cy="10" r="4" />
         <rect className="bolt-ear" x="11" y="40" width="8" height="18" rx="3" />
         <rect className="bolt-ear" x="81" y="40" width="8" height="18" rx="3" />
-        <rect x="44" y="72" width="12" height="6" fill="#94a3b8" />
-        <path className="bolt-arm-l" d="M34 82q-7 2-9 9" stroke="#94a3b8" strokeWidth="3.2" {...round} />
-        <path className="bolt-arm-r" d="M66 82q7 2 9 9" stroke="#94a3b8" strokeWidth="3.2" {...round} />
-        <rect x="34" y="77" width="32" height="17" rx="6" fill={`url(#${u}m)`} stroke="#94a3b8" strokeWidth="1.5" />
-        <circle className="bolt-heart" cx="50" cy="85.5" r="3" />
+        <g className="bolt-body">
+          <rect x="44" y="72" width="12" height="6" fill="#94a3b8" />
+          <path className="bolt-arm-l" d="M34 82q-7 2-9 9" stroke="#94a3b8" strokeWidth="3.2" {...round} />
+          <path className="bolt-arm-r" d="M66 82q7 2 9 9" stroke="#94a3b8" strokeWidth="3.2" {...round} />
+          <rect x="34" y="77" width="32" height="17" rx="6" fill={`url(#${u}m)`} stroke="#94a3b8" strokeWidth="1.5" />
+          <circle className="bolt-heart" cx="50" cy="85.5" r="3" />
+        </g>
         <rect x="18" y="22" width="64" height="52" rx="16" fill={`url(#${u}m)`} stroke="#94a3b8" strokeWidth="1.5" />
         <rect className="bot-tint" x="18" y="22" width="64" height="52" rx="16" />
         <rect x="26" y="32" width="48" height="32" rx="10" fill={`url(#${u}v)`} />
@@ -329,6 +331,279 @@ function Jets() {
   );
 }
 
+/** What a way home or a drop needs besides the parachute and the jets: drawn only while it is used. */
+export type BotGear = "balloon" | "plane" | "board" | "car" | "barrel" | "portal" | "dirt" | "waves" | "warp" | "stars" | "hands";
+
+const dots = (n: number) => Array.from({ length: n }, (_, i) => <i key={i} />);
+
+function Gear({ kind }: { kind: BotGear }) {
+  switch (kind) {
+    case "balloon":
+      return (
+        <svg className="bot-balloon" viewBox="0 0 60 110" aria-hidden="true">
+          <path d="M30 66q-3 12 2 22q4 9-1 22" stroke="currentColor" strokeOpacity=".5" strokeWidth="1" fill="none" />
+          <ellipse cx="30" cy="30" rx="24" ry="29" fill="#f43f5e" stroke="#be123c" strokeWidth="1.2" />
+          <path d="M26 58l4 7l4-7z" fill="#e11d48" />
+          <ellipse cx="21" cy="18" rx="6" ry="9" fill="#fff" opacity=".45" transform="rotate(-22 21 18)" />
+          <g className="bot-pop">
+            <path d="M30 2v-12M30 58v12M4 30h-12M56 30h12M12 10l-8-8M48 10l8-8M12 50l-8 8M48 50l8 8" stroke="#fbbf24" strokeWidth="2.4" strokeLinecap="round" />
+            <text x="30" y="36" textAnchor="middle" fontSize="17" fontWeight="900" fill="#fde047" stroke="#b45309" strokeWidth="1">
+              POP!
+            </text>
+          </g>
+        </svg>
+      );
+    case "plane":
+      return (
+        <svg className="bot-plane" viewBox="0 0 100 60" aria-hidden="true">
+          <path d="M4 32L96 10L42 38Z" fill="#f8fafc" stroke="#94a3b8" strokeWidth="1.2" strokeLinejoin="round" />
+          <path d="M42 38L96 10L54 56Z" fill="#cbd5e1" stroke="#94a3b8" strokeWidth="1.2" strokeLinejoin="round" />
+          <path d="M42 38L4 32L34 44Z" fill="#e2e8f0" stroke="#94a3b8" strokeWidth="1.2" strokeLinejoin="round" />
+          <path d="M66 22l10-2" stroke="var(--accent)" strokeWidth="3" strokeLinecap="round" />
+          <circle cx="58" cy="26" r="1.8" fill="#334155" />
+          <circle cx="64" cy="24.5" r="1.8" fill="#334155" />
+        </svg>
+      );
+    case "board":
+      return (
+        <svg className="bot-board" viewBox="0 0 100 26" aria-hidden="true">
+          <path d="M6 6q-4 0-4 4h96q0-4-4-4z" fill="#1e293b" />
+          <rect x="2" y="7" width="96" height="6" rx="3" fill="var(--accent)" />
+          <path d="M14 10h72" stroke="#fff" strokeOpacity=".4" strokeWidth="1.5" strokeDasharray="6 5" />
+          {[24, 76].map((x) => (
+            <g key={x}>
+              <rect x={x - 6} y="13" width="12" height="3" rx="1" fill="#64748b" />
+              <g className="bot-wheel" style={{ transformOrigin: `${x}px 20px` }}>
+                <circle cx={x} cy="20" r="5" fill="#fbbf24" stroke="#b45309" strokeWidth="1" />
+                <path d={`M${x - 3} 20h6`} stroke="#b45309" strokeWidth="1.2" />
+              </g>
+            </g>
+          ))}
+        </svg>
+      );
+    case "car":
+      return (
+        <svg className="bot-car" viewBox="0 0 120 50" aria-hidden="true">
+          <path d="M8 30q0-12 14-14l18-2h44q18 0 26 12q4 5 2 12H8z" fill="#ef4444" stroke="#991b1b" strokeWidth="1.5" strokeLinejoin="round" />
+          <path d="M14 22h92" stroke="#fff" strokeOpacity=".35" strokeWidth="2" strokeLinecap="round" />
+          <rect x="104" y="24" width="7" height="5" rx="2" fill="#fde047" className="bot-headlight" />
+          <rect x="7" y="27" width="5" height="5" rx="1.5" fill="#fca5a5" />
+          {[30, 90].map((x) => (
+            <g key={x} className="bot-wheel" style={{ transformOrigin: `${x}px 40px` }}>
+              <circle cx={x} cy="40" r="9" fill="#1e293b" />
+              <circle cx={x} cy="40" r="4.5" fill="#94a3b8" />
+              <path d={`M${x} 32v16M${x - 8} 40h16`} stroke="#475569" strokeWidth="1.6" />
+            </g>
+          ))}
+        </svg>
+      );
+    case "barrel":
+      return (
+        <svg className="bot-barrel" viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="56" r="36" fill="#1d4ed8" stroke="#1e3a8a" strokeWidth="2" />
+          <circle cx="50" cy="56" r="28" fill="none" stroke="#93c5fd" strokeOpacity=".7" strokeWidth="2.5" />
+          <circle cx="50" cy="56" r="19" fill="none" stroke="#bfdbfe" strokeOpacity=".7" strokeWidth="2.5" />
+          <circle cx="50" cy="56" r="10" fill="#eff6ff" />
+          <path d="M50 20v8M50 84v8M14 56h8M78 56h8" stroke="#bfdbfe" strokeWidth="2.5" strokeLinecap="round" />
+          <circle cx="46" cy="54" r="1.8" fill="#0b1d4d" />
+          <circle cx="54" cy="54" r="1.8" fill="#0b1d4d" />
+          <path d="M46.5 59q3.5 2.5 7 0" stroke="#0b1d4d" strokeWidth="1.4" fill="none" strokeLinecap="round" />
+        </svg>
+      );
+    case "portal":
+      return (
+        <svg className="bot-portal" viewBox="0 0 120 30" aria-hidden="true">
+          <ellipse cx="60" cy="15" rx="56" ry="12" fill="#1e1b4b" />
+          <ellipse cx="60" cy="15" rx="56" ry="12" fill="none" stroke="#a78bfa" strokeWidth="3" />
+          <ellipse className="bot-portal-swirl" cx="60" cy="15" rx="44" ry="8" fill="none" stroke="#f0abfc" strokeWidth="2" strokeDasharray="14 10" />
+          <ellipse cx="60" cy="15" rx="28" ry="5" fill="#6d28d9" opacity=".7" />
+        </svg>
+      );
+    case "dirt":
+      return (
+        <>
+          <svg className="bot-mound" viewBox="0 0 100 30" aria-hidden="true">
+            <path d="M4 30q10-26 46-26t46 26z" fill="#92400e" />
+            <path d="M14 30q10-18 36-18t36 18z" fill="#b45309" />
+            <circle cx="30" cy="20" r="2.5" fill="#78350f" />
+            <circle cx="62" cy="14" r="2" fill="#78350f" />
+            <circle cx="72" cy="22" r="2.5" fill="#d97706" />
+          </svg>
+          <span className="bot-dirt" aria-hidden="true">
+            {dots(10)}
+          </span>
+        </>
+      );
+    case "waves":
+      return (
+        <span className="bot-waves" aria-hidden="true">
+          {dots(3)}
+        </span>
+      );
+    case "warp":
+      return (
+        <span className="bot-warp" aria-hidden="true">
+          <b />
+          {dots(12)}
+        </span>
+      );
+    case "stars":
+      return (
+        <span className="bot-stars" aria-hidden="true">
+          <i>★</i>
+          <i>✦</i>
+          <i>★</i>
+        </span>
+      );
+    case "hands":
+      // Gloved hands gripping the edge it hangs from.
+      return (
+        <svg className="bot-hands" viewBox="0 0 100 30" aria-hidden="true">
+          <rect x="0" y="0" width="100" height="5" rx="2.5" fill="var(--muted)" opacity=".7" />
+          {[28, 72].map((x) => (
+            <g key={x}>
+              <path d={`M${x} 30V14`} stroke="#94a3b8" strokeWidth="4" strokeLinecap="round" />
+              <path d={`M${x - 8} 14q0-11 8-11t8 11q-8 4-16 0z`} fill="#fff" stroke="#1e293b" strokeWidth="1.4" strokeLinejoin="round" />
+              <path d={`M${x - 3} 4v6M${x + 3} 4v6`} stroke="#1e293b" strokeWidth="1.1" strokeLinecap="round" />
+            </g>
+          ))}
+        </svg>
+      );
+  }
+}
+
+/** The props of an act (lib/botMotion.ts BotAct), around the character. `label` is what the weight says (rows). */
+function ActProps({ act, label }: { act: BotAct; label?: string }) {
+  switch (act) {
+    case "sneeze":
+      return (
+        <span className="bot-act bot-sneeze" aria-hidden="true">
+          <b>achoo!</b>
+          {dots(6)}
+        </span>
+      );
+    case "fly":
+      return (
+        <svg className="bot-act bot-fly" viewBox="0 0 20 16" aria-hidden="true">
+          <ellipse className="bot-fly-wing" cx="7" cy="5" rx="4.5" ry="3" fill="#e0f2fe" opacity=".85" />
+          <ellipse className="bot-fly-wing bot-fly-wing-2" cx="13" cy="5" rx="4.5" ry="3" fill="#e0f2fe" opacity=".85" />
+          <ellipse cx="10" cy="10" rx="5" ry="4" fill="#1f2937" />
+          <circle cx="14" cy="9" r="1.4" fill="#ef4444" />
+        </svg>
+      );
+    case "fish":
+      return (
+        <svg className="bot-act bot-fish" viewBox="0 0 120 90" aria-hidden="true">
+          <path d="M112 40Q70 8 22 14" stroke="#92400e" strokeWidth="3" fill="none" strokeLinecap="round" />
+          <path className="bot-fish-line" d="M22 14V70" stroke="currentColor" strokeOpacity=".5" strokeWidth="1" />
+          <g className="bot-bobber">
+            <circle cx="22" cy="70" r="4.5" fill="#fff" />
+            <path d="M17.5 70a4.5 4.5 0 0 1 9 0z" fill="#ef4444" />
+          </g>
+          <path className="bot-ripple" d="M8 76q14 4 28 0" stroke="#60a5fa" strokeWidth="1.5" fill="none" strokeLinecap="round" />
+          <g className="bot-catch">
+            <path d="M10 70q12-10 24 0q-12 10-24 0z" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
+            <path d="M34 70l7-6v12z" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
+            <circle cx="15" cy="68.5" r="1.3" fill="#0c4a6e" />
+          </g>
+        </svg>
+      );
+    case "coffee":
+      return (
+        <svg className="bot-act bot-coffee" viewBox="0 0 40 44" aria-hidden="true">
+          <g className="bot-steam" stroke="currentColor" strokeOpacity=".45" strokeWidth="1.6" fill="none" strokeLinecap="round">
+            <path d="M14 14q-3-4 0-7t0-7" />
+            <path d="M22 14q-3-4 0-7t0-7" />
+          </g>
+          <path d="M6 18h24v14q0 10-12 10t-12-10z" fill="#f8fafc" stroke="#64748b" strokeWidth="1.5" />
+          <path d="M30 22q8 0 8 6t-8 6" stroke="#64748b" strokeWidth="2.4" fill="none" />
+          <path d="M8 21h20" stroke="#78350f" strokeWidth="2.5" />
+          <path d="M14 30q4 4 8 0" stroke="var(--accent)" strokeWidth="1.6" fill="none" strokeLinecap="round" />
+        </svg>
+      );
+    case "book":
+      return (
+        <svg className="bot-act bot-book" viewBox="0 0 60 34" aria-hidden="true">
+          <path d="M30 6Q18 0 3 3v27q15-3 27 3z" fill="#fef3c7" stroke="#92400e" strokeWidth="1.4" />
+          <path d="M30 6q12-6 27-3v27q-15-3-27 3z" fill="#fef3c7" stroke="#92400e" strokeWidth="1.4" />
+          <path className="bot-page" d="M30 6q12-6 27-3v27q-15-3-27 3z" fill="#fde68a" stroke="#b45309" strokeWidth="1" />
+          <path d="M8 11h16M8 16h16M8 21h12M36 11h16M36 16h16M36 21h12" stroke="#a16207" strokeOpacity=".5" strokeWidth="1.3" strokeLinecap="round" />
+        </svg>
+      );
+    case "juggle":
+      return (
+        <span className="bot-act bot-juggle" aria-hidden="true">
+          {[0, 1, 2].map((i) => (
+            <svg key={i} viewBox="0 0 12 14">
+              <path d="M1 3v8a5 2 0 0 0 10 0V3" fill={["#60a5fa", "#f472b6", "#34d399"][i]} />
+              <ellipse cx="6" cy="3" rx="5" ry="2" fill="#eff6ff" />
+            </svg>
+          ))}
+        </span>
+      );
+    case "wait":
+      return (
+        <svg className="bot-act bot-watch" viewBox="0 0 30 30" aria-hidden="true">
+          <circle cx="15" cy="15" r="12" fill="var(--panel)" stroke="var(--accent)" strokeWidth="2.4" />
+          <path d="M15 6v2M15 22v2M6 15h2M22 15h2" stroke="var(--muted)" strokeWidth="1.5" strokeLinecap="round" />
+          <path className="bot-watch-hand" d="M15 15V8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          <path d="M15 15h4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
+    case "boom":
+      return (
+        <span className="bot-act bot-boom" aria-hidden="true">
+          <b />
+          {dots(5)}
+        </span>
+      );
+    case "dance":
+      return (
+        <span className="bot-act bot-notes" aria-hidden="true">
+          <i>♪</i>
+          <i>♫</i>
+          <i>♪</i>
+        </span>
+      );
+    case "lift":
+      return (
+        <span className="bot-act bot-lift" aria-hidden="true">
+          <svg viewBox="0 0 100 24">
+            <rect x="4" y="10" width="92" height="4" rx="2" fill="#94a3b8" />
+            <rect x="2" y="2" width="9" height="20" rx="2" fill="#334155" />
+            <rect x="12" y="5" width="6" height="14" rx="2" fill="#475569" />
+            <rect x="89" y="2" width="9" height="20" rx="2" fill="#334155" />
+            <rect x="82" y="5" width="6" height="14" rx="2" fill="#475569" />
+          </svg>
+          {label && <b>{label}</b>}
+        </span>
+      );
+    case "parcel":
+      return (
+        <svg className="bot-act bot-parcel" viewBox="0 0 40 36" aria-hidden="true">
+          <path d="M3 10l17-7l17 7v18l-17 7l-17-7z" fill="#d97706" stroke="#92400e" strokeWidth="1.4" strokeLinejoin="round" />
+          <path d="M3 10l17 7l17-7M20 17v18" stroke="#92400e" strokeWidth="1.4" fill="none" />
+          <path d="M11.5 6.5l17 7v6" stroke="#fde68a" strokeWidth="3" fill="none" />
+        </svg>
+      );
+    case "grumpy":
+      return (
+        <span className="bot-act bot-hmph" aria-hidden="true">
+          <b>hmph</b>
+          {dots(3)}
+        </span>
+      );
+    case "shy":
+      return (
+        <span className="bot-act bot-blush" aria-hidden="true">
+          <b>///</b>
+        </span>
+      );
+    default:
+      return null;
+  }
+}
+
 /** Puffs of dust behind the bot while it runs. */
 function Dust() {
   return (
@@ -384,13 +659,15 @@ function PackArt({ pack }: { pack: BotPack }) {
 /**
  * One character with its mood. `mini` draws only the character (no badge,
  * thinking dots or z's), for the card's header and the settings picker.
+ * `act` plays a little act (with its props), and `gear` draws what the way
+ * home in progress needs.
  * A pack's character (`custom:<id>`) needs its `pack`; without it, Brainy
  * stands in.
  */
-export const BotFigure = forwardRef<HTMLDivElement, { kind: BotId; pack?: BotPack; mood: BotMood; size: number; mini?: boolean; className?: string }>(function BotFigure(
-  { kind, pack, mood, size, mini, className },
-  ref,
-) {
+export const BotFigure = forwardRef<
+  HTMLDivElement,
+  { kind: BotId; pack?: BotPack; mood: BotMood; size: number; mini?: boolean; className?: string; act?: BotAct | null; label?: string; gear?: readonly BotGear[] }
+>(function BotFigure({ kind, pack, mood, size, mini, className, act, label, gear }, ref) {
   // useId gives ":r1:"; ids in url(#…) keep to letters and digits.
   const u = `bot${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const custom = !isKind(kind) && pack ? pack : null;
@@ -398,9 +675,10 @@ export const BotFigure = forwardRef<HTMLDivElement, { kind: BotId; pack?: BotPac
   const Art = ART[isKind(shown) ? shown : "brainy"];
   const style = { width: size, height: size, "--bot-size": `${size}px`, ...(custom?.jetTop != null ? { "--bot-jet-top": `${custom.jetTop}%` } : {}) } as CSSProperties;
   return (
-    <div ref={ref} className={`bot-figure is-${mood} ${mini ? "bot-mini" : ""} ${className ?? ""}`} data-kind={shown} style={style}>
+    <div ref={ref} className={`bot-figure is-${mood} ${mini ? "bot-mini" : ""} ${className ?? ""}`} data-kind={shown} data-act={act ?? undefined} style={style}>
       {!mini && <Parachute />}
       {!mini && <Jets />}
+      {!mini && gear?.map((g) => <Gear key={g} kind={g} />)}
       <div className="bot-hopper">
         <div className="bot-rig">
           {custom ? (
@@ -412,6 +690,7 @@ export const BotFigure = forwardRef<HTMLDivElement, { kind: BotId; pack?: BotPac
           )}
         </div>
       </div>
+      {!mini && act && <ActProps act={act} label={label} />}
       {!mini && (
         <>
           <Dust />

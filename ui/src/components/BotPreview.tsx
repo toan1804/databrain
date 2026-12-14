@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { AlertTriangle } from "lucide-react";
 import type { BotPack } from "../lib/botPack";
-import type { BotId, BotMood } from "../lib/botMotion";
-import { BotFigure } from "./BotCharacter";
+import type { BotAct, BotId, BotMood, BotWay, LegMode, Wall } from "../lib/botMotion";
+import { BotFigure, type BotGear } from "./BotCharacter";
 
 const MOODS: [BotMood, string][] = [
   ["idle", "Idle"],
@@ -13,7 +13,49 @@ const MOODS: [BotMood, string][] = [
   ["drag", "Carried"],
 ];
 
-type Move = "" | "chute" | "jet" | "ignite" | "fly" | "fall" | "run" | "hop" | "roll" | "land";
+const ACTS: [BotAct, string][] = [
+  ["yawn", "Yawn"],
+  ["stretch", "Stretch"],
+  ["sneeze", "Sneeze"],
+  ["fly", "Fly"],
+  ["fish", "Fishing"],
+  ["coffee", "Coffee"],
+  ["book", "Reading"],
+  ["juggle", "Juggling"],
+  ["wait", "Long run"],
+  ["boom", "Failed run"],
+  ["dance", "Run worked"],
+  ["lift", "Big result"],
+  ["parcel", "Export done"],
+  ["grumpy", "Grumpy"],
+  ["shy", "Shy"],
+];
+
+type Move = "" | LegMode;
+
+/**
+ * The moves of the other ways home a pack can get, and after a drag: the
+ * way each belongs to and what it draws around the bot (the rope and the
+ * slingshot's band are left out: they reach across the editor area).
+ */
+const TRICKS: { move: LegMode; label: string; way?: BotWay; gear?: BotGear; wall?: Wall }[] = [
+  { move: "swing", label: "Swinging", way: "hook" },
+  { move: "vanish", label: "Teleport out", way: "teleport", gear: "warp" },
+  { move: "appear", label: "Teleport in", way: "teleport", gear: "warp" },
+  { move: "fling", label: "Slingshot", way: "sling" },
+  { move: "skate", label: "Skating", way: "skate", gear: "board" },
+  { move: "dig", label: "Digging", way: "dig", gear: "dirt" },
+  { move: "emerge", label: "Coming up", way: "dig", gear: "dirt" },
+  { move: "glide", label: "Paper plane", way: "plane", gear: "plane" },
+  { move: "balloon", label: "Balloon", way: "balloon", gear: "balloon" },
+  { move: "burst", label: "Pop", way: "balloon", gear: "balloon" },
+  { move: "slide", label: "Belly slide", way: "slide" },
+  { move: "getup", label: "Getting up", way: "slide" },
+  { move: "thrown", label: "Thrown" },
+  { move: "splat", label: "Splat", wall: "right" },
+  { move: "dizzy", label: "Dizzy", gear: "stars" },
+  { move: "hang", label: "Hanging", gear: "hands" },
+];
 
 /** The format, for people making bots (the app has no copy of the docs). */
 export const BOT_PACKS_DOC = "https://github.com/toan1804/databrain/blob/main/docs/BOT_PACKS.md";
@@ -44,18 +86,22 @@ const chip = (on: boolean) =>
 export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotPack; size?: number }) {
   const [mood, setMood] = useState<BotMood>("idle");
   const [move, setMove] = useState<Move>("");
+  /** The act shown, and how many were asked for (a new figure each, so it plays again). */
+  const [act, setAct] = useState<BotAct | null>(null);
+  const [acts, setActs] = useState(0);
   /** Clicks so far (a new figure each, so the hop plays again), and whether one is playing. */
   const [hop, setHop] = useState(0);
   const [hopping, setHopping] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   const figure = useRef<HTMLDivElement>(null);
+  const trick = TRICKS.find((t) => t.move === move);
   // The figure says its move too (packs see their own figure only).
   useEffect(() => {
     const f = figure.current;
     if (!f) return;
     if (move) f.dataset.move = move;
     else delete f.dataset.move;
-  }, [move, kind, pack, hop]);
+  }, [move, kind, pack, hop, acts]);
   // A hop goes up and down and a roll turns: played here, like on the way home.
   useEffect(() => {
     const s = stage.current;
@@ -82,12 +128,26 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
           ref={stage}
           className="bot-dock relative"
           data-move={move || undefined}
+          data-way={trick?.way}
+          data-wall={trick?.wall}
           data-dir="right"
           data-testid="bot-preview"
-          style={{ "--bot-tilt": "20deg", translate: "0 var(--bot-preview-y, 0)" } as CSSProperties}
+          // Lower under a balloon, so it fits in the box.
+          style={{ "--bot-tilt": "20deg", translate: trick?.gear === "balloon" ? "0 30px" : "0 var(--bot-preview-y, 0)" } as CSSProperties}
         >
           <div onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}>
-            <BotFigure key={hop} ref={figure} kind={kind} pack={pack} mood={mood} size={size} className={hopping ? "is-hop" : ""} />
+            <BotFigure
+              key={`${hop}-${acts}`}
+              ref={figure}
+              kind={kind}
+              pack={pack}
+              mood={mood}
+              size={size}
+              className={hopping ? "is-hop" : ""}
+              act={act}
+              label={act === "lift" ? "12,345 rows" : undefined}
+              gear={trick?.gear ? [trick.gear] : undefined}
+            />
           </div>
         </div>
       </div>
@@ -112,6 +172,33 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
         <span className="w-12 text-[11px] text-muted">Moves</span>
         {movesFor(pack).map(([m, label]) => (
           <button key={label} className={chip(move === m)} aria-pressed={move === m} onClick={() => setMove(m)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Tricks">
+        <span className="w-12 text-[11px] text-muted">Tricks</span>
+        {TRICKS.map((t) => (
+          <button key={t.move} className={chip(move === t.move)} aria-pressed={move === t.move} onClick={() => setMove(t.move)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Acts">
+        <span className="w-12 text-[11px] text-muted">Acts</span>
+        <button className={chip(act === null)} aria-pressed={act === null} onClick={() => setAct(null)}>
+          None
+        </button>
+        {ACTS.map(([a, label]) => (
+          <button
+            key={a}
+            className={chip(act === a)}
+            aria-pressed={act === a}
+            onClick={() => {
+              setAct(a);
+              setActs((n) => n + 1);
+            }}
+          >
             {label}
           </button>
         ))}

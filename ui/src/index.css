@@ -918,7 +918,7 @@ textarea,
   transform: scale(0.92, 1.1);
 }
 .bot-dock[data-move="land"] .bot-hopper {
-  animation: bot-land 0.32s ease-out;
+  animation: bot-land 0.48s ease-out;
 }
 .bot-dock[data-move="run"] .bot-hopper {
   animation: bot-bob 0.26s ease-in-out infinite alternate;
@@ -1175,6 +1175,1841 @@ textarea,
   }
 }
 
+/* The other ways home (lib/botMotion.ts BOT_WAYS), and what happens after a
+   drag: `data-move` on `.bot-dock` says which part plays, `data-way` which
+   way it is. --bot-k is how far the part is (0..1), --bot-tilt and
+   --bot-spin how far it leans and turns, --bot-stretch how wide Mochi is.
+   The rope (hook) and the band (slingshot) go from the bot to --ax/--ay. */
+.bot-dock:is([data-move="swing"], [data-move="reel"], [data-move="fling"], [data-move="skate"], [data-move="slide"], [data-move="getup"], [data-move="float"], [data-move="tip"], [data-move="stand"], [data-move="thrown"], [data-move="balloon"]) .bot-figure {
+  rotate: var(--bot-tilt, 0deg);
+}
+.bot-dock:is([data-move="swing"], [data-move="reel"]) .bot-figure {
+  transform-origin: 50% 8%;
+}
+.bot-dock:is([data-move="fling"], [data-move="thrown"]) .bot-figure {
+  transform-origin: 50% 55%;
+}
+.bot-dock:is([data-move="slide"], [data-move="getup"], [data-move="tip"], [data-move="stand"]) .bot-figure {
+  transform-origin: 50% 88%;
+}
+.bot-dock[data-move="balloon"] .bot-figure {
+  transform-origin: 50% -80%;
+}
+/* Faces on the way */
+.bot-dock:is([data-move="swing"], [data-move="fling"], [data-move="skate"], [data-move="slide"], [data-move="balloon"], [data-move="drive"], [data-move="emerge"], [data-move="rise"], [data-move="appear"], [data-move="float"]) .eyes-open,
+.bot-dock:is([data-move="pull"], [data-move="dizzy"], [data-move="splat"], [data-move="dig"], [data-move="sink"]) .eyes-open {
+  opacity: 0;
+}
+.bot-dock:is([data-move="swing"], [data-move="fling"], [data-move="skate"], [data-move="slide"], [data-move="balloon"], [data-move="drive"], [data-move="emerge"], [data-move="rise"], [data-move="appear"], [data-move="float"]) .eyes-happy,
+.bot-dock:is([data-move="pull"], [data-move="dizzy"], [data-move="splat"], [data-move="dig"], [data-move="sink"]) .eyes-closed {
+  opacity: 1;
+}
+.bot-dock:is([data-move="thrown"], [data-move="splat"], [data-move="burst"], [data-move="reel"], [data-move="vanish"], [data-move="dizzy"], [data-move="dig"], [data-move="sink"], [data-move="hang"], [data-move="pull"]) .m-smile {
+  opacity: 0;
+}
+.bot-dock:is([data-move="thrown"], [data-move="splat"], [data-move="burst"], [data-move="reel"], [data-move="vanish"], [data-move="dizzy"], [data-move="dig"], [data-move="sink"]) .m-o,
+.bot-dock:is([data-move="hang"], [data-move="pull"]) .m-worry {
+  opacity: 1;
+}
+
+/* Grappling hook: the rope shoots up to its anchor, yanks the bot off the floor, and it swings into the corner. */
+.bot-line {
+  position: absolute;
+  left: 32px;
+  top: 10px;
+  z-index: -1;
+  width: var(--line-len, 0px);
+  height: 2px;
+  border-radius: 2px;
+  background: repeating-linear-gradient(90deg, #a8a29e 0 5px, #78716c 5px 7px);
+  transform-origin: 0 50%;
+  rotate: var(--line-angle, 0deg);
+  pointer-events: none;
+}
+.bot-dock[data-move="aim"] .bot-line-hook {
+  width: calc(var(--line-len, 0px) * var(--bot-k, 1));
+}
+.bot-dock[data-move="land"] .bot-line {
+  opacity: 0;
+}
+.bot-claw {
+  position: absolute;
+  right: -16px;
+  top: -9px;
+  width: 20px;
+  height: 20px;
+}
+.bot-dock[data-move="aim"] .bot-look {
+  transform: translate(2px, -3px);
+}
+.bot-dock[data-move="reel"] .bot-rig {
+  transform: scale(0.9, 1.12);
+}
+/* Slingshot: a fork where it was let go; it pulls back on the band and is flung, somersaulting. */
+.bot-line-sling {
+  top: 30px;
+  height: 3px;
+  background: #f59e0b;
+  box-shadow: 0 0 0 1px #92400e;
+}
+.bot-dock:is([data-move="fling"], [data-move="land"]) .bot-line-sling {
+  opacity: 0;
+}
+.bot-fork {
+  position: absolute;
+  left: calc(32px + var(--ax, 0px));
+  top: calc(28px + var(--ay, 0px));
+  z-index: -1;
+  width: 30px;
+  translate: -50% 0;
+  pointer-events: none;
+}
+.bot-dock[data-move="fling"] .bot-fork {
+  animation: bot-fade 0.5s ease-in 0.25s forwards;
+}
+.bot-dock[data-move="land"] .bot-fork {
+  opacity: 0;
+}
+.bot-dock[data-move="pull"] .bot-rig {
+  transform: scale(1.1, 0.9);
+}
+/* Teleport: squeezed into a thin beam of pixels, and out again in the corner. */
+.bot-dock[data-move="vanish"] .bot-rig {
+  animation: bot-vanish 0.56s ease-in forwards;
+}
+.bot-dock[data-move="appear"] .bot-rig {
+  animation: bot-vanish 0.56s ease-out reverse both;
+}
+.bot-warp {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.bot-warp b {
+  position: absolute;
+  left: 38%;
+  width: 24%;
+  top: -40%;
+  bottom: 0;
+  border-radius: 9999px;
+  background: linear-gradient(transparent, color-mix(in srgb, var(--accent) 70%, #fff), transparent);
+  opacity: 0;
+  filter: blur(2px);
+}
+.bot-dock:is([data-move="vanish"], [data-move="appear"]) .bot-warp b {
+  animation: bot-beam 0.56s ease-in-out;
+}
+.bot-warp i {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  background: var(--accent);
+  opacity: 0;
+}
+.bot-warp i:nth-child(3n) {
+  background: #f472b6;
+}
+.bot-warp i:nth-child(3n + 1) {
+  background: #67e8f9;
+}
+.bot-dock[data-move="vanish"] .bot-warp i {
+  animation: bot-pixel 0.56s ease-out forwards;
+}
+.bot-dock[data-move="appear"] .bot-warp i {
+  animation: bot-pixel 0.56s ease-in reverse both;
+}
+.bot-warp i:nth-child(2) {
+  --px: -26px;
+  --py: -20px;
+}
+.bot-warp i:nth-child(3) {
+  --px: 24px;
+  --py: -26px;
+}
+.bot-warp i:nth-child(4) {
+  --px: -30px;
+  --py: 8px;
+}
+.bot-warp i:nth-child(5) {
+  --px: 30px;
+  --py: 4px;
+}
+.bot-warp i:nth-child(6) {
+  --px: -12px;
+  --py: -36px;
+}
+.bot-warp i:nth-child(7) {
+  --px: 10px;
+  --py: 26px;
+}
+.bot-warp i:nth-child(8) {
+  --px: -20px;
+  --py: 24px;
+}
+.bot-warp i:nth-child(9) {
+  --px: 18px;
+  --py: -10px;
+}
+.bot-warp i:nth-child(10) {
+  --px: -4px;
+  --py: -30px;
+}
+.bot-warp i:nth-child(11) {
+  --px: 34px;
+  --py: -16px;
+}
+.bot-warp i:nth-child(12) {
+  --px: -34px;
+  --py: -6px;
+}
+.bot-warp i:nth-child(13) {
+  --px: 6px;
+  --py: 34px;
+}
+/* Skateboard: on a board, kicking now and then. */
+.bot-board {
+  position: absolute;
+  left: 2%;
+  bottom: -14%;
+  width: 96%;
+  pointer-events: none;
+}
+.bot-dock:not([data-move="skate"]):not([data-end]) .bot-board {
+  opacity: 0;
+}
+.bot-dock:is([data-move="skate"]) .bot-hopper {
+  transform: translateY(-12%);
+}
+.bot-dock[data-move="skate"] .bot-wheel,
+.bot-dock[data-move="drive"] .bot-wheel {
+  rotate: var(--bot-spin, 0deg);
+}
+.bot-dock[data-move="land"][data-end][data-way="skate"] .bot-board {
+  animation: bot-board-off 0.48s ease-out forwards;
+}
+.bot-dock[data-move="skate"] .brainy-leg-l,
+.bot-dock[data-move="skate"] .dibi-foot-l {
+  animation: bot-kick 0.7s ease-in-out infinite;
+}
+.bot-speed {
+  position: absolute;
+  z-index: -1;
+  top: 30%;
+  right: 100%;
+  width: 60%;
+  height: 50%;
+  pointer-events: none;
+}
+.bot-dock[data-dir="left"] .bot-speed {
+  right: auto;
+  left: 100%;
+  transform: scaleX(-1);
+}
+.bot-speed i {
+  position: absolute;
+  right: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
+  animation: bot-speed 0.3s linear infinite;
+}
+.bot-speed i:nth-child(1) {
+  top: 10%;
+  width: 70%;
+}
+.bot-speed i:nth-child(2) {
+  top: 50%;
+  width: 100%;
+  animation-delay: 0.1s;
+}
+.bot-speed i:nth-child(3) {
+  top: 90%;
+  width: 50%;
+  animation-delay: 0.2s;
+}
+.bot-dock:not(:is([data-move="skate"], [data-move="slide"], [data-move="drive"], [data-move="thrown"])) .bot-speed {
+  opacity: 0;
+}
+.bot-dock[data-move="thrown"] .bot-speed {
+  rotate: var(--line-angle, 0deg);
+}
+/* Digging: down into the floor, a bump of earth crossing it, and up in the corner. */
+.bot-dock:is([data-move="dig"], [data-move="tunnel"], [data-move="emerge"], [data-move="sink"], [data-move="rise"]) .bot-figure {
+  clip-path: inset(-200% -200% 0 -200%);
+}
+.bot-dock:is([data-move="dig"], [data-move="sink"]) .bot-hopper {
+  animation: bot-sink 0.65s ease-in forwards;
+}
+.bot-dock[data-move="tunnel"] .bot-hopper {
+  transform: translateY(110%);
+}
+.bot-dock:is([data-move="emerge"], [data-move="rise"]) .bot-hopper {
+  animation: bot-emerge 0.65s cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+.bot-mound {
+  position: absolute;
+  left: 5%;
+  bottom: 0;
+  width: 90%;
+  opacity: 0;
+  transform-origin: 50% 100%;
+  pointer-events: none;
+}
+.bot-dock[data-move="tunnel"] .bot-mound {
+  opacity: 1;
+  animation: bot-mound 0.32s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="dig"] .bot-mound {
+  opacity: 1;
+  animation: bot-grow-in 0.65s ease-out both;
+}
+.bot-dirt {
+  position: absolute;
+  left: 50%;
+  bottom: 4%;
+  pointer-events: none;
+}
+.bot-dirt i {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: #92400e;
+  opacity: 0;
+}
+.bot-dirt i:nth-child(even) {
+  background: #b45309;
+  width: 4px;
+  height: 4px;
+}
+.bot-dock:is([data-move="dig"], [data-move="tunnel"], [data-move="emerge"]) .bot-dirt i {
+  animation: bot-dirt 0.5s ease-out infinite;
+}
+.bot-dirt i:nth-child(1) {
+  --dx: -26px;
+}
+.bot-dirt i:nth-child(2) {
+  --dx: 22px;
+  animation-delay: 0.05s;
+}
+.bot-dirt i:nth-child(3) {
+  --dx: -14px;
+  animation-delay: 0.1s;
+}
+.bot-dirt i:nth-child(4) {
+  --dx: 30px;
+  animation-delay: 0.15s;
+}
+.bot-dirt i:nth-child(5) {
+  --dx: -32px;
+  animation-delay: 0.2s;
+}
+.bot-dirt i:nth-child(6) {
+  --dx: 10px;
+  animation-delay: 0.25s;
+}
+.bot-dirt i:nth-child(7) {
+  --dx: -6px;
+  animation-delay: 0.3s;
+}
+.bot-dirt i:nth-child(8) {
+  --dx: 18px;
+  animation-delay: 0.35s;
+}
+.bot-dirt i:nth-child(9) {
+  --dx: -20px;
+  animation-delay: 0.4s;
+}
+.bot-dirt i:nth-child(10) {
+  --dx: 26px;
+  animation-delay: 0.45s;
+}
+/* Paper plane: folds up, glides with a loop the loop, unfolds in the corner. */
+.bot-plane {
+  position: absolute;
+  left: -10%;
+  top: 15%;
+  width: 120%;
+  scale: 0;
+  rotate: var(--bot-tilt, 0deg);
+  pointer-events: none;
+}
+.bot-dock[data-move="fold"] .bot-plane {
+  animation: bot-grow-in 0.38s cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+.bot-dock[data-move="glide"] .bot-plane {
+  scale: 1;
+}
+.bot-dock[data-move="unfold"] .bot-plane {
+  animation: bot-grow-in 0.38s ease-in reverse both;
+}
+.bot-dock[data-move="fold"] .bot-rig {
+  animation: bot-fold 0.38s ease-in forwards;
+}
+.bot-dock[data-move="glide"] .bot-rig {
+  transform: scale(0);
+}
+.bot-dock[data-move="unfold"] .bot-rig {
+  animation: bot-fold 0.38s cubic-bezier(0.3, 1.5, 0.5, 1) reverse both;
+}
+/* Balloon: floats down to just above the corner, pops, and the bot drops in. */
+.bot-balloon {
+  position: absolute;
+  left: 22%;
+  bottom: 78%;
+  width: 56%;
+  color: var(--text);
+  transform-origin: 50% 100%;
+  pointer-events: none;
+}
+.bot-dock[data-move="balloon"] .bot-balloon {
+  animation: bot-grow-in 0.4s cubic-bezier(0.3, 1.6, 0.5, 1) both;
+}
+.bot-balloon .bot-pop {
+  opacity: 0;
+}
+.bot-dock[data-move="burst"] .bot-balloon :is(ellipse, path:not(.bot-pop path)) {
+  animation: bot-fade 0.12s forwards;
+}
+.bot-dock[data-move="burst"] .bot-pop {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-pop 0.3s ease-out forwards;
+}
+.bot-dock:is([data-move="fall"], [data-move="land"])[data-way="balloon"] .bot-balloon {
+  opacity: 0;
+}
+/* Belly slide: dives and slides on its belly, then gets up. */
+.bot-dock[data-move="slide"] .brainy-leg-l,
+.bot-dock[data-move="slide"] .brainy-leg-r {
+  rotate: -40deg;
+}
+/* Telekinesis (Brainy): lifts itself home in a glow of waves, its neurons firing. */
+.bot-waves {
+  position: absolute;
+  inset: -10%;
+  pointer-events: none;
+}
+.bot-waves i {
+  position: absolute;
+  inset: 0;
+  border: 2px solid #f0abfc;
+  border-radius: 9999px;
+  box-shadow: 0 0 10px #e879f9;
+  opacity: 0;
+}
+.bot-dock[data-move="float"] .bot-waves i {
+  animation: bot-wave-ring 1.2s ease-out infinite;
+}
+.bot-waves i:nth-child(2) {
+  animation-delay: 0.4s !important;
+}
+.bot-waves i:nth-child(3) {
+  animation-delay: 0.8s !important;
+}
+.bot-dock[data-move="float"] .brainy-neurons path {
+  stroke: #fde047;
+  animation-duration: 0.6s;
+}
+.bot-dock[data-move="float"] .bot-art {
+  filter: drop-shadow(0 0 6px #e879f9);
+}
+/* Portal (Nova): sinks into one under it and rises from another in the corner. */
+.bot-portal {
+  position: absolute;
+  left: -25%;
+  bottom: -12%;
+  width: 150%;
+  pointer-events: none;
+  filter: drop-shadow(0 0 6px #a78bfa);
+}
+.bot-dock[data-move="sink"] .bot-portal {
+  animation: bot-portal 0.7s ease-in-out both;
+}
+.bot-dock[data-move="rise"] .bot-portal {
+  animation: bot-portal 0.7s ease-in-out reverse both;
+}
+.bot-dock:not(:is([data-move="sink"], [data-move="rise"])) .bot-portal {
+  opacity: 0;
+}
+.bot-portal-swirl {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-spin 0.8s linear infinite;
+}
+/* Stretch (Mochi): grows wider until it touches the corner, then the rest of it comes after. */
+.bot-dock:is([data-move="reach"], [data-move="snap"]) .bot-rig {
+  transform: scale(var(--bot-stretch, 1), calc(0.55 + 0.45 / var(--bot-stretch, 1)));
+}
+.bot-dock[data-move="reach"][data-dir="right"] .bot-rig,
+.bot-dock[data-move="snap"][data-dir="left"] .bot-rig {
+  transform-origin: 6% 92%;
+}
+.bot-dock[data-move="reach"][data-dir="left"] .bot-rig,
+.bot-dock[data-move="snap"][data-dir="right"] .bot-rig {
+  transform-origin: 94% 92%;
+}
+.bot-dock:is([data-move="reach"], [data-move="snap"]) .mochi-jelly {
+  animation: none;
+}
+/* Car (Bolt): its body turns into a little car, and its head drives it. */
+.bot-car {
+  position: absolute;
+  left: -12%;
+  bottom: -8%;
+  width: 124%;
+  pointer-events: none;
+}
+.bot-dock[data-move="drive"] .bolt-body {
+  opacity: 0;
+}
+.bot-dock:not([data-move="drive"]):not([data-end]) .bot-car {
+  opacity: 0;
+}
+.bot-dock[data-end]:not([data-move="drive"]) .bot-car {
+  animation: bot-fade 0.2s forwards;
+}
+.bot-dock[data-move="drive"] .bot-car {
+  animation: bot-grow-in 0.25s cubic-bezier(0.3, 1.6, 0.5, 1) both;
+}
+.bot-headlight {
+  animation: bot-pulse 0.6s ease-in-out infinite;
+}
+/* Barrel roll (Dibi): tips over on its side and rolls home like a stack of disks. */
+.bot-barrel {
+  position: absolute;
+  inset: 0;
+  rotate: var(--bot-spin, 0deg);
+  opacity: 0;
+  pointer-events: none;
+}
+.bot-dock[data-move="barrel"] .bot-barrel {
+  opacity: 1;
+}
+.bot-dock[data-move="barrel"] .bot-rig {
+  opacity: 0;
+}
+/* Thrown against an edge: flat as a pancake on it, then it peels off. */
+.bot-dock[data-move="splat"] .bot-rig {
+  animation: bot-splat-bottom 1.2s ease-out both;
+}
+/* Flat right against the edge: the dock stops 12 px from the left and top edges (and the figure sits 4 px inside it). */
+.bot-dock[data-move="splat"][data-wall="left"] .bot-rig {
+  --wx: -16px;
+  transform-origin: 0% 50%;
+  animation-name: bot-splat-side;
+}
+.bot-dock[data-move="splat"][data-wall="right"] .bot-rig {
+  --wx: 4px;
+  transform-origin: 100% 50%;
+  animation-name: bot-splat-side;
+}
+.bot-dock[data-move="splat"][data-wall="top"] .bot-rig {
+  --wy: -16px;
+  transform-origin: 50% 0%;
+  animation-name: bot-splat-top;
+}
+.bot-dock[data-move="splat"][data-wall="bottom"] .bot-rig {
+  --wy: 4px;
+  transform-origin: 50% 100%;
+}
+.bot-dock[data-move="splat"] .bot-floaty {
+  animation: none;
+}
+/* Dizzy after a shake: stars around its head, swaying. */
+.bot-stars {
+  position: absolute;
+  left: 50%;
+  top: 4%;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.bot-dock[data-move="dizzy"] .bot-stars {
+  opacity: 1;
+  animation: bot-orbit 0.9s linear infinite;
+}
+.bot-stars i {
+  position: absolute;
+  font-style: normal;
+  font-size: 11px;
+  line-height: 1;
+  color: #fde047;
+  text-shadow: 0 0 4px #f59e0b;
+  translate: -50% -50%;
+}
+.bot-stars i:nth-child(1) {
+  transform: translate(22px, 0);
+}
+.bot-stars i:nth-child(2) {
+  transform: translate(-11px, 6px);
+  color: #f9a8d4;
+}
+.bot-stars i:nth-child(3) {
+  transform: translate(-11px, -6px);
+}
+.bot-dock[data-move="dizzy"] .bot-rig {
+  animation: bot-woozy 0.9s ease-in-out infinite;
+}
+/* Let go at the top edge: hangs on by its hands and kicks, then lets go. */
+.bot-hands {
+  position: absolute;
+  left: -10%;
+  top: -26%;
+  width: 120%;
+  pointer-events: none;
+}
+.bot-dock[data-move="hang"] .bot-rig {
+  transform-origin: 50% 0;
+  animation: bot-dangle 0.7s ease-in-out infinite;
+}
+.bot-dock[data-move="hang"] .bot-floaty {
+  animation: none;
+}
+.bot-dock[data-move="hang"] .brainy-leg-l,
+.bot-dock[data-move="hang"] .dibi-foot-l {
+  animation: bot-stride 0.18s ease-in-out infinite alternate;
+}
+.bot-dock[data-move="hang"] .brainy-leg-r,
+.bot-dock[data-move="hang"] .dibi-foot-r {
+  animation: bot-stride 0.18s ease-in-out infinite alternate-reverse;
+}
+.bot-dock:not([data-move="hang"]) .bot-hands {
+  opacity: 0;
+}
+
+/* Little acts (`data-act` on the figure). They play inside the button, which
+   stays still: a stable click target. */
+.bot-act {
+  position: absolute;
+  pointer-events: none;
+}
+/* Yawn: eyes shut, mouth wide open. */
+.bot-figure[data-act="yawn"] .eyes-open {
+  opacity: 0;
+}
+.bot-figure[data-act="yawn"] .eyes-closed {
+  opacity: 1;
+}
+.bot-figure[data-act="yawn"] .m-smile {
+  opacity: 0;
+}
+.bot-figure[data-act="yawn"] .m-o {
+  opacity: 1;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-yawn 2.2s ease-in-out both;
+}
+.bot-figure[data-act="yawn"] .bot-rig {
+  animation: bot-yawn-body 2.2s ease-in-out both;
+}
+/* Stretch: up tall, a shiver, and back. */
+.bot-figure[data-act="stretch"] .bot-rig {
+  animation: bot-stretch 2.4s ease-in-out both;
+}
+.bot-figure[data-act="stretch"] .eyes-open {
+  opacity: 0;
+}
+.bot-figure[data-act="stretch"] .eyes-closed {
+  opacity: 1;
+}
+.bot-figure[data-act="stretch"] .bolt-arm-l,
+.bot-figure[data-act="stretch"] .bolt-arm-r {
+  animation: bot-arms-up 2.4s ease-in-out both;
+}
+.bot-figure[data-act="stretch"] .bolt-arm-l {
+  --arm: 120deg;
+}
+.bot-figure[data-act="stretch"] .bolt-arm-r {
+  --arm: -120deg;
+}
+/* Sneeze: back, back… achoo! */
+.bot-figure[data-act="sneeze"] .bot-rig {
+  animation: bot-sneeze 2s ease-in-out both;
+}
+.bot-figure[data-act="sneeze"] .eyes-open {
+  animation: bot-sneeze-eyes 2s steps(1) both;
+}
+.bot-figure[data-act="sneeze"] .eyes-closed {
+  animation: bot-sneeze-eyes 2s steps(1) reverse both;
+}
+.bot-sneeze {
+  left: 70%;
+  top: 40%;
+}
+.bot-sneeze b {
+  position: absolute;
+  left: 6px;
+  top: -22px;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--text);
+  white-space: nowrap;
+  opacity: 0;
+  animation: bot-achoo 2s ease-out both;
+}
+.bot-sneeze i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: #bae6fd;
+  opacity: 0;
+  animation: bot-spray 2s ease-out both;
+}
+.bot-sneeze i:nth-child(2) {
+  --sx: 26px;
+  --sy: -6px;
+}
+.bot-sneeze i:nth-child(3) {
+  --sx: 32px;
+  --sy: 4px;
+}
+.bot-sneeze i:nth-child(4) {
+  --sx: 20px;
+  --sy: 10px;
+}
+.bot-sneeze i:nth-child(5) {
+  --sx: 36px;
+  --sy: -2px;
+}
+.bot-sneeze i:nth-child(6) {
+  --sx: 24px;
+  --sy: -12px;
+}
+.bot-sneeze i:nth-child(7) {
+  --sx: 30px;
+  --sy: 14px;
+}
+/* A fly: it buzzes around, the eyes follow it, and the bot jumps at it (and misses). */
+.bot-fly {
+  left: 40%;
+  top: 30%;
+  width: 22%;
+  animation: bot-fly-path 5.2s ease-in-out both;
+}
+.bot-fly-wing {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: bot-buzz 0.06s linear infinite alternate;
+}
+.bot-fly-wing-2 {
+  animation-direction: alternate-reverse;
+}
+.bot-figure[data-act="fly"] .bot-look {
+  animation: bot-fly-look 5.2s ease-in-out both;
+}
+.bot-figure[data-act="fly"] .bot-hopper {
+  animation: bot-fly-jump 5.2s ease-in-out both;
+}
+/* Fishing off the edge, until something bites. */
+.bot-fish {
+  right: 62%;
+  bottom: 18%;
+  width: 120%;
+  color: var(--text);
+  animation: bot-grow-in 0.4s ease-out both;
+  transform-origin: 100% 50%;
+}
+.bot-bobber {
+  animation: bot-bob-float 1.2s ease-in-out infinite;
+}
+.bot-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bot-ripple 1.2s ease-out infinite;
+}
+.bot-catch {
+  opacity: 0;
+  animation: bot-catch 6.4s ease-out both;
+}
+.bot-fish-line {
+  animation: bot-line-tug 6.4s ease-in-out both;
+  transform-box: fill-box;
+  transform-origin: 50% 0;
+}
+.bot-figure[data-act="fish"] .bot-look {
+  transform: translate(-3px, 2px);
+}
+/* Coffee: a sip now and then, steam rising. */
+.bot-coffee {
+  left: 66%;
+  bottom: 6%;
+  width: 34%;
+  color: var(--text);
+  animation:
+    bot-grow-in 0.3s ease-out both,
+    bot-sip 4.2s ease-in-out both;
+  transform-origin: 20% 80%;
+}
+.bot-steam path {
+  animation: bot-steam 1.6s ease-out infinite;
+}
+.bot-steam path:nth-child(2) {
+  animation-delay: 0.8s;
+}
+.bot-figure[data-act="coffee"] .bot-rig {
+  animation: bot-sip-body 4.2s ease-in-out both;
+}
+/* Reading: a book in front, the eyes going along the lines, a page turning. */
+.bot-book {
+  left: 18%;
+  bottom: 2%;
+  width: 64%;
+  animation: bot-grow-in 0.3s ease-out both;
+}
+.bot-page {
+  transform-box: fill-box;
+  transform-origin: 0% 50%;
+  animation: bot-page 3s ease-in-out 1.4s 2 both;
+}
+.bot-figure[data-act="book"] .bot-look {
+  animation: bot-read 1.5s ease-in-out infinite;
+}
+.bot-figure[data-act="book"] .m-smile {
+  opacity: 0;
+}
+/* Juggling three little databases. */
+.bot-juggle {
+  left: 50%;
+  top: -6%;
+}
+.bot-juggle svg {
+  position: absolute;
+  width: 11px;
+  translate: -50% -50%;
+  animation: bot-juggle 0.9s linear infinite;
+}
+.bot-juggle svg:nth-child(2) {
+  animation-delay: -0.3s;
+}
+.bot-juggle svg:nth-child(3) {
+  animation-delay: -0.6s;
+}
+.bot-figure[data-act="juggle"] .bot-hopper {
+  animation: bot-bob 0.45s ease-in-out infinite alternate;
+}
+.bot-figure[data-act="juggle"] .bot-look {
+  transform: translate(0, -3px);
+}
+/* A long run: a foot tap and a look at the watch. */
+.bot-watch {
+  left: -24%;
+  top: -4%;
+  width: 34%;
+  color: var(--text);
+  animation: bot-grow-in 0.3s cubic-bezier(0.3, 1.6, 0.5, 1) both;
+}
+.bot-watch-hand {
+  transform-origin: 15px 15px;
+  animation: bot-spin 2s steps(12) infinite;
+}
+.bot-figure[data-act="wait"] .bot-rig {
+  animation: bot-tap-foot 0.5s ease-in-out infinite;
+}
+.bot-figure[data-act="wait"] .bot-look {
+  transform: translate(-3px, -2px);
+}
+.bot-figure[data-act="wait"] .brainy-leg-r {
+  animation: bot-tap 0.5s ease-in-out infinite;
+}
+/* A failed run: a cartoon explosion, covered in soot, blinking. */
+.bot-boom {
+  inset: 0;
+}
+.bot-boom b {
+  position: absolute;
+  inset: -20%;
+  border-radius: 9999px;
+  background: radial-gradient(circle, #fff 0 20%, #fde047 35%, #f97316 55%, transparent 70%);
+  opacity: 0;
+  animation: bot-flash 0.5s ease-out both;
+}
+.bot-boom i {
+  position: absolute;
+  left: 50%;
+  top: 30%;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, #52525b 80%, transparent);
+  opacity: 0;
+  animation: bot-smoke 1.8s ease-out 0.2s both;
+}
+.bot-boom i:nth-child(2) {
+  --mx: -18px;
+}
+.bot-boom i:nth-child(3) {
+  --mx: 14px;
+  animation-delay: 0.35s;
+}
+.bot-boom i:nth-child(4) {
+  --mx: -6px;
+  animation-delay: 0.5s;
+}
+.bot-boom i:nth-child(5) {
+  --mx: 22px;
+  animation-delay: 0.65s;
+}
+.bot-boom i:nth-child(6) {
+  --mx: -24px;
+  animation-delay: 0.8s;
+}
+.bot-figure[data-act="boom"] .bot-art {
+  animation: bot-soot 2.6s ease-in both;
+}
+.bot-figure[data-act="boom"] .bot-rig {
+  animation: bot-blast 2.6s ease-out both;
+}
+/* A run that worked: a little dance, notes floating up. */
+.bot-figure[data-act="dance"] .bot-rig {
+  animation: bot-dance 0.6s ease-in-out 4 both;
+}
+.bot-figure[data-act="dance"] .brainy-leg-l,
+.bot-figure[data-act="dance"] .dibi-foot-l {
+  animation: bot-stride 0.3s ease-in-out infinite alternate;
+}
+.bot-figure[data-act="dance"] .bolt-arm-l,
+.bot-figure[data-act="dance"] .bolt-arm-r {
+  animation: bot-wave 0.6s ease-in-out infinite;
+}
+.bot-notes {
+  inset: 0;
+}
+.bot-notes i {
+  position: absolute;
+  top: 10%;
+  left: 80%;
+  font-style: normal;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+  opacity: 0;
+  animation: bot-note 1.2s ease-out infinite;
+}
+.bot-notes i:nth-child(2) {
+  left: 5%;
+  color: #f472b6;
+  animation-delay: 0.4s;
+}
+.bot-notes i:nth-child(3) {
+  left: 60%;
+  top: -5%;
+  color: #fbbf24;
+  animation-delay: 0.8s;
+}
+/* A big result: lifted like a weight, with the row count on it. */
+.bot-lift {
+  left: -30%;
+  width: 160%;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  animation: bot-press 2.8s ease-in-out both;
+}
+.bot-lift svg {
+  width: 100%;
+}
+.bot-lift b {
+  margin-top: -2px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.bot-figure[data-act="lift"] .bot-rig {
+  animation: bot-squat 2.8s ease-in-out both;
+}
+.bot-figure[data-act="lift"] .eyes-open {
+  opacity: 0;
+}
+.bot-figure[data-act="lift"] .eyes-closed {
+  opacity: 1;
+}
+/* An export is done: carries the parcel off and comes back for more. */
+.bot-parcel {
+  left: 52%;
+  bottom: 10%;
+  width: 40%;
+  animation:
+    bot-deliver 3s ease-in-out both,
+    bot-carry 3s ease-in-out both;
+}
+.bot-figure[data-act="parcel"] .bot-hopper {
+  animation: bot-deliver 3s ease-in-out both;
+}
+/* Clicked too often: it turns its back (no face) and huffs. */
+.bot-figure[data-act="grumpy"] :is(.bot-look, .m-smile, .m-o, .m-worry, .bot-cheeks) {
+  animation: bot-back 3.6s steps(1) both;
+}
+.bot-figure[data-act="grumpy"] .bot-rig {
+  animation: bot-turn 3.6s ease-in-out both;
+}
+.bot-hmph {
+  left: -30%;
+  top: -10%;
+}
+.bot-hmph b {
+  display: block;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 800;
+  white-space: nowrap;
+  animation: bot-huff 1.2s ease-out 3 both;
+}
+.bot-hmph i {
+  position: absolute;
+  left: 60px;
+  top: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--muted) 60%, transparent);
+  animation: bot-steam-puff 1.2s ease-out infinite;
+}
+.bot-hmph i:nth-child(3) {
+  left: 50px;
+  animation-delay: 0.4s;
+}
+.bot-hmph i:nth-child(4) {
+  left: 56px;
+  animation-delay: 0.8s;
+}
+/* Mochi is shy: it ducks and blushes while the pointer is close. */
+.bot-figure[data-act="shy"] .bot-rig {
+  transform: scale(1.06, 0.84);
+  transition: transform 0.25s;
+}
+.bot-figure[data-act="shy"] .eyes-open {
+  opacity: 0;
+}
+.bot-figure[data-act="shy"] .eyes-happy {
+  opacity: 1;
+}
+.bot-figure[data-act="shy"] .bot-cheeks {
+  opacity: 1;
+  transform-box: fill-box;
+  transform-origin: center;
+  scale: 1.4;
+}
+.bot-blush {
+  right: -8%;
+  top: 18%;
+  font-size: 9px;
+  font-weight: 800;
+  color: #fb7185;
+  rotate: -15deg;
+}
+
+@keyframes bot-fade {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes bot-grow-in {
+  from {
+    scale: 0;
+  }
+  to {
+    scale: 1;
+  }
+}
+@keyframes bot-vanish {
+  0% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  30% {
+    transform: scale(1.2, 0.8);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0.06, 2.2);
+    opacity: 0;
+  }
+}
+@keyframes bot-beam {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+@keyframes bot-pixel {
+  0% {
+    transform: translate(0, 0) scale(0.6);
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--px, 0), var(--py, -20px)) scale(0.2) rotate(90deg);
+    opacity: 0;
+  }
+}
+@keyframes bot-board-off {
+  to {
+    translate: 20px 4px;
+    rotate: 25deg;
+    opacity: 0;
+  }
+}
+@keyframes bot-kick {
+  0%,
+  60%,
+  100% {
+    transform: rotate(0);
+  }
+  75% {
+    transform: rotate(35deg) translateY(4px);
+  }
+}
+@keyframes bot-speed {
+  from {
+    transform: translateX(10px);
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+  to {
+    transform: translateX(-14px);
+    opacity: 0;
+  }
+}
+@keyframes bot-sink {
+  0% {
+    transform: translateY(0);
+  }
+  25% {
+    transform: translateY(-10%) scale(1.05, 0.95);
+  }
+  35%,
+  45%,
+  55% {
+    transform: translateY(20%) rotate(-6deg);
+  }
+  40%,
+  50% {
+    transform: translateY(30%) rotate(6deg);
+  }
+  100% {
+    transform: translateY(110%);
+  }
+}
+@keyframes bot-emerge {
+  0% {
+    transform: translateY(110%);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+@keyframes bot-mound {
+  from {
+    transform: scale(0.9, 1) translateY(4%);
+  }
+  to {
+    transform: scale(1.06, 1.2) translateY(-2%);
+  }
+}
+@keyframes bot-dirt {
+  0% {
+    transform: translate(0, 0);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--dx, 0), -34px) rotate(180deg);
+    opacity: 0;
+  }
+}
+@keyframes bot-fold {
+  0% {
+    transform: scale(1) rotate(0);
+  }
+  100% {
+    transform: scale(0) rotate(180deg);
+  }
+}
+@keyframes bot-pop {
+  0% {
+    transform: scale(0.6);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+}
+@keyframes bot-wave-ring {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+@keyframes bot-portal {
+  0% {
+    transform: scale(0, 0);
+    opacity: 0;
+  }
+  20%,
+  80% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0, 0);
+    opacity: 0;
+  }
+}
+@keyframes bot-splat-side {
+  0% {
+    transform: scale(1, 1);
+  }
+  6%,
+  60% {
+    transform: translate(var(--wx, 0), var(--wy, 0)) scale(0.35, 1.3);
+  }
+  70% {
+    transform: translate(var(--wx, 0), var(--wy, 0)) scale(0.4, 1.25) rotate(4deg);
+  }
+  85% {
+    transform: scale(1.1, 0.9) rotate(-6deg);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+@keyframes bot-splat-top {
+  0% {
+    transform: scale(1, 1);
+  }
+  6%,
+  60% {
+    transform: translate(var(--wx, 0), var(--wy, 0)) scale(1.35, 0.35);
+  }
+  72% {
+    transform: translate(var(--wx, 0), var(--wy, 0)) scale(1.3, 0.45) rotate(5deg);
+  }
+  86% {
+    transform: scale(0.9, 1.1) rotate(-5deg);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+@keyframes bot-splat-bottom {
+  0% {
+    transform: scale(1, 1);
+  }
+  6%,
+  60% {
+    transform: translate(var(--wx, 0), var(--wy, 0)) scale(1.45, 0.3);
+  }
+  80% {
+    transform: scale(0.85, 1.2);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+@keyframes bot-orbit {
+  from {
+    transform: rotate(0) scaleY(0.45);
+  }
+  to {
+    transform: rotate(360deg) scaleY(0.45);
+  }
+}
+@keyframes bot-woozy {
+  0%,
+  100% {
+    transform: rotate(-9deg) translateX(-4%);
+  }
+  50% {
+    transform: rotate(9deg) translateX(4%);
+  }
+}
+@keyframes bot-yawn {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  30%,
+  70% {
+    transform: scale(2.2, 2.6);
+  }
+}
+@keyframes bot-yawn-body {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  35%,
+  65% {
+    transform: scale(0.96, 1.08) rotate(-3deg);
+  }
+}
+@keyframes bot-stretch {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  30% {
+    transform: scale(0.88, 1.22);
+  }
+  50%,
+  60% {
+    transform: scale(0.86, 1.24) rotate(2deg);
+  }
+  55% {
+    transform: scale(0.86, 1.24) rotate(-2deg);
+  }
+  80% {
+    transform: scale(1.1, 0.9);
+  }
+}
+@keyframes bot-arms-up {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  30%,
+  60% {
+    transform: rotate(var(--arm, -150deg));
+  }
+}
+@keyframes bot-sneeze {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  20% {
+    transform: rotate(-8deg) translateY(-4%);
+  }
+  35% {
+    transform: rotate(-4deg);
+  }
+  55% {
+    transform: rotate(-14deg) translateY(-6%);
+  }
+  62% {
+    transform: rotate(16deg) translateX(6%) scale(1.06, 0.94);
+  }
+  75% {
+    transform: rotate(4deg);
+  }
+}
+@keyframes bot-sneeze-eyes {
+  0%,
+  62% {
+    opacity: 1;
+  }
+  48% {
+    opacity: 0;
+  }
+  80% {
+    opacity: 1;
+  }
+}
+@keyframes bot-achoo {
+  0%,
+  60% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  66% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+  90% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes bot-spray {
+  0%,
+  61% {
+    transform: translate(0, 0);
+    opacity: 0;
+  }
+  64% {
+    opacity: 1;
+  }
+  85%,
+  100% {
+    transform: translate(var(--sx, 20px), var(--sy, 0));
+    opacity: 0;
+  }
+}
+@keyframes bot-fly-path {
+  0% {
+    transform: translate(60px, -40px);
+    opacity: 0;
+  }
+  8% {
+    transform: translate(30px, -30px);
+    opacity: 1;
+  }
+  20% {
+    transform: translate(-34px, -20px);
+  }
+  32% {
+    transform: translate(-20px, 10px);
+  }
+  44% {
+    transform: translate(26px, -4px);
+  }
+  56% {
+    transform: translate(6px, -36px);
+  }
+  68% {
+    transform: translate(-30px, -30px);
+  }
+  78% {
+    transform: translate(0, -34px);
+  }
+  86% {
+    transform: translate(4px, -40px);
+  }
+  100% {
+    transform: translate(-40px, -90px);
+    opacity: 0;
+  }
+}
+@keyframes bot-fly-look {
+  0%,
+  100% {
+    transform: translate(0, 0);
+  }
+  8% {
+    transform: translate(3px, -3px);
+  }
+  20% {
+    transform: translate(-3.5px, -2px);
+  }
+  32% {
+    transform: translate(-3px, 2px);
+  }
+  44% {
+    transform: translate(3.5px, 0);
+  }
+  56% {
+    transform: translate(1px, -3.5px);
+  }
+  68% {
+    transform: translate(-3px, -3px);
+  }
+  78%,
+  92% {
+    transform: translate(0, -3.5px);
+  }
+}
+@keyframes bot-fly-jump {
+  0%,
+  76%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  80% {
+    transform: translateY(0) scale(1.15, 0.85);
+  }
+  86% {
+    transform: translateY(-40%) scale(0.9, 1.12);
+  }
+  94% {
+    transform: translateY(0) scale(1.12, 0.9);
+  }
+}
+@keyframes bot-buzz {
+  from {
+    transform: rotate(-25deg);
+  }
+  to {
+    transform: rotate(25deg);
+  }
+}
+@keyframes bot-bob-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(2px);
+  }
+}
+@keyframes bot-ripple {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.8;
+  }
+  100% {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+@keyframes bot-catch {
+  0%,
+  74% {
+    transform: translate(0, 0) rotate(0);
+    opacity: 0;
+  }
+  78% {
+    transform: translate(0, -10px) rotate(-30deg);
+    opacity: 1;
+  }
+  88% {
+    transform: translate(20px, -40px) rotate(-120deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(40px, -10px) rotate(-200deg);
+    opacity: 0;
+  }
+}
+@keyframes bot-line-tug {
+  0%,
+  70% {
+    transform: scaleY(1);
+  }
+  74% {
+    transform: scaleY(1.15);
+  }
+  80%,
+  100% {
+    transform: scaleY(0.6);
+  }
+}
+@keyframes bot-sip {
+  0%,
+  20%,
+  40%,
+  60%,
+  80%,
+  100% {
+    transform: rotate(0) translate(0, 0);
+  }
+  28%,
+  32%,
+  68%,
+  72% {
+    transform: rotate(-35deg) translate(-12px, -8px);
+  }
+}
+@keyframes bot-sip-body {
+  0%,
+  20%,
+  40%,
+  60%,
+  80%,
+  100% {
+    transform: rotate(0);
+  }
+  28%,
+  32%,
+  68%,
+  72% {
+    transform: rotate(-6deg);
+  }
+}
+@keyframes bot-steam {
+  0% {
+    transform: translateY(4px);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-8px);
+    opacity: 0;
+  }
+}
+@keyframes bot-page {
+  0%,
+  100% {
+    transform: scaleX(1);
+  }
+  50% {
+    transform: scaleX(-1);
+  }
+}
+@keyframes bot-read {
+  0% {
+    transform: translate(-3px, 2.5px);
+  }
+  80% {
+    transform: translate(3px, 2.5px);
+  }
+  100% {
+    transform: translate(-3px, 3px);
+  }
+}
+@keyframes bot-juggle {
+  0% {
+    transform: translate(-16px, 4px);
+  }
+  25% {
+    transform: translate(-8px, -24px);
+  }
+  50% {
+    transform: translate(16px, 4px);
+  }
+  75% {
+    transform: translate(0, -8px);
+  }
+  100% {
+    transform: translate(-16px, 4px);
+  }
+}
+@keyframes bot-tap-foot {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  50% {
+    transform: rotate(-3deg) translateY(-2%);
+  }
+}
+@keyframes bot-flash {
+  0% {
+    transform: scale(0.2);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+}
+@keyframes bot-smoke {
+  0% {
+    transform: translate(-50%, 0) scale(0.4);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(calc(-50% + var(--mx, 0px)), -44px) scale(2);
+    opacity: 0;
+  }
+}
+@keyframes bot-soot {
+  0%,
+  10% {
+    filter: brightness(0.25) saturate(0.2);
+  }
+  70% {
+    filter: brightness(0.35) saturate(0.3);
+  }
+  100% {
+    filter: none;
+  }
+}
+@keyframes bot-blast {
+  0% {
+    transform: scale(1);
+  }
+  8% {
+    transform: scale(1.25, 0.8) translateY(6%);
+  }
+  18% {
+    transform: scale(0.95, 1.1) translateY(-14%);
+  }
+  30% {
+    transform: scale(1);
+  }
+  40%,
+  60% {
+    transform: rotate(-3deg);
+  }
+  50% {
+    transform: rotate(3deg);
+  }
+}
+@keyframes bot-dance {
+  0%,
+  100% {
+    transform: rotate(0) translateY(0);
+  }
+  25% {
+    transform: rotate(-12deg) translateY(-8%);
+  }
+  50% {
+    transform: rotate(0) translateY(0) scale(1.05, 0.95);
+  }
+  75% {
+    transform: rotate(12deg) translateY(-8%);
+  }
+}
+@keyframes bot-note {
+  0% {
+    transform: translate(0, 0) rotate(-10deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(6px, -26px) rotate(15deg);
+    opacity: 0;
+  }
+}
+@keyframes bot-press {
+  0% {
+    transform: translateY(70%);
+    opacity: 0;
+  }
+  10%,
+  30% {
+    transform: translateY(70%);
+    opacity: 1;
+  }
+  45% {
+    transform: translateY(-40%);
+  }
+  50%,
+  60% {
+    transform: translateY(-36%) rotate(-3deg);
+  }
+  55%,
+  65% {
+    transform: translateY(-38%) rotate(3deg);
+  }
+  80% {
+    transform: translateY(-40%);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(70%);
+    opacity: 0;
+  }
+}
+@keyframes bot-squat {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  20%,
+  32% {
+    transform: scale(1.12, 0.86);
+  }
+  45%,
+  80% {
+    transform: scale(0.96, 1.06);
+  }
+  52%,
+  58%,
+  64%,
+  70% {
+    transform: scale(0.96, 1.06) translateX(-2%);
+  }
+}
+@keyframes bot-carry {
+  0%,
+  40% {
+    opacity: 1;
+  }
+  45%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes bot-deliver {
+  0% {
+    transform: translateX(0);
+  }
+  38% {
+    transform: translateX(96px);
+  }
+  55% {
+    transform: translateX(96px) scaleX(-1);
+  }
+  90% {
+    transform: translateX(0) scaleX(-1);
+  }
+  91%,
+  100% {
+    transform: translateX(0);
+  }
+}
+@keyframes bot-back {
+  0%,
+  82% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+@keyframes bot-turn {
+  0% {
+    transform: scaleX(1);
+  }
+  8% {
+    transform: scaleX(0.1);
+  }
+  14%,
+  78% {
+    transform: scaleX(-1);
+  }
+  20%,
+  40%,
+  60% {
+    transform: scaleX(-1) translateY(-4%);
+  }
+  82% {
+    transform: scaleX(0.1);
+  }
+  90%,
+  100% {
+    transform: scaleX(1);
+  }
+}
+@keyframes bot-huff {
+  0% {
+    transform: translateY(4px) scale(0.7);
+    opacity: 0;
+  }
+  25%,
+  75% {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-6px);
+    opacity: 0;
+  }
+}
+@keyframes bot-steam-puff {
+  0% {
+    transform: translate(0, 0) scale(0.5);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(6px, -16px) scale(1.4);
+    opacity: 0;
+  }
+}
+
 /* The tip next to the bot */
 .bot-peek {
   transform-origin: bottom right;
@@ -1377,10 +3212,16 @@ textarea,
 }
 @keyframes bot-land {
   0% {
-    transform: scale(1.18, 0.78);
+    transform: scale(1.22, 0.74);
   }
-  55% {
-    transform: scale(0.94, 1.08);
+  30% {
+    transform: scale(0.9, 1.12);
+  }
+  52% {
+    transform: scale(1.08, 0.93);
+  }
+  72% {
+    transform: scale(0.97, 1.03);
   }
   100% {
     transform: scale(1, 1);

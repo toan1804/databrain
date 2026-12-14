@@ -5,7 +5,7 @@ import { Plus, Shuffle, Trash2 } from "lucide-react";
 import { kbd } from "../lib/platform";
 import { BUILTIN_SNIPPETS, snippetPreview, type Snippet } from "../lib/snippets";
 import { useStore } from "../store";
-import { BOT_KINDS, BOT_NAMES, type BotChoice, type BotEffect } from "../lib/botMotion";
+import { BOT_KINDS, BOT_NAMES, BOT_WAYS, WAY_NAMES, type BotChoice, type BotEffect, type WayChoice } from "../lib/botMotion";
 import { packKind, type BotPack } from "../lib/botPack";
 import { BotFigure } from "./BotCharacter";
 import { BotPackList } from "./BotPacks";
@@ -122,9 +122,27 @@ export function EditorSettings() {
           <option value="ripple">Ripple</option>
           <option value="none">Nothing</option>
         </select>
+        <label htmlFor="bot-way" className="text-muted">
+          Way home
+        </label>
+        <select id="bot-way" className="field h-7 w-56 py-0" value={botLook.way} onChange={(e) => setBotLook({ way: e.target.value as WayChoice })}>
+          <option value="random">A different one each time</option>
+          {BOT_WAYS.map((w) => (
+            <option key={w} value={w}>
+              {WAY_NAMES[w]}
+            </option>
+          ))}
+        </select>
       </div>
+      <p className="text-[11.5px] text-muted">
+        A way that doesn't fit where you let go (a balloon from the floor, another character's own way) falls back to the parachute, the jets or a run.
+      </p>
       <label className="flex items-center gap-2 text-[12px]">
         <input type="checkbox" checked={botLook.tips} onChange={(e) => setBotLook({ tips: e.target.checked })} /> Say so in a bubble when a run fails
+      </label>
+      <label className="flex items-center gap-2 text-[12px]">
+        <input type="checkbox" checked={botLook.tricks} onChange={(e) => setBotLook({ tricks: e.target.checked })} /> Tricks: little acts while idle, and
+        reactions to runs, exports, shakes and throws
       </label>
 
       <h3 className="pt-3 text-[13px] font-medium">Inline AI completion</h3>
