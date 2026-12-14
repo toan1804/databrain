@@ -8,8 +8,8 @@ const { useAi } = await import("../aiStore");
 const { SessionBot, SLEEP_AFTER_MS } = await import("./SessionBot");
 const { BOT_KINDS, DEFAULT_BOT_LOOK, HEAVY_ROWS, IDLE_ACTS, WAIT_AFTER_MS } = await import("../lib/botMotion");
 const { cueBot } = await import("../lib/botCue");
-/** The tests of one way home pick it (the default is a different one each time). */
-const LOOK = { ...DEFAULT_BOT_LOOK, way: "classic" as const };
+/** The tests pick one character and one way home (the defaults are a different one each time, and each character moves its own way). */
+const LOOK = { ...DEFAULT_BOT_LOOK, character: "brainy" as const, way: "classic" as const };
 const { checkPack } = await import("../lib/botPack");
 const { BotFigure } = await import("./BotCharacter");
 
