@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { AlertTriangle } from "lucide-react";
 import type { BotPack } from "../lib/botPack";
-import type { BotId, BotMood } from "../lib/botMotion";
+import type { BotAct, BotId, BotMood } from "../lib/botMotion";
 import { BotFigure } from "./BotCharacter";
 
 const MOODS: [BotMood, string][] = [
@@ -11,6 +11,24 @@ const MOODS: [BotMood, string][] = [
   ["happy", "Happy"],
   ["sleep", "Sleepy"],
   ["drag", "Carried"],
+];
+
+const ACTS: [BotAct, string][] = [
+  ["yawn", "Yawn"],
+  ["stretch", "Stretch"],
+  ["sneeze", "Sneeze"],
+  ["fly", "Fly"],
+  ["fish", "Fishing"],
+  ["coffee", "Coffee"],
+  ["book", "Reading"],
+  ["juggle", "Juggling"],
+  ["wait", "Long run"],
+  ["boom", "Failed run"],
+  ["dance", "Run worked"],
+  ["lift", "Big result"],
+  ["parcel", "Export done"],
+  ["grumpy", "Grumpy"],
+  ["shy", "Shy"],
 ];
 
 type Move = "" | "chute" | "jet" | "ignite" | "fly" | "fall" | "run" | "hop" | "roll" | "land";
@@ -44,6 +62,9 @@ const chip = (on: boolean) =>
 export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotPack; size?: number }) {
   const [mood, setMood] = useState<BotMood>("idle");
   const [move, setMove] = useState<Move>("");
+  /** The act shown, and how many were asked for (a new figure each, so it plays again). */
+  const [act, setAct] = useState<BotAct | null>(null);
+  const [acts, setActs] = useState(0);
   /** Clicks so far (a new figure each, so the hop plays again), and whether one is playing. */
   const [hop, setHop] = useState(0);
   const [hopping, setHopping] = useState(false);
@@ -55,7 +76,7 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
     if (!f) return;
     if (move) f.dataset.move = move;
     else delete f.dataset.move;
-  }, [move, kind, pack, hop]);
+  }, [move, kind, pack, hop, acts]);
   // A hop goes up and down and a roll turns: played here, like on the way home.
   useEffect(() => {
     const s = stage.current;
@@ -87,7 +108,17 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
           style={{ "--bot-tilt": "20deg", translate: "0 var(--bot-preview-y, 0)" } as CSSProperties}
         >
           <div onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}>
-            <BotFigure key={hop} ref={figure} kind={kind} pack={pack} mood={mood} size={size} className={hopping ? "is-hop" : ""} />
+            <BotFigure
+              key={`${hop}-${acts}`}
+              ref={figure}
+              kind={kind}
+              pack={pack}
+              mood={mood}
+              size={size}
+              className={hopping ? "is-hop" : ""}
+              act={act}
+              label={act === "lift" ? "12,345 rows" : undefined}
+            />
           </div>
         </div>
       </div>
@@ -112,6 +143,25 @@ export function BotPreview({ kind, pack, size = 96 }: { kind: BotId; pack?: BotP
         <span className="w-12 text-[11px] text-muted">Moves</span>
         {movesFor(pack).map(([m, label]) => (
           <button key={label} className={chip(move === m)} aria-pressed={move === m} onClick={() => setMove(m)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Acts">
+        <span className="w-12 text-[11px] text-muted">Acts</span>
+        <button className={chip(act === null)} aria-pressed={act === null} onClick={() => setAct(null)}>
+          None
+        </button>
+        {ACTS.map(([a, label]) => (
+          <button
+            key={a}
+            className={chip(act === a)}
+            aria-pressed={act === a}
+            onClick={() => {
+              setAct(a);
+              setActs((n) => n + 1);
+            }}
+          >
             {label}
           </button>
         ))}

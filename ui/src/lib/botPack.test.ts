@@ -176,10 +176,22 @@ describe("scopeCss: what a stylesheet can't have", () => {
     }
   });
 
-  it("takes :scope only in front, with the figure's mood or move", () => {
+  it("takes :scope only in front, with the figure's mood, move or act", () => {
     expect(scopeCss(`:scope.is-think.is-hop .a { opacity: 0 }`, SCOPE, P).css).toBe(`${SCOPE}.is-think.is-hop .bot-custom > svg .a { opacity: 0 }`);
     expect(scopeCss(`:scope[data-move] .a { opacity: 0 }`, SCOPE, P).css).toBe(`${SCOPE}[data-move] .bot-custom > svg .a { opacity: 0 }`);
-    for (const bad of [`:scope .a :scope { opacity: 0 }`, `:scope[data-move="x" i] .a { opacity: 0 }`, `:scope:hover .a { opacity: 0 }`, `:scope { opacity: 0 }`, `.a :scope .b { opacity: 0 }`]) {
+    expect(scopeCss(`:scope[data-act="yawn"] .a { opacity: 0 }`, SCOPE, P).css).toBe(`${SCOPE}[data-act="yawn"] .bot-custom > svg .a { opacity: 0 }`);
+    expect(scopeCss(`:scope.is-idle[data-act=fish] .a { opacity: 0 }`, SCOPE, P).css).toBe(`${SCOPE}.is-idle[data-act=fish] .bot-custom > svg .a { opacity: 0 }`);
+    for (const bad of [
+      `:scope .a :scope { opacity: 0 }`,
+      `:scope[data-move="x" i] .a { opacity: 0 }`,
+      `:scope[data-act="x" i] .a { opacity: 0 }`,
+      `:scope[data-act^="y"] .a { opacity: 0 }`,
+      `:scope[data-kind="x"] .a { opacity: 0 }`,
+      `:scope[data-act="a b"] .a { opacity: 0 }`,
+      `:scope:hover .a { opacity: 0 }`,
+      `:scope { opacity: 0 }`,
+      `.a :scope .b { opacity: 0 }`,
+    ]) {
       expect(scopeCss(bad, SCOPE, P).css, bad).toBe("");
     }
   });

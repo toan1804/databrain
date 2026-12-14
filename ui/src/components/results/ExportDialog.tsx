@@ -6,6 +6,7 @@ import { ExportCard } from "../ExportCard";
 import { api, toError } from "../../lib/api";
 import type { ExportFormat, ResultInfo, ViewSpec } from "../../lib/types";
 import { emptyView, formatCount } from "../../lib/util";
+import { cueBot } from "../../lib/botCue";
 import { useStore } from "../../store";
 import { Modal } from "../ui";
 
@@ -89,6 +90,7 @@ export function ExportDialog({
     try {
       const n = await api.exportResult(info.id, useView ? view : emptyView(), options, path);
       toast(`Exported ${formatCount(n)} rows to ${path.split(/[\\/]/).pop()}`, "success");
+      cueBot("export");
       onClose();
     } catch (e) {
       toast(toError(e).message, "error");

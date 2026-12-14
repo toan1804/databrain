@@ -62,7 +62,9 @@ The CSS animates the drawing only. Every rule picks elements inside the pack's o
 :scope[data-move="run"] .paw { animation: step .25s infinite alternate; }
 ```
 
-The moods are `is-idle`, `is-think`, `is-alert`, `is-happy`, `is-sleep`, `is-drag` and `is-hop` (just clicked). The moves (`data-move`) are `chute`, `jet`, `ignite`, `fly`, `land`, `fall`, `run`, `hop` and `roll`.
+The moods are `is-idle`, `is-think`, `is-alert`, `is-happy`, `is-sleep`, `is-drag` and `is-hop` (just clicked). The moves (`data-move`) of the classic way home are `chute`, `jet`, `ignite`, `fly`, `land`, `fall`, `run`, `hop` and `roll`. The other ways home add `aim`, `reel` and `swing` (grappling hook), `vanish` and `appear` (teleport), `pull` and `fling` (slingshot), `skate`, `dig`, `tunnel` and `emerge`, `fold`, `glide` and `unfold` (paper plane), `balloon` and `burst`, and `slide` and `getup`; after a drag there are `thrown`, `splat`, `dizzy` and `hang`. DataBrain draws what those ways need (the rope, the board, the plane) around any bot, packs included. Telekinesis, the portal, the stretch, the car and the barrel roll belong to the built-in characters and aren't picked for a pack.
+
+The acts (`data-act`) are little scenes: while idle `yawn`, `stretch`, `sneeze`, `fly`, `fish`, `coffee`, `book` and `juggle`, and as reactions `wait` (a long run), `boom` (a failed run), `dance` (it worked), `lift` (a big result), `parcel` (an export finished), `grumpy` (clicked too often) and `shy`. DataBrain draws their props; a pack can move its own drawing along, for example `:scope[data-act="dance"] .tail { animation: wag .3s infinite; }`.
 
 What the CSS can use:
 
@@ -78,7 +80,7 @@ What the CSS can use:
   - `:not(.one-class)`;
   - `[attr]`, or `[attr=value]` with `=`, `~=`, `|=`, `^=`, `$=` or `*=`, without quotes.
 
-  `:is()`, `:where()`, `:has()`, `:root` and `:hover` are not allowed: the drawing takes no pointer events, so `:hover` would never match. Quotes are allowed only in `:scope[data-move="…"]`.
+  `:is()`, `:where()`, `:has()`, `:root` and `:hover` are not allowed: the drawing takes no pointer events, so `:hover` would never match. Quotes are allowed only in `:scope[data-move="…"]` and `:scope[data-act="…"]`.
 - **Properties:**
   - transforms (`transform`, `transform-origin`, `transform-box`, `translate`, `rotate`, `scale`);
   - `opacity`, `visibility`, `display`;

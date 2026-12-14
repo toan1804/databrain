@@ -284,6 +284,26 @@ describe("BotPreview", () => {
     expect(fig().dataset.move).toBeUndefined();
   });
 
+  it("plays each act with its props, again on each click, keeping the move", () => {
+    const pack = checkPack(EXAMPLE).pack;
+    render(<BotPreview kind="custom:whiskers" pack={pack} />);
+    const stage = screen.getByTestId("bot-preview");
+    const fig = () => stage.querySelector(".bot-figure") as HTMLElement;
+    const acts = screen.getByRole("group", { name: "Acts" });
+    fireEvent.click(within(screen.getByRole("group", { name: "Way home" })).getByRole("button", { name: "Run" }));
+    fireEvent.click(within(acts).getByRole("button", { name: "Fishing" }));
+    expect(fig().dataset.act).toBe("fish");
+    expect(fig().querySelector(".bot-fish")).toBeTruthy();
+    expect(fig().dataset.move).toBe("run");
+    const first = fig();
+    fireEvent.click(within(acts).getByRole("button", { name: "Fishing" }));
+    expect(fig()).not.toBe(first); // a new figure: it plays from the start
+    fireEvent.click(within(acts).getByRole("button", { name: "Big result" }));
+    expect(fig().querySelector(".bot-lift")).toHaveTextContent("12,345 rows");
+    fireEvent.click(within(acts).getByRole("button", { name: "None" }));
+    expect(fig().dataset.act).toBeUndefined();
+  });
+
   it("plays a click once, keeping the move on the new figure", () => {
     const pack = checkPack(EXAMPLE).pack;
     render(<BotPreview kind="custom:whiskers" pack={pack} />);

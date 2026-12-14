@@ -5,6 +5,7 @@ import { useStore } from "./store";
 import { formatCount, uid } from "./lib/util";
 import { useActivity } from "./activityStore";
 import { registerTabUser } from "./tabUsers";
+import { cueBot } from "./lib/botCue";
 
 /**
  * Full exports ("All rows of the query") run in the background: the query
@@ -93,6 +94,7 @@ export const useExports = create<ExportsState>((set, get) => {
             return;
           }
           patch(id, { status: "done", rows, finished: Date.now(), stopping: false });
+          cueBot("export");
           setTimeout(() => {
             if (get().items.find((x) => x.id === id)?.status === "done") get().dismiss(id);
           }, DONE_VISIBLE_MS);

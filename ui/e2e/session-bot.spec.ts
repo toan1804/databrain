@@ -55,12 +55,18 @@ test("the session bot shows the tab's brief after a burst, and hands a question 
   expect(sent.connection_id).toBe("conn-shop");
 });
 
-async function openWithBot(page: Page, character: string) {
+/** The bot as `character`, coming home the classic way (or `look.way`), without tricks unless asked. */
+async function openWithBot(page: Page, character: string, look: { way?: string; tricks?: boolean } = {}) {
   await openApp(
     page,
     backend({
       load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
-      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character, effect: "sparkles", tips: true } },
+      get_settings: {
+        active_tab: "tab-1",
+        update_check: false,
+        session_bot: true,
+        session_bot_look: { character, effect: "sparkles", tips: true, way: "classic", tricks: false, ...look },
+      },
       session_brief: { ...BRIEF, last_failure: null },
     }),
   );
@@ -118,6 +124,40 @@ test("the session bot flies back on the jets under it from far along the floor",
   const back = (await bot.boundingBox())!;
   expect(Math.abs(back.x - home.x)).toBeLessThan(1);
   expect(Math.abs(back.y - home.y)).toBeLessThan(1);
+});
+
+test("the session bot can come home as a paper plane, chosen in its settings", async ({ page }) => {
+  const { bot, dock, home } = await openWithBot(page, "brainy", { way: "plane" });
+  await dragBy(page, home, -400, -280);
+  await page.mouse.up();
+  await expect(dock).toHaveAttribute("data-way", "plane");
+  await expect(dock).toHaveAttribute("data-move", "glide");
+  await expect(bot.locator(".bot-plane")).toBeVisible();
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: "test-results/session-bot-plane.png" });
+  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 6000 });
+  await expect(bot.locator(".bot-plane")).toHaveCount(0);
+  const back = (await bot.boundingBox())!;
+  expect(Math.abs(back.x - home.x)).toBeLessThan(1);
+  expect(Math.abs(back.y - home.y)).toBeLessThan(1);
+});
+
+test("thrown hard, the session bot goes splat against the edge, then comes home", async ({ page }) => {
+  const { bot, dock, home } = await openWithBot(page, "mochi", { tricks: true });
+  await page.mouse.move(home.x + home.width / 2, home.y + home.height / 2);
+  await page.mouse.down();
+  // A flick: let go while still moving fast.
+  await page.mouse.move(home.x + home.width / 2 - 300, home.y + home.height / 2 - 40, { steps: 5 });
+  await page.mouse.up();
+  await expect(dock).toHaveAttribute("data-move", "splat");
+  await expect(dock).toHaveAttribute("data-wall", "left");
+  await page.screenshot({ path: "test-results/session-bot-splat.png" });
+  const flat = (await bot.boundingBox())!;
+  const area = (await dock.evaluate((d) => d.parentElement!.getBoundingClientRect().left))!;
+  expect(flat.x - area).toBeLessThan(20); // against the left edge of the editor area
+  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 8000 });
+  const back = (await bot.boundingBox())!;
+  expect(Math.abs(back.x - home.x)).toBeLessThan(1);
 });
 
 /** The colors of a screenshot (an 8-bit RGB or RGBA PNG, as Playwright takes them): [r, g, b] per pixel. */
@@ -245,7 +285,7 @@ test("a bot pack that rolls turns its whole drawing on the way home", async ({ p
     page,
     backend({
       load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
-      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "custom:whiskers", effect: "none", tips: false }, session_bot_packs: [pack] },
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "custom:whiskers", effect: "none", tips: false, way: "classic", tricks: false }, session_bot_packs: [pack] },
       session_brief: { ...BRIEF, last_failure: null },
     }),
   );
