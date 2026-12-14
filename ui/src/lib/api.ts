@@ -443,8 +443,8 @@ export const api = {
   listParamSets: () => call<ParamSet[]>("list_param_sets"),
   saveParamSet: (set: ParamSet) => call<ParamSet>("save_param_set", { set }),
   deleteParamSet: (id: string) => call<void>("delete_param_set", { id }),
-  /** Run again the steps that did not succeed last time, and what follows them. */
-  resumeJob: (id: string) => call<JobRun>("resume_job", { id }),
+  /** Run again the steps that did not succeed last time (or in the run `runId`, with its values), and what follows them. */
+  resumeJob: (id: string, runId?: number) => call<JobRun>("resume_job", { id, runId: runId ?? null }),
   cancelJob: (id: string) => call<boolean>("cancel_job", { id }),
   /** A desktop notification that a run ended (sent while the window isn't focused). */
   /** `run`: the job run a click on the notification opens (macOS). */

@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Fixed
+
+- **A failed job run could only be resumed while it was the newest:** a daily run that failed five days ago and was followed by runs for later days was resumed for today, or not at all. An earlier run that failed or was stopped now has a Resume button in the job's Runs: it runs that run's failed steps and the steps after them again for its own `:run_date` (and its other values), and runs the steps before them again too when their outputs are from a later day.
+
 ## 0.5.9 - 2026-12-14
 
 ### Added

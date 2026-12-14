@@ -113,3 +113,58 @@ describe("a run asked for by its notification", () => {
     expect(screen.queryByText("disk full")).not.toBeInTheDocument();
   });
 });
+
+describe("resuming an earlier run", () => {
+  const day = (d: string) => ({ run_date: { value: d, raw: false } });
+  const runs = [
+    { id: 9, job_id: "j1", trigger: "schedule", started_at: 2_000, finished_at: 3_000, status: "success", nodes: [{ node_id: "n1", name: "sales", status: "success" }], params: day("2026-12-14") },
+    {
+      id: 7,
+      job_id: "j1",
+      trigger: "schedule",
+      started_at: 1_000,
+      finished_at: 1_500,
+      status: "error",
+      error: "disk full",
+      nodes: [{ node_id: "n1", name: "sales", status: "error", error: "disk full" }],
+      params: day("2026-12-09"),
+    },
+  ];
+  beforeEach(() => {
+    vi.spyOn(api, "jobRuns").mockResolvedValue(runs as never);
+    vi.spyOn(api, "sqlParameters").mockResolvedValue([]);
+    vi.spyOn(api, "checkJobCron").mockImplementation(async (c) => cronProblem(c));
+    vi.spyOn(api, "checkJobTimeZone").mockImplementation(async (z) => timeZoneProblem(z));
+    vi.spyOn(api, "jobTimeZones").mockResolvedValue(["UTC"]);
+    useStore.setState({ paramSets: [], loadParamSets: async () => {} } as never);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("a failed run for an earlier day is resumed for that day; one that worked has no Resume", async () => {
+    const onResume = vi.fn();
+    render(<JobPanel job={job("select 1")} canResume={false} onResume={onResume} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    await waitFor(() => expect(screen.getByText("Succeeded")).toBeInTheDocument(), { timeout: 2000 });
+    expect(screen.queryByRole("button", { name: /Resume/ })).toBeNull();
+    fireEvent.click(screen.getByRole("list", { name: "Earlier runs" }).querySelectorAll("button")[1]);
+    const resume = await screen.findByRole("button", { name: /Resume/ });
+    expect(resume).toHaveAttribute("title", expect.stringContaining("for 2026-12-09"));
+    fireEvent.click(resume);
+    expect(onResume).toHaveBeenCalledWith(7);
+  });
+
+  it("not while the job runs", async () => {
+    render(<JobPanel job={job("select 1")} canResume={false} running onResume={() => {}} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    await waitFor(() => expect(screen.getByText("Succeeded")).toBeInTheDocument(), { timeout: 2000 });
+    fireEvent.click(screen.getByRole("list", { name: "Earlier runs" }).querySelectorAll("button")[1]);
+    await screen.findByText("Failed");
+    expect(screen.queryByRole("button", { name: /Resume/ })).toBeNull();
+  });
+
+  it("the newest run's Resume resumes the newest", async () => {
+    vi.spyOn(api, "jobRuns").mockResolvedValue([runs[1]] as never);
+    const onResume = vi.fn();
+    render(<JobPanel job={job("select 1")} canResume onResume={onResume} onRunWith={() => {}} onChange={() => {}} onSelect={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Resume/ }, { timeout: 2000 }));
+    expect(onResume).toHaveBeenCalledWith(undefined);
+  });
+});

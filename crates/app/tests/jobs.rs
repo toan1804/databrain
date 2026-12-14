@@ -1945,7 +1945,7 @@ async fn job_steps_get_parameter_values() {
         let bad = RunParams { set: None, values: [("n".to_string(), v("oops"))].into() };
         api::run_job_with(&st, &job.id, None, Some(bad)).unwrap();
         assert_eq!(finished(&st, &job.id).await.status, "error");
-        api::resume_job(&st, &job.id).unwrap();
+        api::resume_job(&st, &job.id, None).unwrap();
         let resumed = finished(&st, &job.id).await;
         assert_eq!((resumed.trigger.as_str(), resumed.status.as_str(), resumed.params["n"].value.as_str()), ("resume", "error", "oops"), "{resumed:?}");
 
@@ -2427,9 +2427,28 @@ async fn runs_are_for_their_date() {
         // A run for an earlier day that fails: Resume is for that day too.
         api::run_job_with(&st, &job.id, None, Some(for_date("2026-11-10"))).unwrap();
         assert_eq!(finished(&st, &job.id).await.status, "error");
-        api::resume_job(&st, &job.id).unwrap();
+        api::resume_job(&st, &job.id, None).unwrap();
         let resumed = finished(&st, &job.id).await;
         assert_eq!((resumed.trigger.as_str(), resumed.params["run_date"].value.as_str()), ("resume", "2026-11-10"), "{resumed:?}");
+
+        // That run resumed after runs for later days: for its own day, with
+        // the step before the failed one run again (its output is a later day's).
+        let failed = resumed.id;
+        api::run_job_with(&st, &job.id, None, Some(for_date("2026-11-13"))).unwrap();
+        let later = finished(&st, &job.id).await;
+        assert_eq!(later.status, "success", "{later:?}");
+        api::resume_job(&st, &job.id, Some(failed)).unwrap();
+        let resumed = finished(&st, &job.id).await;
+        assert_eq!((resumed.trigger.as_str(), resumed.params["run_date"].value.as_str()), ("resume", "2026-11-10"), "{resumed:?}");
+        let ran: Vec<&str> = resumed.nodes.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(ran, ["d", "c"], "{resumed:?}");
+        assert_eq!(read().await[0][0], "2026-11-10");
+        // A run in which every step succeeded has nothing to resume; the newest run's id is a plain Resume.
+        let err = api::resume_job(&st, &job.id, Some(later.id)).unwrap_err();
+        assert!(err.message.contains("every step succeeded in that run"), "{err:?}");
+        api::resume_job(&st, &job.id, Some(resumed.id)).unwrap();
+        let again = finished(&st, &job.id).await;
+        assert_eq!((again.params["run_date"].value.as_str(), again.nodes.len()), ("2026-11-10", 1), "{again:?}");
 
         // Not a date: the steps fail and say why.
         api::run_job_with(&st, &job.id, None, Some(for_date("yesterday"))).unwrap();
@@ -3416,7 +3435,7 @@ async fn resume_moves_an_incremental_steps_pending_mark() {
         let mut job = st.workspace.get_job(&job.id).unwrap();
         job.nodes[1].load_after_sql = None;
         let job = st.workspace.save_job(job).unwrap();
-        api::resume_job(&st, &job.id).unwrap();
+        api::resume_job(&st, &job.id, None).unwrap();
         let run = finished(&st, &job.id).await;
         assert_eq!(run.status, "success", "{run:?}");
         assert!(run.nodes.iter().all(|n| n.node_id != "a"), "the step didn't run again: {run:?}");
@@ -3903,7 +3922,7 @@ async fn resume_moves_a_mark_two_steps_up() {
         job = st.workspace.get_job(&job.id).unwrap();
         job.nodes[2].load_after_sql = None;
         let job = st.workspace.save_job(job).unwrap();
-        api::resume_job(&st, &job.id).unwrap();
+        api::resume_job(&st, &job.id, None).unwrap();
         let run = finished(&st, &job.id).await;
         assert_eq!(run.status, "success", "{run:?}");
         assert!(run.nodes.iter().all(|n| n.node_id == "l"), "only the load ran again: {run:?}");

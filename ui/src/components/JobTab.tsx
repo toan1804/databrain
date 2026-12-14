@@ -286,9 +286,9 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     if (!(await persist())) return toast("Fix the job first: " + (save.message ?? "it could not be saved"), "error");
     await useJobs.getState().run(jobId, nodes, params);
   };
-  const resume = async () => {
+  const resume = async (runId?: number) => {
     if (!(await persist())) return toast("Fix the job first: " + (save.message ?? "it could not be saved"), "error");
-    await useJobs.getState().resume(jobId);
+    await useJobs.getState().resume(jobId, runId);
   };
 
   // ---------------------------------------------------------------- canvas
@@ -710,7 +710,8 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
               job={job}
               run={run}
               canResume={canResume}
-              onResume={() => void resume()}
+              running={running}
+              onResume={(runId) => void resume(runId)}
               onRunWith={(params) => void start(undefined, params)}
               onChange={(patch) => update((j) => applyPatch(j, patch))}
               onSelect={(id) => setSel({ node: id })}
