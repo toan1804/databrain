@@ -47,7 +47,7 @@ Each part turns on when its secrets are set (Settings → Secrets and variables 
 
 Without it, macOS blocks the first open of a downloaded build, or calls it damaged: users clear the quarantine flag with `sudo xattr -cr /Applications/DataBrain.app` (right-click → Open is not always enough).
 
-Such a build is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"` in `crates/app/tauri.conf.json`, with the hardened runtime and the same entitlements); `APPLE_SIGNING_IDENTITY` replaces it when set. The linker's signature alone covers each binary but not the bundle, and macOS then refuses the app's notifications (UNErrorDomain 1), so job notifications came from Script Editor. The workflow's "Check the ad hoc signature" step fails a build signed as `databrain` or by the linker only.
+Such a build is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"` in `crates/app/tauri.conf.json`, with the hardened runtime and the same entitlements); `APPLE_SIGNING_IDENTITY` replaces it when set. Before the bundle is signed, `scripts/sign-macos-binaries.mjs` (the `beforeBundleCommand`) signs ad hoc each of the app's binaries that has no signature: the Intel linker signs nothing, and the bundle's signature fails on an unsigned helper in `Contents/MacOS` ("code object is not signed at all"). The linker's signature alone covers each binary but not the bundle, and macOS then refuses the app's notifications (UNErrorDomain 1), so job notifications came from Script Editor. The workflow's "Check the ad hoc signature" step fails a build signed as `databrain` or by the linker only.
 
 | Secret | What |
 | --- | --- |
