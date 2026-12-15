@@ -1,8 +1,9 @@
 //! "Make a bot with AI" (Settings → Editor → Session bot): one model call
-//! that writes a bot pack (docs/BOT_PACKS.md) from the user's description.
-//! Only the description goes to the provider (and, to fix an answer the UI
-//! refused, that answer and why): no connection, schema or data. Kiro gets
-//! it as one tool-less prompt. What comes
+//! that writes a bot pack (docs/BOT_PACKS.md) from the user's description,
+//! or changes the bot it is given as the user asks ("bigger ears").
+//! Only the user's words and that bot go to the provider (and, to fix an
+//! answer the UI refused, that answer and why): no connection, schema or
+//! data. Kiro gets it as one tool-less prompt. What comes
 //! back is not trusted: the UI checks it like any imported pack
 //! (ui/src/lib/botPack.ts) and shows it before it is added.
 
@@ -28,8 +29,17 @@ pub struct BotRequest {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    /// What the user wants ("a cat that wags its tail").
+    /// What the user wants ("a cat that wags its tail"), or, with `base`,
+    /// what to change ("make the ears bigger").
     pub description: String,
+    /// The bot to change (its pack as JSON): a follow-up in the chat, or a
+    /// bot the user has. None: a new one.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// What the user asked before in this chat, oldest first (the first says
+    /// what the bot is): the model keeps to it.
+    #[serde(default)]
+    pub earlier: Vec<String>,
     /// The last answer, when the UI refused it, and why: the model fixes it.
     #[serde(default)]
     pub retry: Option<BotRetry>,
@@ -46,6 +56,11 @@ pub struct BotRetry {
 pub const MAX_DESCRIPTION: usize = 1_000;
 /// A refused answer sent back to be fixed, at most this long (bytes).
 const MAX_RETRY: usize = 40_000;
+/// The bot to change, at most this long (bytes: a pack is at most 100 KB).
+const MAX_BASE: usize = 100_000;
+/// Earlier asks sent along, at most (the latest), each at most this long (characters).
+const MAX_EARLIER: usize = 10;
+const MAX_EARLIER_CHARS: usize = 300;
 /// The answer kept, at most (a pack is at most 100 KB).
 const MAX_ANSWER: usize = 110_000;
 const MAX_TOKENS: u32 = 12_000;
@@ -77,24 +92,47 @@ pub fn system_prompt() -> String {
          so it reacts like the built-in characters, and give it one or two idle animations of its own plus reactions with :scope \
          (for example :scope.is-think, :scope[data-move=\"run\"]). Draw it in a 0 0 100 100 viewBox, feet near y = 88, and set jetTop under the feet. \
          Keep the SVG under 300 elements. Follow the rules exactly: anything else is removed.\n\n\
+         When you are given a bot to change, change what the user asks and keep the rest as it is \
+         (its id, name, drawing and animations), and reply with the whole changed pack.\n\n\
          # The format\n\n{SPEC}\n\n# An example pack\n\n{EXAMPLE}"
     )
 }
 
-/// What is asked: the description, or the refused answer to fix.
+/// What is asked: the description (or the bot and what to change in it),
+/// and the refused answer to fix.
 pub fn user_prompt(req: &BotRequest) -> Result<String> {
     let description: String = req.description.trim().chars().take(MAX_DESCRIPTION).collect();
+    let base = req.base.as_deref().map(str::trim).filter(|b| !b.is_empty());
     if description.is_empty() {
-        return Err(AiError::Config("describe the bot you want first".into()));
+        let what = if base.is_some() { "say what to change first" } else { "describe the bot you want first" };
+        return Err(AiError::Config(what.into()));
     }
-    Ok(match &req.retry {
+    let mut ask = match base {
         None => format!("Make this bot: {description}"),
-        Some(r) => format!(
-            "Make this bot: {description}\n\nYour last answer was refused: {}\nFix it and reply with the whole pack again.\n\nYour last answer:\n{}",
+        Some(base) => {
+            let earlier: Vec<String> = req
+                .earlier
+                .iter()
+                .map(|e| e.trim())
+                .filter(|e| !e.is_empty())
+                .map(|e| format!("- {}", e.chars().take(MAX_EARLIER_CHARS).collect::<String>()))
+                .collect();
+            let earlier = &earlier[earlier.len().saturating_sub(MAX_EARLIER)..];
+            let earlier = if earlier.is_empty() { String::new() } else { format!("What the user asked for before:\n{}\n\n", earlier.join("\n")) };
+            format!(
+                "The bot now:\n{}\n\n{earlier}Change it: {description}\nKeep everything the user didn't ask to change, and reply with the whole pack.",
+                cut(base, MAX_BASE)
+            )
+        }
+    };
+    if let Some(r) = &req.retry {
+        ask.push_str(&format!(
+            "\n\nYour last answer was refused: {}\nFix it and reply with the whole pack again.\n\nYour last answer:\n{}",
             cut(r.problem.trim(), 2_000),
             cut(&r.answer, MAX_RETRY)
-        ),
-    })
+        ));
+    }
+    Ok(ask)
 }
 
 /// The JSON object in the model's answer (models wrap it in a fence or a
@@ -239,7 +277,7 @@ mod tests {
     use super::*;
 
     fn req(description: &str) -> BotRequest {
-        BotRequest { provider_id: None, model: None, description: description.into(), retry: None }
+        BotRequest { provider_id: None, model: None, description: description.into(), base: None, earlier: vec![], retry: None }
     }
 
     #[test]
@@ -248,6 +286,7 @@ mod tests {
         assert!(s.contains("\"format\": \"databrain-bot\""), "the example pack");
         assert!(s.contains("## Moods") && s.contains(":scope"), "the format doc");
         assert!(s.contains("nothing else"));
+        assert!(s.contains("given a bot to change"));
     }
 
     #[test]
@@ -266,6 +305,41 @@ mod tests {
         assert!(p.contains("refused: Not a DataBrain bot") && p.contains("{\"format\":\"x\"}"), "{p}");
         r.retry = Some(BotRetry { answer: "x".repeat(MAX_RETRY * 2), problem: "too big".into() });
         assert!(user_prompt(&r).unwrap().len() < MAX_RETRY + 500);
+    }
+
+    #[test]
+    fn a_change_sends_the_bot_what_to_change_and_what_was_asked_before() {
+        let mut r = req("  bigger ears ");
+        r.base = Some("{\"format\":\"databrain-bot\",\"id\":\"whiskers\"}".into());
+        r.earlier = vec!["an orange cat".into(), "  ".into(), "a blue collar".into()];
+        let p = user_prompt(&r).unwrap();
+        assert!(p.starts_with("The bot now:\n{\"format\":\"databrain-bot\",\"id\":\"whiskers\"}"), "{p}");
+        assert!(p.contains("asked for before:\n- an orange cat\n- a blue collar\n\nChange it: bigger ears\n"), "{p}");
+        assert!(!p.contains("Make this bot"), "{p}");
+        // The latest asks only, each cut; the bot cut at a pack's size.
+        r.earlier = (0..15).map(|i| format!("ask {i} {}", "x".repeat(400))).collect();
+        r.base = Some("y".repeat(MAX_BASE * 2));
+        let p = user_prompt(&r).unwrap();
+        assert!(!p.contains("- ask 4 ") && p.contains("- ask 5 ") && p.contains("- ask 14 "), "the last 10");
+        assert!(p.len() < MAX_BASE + MAX_EARLIER * (MAX_EARLIER_CHARS + 10) + 500, "{}", p.len());
+        // Nothing asked before: no empty list.
+        r.earlier.clear();
+        r.base = Some("{}".into());
+        assert_eq!(
+            user_prompt(&r).unwrap(),
+            "The bot now:\n{}\n\nChange it: bigger ears\nKeep everything the user didn't ask to change, and reply with the whole pack."
+        );
+        // A fix of a change keeps the bot and what to change.
+        r.retry = Some(BotRetry { answer: "nope".into(), problem: "The file isn't JSON.".into() });
+        let p = user_prompt(&r).unwrap();
+        assert!(p.contains("Change it: bigger ears") && p.contains("refused: The file isn't JSON.") && p.ends_with("Your last answer:\nnope"), "{p}");
+        // Nothing to change: refused, saying so.
+        r.description = " ".into();
+        assert!(matches!(user_prompt(&r), Err(AiError::Config(m)) if m.contains("what to change")));
+        // An empty bot is no bot: a new one is made.
+        let mut r = req("a cat");
+        r.base = Some("  ".into());
+        assert_eq!(user_prompt(&r).unwrap(), "Make this bot: a cat");
     }
 
     #[test]

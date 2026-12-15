@@ -4004,7 +4004,14 @@ async fn making_a_bot_sends_the_description_only_and_returns_the_pack() {
     })
     .await;
     let f = fixture(port, AiPolicy::default()).await;
-    let req = databrain_ai::bot::BotRequest { provider_id: Some(f.provider.clone()), model: None, description: "a small bird".into(), retry: None };
+    let req = databrain_ai::bot::BotRequest {
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        description: "a small bird".into(),
+        base: None,
+        earlier: vec![],
+        retry: None,
+    };
     let text = databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap();
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), pack);
     let sent = requests.lock()[0].to_string();
@@ -4020,6 +4027,30 @@ async fn making_a_bot_sends_the_description_only_and_returns_the_pack() {
     let empty = databrain_ai::bot::BotRequest { description: "  ".into(), ..req.clone() };
     assert!(databrain_ai::bot::make(&f.ws, f.secrets.clone(), &empty, &Default::default()).await.is_err());
     assert_eq!(requests.lock().len(), 1);
+}
+
+/// A follow-up in the chat ("bigger wings") sends the bot to change and the
+/// earlier asks, and still nothing from the workspace.
+#[tokio::test]
+async fn changing_a_bot_sends_the_bot_and_what_to_change() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |_| sse(&[json!({"choices": [{"delta": {"content": "{\"id\": \"pip\"}"}, "finish_reason": "stop"}]})])).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let base = json!({"format": "databrain-bot", "version": 1, "id": "pip", "name": "Pip", "svg": "<svg><circle r=\"9\"/></svg>", "css": ""}).to_string();
+    let req = databrain_ai::bot::BotRequest {
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        description: "bigger wings".into(),
+        base: Some(base),
+        earlier: vec!["a small bird".into()],
+        retry: None,
+    };
+    assert_eq!(databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap(), "{\"id\": \"pip\"}");
+    let sent = requests.lock()[0].to_string();
+    assert!(sent.contains("Change it: bigger wings") && sent.contains("- a small bird") && sent.contains("\\\"name\\\":\\\"Pip\\\""), "{sent}");
+    for private in ["Shop", "orders", "customers", "a@x.io", "Vietnam"] {
+        assert!(!sent.contains(private), "{private} went to the provider");
+    }
 }
 
 /// The model asked for is used, a retry sends the refused answer and why,
@@ -4038,6 +4069,8 @@ async fn making_a_bot_uses_the_model_asked_for_sends_a_retry_and_keeps_the_outpu
         provider_id: Some(f.provider.clone()),
         model: Some("mock-2".into()),
         description: "a frog".into(),
+        base: None,
+        earlier: vec![],
         retry: Some(databrain_ai::bot::BotRetry { answer: "{\"format\": \"frog\"}".into(), problem: "Not a DataBrain bot".into() }),
     };
     assert_eq!(databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap(), "{\"a\": 1}");
@@ -4056,7 +4089,14 @@ async fn making_a_bot_cut_off_at_the_output_limit_says_so() {
     })
     .await;
     let f = fixture(port, AiPolicy::default()).await;
-    let req = databrain_ai::bot::BotRequest { provider_id: Some(f.provider.clone()), model: None, description: "a frog".into(), retry: None };
+    let req = databrain_ai::bot::BotRequest {
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        description: "a frog".into(),
+        base: None,
+        earlier: vec![],
+        retry: None,
+    };
     let e = databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap_err();
     assert!(e.to_string().contains("ran out of output tokens"), "{e}");
 }
@@ -4086,7 +4126,14 @@ async fn making_a_bot_stopped_half_way_is_cancelled_and_counted() {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         stop.cancel();
     });
-    let req = databrain_ai::bot::BotRequest { provider_id: Some(f.provider.clone()), model: None, description: "a frog".into(), retry: None };
+    let req = databrain_ai::bot::BotRequest {
+        provider_id: Some(f.provider.clone()),
+        model: None,
+        description: "a frog".into(),
+        base: None,
+        earlier: vec![],
+        retry: None,
+    };
     let r = databrain_ai::bot::make(&f.ws, f.secrets.clone(), &req, &cancel).await;
     assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
     let (input, output) = f.ws.ai_token_totals(&f.provider, 0).unwrap();

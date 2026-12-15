@@ -10,9 +10,20 @@ export type BotRequest = {
  */
 provider_id?: string | null, model?: string | null, 
 /**
- * What the user wants ("a cat that wags its tail").
+ * What the user wants ("a cat that wags its tail"), or, with `base`,
+ * what to change ("make the ears bigger").
  */
 description: string, 
+/**
+ * The bot to change (its pack as JSON): a follow-up in the chat, or a
+ * bot the user has. None: a new one.
+ */
+base?: string | null, 
+/**
+ * What the user asked before in this chat, oldest first (the first says
+ * what the bot is): the model keeps to it.
+ */
+earlier: Array<string>, 
 /**
  * The last answer, when the UI refused it, and why: the model fixes it.
  */

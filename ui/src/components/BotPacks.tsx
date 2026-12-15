@@ -81,7 +81,8 @@ export function BotPackDialog({ checked, replaces, onClose }: { checked: Checked
 export function BotPackList() {
   const packs = useStore((s) => s.botPacks);
   const [checked, setChecked] = useState<{ checked: CheckedPack; replaces?: BotPack } | null>(null);
-  const [making, setMaking] = useState(false);
+  /** The AI dialog: a bot to improve, or a new one. */
+  const [making, setMaking] = useState<{ pack?: BotPack } | null>(null);
   /** The editor: a pack to change, or a new one. */
   const [editing, setEditing] = useState<{ pack?: BotPack } | null>(null);
 
@@ -135,6 +136,9 @@ export function BotPackList() {
                 {p.name}
                 {p.author && <span className="text-muted"> · by {p.author}</span>}
               </span>
+              <button className="icon-btn h-6 w-6" aria-label={`Improve ${p.name} with AI`} title="Improve it with AI: say what to change" onClick={() => setMaking({ pack: p })}>
+                <Sparkles size={13} />
+              </button>
               <button className="icon-btn h-6 w-6" aria-label={`Edit ${p.name}`} title="Edit its drawing and animations" onClick={() => setEditing({ pack: p })}>
                 <Pencil size={13} />
               </button>
@@ -152,7 +156,7 @@ export function BotPackList() {
         <button className="btn-ghost border border-line" onClick={() => void importFile()}>
           <Upload size={13} /> Import a bot…
         </button>
-        <button className="btn-ghost border border-line" onClick={() => setMaking(true)}>
+        <button className="btn-ghost border border-line" onClick={() => setMaking({})}>
           <Sparkles size={13} className="text-accent" /> Make one with AI…
         </button>
         <button
@@ -172,7 +176,7 @@ export function BotPackList() {
         </button>
       </p>
       {checked && <BotPackDialog checked={checked.checked} replaces={checked.replaces} onClose={() => setChecked(null)} />}
-      {making && <BotMaker onClose={() => setMaking(false)} />}
+      {making && <BotMaker start={making.pack} onClose={() => setMaking(null)} />}
       {editing && <BotEditor start={editing.pack ? draftOf(editing.pack) : STARTER} editing={editing.pack} onClose={() => setEditing(null)} />}
     </div>
   );
