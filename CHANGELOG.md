@@ -4,6 +4,8 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+## 0.5.10 - 2026-12-16
+
 ### Added
 
 - **Change an AI-made bot by chatting:** after "Make one with AI…" draws a bot, say what to change ("bigger ears", "a blue scarf") and it draws a new version, as often as you like. Every version stays in the chat to go back to, a change is made to the version shown, and "Try again" asks the last change once more. Each of your bots has Improve with AI (✦) for the same chat on a bot you already have; "Save changes" replaces it. A change sends that bot's pack to the AI panel's provider with what you write, nothing else.
