@@ -271,3 +271,7 @@ Phases 1 and 2 (docs/design/cross-connection-queries.md), left at the edges: an 
 
 ## Session bot
 
+- The README's screenshot of the bot's card (`docs/screenshots/session-bot.png`, a capture of the real app) still shows the old greeting ("This editor reads orders and customers.") and the heading "In this editor". Take it again with a query that gets a warning.
+- The big-read warning looks for WHERE, LIMIT, TOP, FETCH FIRST/NEXT or (TABLE)SAMPLE anywhere in the editor's text: in a script, one statement with a WHERE keeps it quiet about another that reads a big table whole.
+- The bot's "I can't find" warning covers only `schema.table` names in a schema the explorer listed: an unqualified misspelt name gets nothing (it could be a table function, a system view, or in a schema never listed). With the card open, a qualified name typed halfway (`sales.ord`) gets the warning when the typing pauses.
+- "Careful: this query changes data" doesn't name the tables when the brief marks more than one written: `table_refs` marks the tables an `UPDATE … FROM` or `MERGE … USING` joins as written too (on purpose, for the AI's table rules), so the brief can't tell which one changes.

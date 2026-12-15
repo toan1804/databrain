@@ -31,8 +31,8 @@ const PACK = checkPack({
 const BRIEF: SessionBrief = {
   connection_name: "Sample shop",
   kind: "sqlite",
-  editor: [{ name: "main.orders", known: true, kind: "table", comment: null, row_estimate: 3000, notes: 1, written: false, last_used: null }],
-  recent: [{ name: "main.customers", known: true, kind: "table", comment: "People who ordered", row_estimate: null, notes: 0, written: false, last_used: Date.now() }],
+  editor: [{ name: "main.orders", known: true, missing: false, kind: "table", comment: null, row_estimate: 3000, notes: 1, written: false, last_used: null }],
+  recent: [{ name: "main.customers", known: true, missing: false, kind: "table", comment: "People who ordered", row_estimate: null, notes: 0, written: false, last_used: Date.now() }],
   most_used: [{ table: "main.orders", queries: 4, days: 2, last_seen: 0 }],
   last_failure: null,
   indexed: true,
@@ -72,7 +72,10 @@ describe("SessionBot", () => {
     expect(screen.getByTestId("bot-burst")).toBeTruthy();
     expect(bot.querySelector(".bot-figure")!.className).toContain("is-hop");
     const card = await screen.findByRole("dialog", { name: "Session bot" });
-    await waitFor(() => expect(card.textContent).toContain("This editor reads orders."));
+    // What's worth knowing (its note), not the tables again: the card lists them under "In this query".
+    await waitFor(() => expect(card.textContent).toContain("orders has 1 note in the knowledge index. Worth a read: AI panel → Knowledge."));
+    expect(card.textContent).toContain("In this query");
+    expect(card.textContent).not.toContain("This editor reads");
     expect(read).toHaveBeenCalledWith("c1", "select * from orders");
     expect(card.textContent).toContain("~3,000 rows · 1 note");
     expect(card.textContent).toContain("customers");
@@ -82,12 +85,28 @@ describe("SessionBot", () => {
     expect(screen.queryByRole("dialog", { name: "Session bot" })).toBeNull();
   });
 
+  it("says what it read the query for, and its tooltip goes back to plain once the query changed", async () => {
+    const big = { ...BRIEF, editor: [{ ...BRIEF.editor[0], row_estimate: 12_000_000, notes: 0 }] };
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(big);
+    render(<SessionBot />);
+    const bot = screen.getByRole("button", { name: "Session bot" });
+    fireEvent.click(bot);
+    const warning = "orders has ~12,000,000 rows, and this query has no WHERE or LIMIT: it may read every row.";
+    const card = await screen.findByRole("dialog", { name: "Session bot" });
+    await waitFor(() => expect(card.textContent).toContain(warning));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(bot.title).toBe(warning);
+    // Typed on with the card closed (the brief isn't read again): not a warning about text that is gone.
+    act(() => useStore.setState({ tabs: [{ id: "t1", title: "Query", sql: "select * from orders where id = 1", connection_id: "c1" }] }));
+    expect(bot.title).toBe("What I know about this session");
+  });
+
   it("hands a question to the assistant on the tab's connection", async () => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
     const send = vi.spyOn(useAi.getState(), "send").mockResolvedValue();
     render(<SessionBot />);
     fireEvent.click(screen.getByRole("button", { name: "Session bot" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Explain the tables in this editor/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Explain the tables in this query/ }));
     expect(send).toHaveBeenCalledTimes(1);
     const input = send.mock.calls[0][0];
     expect(input).toMatchObject({ targetKey: "t1", connectionId: "c1" });

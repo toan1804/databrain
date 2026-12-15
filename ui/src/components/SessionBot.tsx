@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { ArrowRight, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, toError } from "../lib/api";
@@ -243,6 +243,8 @@ export function SessionBot() {
   const run = useStore((s) => (tabId ? s.runs[tabId] : undefined));
   const [open, setOpen] = useState(false);
   const [brief, setBrief] = useState<SessionBrief | null>(null);
+  /** The SQL that brief was read for (what the bot says about the query is about that text). */
+  const [briefSql, setBriefSql] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [burst, setBurst] = useState<{ from: DOMRect; n: number } | null>(null);
@@ -311,6 +313,7 @@ export function SessionBot() {
       const b = await api.sessionBrief(connectionId, text);
       if (n !== asked.current) return;
       setBrief(b);
+      setBriefSql(text);
       setError(null);
     } catch (e) {
       if (n !== asked.current) return;
@@ -635,6 +638,7 @@ export function SessionBot() {
   idleNow.current = mood === "idle" && !open && !dragging;
   kindNow.current = kind;
   tricksNow.current = look.tricks;
+  const greeting = useMemo(() => (brief ? botGreeting(brief, { sql: briefSql, editor }) : null), [brief, briefSql, editor]);
   if (!shown) return null;
 
   /** Puts the bot `p` away from its corner (the corner itself leaves no transform: a still button). */
@@ -846,7 +850,6 @@ export function SessionBot() {
 
   const questions = brief && target ? botQuestions(brief, target) : [];
   const recent = brief ? brief.recent.filter((r) => !brief.editor.some((e) => e.name.toLowerCase() === r.name.toLowerCase())) : [];
-  const greeting = brief ? botGreeting(brief) : null;
   const mostUsed = brief?.most_used ?? [];
   const top = Math.max(1, ...mostUsed.map((u) => u.queries));
 
@@ -890,7 +893,7 @@ export function SessionBot() {
                 </p>
               </section>
             )}
-            {brief && <TableList title={editor ? "In this editor" : "This table"} tables={brief.editor} i={2} />}
+            {brief && <TableList title={editor ? "In this query" : "This table"} tables={brief.editor} i={2} />}
             {brief && <TableList title="Recently used" tables={recent} i={3} />}
             {mostUsed.length > 0 && (
               <section style={{ "--i": 4 } as CSSProperties}>
@@ -1019,7 +1022,8 @@ export function SessionBot() {
           className="bot-button relative grid h-16 w-16 touch-none select-none place-items-center rounded-full"
           aria-label="Session bot"
           aria-expanded={open}
-          title={greeting ?? "What I know about this session"}
+          // Only while it is about the text there now (the brief isn't read again while the card is closed).
+          title={(briefSql === sql && greeting) || "What I know about this session"}
           onPointerDown={pointerDown}
           onClick={click}
           onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}

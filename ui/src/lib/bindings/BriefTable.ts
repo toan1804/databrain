@@ -10,6 +10,12 @@ name: string,
  */
 known: boolean, 
 /**
+ * Named with its schema (`sales.ordrs`), that schema's listing is in the
+ * explorer cache, and nothing in it has this name: likely a wrong name.
+ * False whenever the bot can't tell (no schema, a schema never listed).
+ */
+missing: boolean, 
+/**
  * `table`, `view`… when known.
  */
 kind: string | null, comment: string | null, row_estimate: number | null, 
