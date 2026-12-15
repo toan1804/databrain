@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionBrief } from "../lib/bindings/SessionBrief";
+import type { BotWay } from "../lib/botMotion";
 
 const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
@@ -316,6 +317,11 @@ describe("SessionBot", () => {
         now = t;
         act(() => frames.splice(0).forEach((cb) => cb(t)));
       },
+      /** One frame as the browser runs it: what it shows is the DOM when the frame's callbacks return. */
+      frame: (t: number) => {
+        now = t;
+        frames.splice(0).forEach((cb) => cb(t));
+      },
     };
   };
   const modes = (c: ReturnType<typeof clock>, from: number, to: number, step = 50) => {
@@ -390,6 +396,30 @@ describe("SessionBot", () => {
     c.tick(100);
     expect(dock().dataset.way).toBe("classic");
     expect(dock().querySelector(".bot-line")).toBeNull();
+  });
+
+  it.each([
+    ["hook", ".bot-line"],
+    ["balloon", ".bot-balloon"],
+    ["sling", ".bot-fork"],
+  ])("takes the %s's %s away in the frame it lands, not a frame later", (way, gear) => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "brainy", way: way as BotWay } });
+    const c = clock();
+    render(<SessionBot />);
+    Object.defineProperty(dock().parentElement!, "clientHeight", { configurable: true, value: 900 });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
+    // Along the floor for the rope and the slingshot, high up for the balloon.
+    fireEvent.pointerMove(window, way === "balloon" ? { clientX: 500, clientY: 200 } : { clientX: 300, clientY: 500 });
+    fireEvent.pointerUp(window);
+    c.tick(100);
+    expect(dock().dataset.way).toBe(way);
+    expect(dock().querySelector(gear)).toBeTruthy();
+    let t = 100;
+    while (dock().dataset.move && t < 10_000) c.frame((t += 16));
+    // Its CSS hid it while landing; with that gone, it must be gone too in the same frame.
+    expect(dock().dataset.move).toBeUndefined();
+    expect(dock().querySelector(gear)).toBeNull();
   });
 
   it("picks a different fitting way each time for random", () => {
