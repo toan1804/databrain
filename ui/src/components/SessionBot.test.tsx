@@ -5,7 +5,9 @@ import type { SessionBrief } from "../lib/bindings/SessionBrief";
 const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
-const { SessionBot, SLEEP_AFTER_MS, hookCeiling, toastRight } = await import("./SessionBot");
+const { SessionBot, SLEEP_AFTER_MS, NOTICE_ERROR_MS, NOTICE_MS, hookCeiling, toastRight } = await import("./SessionBot");
+const { useJobs } = await import("../jobsStore");
+const { useExports } = await import("../exportsStore");
 const { Toasts } = await import("./ui");
 const { BOT_KINDS, DEFAULT_BOT_LOOK, HEAVY_ROWS, IDLE_ACTS, WAIT_AFTER_MS } = await import("../lib/botMotion");
 const { cueBot } = await import("../lib/botCue");
@@ -499,6 +501,146 @@ describe("SessionBot", () => {
     expect(figure().dataset.act).toBe(IDLE_ACTS[1]);
   });
 
+  describe("notices", () => {
+    const jobsAtStart = useJobs.getState();
+    const exportsAtStart = useExports.getState();
+    afterEach(() => {
+      useJobs.setState(jobsAtStart, true);
+      useExports.setState(exportsAtStart, true);
+    });
+    const node = { node_id: "n1", name: "load_sales", status: "running", rows: null, error: null, started_at: 0, finished_at: null, notices: [] };
+    /** A run of job j1 seen running, then ended `status`. */
+    const jobEnds = (id: number, status: string, error: string | null = null) => {
+      const run = { id, job_id: "j1", status: "running", trigger: "manual", started_at: 0, finished_at: null, error: null, nodes: [node] };
+      act(() => useJobs.setState({ jobs: [{ id: "j1", name: "Nightly sales" }] as never, runs: { j1: run as never } }));
+      const end = { ...run, status, error, finished_at: 5_000, nodes: [{ ...node, status: status === "success" ? "success" : "error", error, finished_at: 5_000 }] };
+      act(() => useJobs.setState({ runs: { j1: end as never } }));
+    };
+    const exportEnds = (id: string) => {
+      const x = { id, fileName: "all.csv", path: "/tmp/all.csv", source: "Revenue", phase: "writing", rows: 50_000, bytes: 1, started: 0, status: "running" };
+      act(() => useExports.setState({ items: [x as never] }));
+      act(() => useExports.setState({ items: [{ ...x, status: "done" } as never] }));
+    };
+    const bubble = () => screen.queryByTestId("bot-notice");
+
+    it("tells in a bubble when a job run ends out of sight, dances, and Open opens the run", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      const open = vi.spyOn(useJobs.getState(), "openRun").mockResolvedValue();
+      render(<SessionBot />);
+      expect(bubble()).toBeNull();
+      jobEnds(101, "success");
+      expect(bubble()!.dataset.tone).toBe("success");
+      expect(bubble()!.textContent).toContain('Job "Nightly sales" finished');
+      expect(bubble()!.textContent).toContain("5.00 s");
+      expect(figure().dataset.act).toBe("dance");
+      fireEvent.click(screen.getByRole("button", { name: /Open/ }));
+      expect(open).toHaveBeenCalledWith("j1", 101);
+      expect(bubble()).toBeNull();
+    });
+
+    it("keeps a failure up longer, shows the next one after it, and stays while pointed at", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      render(<SessionBot />);
+      // A success dancing, then a failure: the dance is cut short.
+      jobEnds(106, "success");
+      expect(figure().dataset.act).toBe("dance");
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      jobEnds(102, "error", "relation sales does not exist");
+      act(() => vi.advanceTimersByTime(50));
+      exportEnds("e102");
+      expect(bubble()!.dataset.tone).toBe("error");
+      expect(bubble()!.textContent).toContain('Job "Nightly sales" failed');
+      expect(figure().dataset.act).toBe("boom");
+      act(() => vi.advanceTimersByTime(NOTICE_MS + 100));
+      expect(bubble()!.dataset.tone).toBe("error");
+      act(() => vi.advanceTimersByTime(NOTICE_ERROR_MS - NOTICE_MS));
+      expect(bubble()!.textContent).toContain("Exported 50,000 rows to all.csv");
+      fireEvent.mouseEnter(bubble()!);
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(bubble()!.textContent).toContain("all.csv");
+      fireEvent.mouseLeave(bubble()!);
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(bubble()).toBeNull();
+      // Dismissed with ×.
+      exportEnds("e103");
+      expect(bubble()).not.toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      expect(bubble()).toBeNull();
+    });
+
+    it("keeps what waits while the bot is hidden (Open went to a job's tab) or its card is open, and shows it after", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      vi.spyOn(useJobs.getState(), "openRun").mockResolvedValue();
+      render(<SessionBot />);
+      jobEnds(110, "success");
+      exportEnds("e110");
+      expect(bubble()!.textContent).toContain("Nightly sales");
+      // Another kind of tab in front: the bot is hidden, the export's notice waits.
+      act(() => useStore.setState({ tabs: [...useStore.getState().tabs, { id: "job-tab", title: "Nightly sales", sql: "", connection_id: null, job_id: "j1" }], activeTabId: "job-tab" }));
+      expect(screen.queryByRole("button", { name: "Session bot" })).toBeNull();
+      act(() => vi.advanceTimersByTime(60_000));
+      act(() => useStore.setState({ activeTabId: "t1" }));
+      expect(bubble()!.textContent).toContain("Exported 50,000 rows");
+      // The card open: the bubble goes, the next one waits until it closes.
+      fireEvent.click(screen.getByRole("button", { name: "Session bot" }));
+      expect(bubble()).toBeNull();
+      exportEnds("e111");
+      expect(bubble()).toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(bubble()!.textContent).toContain("Exported 50,000 rows");
+      // What waited too long (5 minutes) is dropped.
+      act(() => vi.advanceTimersByTime(NOTICE_MS + 100));
+      act(() => useStore.setState({ activeTabId: "job-tab" }));
+      exportEnds("e112");
+      act(() => vi.advanceTimersByTime(6 * 60_000));
+      act(() => useStore.setState({ activeTabId: "t1" }));
+      expect(bubble()).toBeNull();
+    });
+
+    it("stays while the keyboard focus is on it", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      render(<SessionBot />);
+      exportEnds("e120");
+      const dismiss = screen.getByRole("button", { name: "Dismiss" });
+      act(() => dismiss.focus());
+      act(() => vi.advanceTimersByTime(NOTICE_MS * 3));
+      expect(bubble()).not.toBeNull();
+      act(() => dismiss.blur());
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(bubble()).toBeNull();
+    });
+
+    it("says nothing while the window isn't focused, with notices off, or twice for one run", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      const { unmount } = render(<SessionBot />);
+      jobEnds(103, "success");
+      expect(bubble()).toBeNull();
+      focused.mockReturnValue(true);
+      act(() => useStore.setState({ sessionBotLook: { ...LOOK, notices: false } }));
+      jobEnds(104, "success");
+      expect(bubble()).toBeNull();
+      act(() => useStore.setState({ sessionBotLook: LOOK }));
+      jobEnds(105, "success");
+      expect(bubble()).not.toBeNull();
+      // Shown again (another tab in front and back): the same run isn't told again.
+      unmount();
+      render(<SessionBot />);
+      act(() => useJobs.setState({ runs: {} }));
+      jobEnds(105, "success");
+      expect(bubble()).toBeNull();
+    });
+  });
+
   it("plays no act with tricks off, or with reduced motion", () => {
     vi.useFakeTimers();
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
@@ -796,7 +938,7 @@ describe("SessionBot", () => {
     expect(screen.queryByTestId("bot-burst")).toBeNull();
   });
 
-  it("Settings → Editor picks the character, the click effect, the tips, the way home and the tricks, and saves them", async () => {
+  it("Settings → Editor picks the character, the click effect, the tips, the way home, the tricks and the notices, and saves them", async () => {
     useStore.setState(initial, true);
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     const saved = vi.spyOn(api, "setSetting").mockResolvedValue(undefined as never);
@@ -811,7 +953,8 @@ describe("SessionBot", () => {
       expect((screen.getByLabelText("Way home") as HTMLSelectElement).value).toBe("random");
       fireEvent.change(screen.getByLabelText("Way home"), { target: { value: "balloon" } });
       fireEvent.click(screen.getByRole("checkbox", { name: /^Tricks/ }));
-      const look = { character: "mochi", effect: "ripple", tips: false, way: "balloon", tricks: false };
+      fireEvent.click(screen.getByRole("checkbox", { name: /^Tell me in a bubble when a job, export, load or a query in another tab ends/ }));
+      const look = { character: "mochi", effect: "ripple", tips: false, way: "balloon", tricks: false, notices: false };
       expect(useStore.getState().sessionBotLook).toEqual(look);
       expect(saved.mock.calls.filter(([k]) => k === "session_bot_look").at(-1)).toEqual(["session_bot_look", look]);
     } finally {

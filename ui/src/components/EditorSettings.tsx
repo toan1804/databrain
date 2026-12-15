@@ -144,6 +144,10 @@ export function EditorSettings() {
         <input type="checkbox" checked={botLook.tricks} onChange={(e) => setBotLook({ tricks: e.target.checked })} /> Tricks: little acts while idle, and
         reactions to runs, exports, shakes and throws
       </label>
+      <label className="flex items-center gap-2 text-[12px]">
+        <input type="checkbox" checked={botLook.notices} onChange={(e) => setBotLook({ notices: e.target.checked })} /> Tell me in a bubble when a job,
+        export, load or a query in another tab ends
+      </label>
 
       <h3 className="pt-3 text-[13px] font-medium">Inline AI completion</h3>
       <label className="flex items-center gap-2 text-[12px]">
