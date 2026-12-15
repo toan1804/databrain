@@ -64,7 +64,7 @@ export function toastRight(area: { right: number; bottom: number }, win: { width
   return Math.max(TOAST_MARGIN, win.width - (right - SIZE) + TOAST_GAP);
 }
 
-/** The bot's button (px), and where the hook's rope starts on it (from its top). */
+/** The bot's button (px, its h-16), and where the hook's rope starts on it (from its top: `.bot-line` in index.css). */
 const BUTTON = 64;
 const ROPE_TOP = 10;
 /** The rope's end keeps this far inside the editor area's top edge (px): the whole claw, turned along the rope, is inside. */

@@ -299,7 +299,8 @@ function wayPath(from: Pt, way: Exclude<BotWay, "classic">, ceiling: number): Le
       const r = -via.y;
       const arc = r * Math.abs(Math.atan2(start.y - via.y, start.x - via.x) - Math.PI / 2);
       const legs: Leg[] = [{ mode: "aim", from, to: from, ms: 420, via }];
-      if (start !== from) legs.push({ mode: "reel", from, to: start, ms: 300, via });
+      // Reeled up at about 700 px/s: 300 ms for the usual yank, longer when hooked high (capped).
+      if (start !== from) legs.push({ mode: "reel", from, to: start, ms: ms(Math.abs(from.y - start.y), 700, 300, 900), via });
       legs.push({ mode: "swing", from: start, to: HOME, ms: ms(arc, 520, 700, 1800), via }, { mode: "land", from: HOME, to: HOME, ms: LAND_MS });
       return legs;
     }

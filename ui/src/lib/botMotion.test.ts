@@ -365,6 +365,18 @@ describe("ways home", () => {
     expect(waysFor({ x: -900, y: 0 }, "brainy", 1000)).toContain("hook");
     expect(waysFor({ x: -900, y: 0 }, "brainy", 800)).not.toContain("hook");
     expect(pickWay("hook", { x: -900, y: 0 }, "brainy", 0, 800)).toBe("classic");
+    for (let r = 0; r < 1; r += 0.05) expect(pickWay("random", { x: -900, y: 0 }, "brainy", r, 800)).not.toBe("hook");
+    // Just inside the ceiling: reeled up nearly to the anchor's height, a quarter circle into the corner, the reel taking its time.
+    const edge = returnPath({ x: -790, y: 0 }, "brainy", "hook", 800);
+    expect(edge.map((l) => l.mode)).toEqual(["aim", "reel", "swing", "land"]);
+    expect(edge[1].to.y).toBeLessThan(-600);
+    expect(edge[1].ms).toBeGreaterThan(800);
+    for (const t of [0, 0.5, 1]) {
+      const p = legAt(edge[2], t);
+      expect(Math.hypot(p.x - edge[0].via!.x, p.y - edge[0].via!.y)).toBeCloseTo(800, -1);
+    }
+    // The usual yank off the floor keeps its 300 ms.
+    expect(returnPath({ x: -500, y: 0 }, "brainy", "hook")[1].ms).toBe(300);
   });
 
   it("stretches Mochi along the floor to the corner, then the rest of it comes after", () => {
