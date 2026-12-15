@@ -6,7 +6,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Added
 
-- **The session bot tells you when background work ends:** while you work in a query tab, a job run that finishes, fails or is stopped, a full export or a load that ends, and a query that ends in another tab get a bubble next to the bot, saying how it went (time, rows, or why it failed), with Open (the run, or the tab) or Show file. The bot dances for a success and goes up in smoke for a failure (with Tricks on). A failure stays up 15 s, the rest 7 s, and a bubble stays while the pointer is on it. Only while DataBrain's window is focused: when it isn't, the desktop notifications tell job runs as before. Turn it off in Settings → Editor → Session bot.
+- **The session bot tells you when background work ends:** while the bot is shown (a query or table tab in front), a job run that finishes or fails (in the app or the background runner), a full export or a load that ends, and a query that ends in another tab get a bubble above the bot saying how it went (time, rows, or why it failed), with Open (the run, or the tab) or Show file. The bot dances for a success and goes up in smoke for a failure (with Tricks on). A failure stays up 15 s, the rest 7 s, and a bubble stays while the pointer or the keyboard focus is on it. What ends while another kind of tab is in front or the bot's card is open waits its turn (up to 5 minutes). Only while DataBrain's window is focused: when it isn't, the desktop notifications tell job runs as before. Work you stopped isn't told, and work you hid from the activity bar that ends well keeps its toast instead. Turn it off in Settings → Editor → Session bot.
 
 ### Fixed
 

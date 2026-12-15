@@ -8,7 +8,7 @@ const { useStore } = await import("../store");
 const { useJobs } = await import("../jobsStore");
 const { useExports } = await import("../exportsStore");
 const { useLoads } = await import("../loadsStore");
-const { DETAIL_MAX, exportNotices, jobNotices, loadNotices, queryNotices, watchBotNotices } = await import("./botNotices");
+const { DETAIL_MAX, exportNotices, jobNotices, loadNotices, queryNotices, runnerNotices, watchBotNotices } = await import("./botNotices");
 
 const initial = { store: useStore.getState(), jobs: useJobs.getState(), exports: useExports.getState(), loads: useLoads.getState() };
 afterEach(() => {
@@ -36,14 +36,30 @@ const done = (status: JobRun["status"], error: string | null = null) =>
 
 describe("jobNotices", () => {
   it("tells a run seen running that ended, how, and opens it", () => {
-    const [n] = jobNotices({ j1: jobRun() }, { j1: done("success") }, JOBS, 70_000);
+    const [n] = jobNotices({ j1: jobRun() }, { j1: done("success") }, JOBS, {}, 70_000);
     expect(n).toMatchObject({ key: "job:7", tone: "success", text: 'Job "Nightly sales" finished' });
     expect(n.detail).toContain("1m 2s");
     const open = vi.spyOn(useJobs.getState(), "openRun").mockResolvedValue();
     n.action!.run();
     expect(open).toHaveBeenCalledWith("j1", 7);
     expect(jobNotices({ j1: jobRun() }, { j1: done("error", "relation \"sales\" does not exist") }, JOBS)[0]).toMatchObject({ tone: "error", text: 'Job "Nightly sales" failed' });
-    expect(jobNotices({ j1: jobRun() }, { j1: done("cancelled") }, [])[0]).toMatchObject({ tone: "info", text: 'Job "A job" was stopped' });
+    expect(jobNotices({ j1: jobRun() }, { j1: done("error") }, [])[0]).toMatchObject({ text: 'Job "A job" failed' });
+  });
+
+  it("tells nothing for a stopped run, or one whose end the bar leaves out (its tab shows it, or it was hidden and a toast tells it)", () => {
+    expect(jobNotices({ j1: jobRun() }, { j1: done("cancelled") }, JOBS)).toEqual([]);
+    expect(jobNotices({ j1: jobRun() }, { j1: done("success") }, JOBS, { 7: true })).toEqual([]);
+  });
+
+  it("tells a background runner's run once the job no longer runs there, from its last run", () => {
+    const jobs = [{ ...JOBS[0], last_run: done("error", "timeout") }] as JobSummary[];
+    expect(runnerNotices({ j1: true }, {}, jobs)).toMatchObject([{ key: "job:7", tone: "error", text: 'Job "Nightly sales" failed' }]);
+    expect(runnerNotices({ j1: true }, { j1: true }, jobs)).toEqual([]);
+    expect(runnerNotices({}, {}, jobs)).toEqual([]);
+    // Its last run not read as over yet, or stopped: nothing.
+    expect(runnerNotices({ j1: true }, {}, [{ ...JOBS[0], last_run: jobRun() }] as JobSummary[])).toEqual([]);
+    expect(runnerNotices({ j1: true }, {}, [{ ...JOBS[0], last_run: done("cancelled") }] as JobSummary[])).toEqual([]);
+    expect(runnerNotices({ j1: true }, {}, [JOBS[0]])).toEqual([]);
   });
 
   it("tells nothing for a run still going, one not seen running, or another run", () => {
@@ -137,6 +153,8 @@ describe("queryNotices", () => {
     expect(queryNotices({ nb: tabRun() }, { nb: end }, TABS as never, "t1")).toEqual([]);
     expect(queryNotices({ "nb:cell": tabRun() }, { "nb:cell": end }, TABS as never, "t1")).toEqual([]);
     expect(queryNotices({ t2: end }, { t2: end }, TABS as never, "t1")).toEqual([]);
+    // A refresh of one result keeps the run's own numbers.
+    expect(queryNotices({ t2: tabRun({ refreshOf: 0 }) }, { t2: end }, TABS as never, "t1")).toEqual([]);
     // Ended without a result to count: its time only, or nothing.
     expect(queryNotices({ t2: tabRun() }, { t2: { ...end, durationMs: 4_000 } }, TABS as never, "t1")[0].detail).toBe("4.00 s");
     expect(queryNotices({ t2: tabRun() }, { t2: end }, TABS as never, "t1")[0].detail).toBeUndefined();
@@ -149,16 +167,18 @@ describe("watchBotNotices", () => {
     const stop = watchBotNotices(tell);
     useJobs.setState({ jobs: JOBS, runs: { j1: jobRun() } });
     useJobs.setState({ runs: { j1: done("success") } });
+    useJobs.setState({ elsewhere: { j2: true } });
+    useJobs.setState({ jobs: [...JOBS, { id: "j2", name: "Runner job", last_run: { ...done("success"), id: 9, job_id: "j2" } } as never], elsewhere: {} });
     useExports.setState({ items: [exp()] });
     useExports.setState({ items: [exp({ status: "failed", error: "disk full" })] });
     useLoads.setState({ items: [load()] });
     useLoads.setState({ items: [load({ status: "done", done: 3 })] });
     useStore.setState({ tabs: TABS as never, activeTabId: "t1", runs: { t2: tabRun() } });
     useStore.setState({ runs: { t2: tabRun({ running: false, finishedStatus: "success" }) } });
-    expect(tell.mock.calls.map(([n]) => n.key)).toEqual(["job:7", "export:e1", "load:l1", "query:t2:5"]);
+    expect(tell.mock.calls.map(([n]) => n.key)).toEqual(["job:7", "job:9", "export:e1", "load:l1", "query:t2:5"]);
     stop();
     useJobs.setState({ runs: { j1: jobRun({ id: 8 }) } });
     useJobs.setState({ runs: { j1: done("success") } });
-    expect(tell).toHaveBeenCalledTimes(4);
+    expect(tell).toHaveBeenCalledTimes(5);
   });
 });

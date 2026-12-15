@@ -538,6 +538,52 @@ describe("SessionBot", () => {
       expect(bubble()).toBeNull();
     });
 
+    it("keeps what waits while the bot is hidden (Open went to a job's tab) or its card is open, and shows it after", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      vi.spyOn(useJobs.getState(), "openRun").mockResolvedValue();
+      render(<SessionBot />);
+      jobEnds(110, "success");
+      exportEnds("e110");
+      expect(bubble()!.textContent).toContain("Nightly sales");
+      // Another kind of tab in front: the bot is hidden, the export's notice waits.
+      act(() => useStore.setState({ tabs: [...useStore.getState().tabs, { id: "job-tab", title: "Nightly sales", sql: "", connection_id: null, job_id: "j1" }], activeTabId: "job-tab" }));
+      expect(screen.queryByRole("button", { name: "Session bot" })).toBeNull();
+      act(() => vi.advanceTimersByTime(60_000));
+      act(() => useStore.setState({ activeTabId: "t1" }));
+      expect(bubble()!.textContent).toContain("Exported 50,000 rows");
+      // The card open: the bubble goes, the next one waits until it closes.
+      fireEvent.click(screen.getByRole("button", { name: "Session bot" }));
+      expect(bubble()).toBeNull();
+      exportEnds("e111");
+      expect(bubble()).toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(bubble()!.textContent).toContain("Exported 50,000 rows");
+      // What waited too long (5 minutes) is dropped.
+      act(() => vi.advanceTimersByTime(NOTICE_MS + 100));
+      act(() => useStore.setState({ activeTabId: "job-tab" }));
+      exportEnds("e112");
+      act(() => vi.advanceTimersByTime(6 * 60_000));
+      act(() => useStore.setState({ activeTabId: "t1" }));
+      expect(bubble()).toBeNull();
+    });
+
+    it("stays while the keyboard focus is on it", () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      render(<SessionBot />);
+      exportEnds("e120");
+      const dismiss = screen.getByRole("button", { name: "Dismiss" });
+      act(() => dismiss.focus());
+      act(() => vi.advanceTimersByTime(NOTICE_MS * 3));
+      expect(bubble()).not.toBeNull();
+      act(() => dismiss.blur());
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(bubble()).toBeNull();
+    });
+
     it("says nothing while the window isn't focused, with notices off, or twice for one run", () => {
       vi.useFakeTimers();
       vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);

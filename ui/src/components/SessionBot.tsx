@@ -51,8 +51,9 @@ const TIP_MS = 6000;
 export const NOTICE_MS = 7000;
 export const NOTICE_ERROR_MS = 15_000;
 const NOTICE_LEAVE_MS = 2500;
-/** Notices waiting their turn, at most (the oldest go). */
+/** Notices waiting their turn, at most (the oldest go), and for this long (the bot hidden meanwhile: another kind of tab in front). */
 const NOTICE_QUEUE = 3;
+const NOTICE_STALE_MS = 5 * 60_000;
 /** A bot this close to the window's bottom edge (px) sits where the toasts appear. */
 const TOAST_ZONE = 160;
 /** The gap the toasts keep from the bot (px). */
@@ -78,7 +79,7 @@ let randomPick: BotId | null = null;
 /** Failures before the app started get no tip; each later one gets one. */
 const STARTED = Date.now();
 const tipped = new Set<number>();
-/** Notices told already (one bubble per thing that ended, whichever tab is in front). */
+/** Notices shown already (one bubble per thing that ended, whichever tab is in front). */
 const toldNotices = new Set<string>();
 
 const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -104,7 +105,7 @@ const WAY_GEAR: Record<BotWay, BotGear[]> = {
 const LEG_GEAR: Partial<Record<Leg["mode"], BotGear>> = { dizzy: "stars", hang: "hands" };
 /** Ways with speed lines behind (the dock's: they stay level while the bot leans or tumbles). */
 const FAST: ReadonlySet<BotWay> = new Set(["skate", "slide", "drive"]);
-const NOTICE_BORDER: Record<BotNotice["tone"], string> = { success: "border-success/50", error: "border-danger/60", info: "border-line" };
+const NOTICE_BORDER: Record<BotNotice["tone"], string> = { success: "border-success/50", error: "border-danger/60" };
 const COLORS = ["var(--accent)", "#f472b6", "#fbbf24", "#34d399", "#60a5fa"];
 
 /** What flies out of the bot when clicked, across the window (pointer events pass through). */
@@ -236,10 +237,13 @@ export function SessionBot() {
   const [asleep, setAsleep] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [tip, setTip] = useState<string | null>(null);
-  /** The notice in the bubble (lib/botNotices.ts), and those waiting. */
+  /** The notice in the bubble (lib/botNotices.ts), and those waiting (with when they came). */
   const [notice, setNotice] = useState<BotNotice | null>(null);
-  const noticeQueue = useRef<BotNotice[]>([]);
+  const noticeNow = useRef<BotNotice | null>(null);
+  const noticeQueue = useRef<{ n: BotNotice; at: number }[]>([]);
   const noticeTimer = useRef<ReturnType<typeof setTimeout>>();
+  /** Whether a notice may show now: the bot is shown and its card closed. */
+  const noticesShown = useRef(false);
   const button = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const dock = useRef<HTMLDivElement>(null);
@@ -346,11 +350,14 @@ export function SessionBot() {
   /** The next notice waiting, or none: in the bubble for a while, with a reaction. */
   const nextNotice = useCallback(() => {
     clearTimeout(noticeTimer.current);
-    const n = noticeQueue.current.shift() ?? null;
-    setNotice(n);
     noticeTimer.current = undefined;
+    const fresh = Date.now() - NOTICE_STALE_MS;
+    noticeQueue.current = noticeQueue.current.filter((q) => q.at >= fresh);
+    const n = noticesShown.current ? (noticeQueue.current.shift()?.n ?? null) : null;
+    noticeNow.current = n;
+    setNotice(n);
     if (!n) return;
-    setTip(null);
+    toldNotices.add(n.key);
     if (n.tone === "success") cheer(1600);
     if (tricksNow.current && !actNow.current && atHome()) {
       // An export carries its parcel off already (its cue).
@@ -359,24 +366,37 @@ export function SessionBot() {
     }
     noticeTimer.current = setTimeout(nextNotice, n.tone === "error" ? NOTICE_ERROR_MS : NOTICE_MS);
   }, [cheer, play, atHome]);
+  /** The bubble goes (dismissed, or not to be shown now): what waits stays. */
+  const dropNotice = useCallback(() => {
+    clearTimeout(noticeTimer.current);
+    noticeTimer.current = undefined;
+    noticeNow.current = null;
+    setNotice(null);
+  }, []);
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
-  // Work out of sight ended: the bot says so while the user is in the window (else the desktop notifications do).
+  // Work out of sight ended: the bot says so while the user is in the window (else the desktop
+  // notifications do). Heard while the bot is hidden or its card open, it waits its turn.
   useEffect(() => {
-    if (!shown || !look.notices) return;
+    if (!enabled || !look.notices) return;
     const off = watchBotNotices((n) => {
-      if (toldNotices.has(n.key) || !document.hasFocus()) return;
-      toldNotices.add(n.key);
-      noticeQueue.current = [...noticeQueue.current, n].slice(-NOTICE_QUEUE);
-      if (!noticeTimer.current) nextNotice();
+      const known = toldNotices.has(n.key) || noticeNow.current?.key === n.key || noticeQueue.current.some((q) => q.n.key === n.key);
+      if (known || !document.hasFocus()) return;
+      noticeQueue.current = [...noticeQueue.current, { n, at: Date.now() }].slice(-NOTICE_QUEUE);
+      if (!noticeNow.current) nextNotice();
     });
     return () => {
       off();
       noticeQueue.current = [];
-      clearTimeout(noticeTimer.current);
-      noticeTimer.current = undefined;
-      setNotice(null);
+      dropNotice();
     };
-  }, [shown, look.notices, nextNotice]);
+  }, [enabled, look.notices, nextNotice, dropNotice]);
+  // Shown again (or the card closed): the next notice comes up. Hidden: the one shown goes (it was seen).
+  const noticesNow = shown && !open;
+  noticesShown.current = noticesNow;
+  useEffect(() => {
+    if (!noticesNow) dropNotice();
+    else if (!noticeNow.current && noticeQueue.current.length) nextNotice();
+  }, [noticesNow, nextNotice, dropNotice]);
 
   // Tricks turned off: the act playing stops too (shy and wait would never end).
   useEffect(() => {
@@ -922,15 +942,33 @@ export function SessionBot() {
             <path d="M20 50V28" stroke="#b45309" strokeWidth="2" />
           </svg>
         )}
-        {notice ? (
+        {tip && (
           <div
             role="status"
+            className="bot-peek absolute bottom-5 right-full mr-1 w-max max-w-[220px] rounded-xl rounded-br-sm border border-line bg-panel px-3 py-2 text-[12px] shadow-lg"
+          >
+            {tip}
+          </div>
+        )}
+        {/* Read out as it comes (a region mounted with its text in it often isn't). */}
+        <div className="sr-only" aria-live="polite">
+          {notice ? `${notice.text}. ${notice.detail ?? ""}` : ""}
+        </div>
+        {notice && (
+          <div
+            key={notice.key}
             data-testid="bot-notice"
             data-tone={notice.tone}
-            className={`bot-peek absolute bottom-5 right-full mr-1 w-max min-w-[180px] max-w-[260px] rounded-xl rounded-br-sm border bg-panel px-3 py-2 text-[12px] shadow-lg ${NOTICE_BORDER[notice.tone]}`}
-            // Read at leisure: it stays while the pointer is on it.
+            className={`bot-peek absolute bottom-full right-0 mb-1 w-max min-w-[200px] max-w-[260px] rounded-xl rounded-br-sm border bg-panel px-3 py-2 text-[12px] shadow-lg ${NOTICE_BORDER[notice.tone]}`}
+            // Read at leisure: it stays while the pointer or the keyboard focus is on it.
             onMouseEnter={() => clearTimeout(noticeTimer.current)}
             onMouseLeave={() => {
+              clearTimeout(noticeTimer.current);
+              noticeTimer.current = setTimeout(nextNotice, NOTICE_LEAVE_MS);
+            }}
+            onFocus={() => clearTimeout(noticeTimer.current)}
+            onBlur={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
               clearTimeout(noticeTimer.current);
               noticeTimer.current = setTimeout(nextNotice, NOTICE_LEAVE_MS);
             }}
@@ -954,15 +992,6 @@ export function SessionBot() {
               </button>
             )}
           </div>
-        ) : (
-          tip && (
-            <div
-              role="status"
-              className="bot-peek absolute bottom-5 right-full mr-1 w-max max-w-[220px] rounded-xl rounded-br-sm border border-line bg-panel px-3 py-2 text-[12px] shadow-lg"
-            >
-              {tip}
-            </div>
-          )
         )}
         <button
           ref={button}
