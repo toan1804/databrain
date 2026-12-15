@@ -14,17 +14,30 @@ use crate::access;
 use crate::types::Result;
 
 pub struct AiTables<'a> {
+    ws: &'a Workspace,
     cat: AiCatalog<'a>,
     profile: ConnectionProfile,
 }
 
 impl<'a> AiTables<'a> {
     pub fn new(ws: &'a Workspace, connection_id: &'a str) -> Result<Self> {
-        Ok(Self { cat: ws.ai_catalog(connection_id), profile: ws.get_connection(connection_id)? })
+        Ok(Self { ws, cat: ws.ai_catalog(connection_id), profile: ws.get_connection(connection_id)? })
     }
 
     pub fn with_profile(ws: &'a Workspace, profile: &'a ConnectionProfile) -> Self {
-        Self { cat: ws.ai_catalog(&profile.id), profile: profile.clone() }
+        Self { ws, cat: ws.ai_catalog(&profile.id), profile: profile.clone() }
+    }
+
+    /// `schema` was listed whole in the explorer cache and has nothing named
+    /// `name` (any kind: a function there counts). False when it can't tell
+    /// (never listed) and for a name the access rules hide.
+    pub fn listed_without(&self, schema: &str, name: &str) -> Result<bool> {
+        if !self.readable(&format!("{schema}.{name}")) {
+            return Ok(false);
+        }
+        let listed = self.ws.meta_listed_schemas(&self.profile.id)?;
+        let Some((s, _)) = listed.iter().find(|(s, _)| s.eq_ignore_ascii_case(schema)) else { return Ok(false) };
+        Ok(self.ws.meta_listing(&self.profile.id, s)?.is_some_and(|l| !l.objects.iter().any(|o| o.name.eq_ignore_ascii_case(name))))
     }
 
     fn rules(&self) -> bool {

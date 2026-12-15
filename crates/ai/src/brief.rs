@@ -31,6 +31,10 @@ pub struct BriefTable {
     pub name: String,
     /// Placed in the knowledge index or the explorer cache.
     pub known: bool,
+    /// Named with its schema (`sales.ordrs`), that schema's listing is in the
+    /// explorer cache, and nothing in it has this name: likely a wrong name.
+    /// False whenever the bot can't tell (no schema, a schema never listed).
+    pub missing: bool,
     /// `table`, `view`… when known.
     pub kind: Option<String>,
     pub comment: Option<String>,
@@ -88,6 +92,11 @@ pub fn session_brief(ws: &Workspace, profile: &ConnectionProfile, sql: &str) -> 
     // Facts through the AI's view of the tables (its scope and table rules):
     // the brief's tables can go to the assistant from its "Ask AI" questions.
     let facts = AiTables::with_profile(ws, profile);
+    // Not placed: wrong only when its schema was listed whole without it (a table function there is listed too).
+    let missing = |parts: &[String]| match parts.split_last() {
+        Some((name, qual)) if !qual.is_empty() => facts.listed_without(&qual.join("."), name).unwrap_or(false),
+        _ => false,
+    };
     let notes: Vec<String> = ws.kn_notes(&profile.id)?.into_iter().filter(|n| n.status == NoteStatus::Approved).filter_map(|n| n.target).collect();
     let table = |parts: &[String], written: bool, last_used: Option<i64>| -> BriefTable {
         match names.lookup(parts) {
@@ -98,6 +107,7 @@ pub fn session_brief(ws: &Workspace, profile: &ConnectionProfile, sql: &str) -> 
                 BriefTable {
                     name: format!("{schema}.{name}"),
                     known: true,
+                    missing: false,
                     kind: o.as_ref().map(|o| o.kind.clone()),
                     comment: o.as_ref().and_then(|o| o.comment.clone()).filter(|c| !c.trim().is_empty()),
                     row_estimate: o.and_then(|o| o.row_estimate),
@@ -106,7 +116,17 @@ pub fn session_brief(ws: &Workspace, profile: &ConnectionProfile, sql: &str) -> 
                     last_used,
                 }
             }
-            None => BriefTable { name: parts.join("."), known: false, kind: None, comment: None, row_estimate: None, notes: 0, written, last_used },
+            None => BriefTable {
+                name: parts.join("."),
+                known: false,
+                missing: missing(parts),
+                kind: None,
+                comment: None,
+                row_estimate: None,
+                notes: 0,
+                written,
+                last_used,
+            },
         }
     };
 
@@ -157,7 +177,7 @@ pub fn session_brief(ws: &Workspace, profile: &ConnectionProfile, sql: &str) -> 
 mod tests {
     use super::*;
     use databrain_auth::AuthMethod;
-    use databrain_connector_core::{ColumnInfo, ConnectionConfig, ConnectorKind};
+    use databrain_connector_core::{ColumnInfo, ConnectionConfig, ConnectorKind, DbObject, ObjectKind};
     use databrain_workspace::{AiPolicy, EnvTag, KnNote, KnObject, NewHistory};
 
     fn setup() -> (Workspace, ConnectionProfile) {
@@ -254,6 +274,37 @@ mod tests {
         assert_eq!(orders.notes, 1, "a note on one of its columns counts");
         assert!(!b.editor[3].known, "a name the index doesn't have stays as written");
         assert_eq!((b.connection_name.as_str(), b.kind.as_str()), ("shop", "postgres"));
+    }
+
+    #[test]
+    fn a_name_is_missing_only_from_a_schema_listed_whole() {
+        let (ws, p) = setup();
+        let o = |name: &str, kind: ObjectKind| DbObject { schema: "sales".into(), name: name.into(), kind, comment: None, row_estimate: None };
+        ws.meta_put_schema(&p.id, "sales", &[o("orders", ObjectKind::Table), o("totals", ObjectKind::Function)]).unwrap();
+        let b = session_brief(&ws, &p, "select * from sales.ordrs, SALES.Totals(1), crm.leads, ordrs, generate_series(1, 3)").unwrap();
+        let missing: Vec<(&str, bool)> = b.editor.iter().map(|t| (t.name.as_str(), t.missing)).collect();
+        assert_eq!(
+            missing,
+            [
+                // Listed, and not there.
+                ("sales.ordrs", true),
+                // In the listing (a function), whatever the case.
+                ("SALES.Totals", false),
+                // A schema never listed: can't tell.
+                ("crm.leads", false),
+                // No schema: it could be in any of them (or a function, a system view).
+                ("ordrs", false),
+                ("generate_series", false),
+            ]
+        );
+        assert!(b.editor.iter().filter(|t| t.name.starts_with("sales.o")).all(|t| !t.known));
+
+        // A name the AI's table rules hide: nothing said about it either way.
+        let mut p = p;
+        p.ai_policy.read_deny = vec!["sales.ordrs".into()];
+        let p = ws.save_connection(p).unwrap();
+        let b = session_brief(&ws, &p, "select * from sales.ordrs").unwrap();
+        assert!(!b.editor[0].missing);
     }
 
     #[test]

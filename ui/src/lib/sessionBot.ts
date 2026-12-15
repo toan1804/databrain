@@ -8,7 +8,8 @@ import type { ConnectorKind } from "./bindings/ConnectorKind";
 import type { SessionBrief } from "./bindings/SessionBrief";
 import type { BriefTable } from "./bindings/BriefTable";
 import type { Tab } from "../store/types";
-import { blankLiterals, lexOptionsFor } from "./sqlText";
+import { lexOptionsFor, sqlSpans } from "./sqlText";
+import { traitsOf } from "./sourceTraits";
 import { qualifiedName, relativeTime } from "./util";
 
 export interface BotTarget {
@@ -48,43 +49,51 @@ function list(names: string[], max = 3): string {
 export const BIG_READ_ROWS = 1_000_000;
 
 /**
- * Whether `sql` narrows what it reads: a WHERE, LIMIT, TOP, FETCH FIRST/NEXT
- * or (TABLE)SAMPLE outside its strings, comments and quoted names. Anywhere
- * in the text: a script with one of them in any statement counts (the bot
- * keeps quiet rather than warn wrongly).
+ * Whether `sql` narrows what it reads: a WHERE (PREWHERE), LIMIT, TOP,
+ * FETCH FIRST/NEXT or (TABLE)SAMPLE outside its strings, comments and quoted
+ * names, or it is an EXPLAIN (it reads nothing). Anywhere in the text: a
+ * script with one of them in any statement counts (the bot keeps quiet
+ * rather than warn wrongly).
  */
 export function narrowsRead(sql: string, kind?: string): boolean {
-  const code = blankLiterals(sql, lexOptionsFor(kind as ConnectorKind | undefined)).replace(/"(?:[^"]|"")*"|`[^`]*`|\[[^\]\n]*\]/g, " ");
-  return /\b(?:where|limit|top|fetch\s+(?:first|next)|tablesample|sample)\b/i.test(code);
+  let code = "";
+  let at = 0;
+  for (const s of sqlSpans(sql, lexOptionsFor(kind as ConnectorKind | undefined))) {
+    code += sql.slice(at, s.start) + " ";
+    at = s.end;
+  }
+  code = (code + sql.slice(at)).replace(/\[[^\]\n]*\]/g, " ");
+  return /^\s*explain\b/i.test(code) || /\b(?:where|prewhere|limit|top|fetch\s+(?:first|next)|tablesample|sample)\b/i.test(code);
 }
 
 /**
  * The bot's speech bubble: the one thing worth knowing about the session,
  * most important first, or nothing (the card's lists say the rest):
- * the last run failed; the query changes a table; it names a table the bot
- * can't find (only when it can see this connection's tables at all); it
- * reads a table of `BIG_READ_ROWS` or more with no WHERE or LIMIT (query
- * tabs: `read`, the SQL the brief was read for); a table has notes. With
- * nothing at all to show, a hint.
+ * the last run failed; the query changes a table (named when it is one:
+ * the brief also marks a write's joined tables written); it names a table
+ * its listed schema doesn't have (`missing`); it reads a table of
+ * `BIG_READ_ROWS` or more with no WHERE or LIMIT (SQL query tabs: `read`,
+ * the SQL the brief was read for); a table has notes. With nothing at all
+ * to show, a hint.
  */
 export function botGreeting(b: SessionBrief, read?: { sql: string; editor: boolean }, now = Date.now()): string | null {
   const on = b.connection_name;
   if (b.last_failure) return `Your last run on ${on} failed ${relativeTime(b.last_failure.at, now)}: the error is below, and Ask AI can explain it.`;
   const written = b.editor.filter((t) => t.written);
-  if (written.length) {
-    const rows = written.length === 1 ? written[0].row_estimate : null;
-    return `Careful: this query changes ${list(written.map(shortName))} on ${on}${rows != null && rows >= 0 ? ` (the table has ~${rows.toLocaleString("en-US")} rows)` : ""}.`;
+  if (written.length === 1) {
+    const rows = written[0].row_estimate;
+    return `Careful: this query changes ${shortName(written[0])} on ${on}${rows != null && rows >= 0 ? ` (the table has ~${rows.toLocaleString("en-US")} rows)` : ""}.`;
   }
-  const unknown = b.editor.filter((t) => !t.known);
-  // With nothing cached or indexed, every table is unknown: that says nothing about a typo.
-  const sees = b.indexed || b.editor.some((t) => t.known) || b.recent.some((t) => t.known);
-  if (unknown.length && sees) {
-    const one = unknown.length === 1;
-    return `I can't find ${list(unknown.map(shortName))} on ${on}. ${one ? "A typo, or a new table?" : "Typos, or new tables?"} Refresh the explorer to check.`;
+  if (written.length) return `Careful: this query changes data on ${on}.`;
+  const missing = b.editor.filter((t) => t.missing);
+  if (missing.length) {
+    const one = missing.length === 1;
+    return `I can't find ${list(missing.map((t) => t.name))} on ${on}. ${one ? "A typo, or a new table?" : "Typos, or new tables?"} Refresh the explorer to check.`;
   }
-  const big = read?.editor ? b.editor.find((t) => (t.row_estimate ?? 0) >= BIG_READ_ROWS) : undefined;
-  if (big && !narrowsRead(read!.sql, b.kind)) {
-    return `${shortName(big)} has ~${big.row_estimate!.toLocaleString("en-US")} rows, and this query has no WHERE or LIMIT: it reads all of them.`;
+  const sql = read?.editor && traitsOf(b.kind).language === "sql" ? read.sql : null;
+  const big = sql != null ? b.editor.find((t) => (t.row_estimate ?? 0) >= BIG_READ_ROWS) : undefined;
+  if (big && !narrowsRead(sql!, b.kind)) {
+    return `${shortName(big)} has ~${big.row_estimate!.toLocaleString("en-US")} rows, and this query has no WHERE or LIMIT: it may read every row.`;
   }
   const noted = b.editor.filter((t) => t.notes > 0);
   if (noted.length === 1) {
@@ -127,7 +136,7 @@ export function botQuestions(b: SessionBrief, target: BotTarget): BotQuestion[] 
   if (b.editor.length) {
     out.push({
       id: "editor",
-      label: target.editor ? "Explain the tables in this editor" : "Explain this table",
+      label: target.editor ? "Explain the tables in this query" : "Explain this table",
       message: `Explain these tables using the knowledge you have about this connection: ${names(b.editor)}. For each: what it holds, its key columns, and how it relates to the others. Keep it short.`,
     });
   }

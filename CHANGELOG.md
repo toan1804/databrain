@@ -11,7 +11,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Changed
 
-- **The session bot's card says what's worth knowing:** instead of naming the editor's tables again ("This editor reads orders.", listed right under it), its bubble says the one thing that matters most, or nothing: your last run failed (the error is below and Ask AI can explain it), the query changes a table (with its size), it names a table the bot can't find on the connection (a typo, or refresh the explorer), it reads a table of a million rows or more with no WHERE or LIMIT, or a table has notes in the knowledge index. The list of tables is now headed "In this query".
+- **The session bot's card says what's worth knowing:** instead of naming the editor's tables again ("This editor reads orders.", listed right under it), its bubble says the one thing that matters most, or nothing: your last run failed (the error is below and Ask AI can explain it), the query changes data (with the table and its size when it changes one), it names `schema.table` where the explorer has listed that schema and the table isn't in it (a typo, or refresh the explorer), a SQL query reads a table of a million rows or more with no WHERE or LIMIT, or a table has notes in the knowledge index. The list of tables is now headed "In this query".
 
 ### Fixed
 

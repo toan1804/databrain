@@ -7,8 +7,8 @@ import type { SessionBrief } from "../src/lib/bindings/SessionBrief";
 const BRIEF: SessionBrief = {
   connection_name: "Shop",
   kind: "postgres",
-  editor: [{ name: "public.orders", known: true, kind: "table", comment: "One row per order", row_estimate: 3000, notes: 1, written: false, last_used: null }],
-  recent: [{ name: "public.customers", known: true, kind: "table", comment: null, row_estimate: 250, notes: 0, written: false, last_used: Date.now() - 600_000 }],
+  editor: [{ name: "public.orders", known: true, missing: false, kind: "table", comment: "One row per order", row_estimate: 3000, notes: 1, written: false, last_used: null }],
+  recent: [{ name: "public.customers", known: true, missing: false, kind: "table", comment: null, row_estimate: 250, notes: 0, written: false, last_used: Date.now() - 600_000 }],
   most_used: [{ table: "public.orders", queries: 12, days: 3, last_seen: 0 }],
   last_failure: { sql: "select totl from orders", error: 'column "totl" does not exist', at: Date.now() - 120_000 },
   indexed: true,

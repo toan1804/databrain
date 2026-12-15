@@ -7,6 +7,7 @@ import { BIG_READ_ROWS, botGreeting, botQuestions, botTarget, narrowsRead, short
 const table = (name: string, more: Partial<BriefTable> = {}): BriefTable => ({
   name,
   known: true,
+  missing: false,
   kind: "table",
   comment: null,
   row_estimate: null,
@@ -72,43 +73,47 @@ describe("botGreeting", () => {
   });
 
   it("starts with the last failure, before anything else", () => {
-    const b = brief({ editor: [table("sales.orders", { written: true }), table("sales.custmers", { known: false })], last_failure: failed });
+    const b = brief({ editor: [table("sales.orders", { written: true }), table("sales.custmers", { known: false, missing: true })], last_failure: failed });
     expect(botGreeting(b, q("insert into sales.orders select * from sales.custmers"), NOW)).toBe(
       "Your last run on shop failed 2h ago: the error is below, and Ask AI can explain it.",
     );
   });
 
-  it("warns when the query changes a table, with its size when it is one table", () => {
+  it("warns when the query changes a table, naming it and its size only when it is the one", () => {
     const writes = brief({ editor: [table("public.audit", { written: true, row_estimate: 3000 }), table("sales.orders", { row_estimate: 5_000_000 })] });
     expect(botGreeting(writes, q("insert into audit select * from orders"), NOW)).toBe("Careful: this query changes audit on shop (the table has ~3,000 rows).");
-    const two = brief({ editor: [table("s.a", { written: true }), table("s.b", { written: true, row_estimate: 10 })] });
-    expect(botGreeting(two, q("update a ...; update b ..."), NOW)).toBe("Careful: this query changes a and b on shop.");
     expect(botGreeting(brief({ editor: [table("s.a", { written: true, row_estimate: -1 })] }), q("delete from a"), NOW)).toBe("Careful: this query changes a on shop.");
+    // UPDATE … FROM and MERGE … USING: the brief marks the joined table written too, so no names.
+    const joined = brief({ editor: [table("s.orders", { written: true, row_estimate: 10 }), table("s.customers", { written: true })] });
+    expect(botGreeting(joined, q("update orders set x = 1 from customers where customers.id = orders.cid"), NOW)).toBe("Careful: this query changes data on shop.");
   });
 
-  it("names a table it can't find, only when it can see the connection's tables", () => {
-    const typo = [table("sales.orders"), table("custmers", { known: false })];
-    expect(botGreeting(brief({ editor: typo }), q("select * from orders join custmers using (id)"), NOW)).toBe(
-      "I can't find custmers on shop. A typo, or a new table? Refresh the explorer to check.",
+  it("names a table its listed schema doesn't have, and nothing the brief can't tell", () => {
+    const typo = [table("sales.orders"), table("sales.custmers", { known: false, missing: true })];
+    expect(botGreeting(brief({ editor: typo }), q("select * from sales.orders join sales.custmers using (id)"), NOW)).toBe(
+      "I can't find sales.custmers on shop. A typo, or a new table? Refresh the explorer to check.",
     );
-    const two = [table("a", { known: false }), table("b", { known: false })];
-    expect(botGreeting(brief({ editor: two }), q("select * from a, b"), NOW)).toBe("I can't find a and b on shop. Typos, or new tables? Refresh the explorer to check.");
-    // Nothing cached and no index: every table is unknown, which says nothing about a typo.
-    expect(botGreeting(brief({ editor: two, indexed: false }), q("select * from a, b"), NOW)).toBeNull();
-    expect(botGreeting(brief({ editor: two, indexed: false, recent: [table("s.c")] }), q("select * from a, b"), NOW)).toMatch(/^I can't find a and b/);
+    const two = [table("s.a", { known: false, missing: true }), table("s.b", { known: false, missing: true })];
+    expect(botGreeting(brief({ editor: two }), q("select * from s.a, s.b"), NOW)).toBe("I can't find s.a and s.b on shop. Typos, or new tables? Refresh the explorer to check.");
+    // Unknown but not missing (a table function, a schema never listed, no schema): quiet.
+    const unsure = [table("generate_series", { known: false }), table("crm.leads", { known: false }), table("pg_stat_activity", { known: false })];
+    expect(botGreeting(brief({ editor: unsure }), q("select * from generate_series(1, 3), crm.leads, pg_stat_activity"), NOW)).toBeNull();
   });
 
   it("warns about a big table read whole, not when the query narrows it or in a table tab", () => {
     const b = brief({ editor: [table("sales.orders", { row_estimate: 12_000_000 })] });
-    const whole = "orders has ~12,000,000 rows, and this query has no WHERE or LIMIT: it reads all of them.";
+    const whole = "orders has ~12,000,000 rows, and this query has no WHERE or LIMIT: it may read every row.";
     expect(botGreeting(b, q("select * from sales.orders"), NOW)).toBe(whole);
     expect(botGreeting(b, q("select * from sales.orders -- where id = 1\n"), NOW)).toBe(whole);
     expect(botGreeting(b, q("select 'where' as w from sales.orders"), NOW)).toBe(whole);
     expect(botGreeting(b, q('select "limit" from sales.orders'), NOW)).toBe(whole);
-    for (const sql of ["select * from sales.orders where id = 1", "select * from sales.orders limit 10", "select top 10 * from sales.orders", "select * from sales.orders fetch first 5 rows only", "select * from sales.orders tablesample system (1)"])
+    for (const sql of ["select * from sales.orders where id = 1", "select * from sales.orders limit 10", "select top 10 * from sales.orders", "select * from sales.orders fetch first 5 rows only", "select * from sales.orders tablesample system (1)", "select * from sales.orders prewhere day = today()", "explain select * from sales.orders", "EXPLAIN ANALYZE select * from sales.orders"])
       expect(botGreeting(b, q(sql), NOW), sql).toBeNull();
     expect(botGreeting(brief({ editor: [table("sales.orders", { row_estimate: BIG_READ_ROWS - 1 })] }), q("select * from sales.orders"), NOW)).toBeNull();
     expect(botGreeting(b, { sql: "select * from sales.orders", editor: false }, NOW)).toBeNull();
+    // Not SQL: its filters aren't words to look for.
+    const mongo = brief({ kind: "mongodb", editor: [table("shop.orders", { row_estimate: 12_000_000 })] });
+    expect(botGreeting(mongo, q('db.orders.find({ status: "paid" })'), NOW)).toBeNull();
   });
 
   it("points to a table's notes", () => {
@@ -130,6 +135,8 @@ describe("narrowsRead", () => {
     expect(narrowsRead("select [top] from t", "sqlserver")).toBe(false);
     expect(narrowsRead("select $$ where $$ from t", "postgres")).toBe(false);
     expect(narrowsRead("select wherever from t")).toBe(false);
+    expect(narrowsRead(`select "where", "it's" from t`, "postgres")).toBe(false);
+    expect(narrowsRead("select 'it''s' from t where x", "postgres")).toBe(true);
   });
 });
 

@@ -1022,7 +1022,8 @@ export function SessionBot() {
           className="bot-button relative grid h-16 w-16 touch-none select-none place-items-center rounded-full"
           aria-label="Session bot"
           aria-expanded={open}
-          title={greeting ?? "What I know about this session"}
+          // Only while it is about the text there now (the brief isn't read again while the card is closed).
+          title={(briefSql === sql && greeting) || "What I know about this session"}
           onPointerDown={pointerDown}
           onClick={click}
           onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}
