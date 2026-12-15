@@ -401,15 +401,16 @@ describe("SessionBot", () => {
   it.each([
     ["hook", ".bot-line"],
     ["balloon", ".bot-balloon"],
+    ["sling", ".bot-fork"],
   ])("takes the %s's %s away in the frame it lands, not a frame later", (way, gear) => {
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
-    vi.spyOn(console, "error").mockImplementation(() => {}); // frames outside act (as the browser runs them)
     useStore.setState({ sessionBotLook: { ...LOOK, character: "brainy", way: way as BotWay } });
     const c = clock();
     render(<SessionBot />);
     Object.defineProperty(dock().parentElement!, "clientHeight", { configurable: true, value: 900 });
     fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
-    fireEvent.pointerMove(window, { clientX: way === "hook" ? 300 : 500, clientY: way === "hook" ? 500 : 200 });
+    // Along the floor for the rope and the slingshot, high up for the balloon.
+    fireEvent.pointerMove(window, way === "balloon" ? { clientX: 500, clientY: 200 } : { clientX: 300, clientY: 500 });
     fireEvent.pointerUp(window);
     c.tick(100);
     expect(dock().dataset.way).toBe(way);
