@@ -6,6 +6,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Added
 
+- **Change an AI-made bot by chatting:** after "Make one with AI…" draws a bot, say what to change ("bigger ears", "a blue scarf") and it draws a new version, as often as you like. Every version stays in the chat to go back to, a change is made to the version shown, and "Try again" asks the last change once more. Each of your bots has Improve with AI (✦) for the same chat on a bot you already have; "Save changes" replaces it. A change sends that bot's pack to the AI panel's provider with what you write, nothing else.
 - **The session bot tells you when background work ends:** while the bot is shown (a query or table tab in front), a job run that finishes or fails (in the app or the background runner), a full export or a load that ends, and a query that ends in another tab get a bubble above the bot saying how it went (time, rows, or why it failed), with Open (the run, or the tab) or Show file. The bot dances for a success and goes up in smoke for a failure (with Tricks on). A failure stays up 15 s, the rest 7 s, and a bubble stays while the pointer or the keyboard focus is on it. What ends while another kind of tab is in front or the bot's card is open waits its turn (up to 5 minutes). Only while DataBrain's window is focused: when it isn't, the desktop notifications tell job runs as before. Work you stopped isn't told, and work you hid from the activity bar that ends well keeps its toast instead. Turn it off in Settings → Editor → Session bot.
 
 ### Fixed
