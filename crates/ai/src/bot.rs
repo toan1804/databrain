@@ -56,11 +56,12 @@ pub struct BotRetry {
 pub const MAX_DESCRIPTION: usize = 1_000;
 /// A refused answer sent back to be fixed, at most this long (bytes).
 const MAX_RETRY: usize = 40_000;
-/// The bot to change, at most this long (bytes: a pack is at most 100 KB).
-const MAX_BASE: usize = 100_000;
-/// Earlier asks sent along, at most (the latest), each at most this long (characters).
+/// The bot to change, at most this long (bytes): a bigger one is refused,
+/// as it couldn't come back whole within the answer's tokens (the UI says
+/// so before asking).
+pub const MAX_BASE: usize = 45_000;
+/// Earlier asks sent along, at most: the first (what the bot is) and the latest.
 const MAX_EARLIER: usize = 10;
-const MAX_EARLIER_CHARS: usize = 300;
 /// The answer kept, at most (a pack is at most 100 KB).
 const MAX_ANSWER: usize = 110_000;
 const MAX_TOKENS: u32 = 12_000;
@@ -110,19 +111,26 @@ pub fn user_prompt(req: &BotRequest) -> Result<String> {
     let mut ask = match base {
         None => format!("Make this bot: {description}"),
         Some(base) => {
-            let earlier: Vec<String> = req
+            if base.len() > MAX_BASE {
+                return Err(AiError::Config(format!(
+                    "this bot is too big for the AI to change ({} KB, at most {} KB): change it in the editor instead",
+                    base.len().div_ceil(1000),
+                    MAX_BASE / 1000
+                )));
+            }
+            let mut earlier: Vec<String> = req
                 .earlier
                 .iter()
                 .map(|e| e.trim())
                 .filter(|e| !e.is_empty())
-                .map(|e| format!("- {}", e.chars().take(MAX_EARLIER_CHARS).collect::<String>()))
+                .map(|e| format!("- {}", e.chars().take(MAX_DESCRIPTION).collect::<String>()))
                 .collect();
-            let earlier = &earlier[earlier.len().saturating_sub(MAX_EARLIER)..];
+            // The first ask says what the bot is: it stays, with the latest after it.
+            if earlier.len() > MAX_EARLIER {
+                earlier.drain(1..earlier.len() + 1 - MAX_EARLIER);
+            }
             let earlier = if earlier.is_empty() { String::new() } else { format!("What the user asked for before:\n{}\n\n", earlier.join("\n")) };
-            format!(
-                "The bot now:\n{}\n\n{earlier}Change it: {description}\nKeep everything the user didn't ask to change, and reply with the whole pack.",
-                cut(base, MAX_BASE)
-            )
+            format!("The bot now:\n{base}\n\n{earlier}Change it: {description}\nKeep everything the user didn't ask to change, and reply with the whole pack.")
         }
     };
     if let Some(r) = &req.retry {
@@ -205,7 +213,7 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
         if let Err(e) = ws.record_ai_usage(&rec.id, "bot", i, o) {
             tracing::warn!("couldn't record AI usage: {e}");
         }
-        return answer(&r?, None);
+        return answer(&r?, None, false);
     }
     let model = model.ok_or_else(|| AiError::Config(format!("choose a model for \"{}\" in the AI panel", rec.name)))?;
     let chat = ChatRequest {
@@ -254,17 +262,17 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
         tracing::warn!("couldn't record AI usage: {e}");
     }
     let (text, stopped) = r?;
-    answer(&text, stopped.as_deref())
+    answer(&text, stopped.as_deref(), cfg.max_output_tokens.is_some_and(|m| m < MAX_TOKENS))
 }
 
 /// The pack out of the model's answer; an error for an empty one, or one cut
-/// off at the output limit (it would only read as broken JSON).
-fn answer(text: &str, stopped: Option<&str>) -> Result<String> {
+/// off at the output limit (it would only read as broken JSON). `capped`:
+/// the provider is set to send back less than a bot may take, so raising
+/// that helps.
+fn answer(text: &str, stopped: Option<&str>, capped: bool) -> Result<String> {
     if matches!(stopped.map(str::to_ascii_lowercase).as_deref(), Some("length" | "max_tokens")) {
-        return Err(AiError::Provider(
-            "the model ran out of output tokens before the bot was finished: raise the provider's max output tokens (AI panel → Providers) or ask for a simpler bot"
-                .into(),
-        ));
+        let what = if capped { "raise the provider's max output tokens (AI panel → Providers) or ask for a simpler bot" } else { "ask for a simpler bot" };
+        return Err(AiError::Provider(format!("the model ran out of output tokens before the bot was finished: {what}")));
     }
     if text.trim().is_empty() {
         return Err(AiError::Provider("the model sent no answer".into()));
@@ -316,12 +324,17 @@ mod tests {
         assert!(p.starts_with("The bot now:\n{\"format\":\"databrain-bot\",\"id\":\"whiskers\"}"), "{p}");
         assert!(p.contains("asked for before:\n- an orange cat\n- a blue collar\n\nChange it: bigger ears\n"), "{p}");
         assert!(!p.contains("Make this bot"), "{p}");
-        // The latest asks only, each cut; the bot cut at a pack's size.
-        r.earlier = (0..15).map(|i| format!("ask {i} {}", "x".repeat(400))).collect();
-        r.base = Some("y".repeat(MAX_BASE * 2));
+        // The first ask (what the bot is) and the latest 9, each cut.
+        r.earlier = (0..15).map(|i| format!("ask {i} {}", "x".repeat(MAX_DESCRIPTION))).collect();
         let p = user_prompt(&r).unwrap();
-        assert!(!p.contains("- ask 4 ") && p.contains("- ask 5 ") && p.contains("- ask 14 "), "the last 10");
-        assert!(p.len() < MAX_BASE + MAX_EARLIER * (MAX_EARLIER_CHARS + 10) + 500, "{}", p.len());
+        assert!(p.contains("- ask 0 ") && !p.contains("- ask 1 ") && !p.contains("- ask 5 ") && p.contains("- ask 6 ") && p.contains("- ask 14 "), "{p}");
+        assert_eq!(p.matches("\n- ask ").count(), MAX_EARLIER);
+        assert!(!p.contains(&"x".repeat(MAX_DESCRIPTION)), "each ask cut");
+        // A bot too big to come back whole is refused, not cut through its JSON.
+        r.base = Some("y".repeat(MAX_BASE + 1));
+        assert!(matches!(user_prompt(&r), Err(AiError::Config(m)) if m.contains("too big") && m.contains("46 KB")));
+        r.base = Some("y".repeat(MAX_BASE));
+        assert!(user_prompt(&r).is_ok());
         // Nothing asked before: no empty list.
         r.earlier.clear();
         r.base = Some("{}".into());
@@ -360,11 +373,14 @@ mod tests {
 
     #[test]
     fn an_answer_cut_off_or_empty_is_an_error_that_says_so() {
-        let cut = answer("{\"format\": \"datab", Some("length")).unwrap_err();
-        assert!(matches!(&cut, AiError::Provider(m) if m.contains("ran out of output tokens")), "{cut:?}");
-        assert!(matches!(answer("x", Some("max_tokens")), Err(AiError::Provider(_))));
-        assert!(matches!(answer("  ", Some("stop")), Err(AiError::Provider(m)) if m.contains("no answer")));
-        assert_eq!(answer("ok {\"a\": 1}", Some("stop")).unwrap(), "{\"a\": 1}");
-        assert_eq!(answer("{\"a\": 1}", None).unwrap(), "{\"a\": 1}");
+        let cut = answer("{\"format\": \"datab", Some("length"), true).unwrap_err();
+        assert!(matches!(&cut, AiError::Provider(m) if m.contains("ran out of output tokens") && m.contains("raise the provider's")), "{cut:?}");
+        // At the bot's own limit already: raising the provider's wouldn't help.
+        let cut = answer("{\"format\": \"datab", Some("length"), false).unwrap_err();
+        assert!(matches!(&cut, AiError::Provider(m) if m.ends_with("ask for a simpler bot") && !m.contains("raise")), "{cut:?}");
+        assert!(matches!(answer("x", Some("max_tokens"), false), Err(AiError::Provider(_))));
+        assert!(matches!(answer("  ", Some("stop"), false), Err(AiError::Provider(m)) if m.contains("no answer")));
+        assert_eq!(answer("ok {\"a\": 1}", Some("stop"), false).unwrap(), "{\"a\": 1}");
+        assert_eq!(answer("{\"a\": 1}", None, false).unwrap(), "{\"a\": 1}");
     }
 }

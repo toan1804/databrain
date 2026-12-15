@@ -14,6 +14,9 @@ export const BOT_IDEAS = ["A cat that wags its tail", "A tiny dragon that puffs 
 /** Ideas for a change, once there is a bot. */
 export const CHANGE_IDEAS = ["Bigger eyes", "Brighter colours", "Simpler shapes", "More movement while idle"];
 
+/** A bot bigger than this (bytes of JSON) is too big for the AI to change: it couldn't send it back whole (crates/ai/src/bot.rs MAX_BASE). */
+export const MAX_CHANGE_BYTES = 45_000;
+
 /** Ids a new pack may not take: the packs shown and the entries kept for a later version. */
 function takenIds(): string[] {
   const { botPacks, botPackLeftovers } = useStore.getState();
@@ -115,6 +118,13 @@ export function BotMaker({ onClose, start }: { onClose: () => void; start?: BotP
   const send = async (ask: string, from: number | null) => {
     // One call at a time (⌘↵ while one runs would leave the first running, out of Stop's reach).
     if (!ask.trim() || blocked || running.current) return;
+    if (from != null) {
+      const bytes = new TextEncoder().encode(JSON.stringify(versions[from].made.pack)).length;
+      if (bytes > MAX_CHANGE_BYTES)
+        return setError(
+          `This bot is too big for the AI to change (${Math.ceil(bytes / 1000)} KB, at most ${MAX_CHANGE_BYTES / 1000} KB): it couldn't send it back whole. Change it in the editor (✎) instead.`,
+        );
+    }
     const n = ++asked.current;
     // The bot being changed keeps its id: only the others are taken.
     const taken = takenIds().filter((id) => id !== start?.id);

@@ -318,6 +318,83 @@ describe("BotMaker", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("drops a change's late answer after Stop, and the next change is the next version", async () => {
+    let late!: (s: string) => void;
+    const made = vi
+      .spyOn(api, "aiMakeBot")
+      .mockResolvedValueOnce(EXAMPLE)
+      .mockImplementationOnce(() => new Promise((r) => (late = r)))
+      .mockResolvedValueOnce(named("Scarf"));
+    vi.spyOn(api, "aiCancel").mockResolvedValue(true);
+    render(<BotMaker onClose={() => {}} />);
+    describeBot("an orange cat");
+    fireEvent.click(screen.getByRole("button", { name: /Make it/ }));
+    await screen.findByRole("button", { name: "Add bot" });
+    changeBot("bigger ears");
+    fireEvent.click(screen.getByRole("button", { name: /Change it/ }));
+    await screen.findByRole("status");
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    changeBot("a scarf");
+    fireEvent.click(screen.getByRole("button", { name: /Change it/ }));
+    await screen.findByRole("button", { name: /Version 2 · Scarf/ });
+    await act(async () => late(named("Big ears")));
+    expect(screen.queryByRole("button", { name: /Big ears/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Version 2 · Scarf/ })).toHaveAttribute("aria-pressed", "true");
+    expect(made).toHaveBeenCalledTimes(3);
+  });
+
+  it("asks before closing by Escape too, and says what is lost when improving a bot", async () => {
+    const pack = checkPackOf(EXAMPLE);
+    useStore.setState({ botPacks: [pack] });
+    vi.spyOn(api, "aiMakeBot").mockResolvedValue(named("Hat"));
+    const onClose = vi.fn();
+    render(<BotMaker start={pack} onClose={onClose} />);
+    // Nothing changed yet: closes at once.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    changeBot("add a hat");
+    fireEvent.click(screen.getByRole("button", { name: /Change it/ }));
+    await screen.findByRole("button", { name: "Save changes" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().confirm).toMatchObject({ title: "Close without saving?", reasons: ["The changes the AI made to Whiskers are lost."] });
+  });
+
+  it("keeps another bot's id off the bot being improved", async () => {
+    const pack = checkPackOf(EXAMPLE);
+    useStore.setState({ botPacks: [pack, { ...pack, id: "other", name: "Other" }] });
+    vi.spyOn(api, "aiMakeBot").mockResolvedValue(JSON.stringify({ ...JSON.parse(EXAMPLE), id: "other", name: "Hat" }));
+    render(<BotMaker start={pack} onClose={() => {}} />);
+    changeBot("add a hat");
+    fireEvent.click(screen.getByRole("button", { name: /Change it/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save changes" }));
+    expect(useStore.getState().botPacks.map((p) => [p.id, p.name])).toEqual([
+      ["whiskers", "Hat"],
+      ["other", "Other"],
+    ]);
+  });
+
+  it("fixes a refused change once, with the bot and the ask kept", async () => {
+    const made = vi.spyOn(api, "aiMakeBot").mockResolvedValueOnce(`{"format": "cat"}`).mockResolvedValueOnce(named("Hat"));
+    const pack = checkPackOf(EXAMPLE);
+    render(<BotMaker start={pack} onClose={() => {}} />);
+    changeBot("add a hat");
+    fireEvent.click(screen.getByRole("button", { name: /Change it/ }));
+    await screen.findByRole("button", { name: /Version 2 · Hat/ });
+    expect(made.mock.calls[1][1]).toMatchObject({ description: "add a hat", base: JSON.stringify(pack), retry: { answer: `{"format": "cat"}` } });
+  });
+
+  it("says a bot too big for the AI to send back is changed in the editor, without asking", () => {
+    const pack = checkPackOf(EXAMPLE);
+    const big = { ...pack, css: `${pack.css}\n/* ${"x".repeat(50_000)} */` };
+    const made = vi.spyOn(api, "aiMakeBot");
+    render(<BotMaker start={big} onClose={() => {}} />);
+    changeBot("add a hat");
+    fireEvent.click(screen.getByRole("button", { name: /Change it/ }));
+    expect(screen.getByRole("alert").textContent).toMatch(/^This bot is too big for the AI to change \(5\d KB, at most 45 KB\)/);
+    expect(made).not.toHaveBeenCalled();
+  });
+
   it("improving a bot with 20 bots already is allowed (it replaces one)", () => {
     const pack = checkPackOf(EXAMPLE);
     useStore.setState({ botPacks: Array.from({ length: 20 }, (_, i) => ({ ...pack, id: i ? `c${i}` : "whiskers" })) });
