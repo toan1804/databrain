@@ -11,6 +11,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- The session bot's grappling hook could shoot its rope out of the editor area, so the claw caught nothing: let go far along the floor, the swing's anchor was hundreds of pixels above the window. The claw now catches the editor area's top edge, the bot is reeled up to where that rope swings it into the corner, and when it is let go nearly as far across as the area is high, or farther, it goes home another way.
 - **A failed job run could only be resumed while it was the newest:** a daily run that failed five days ago and was followed by runs for later days was resumed for today, or not at all. An earlier run that failed or was stopped now has a Resume button in the job's Runs: it runs that run's failed steps and the steps after them again for its own `:run_date` (and its other values), and runs the steps before them again too when their outputs are from a later day.
 
 ## 0.5.9 - 2026-12-14
