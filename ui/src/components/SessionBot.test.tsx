@@ -72,7 +72,10 @@ describe("SessionBot", () => {
     expect(screen.getByTestId("bot-burst")).toBeTruthy();
     expect(bot.querySelector(".bot-figure")!.className).toContain("is-hop");
     const card = await screen.findByRole("dialog", { name: "Session bot" });
-    await waitFor(() => expect(card.textContent).toContain("This editor reads orders."));
+    // What's worth knowing (its note), not the tables again: the card lists them under "In this query".
+    await waitFor(() => expect(card.textContent).toContain("orders has 1 note in the knowledge index. Worth a read: AI panel → Knowledge."));
+    expect(card.textContent).toContain("In this query");
+    expect(card.textContent).not.toContain("This editor reads");
     expect(read).toHaveBeenCalledWith("c1", "select * from orders");
     expect(card.textContent).toContain("~3,000 rows · 1 note");
     expect(card.textContent).toContain("customers");

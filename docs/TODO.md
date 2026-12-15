@@ -271,3 +271,5 @@ Phases 1 and 2 (docs/design/cross-connection-queries.md), left at the edges: an 
 
 ## Session bot
 
+- The README's screenshot of the bot's card (`docs/screenshots/session-bot.png`, a capture of the real app) still shows the old greeting ("This editor reads orders and customers.") and the heading "In this editor". Take it again with a query that gets a warning.
+- The big-read warning looks for WHERE, LIMIT, TOP, FETCH FIRST/NEXT or (TABLE)SAMPLE anywhere in the editor's text: in a script, one statement with a WHERE keeps it quiet about another that reads a big table whole.

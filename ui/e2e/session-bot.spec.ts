@@ -38,7 +38,7 @@ test("the session bot shows the tab's brief after a burst, and hands a question 
   await bot.click();
   await expect(page.getByTestId("bot-burst")).toBeAttached();
   const card = page.getByRole("dialog", { name: "Session bot" });
-  await expect(card).toContainText("Your last run on Shop failed 2m ago. This editor reads orders.");
+  await expect(card).toContainText("Your last run on Shop failed 2m ago: the error is below, and Ask AI can explain it.");
   await expect(card).toContainText("~3,000 rows · 1 note · One row per order");
   await expect(card).toContainText('column "totl" does not exist');
   await expect(card).toContainText("12 queries");
@@ -108,7 +108,7 @@ test("the session bot can be dragged away and parachutes straight back into its 
 
   // Back home it is an ordinary click target again.
   await bot.click();
-  await expect(page.getByRole("dialog", { name: "Session bot" })).toContainText("This editor reads orders.");
+  await expect(page.getByRole("dialog", { name: "Session bot" })).toContainText("orders has 1 note in the knowledge index.");
 });
 
 test("the session bot flies back on the jets under it from far along the floor", async ({ page }) => {
