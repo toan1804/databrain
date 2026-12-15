@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **The session bot tells you when background work ends:** while you work in a query tab, a job run that finishes, fails or is stopped, a full export or a load that ends, and a query that ends in another tab get a bubble next to the bot, saying how it went (time, rows, or why it failed), with Open (the run, or the tab) or Show file. The bot dances for a success and goes up in smoke for a failure (with Tricks on). A failure stays up 15 s, the rest 7 s, and a bubble stays while the pointer is on it. Only while DataBrain's window is focused: when it isn't, the desktop notifications tell job runs as before. Turn it off in Settings → Editor → Session bot.
+
 ### Fixed
 
 - **A failed job run could only be resumed while it was the newest:** a daily run that failed five days ago and was followed by runs for later days was resumed for today, or not at all. An earlier run that failed or was stopped now has a Resume button in the job's Runs: it runs that run's failed steps and the steps after them again for its own `:run_date` (and its other values), and runs the steps before them again too when their outputs are from a later day.

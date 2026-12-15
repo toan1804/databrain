@@ -34,6 +34,7 @@ import {
 } from "../lib/botMotion";
 import { packKind } from "../lib/botPack";
 import { onBotCue } from "../lib/botCue";
+import { watchBotNotices, type BotNotice } from "../lib/botNotices";
 import { formatCount } from "../lib/util";
 import { BotFigure, type BotGear } from "./BotCharacter";
 import { TOAST_MARGIN, TOAST_WIDTH } from "./ui";
@@ -46,6 +47,12 @@ const DRAG_PX = 5;
 /** Without a key or pointer move for this long, the bot dozes off. */
 export const SLEEP_AFTER_MS = 90_000;
 const TIP_MS = 6000;
+/** How long a notice stays (a failure longer), and after the pointer leaves it. */
+export const NOTICE_MS = 7000;
+export const NOTICE_ERROR_MS = 15_000;
+const NOTICE_LEAVE_MS = 2500;
+/** Notices waiting their turn, at most (the oldest go). */
+const NOTICE_QUEUE = 3;
 /** A bot this close to the window's bottom edge (px) sits where the toasts appear. */
 const TOAST_ZONE = 160;
 /** The gap the toasts keep from the bot (px). */
@@ -71,6 +78,8 @@ let randomPick: BotId | null = null;
 /** Failures before the app started get no tip; each later one gets one. */
 const STARTED = Date.now();
 const tipped = new Set<number>();
+/** Notices told already (one bubble per thing that ended, whichever tab is in front). */
+const toldNotices = new Set<string>();
 
 const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
@@ -95,6 +104,7 @@ const WAY_GEAR: Record<BotWay, BotGear[]> = {
 const LEG_GEAR: Partial<Record<Leg["mode"], BotGear>> = { dizzy: "stars", hang: "hands" };
 /** Ways with speed lines behind (the dock's: they stay level while the bot leans or tumbles). */
 const FAST: ReadonlySet<BotWay> = new Set(["skate", "slide", "drive"]);
+const NOTICE_BORDER: Record<BotNotice["tone"], string> = { success: "border-success/50", error: "border-danger/60", info: "border-line" };
 const COLORS = ["var(--accent)", "#f472b6", "#fbbf24", "#34d399", "#60a5fa"];
 
 /** What flies out of the bot when clicked, across the window (pointer events pass through). */
@@ -226,6 +236,10 @@ export function SessionBot() {
   const [asleep, setAsleep] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [tip, setTip] = useState<string | null>(null);
+  /** The notice in the bubble (lib/botNotices.ts), and those waiting. */
+  const [notice, setNotice] = useState<BotNotice | null>(null);
+  const noticeQueue = useRef<BotNotice[]>([]);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout>>();
   const button = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const dock = useRef<HTMLDivElement>(null);
@@ -329,6 +343,41 @@ export function SessionBot() {
   useEffect(() => () => clearTimeout(actTimer.current), []);
   /** Sitting still in its corner: not held, dragged or on its way home (acts play only then). */
   const atHome = useCallback(() => !held.current && !frame.current && !pos.current.x && !pos.current.y, []);
+  /** The next notice waiting, or none: in the bubble for a while, with a reaction. */
+  const nextNotice = useCallback(() => {
+    clearTimeout(noticeTimer.current);
+    const n = noticeQueue.current.shift() ?? null;
+    setNotice(n);
+    noticeTimer.current = undefined;
+    if (!n) return;
+    setTip(null);
+    if (n.tone === "success") cheer(1600);
+    if (tricksNow.current && !actNow.current && atHome()) {
+      // An export carries its parcel off already (its cue).
+      if (n.tone === "success" && !n.key.startsWith("export:")) play("dance");
+      else if (n.tone === "error") play("boom");
+    }
+    noticeTimer.current = setTimeout(nextNotice, n.tone === "error" ? NOTICE_ERROR_MS : NOTICE_MS);
+  }, [cheer, play, atHome]);
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
+  // Work out of sight ended: the bot says so while the user is in the window (else the desktop notifications do).
+  useEffect(() => {
+    if (!shown || !look.notices) return;
+    const off = watchBotNotices((n) => {
+      if (toldNotices.has(n.key) || !document.hasFocus()) return;
+      toldNotices.add(n.key);
+      noticeQueue.current = [...noticeQueue.current, n].slice(-NOTICE_QUEUE);
+      if (!noticeTimer.current) nextNotice();
+    });
+    return () => {
+      off();
+      noticeQueue.current = [];
+      clearTimeout(noticeTimer.current);
+      noticeTimer.current = undefined;
+      setNotice(null);
+    };
+  }, [shown, look.notices, nextNotice]);
+
   // Tricks turned off: the act playing stops too (shy and wait would never end).
   useEffect(() => {
     if (!look.tricks) stopAct();
@@ -873,13 +922,47 @@ export function SessionBot() {
             <path d="M20 50V28" stroke="#b45309" strokeWidth="2" />
           </svg>
         )}
-        {tip && (
+        {notice ? (
           <div
             role="status"
-            className="bot-peek absolute bottom-5 right-full mr-1 w-max max-w-[220px] rounded-xl rounded-br-sm border border-line bg-panel px-3 py-2 text-[12px] shadow-lg"
+            data-testid="bot-notice"
+            data-tone={notice.tone}
+            className={`bot-peek absolute bottom-5 right-full mr-1 w-max min-w-[180px] max-w-[260px] rounded-xl rounded-br-sm border bg-panel px-3 py-2 text-[12px] shadow-lg ${NOTICE_BORDER[notice.tone]}`}
+            // Read at leisure: it stays while the pointer is on it.
+            onMouseEnter={() => clearTimeout(noticeTimer.current)}
+            onMouseLeave={() => {
+              clearTimeout(noticeTimer.current);
+              noticeTimer.current = setTimeout(nextNotice, NOTICE_LEAVE_MS);
+            }}
           >
-            {tip}
+            <div className="flex items-start gap-2">
+              <span className={`font-medium ${notice.tone === "error" ? "text-danger" : ""}`}>{notice.text}</span>
+              <button className="-mr-1 ml-auto shrink-0 text-muted hover:text-fg" aria-label="Dismiss" onClick={nextNotice}>
+                <X size={12} />
+              </button>
+            </div>
+            {notice.detail && <div className="mt-0.5 line-clamp-2 text-[11.5px] text-muted">{notice.detail}</div>}
+            {notice.action && (
+              <button
+                className="mt-1 inline-flex items-center gap-1 text-[11.5px] text-accent hover:underline"
+                onClick={() => {
+                  notice.action!.run();
+                  nextNotice();
+                }}
+              >
+                {notice.action.label} <ArrowRight size={11} />
+              </button>
+            )}
           </div>
+        ) : (
+          tip && (
+            <div
+              role="status"
+              className="bot-peek absolute bottom-5 right-full mr-1 w-max max-w-[220px] rounded-xl rounded-br-sm border border-line bg-panel px-3 py-2 text-[12px] shadow-lg"
+            >
+              {tip}
+            </div>
+          )
         )}
         <button
           ref={button}

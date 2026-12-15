@@ -35,9 +35,11 @@ export interface BotLook {
   way: WayChoice;
   /** Little acts while idle, reactions to runs and exports, and to being shaken, thrown or hung on an edge. */
   tricks: boolean;
+  /** A bubble when work out of sight ends: a job run, an export, a load, a query in another tab (lib/botNotices.ts). */
+  notices: boolean;
 }
 
-export const DEFAULT_BOT_LOOK: BotLook = { character: "random", effect: "sparkles", tips: true, way: "random", tricks: true };
+export const DEFAULT_BOT_LOOK: BotLook = { character: "random", effect: "sparkles", tips: true, way: "random", tricks: true, notices: true };
 
 export const BOT_NAMES: Record<BotKind, { name: string; what: string }> = {
   brainy: { name: "Brainy", what: "a brain on little feet" },
@@ -59,6 +61,7 @@ export function parseBotLook(v: unknown): BotLook {
     tips: typeof o.tips === "boolean" ? o.tips : DEFAULT_BOT_LOOK.tips,
     way: o.way === "random" || (BOT_WAYS as readonly unknown[]).includes(o.way) ? (o.way as WayChoice) : DEFAULT_BOT_LOOK.way,
     tricks: typeof o.tricks === "boolean" ? o.tricks : DEFAULT_BOT_LOOK.tricks,
+    notices: typeof o.notices === "boolean" ? o.notices : DEFAULT_BOT_LOOK.notices,
   };
 }
 

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { expect, test, type Page } from "@playwright/test";
-import { answer, backend, calls, openApp } from "./app";
+import { answer, backend, calls, emit, openApp } from "./app";
 import type { SessionBrief } from "../src/lib/bindings/SessionBrief";
 
 const BRIEF: SessionBrief = {
@@ -140,6 +140,56 @@ test("the session bot can come home as a paper plane, chosen in its settings", a
   const back = (await bot.boundingBox())!;
   expect(Math.abs(back.x - home.x)).toBeLessThan(1);
   expect(Math.abs(back.y - home.y)).toBeLessThan(1);
+});
+
+test("the session bot tells in a bubble when a job run ends while the user works in a query tab", async ({ page }) => {
+  const step = { id: "n1", name: "load_orders", kind: "query", connection_id: "conn-shop", sql: "select * from orders", x: 80, y: 80, load_mode: "insert" };
+  const job = { id: "job-orders", name: "Nightly sales", nodes: [step], edges: [], schedule: { enabled: false, mode: "interval", minutes: 60, at: "08:00", weekdays: [] }, created_at: 1, updated_at: 1 };
+  await openApp(
+    page,
+    backend({
+      __jobs: [job],
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "brainy", effect: "none", tips: false, way: "classic", tricks: true } },
+      session_brief: { ...BRIEF, last_failure: null },
+    }),
+  );
+  const bot = page.getByRole("button", { name: "Session bot" });
+  await expect(bot).toBeVisible();
+  const started = Date.now() - 95_000;
+  const run = (id: number, status: string, node: Record<string, unknown>, error: string | null = null) => ({
+    id,
+    job_id: job.id,
+    trigger: "schedule",
+    started_at: started,
+    finished_at: status === "running" ? null : started + 92_000,
+    status,
+    nodes: [{ node_id: "n1", name: "load_orders", finished_at: 0, duration_ms: 0, ...node }],
+    error,
+  });
+  const bubble = page.getByTestId("bot-notice");
+  await emit(page, "job-run", { job_id: job.id, run: run(7, "running", { status: "running" }) });
+  await expect(bubble).toHaveCount(0);
+  await emit(page, "job-run", { job_id: job.id, run: run(7, "success", { status: "success", rows: 42_000 }) });
+  await expect(bubble).toHaveAttribute("data-tone", "success");
+  await expect(bubble).toContainText('Job "Nightly sales" finished');
+  await expect(bubble).toContainText("1m 32s");
+  await expect(bot.locator(".bot-figure")).toHaveAttribute("data-act", "dance");
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: "test-results/session-bot-notice.png" });
+  await bubble.getByRole("button", { name: "Dismiss" }).click();
+  await expect(bubble).toHaveCount(0);
+
+  await emit(page, "job-run", { job_id: job.id, run: run(8, "running", { status: "running" }) });
+  await emit(page, "job-run", { job_id: job.id, run: run(8, "error", { status: "error", error: 'relation "orders" does not exist' }, 'relation "orders" does not exist') });
+  await expect(bubble).toHaveAttribute("data-tone", "error");
+  await expect(bubble).toContainText('Job "Nightly sales" failed');
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: "test-results/session-bot-notice-failed.png" });
+  // Open goes to the run in its job's tab (the bot isn't shown there).
+  await bubble.getByRole("button", { name: /Open/ }).click();
+  await expect(page.getByRole("tab", { name: /Nightly sales/ })).toHaveAttribute("aria-selected", "true");
+  await expect(bot).toHaveCount(0);
 });
 
 test("thrown hard, the session bot goes splat against the edge, then comes home", async ({ page }) => {

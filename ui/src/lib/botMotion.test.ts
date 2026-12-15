@@ -32,26 +32,35 @@ import {
 
 describe("parseBotLook", () => {
   it("keeps a saved look and puts anything unknown back to its default", () => {
-    expect(parseBotLook({ character: "dibi", effect: "confetti", tips: false, way: "hook", tricks: false })).toEqual({
+    expect(parseBotLook({ character: "dibi", effect: "confetti", tips: false, way: "hook", tricks: false, notices: false })).toEqual({
       character: "dibi",
       effect: "confetti",
       tips: false,
       way: "hook",
       tricks: false,
+      notices: false,
     });
-    expect(parseBotLook({ character: "random", effect: "none", tips: true, way: "random", tricks: true })).toEqual({
+    expect(parseBotLook({ character: "random", effect: "none", tips: true, way: "random", tricks: true, notices: true })).toEqual({
       character: "random",
       effect: "none",
       tips: true,
       way: "random",
       tricks: true,
+      notices: true,
     });
-    // Saved before there were ways and tricks: those at their defaults.
-    expect(parseBotLook({ character: "dibi", effect: "confetti", tips: false })).toEqual({ character: "dibi", effect: "confetti", tips: false, way: "random", tricks: true });
+    // Saved before there were ways, tricks and notices: those at their defaults.
+    expect(parseBotLook({ character: "dibi", effect: "confetti", tips: false })).toEqual({
+      character: "dibi",
+      effect: "confetti",
+      tips: false,
+      way: "random",
+      tricks: true,
+      notices: true,
+    });
     expect(parseBotLook(undefined)).toEqual(DEFAULT_BOT_LOOK);
     expect(parseBotLook("bolt")).toEqual(DEFAULT_BOT_LOOK);
-    expect(parseBotLook({ character: "clippy", effect: "fireworks", tips: "yes", way: "rocket", tricks: 1 })).toEqual(DEFAULT_BOT_LOOK);
-    expect(DEFAULT_BOT_LOOK).toEqual({ character: "random", effect: "sparkles", tips: true, way: "random", tricks: true });
+    expect(parseBotLook({ character: "clippy", effect: "fireworks", tips: "yes", way: "rocket", tricks: 1, notices: "on" })).toEqual(DEFAULT_BOT_LOOK);
+    expect(DEFAULT_BOT_LOOK).toEqual({ character: "random", effect: "sparkles", tips: true, way: "random", tricks: true, notices: true });
   });
   it("keeps a pack's character, and nothing that only looks like one", () => {
     expect(parseBotLook({ character: "custom:cat-2" }).character).toBe("custom:cat-2");
