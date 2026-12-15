@@ -331,7 +331,7 @@ test("a bot pack that rolls turns its whole drawing on the way home", async ({ p
   await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 5000 });
 });
 
-test("Make one with AI: the provider draws a bot from a description, shown before it is added", async ({ page }) => {
+test("Make one with AI: the provider draws a bot from a description, changes it as asked, and it is shown before it is added", async ({ page }) => {
   const text = readFileSync(new URL("../../docs/examples/whiskers.databrain-bot.json", import.meta.url), "utf8");
   await openApp(
     page,
@@ -354,8 +354,38 @@ test("Make one with AI: the provider draws a bot from a description, shown befor
   expect(sent.request.provider_id).toBeTruthy();
   await page.waitForTimeout(300);
   await maker.screenshot({ path: "test-results/bot-maker.png" });
+
+  // Not quite it: ask for a change. The bot shown goes along with what to change.
+  const scarf = JSON.parse(text);
+  scarf.name = "Whiskers in a scarf";
+  scarf.svg = scarf.svg.replace(
+    '<circle cx="50" cy="48" r="24" fill="url(#fur)"/>',
+    '<path d="M32 66q18 10 36 0l2 6q-20 10-40 0z" fill="#2563eb"/><path d="M60 70l6 14-7 1-4-13z" fill="#1d4ed8"/><circle cx="50" cy="48" r="24" fill="url(#fur)"/>',
+  );
+  await answer(page, "ai_make_bot", JSON.stringify(scarf));
+  await maker.getByRole("textbox", { name: "What should change?" }).fill("give it a blue scarf");
+  await maker.getByRole("button", { name: /Change it/ }).click();
+  await expect(maker.getByRole("button", { name: "Version 2 · Whiskers in a scarf" })).toHaveAttribute("aria-pressed", "true");
+  const change = (await calls(page, "ai_make_bot"))[1] as { request: { description: string; base: string; earlier: string[] } };
+  expect(change.request.description).toBe("give it a blue scarf");
+  expect(change.request.earlier).toEqual(["an orange cat that wags its tail"]);
+  expect(JSON.parse(change.request.base).name).toBe("Whiskers");
+  await expect(maker.getByTestId("bot-preview").locator('path[fill="#2563eb"]').first()).toBeAttached();
+  await page.waitForTimeout(300);
+  await maker.screenshot({ path: "test-results/bot-maker-chat.png" });
   await maker.getByRole("button", { name: "Add bot" }).click();
-  await expect(page.getByRole("radio", { name: "Whiskers" })).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByRole("radio", { name: "Whiskers in a scarf" })).toHaveAttribute("aria-checked", "true");
+
+  // Improve it later from the list: Save changes replaces it.
+  scarf.name = "Whiskers with a hat";
+  await answer(page, "ai_make_bot", JSON.stringify(scarf));
+  await page.getByRole("button", { name: "Improve Whiskers in a scarf with AI" }).click();
+  const improve = page.getByRole("dialog", { name: "Improve Whiskers in a scarf with AI" });
+  await improve.getByRole("textbox", { name: "What should change?" }).fill("add a hat");
+  await improve.getByRole("button", { name: /Change it/ }).click();
+  await improve.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("radio", { name: "Whiskers with a hat" })).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByRole("list", { name: "Your bots" }).getByRole("listitem")).toHaveCount(1);
 });
 
 test("New bot: write the drawing and animations next to a live preview, then add it", async ({ page }) => {

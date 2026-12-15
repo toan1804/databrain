@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Change an AI-made bot by chatting:** after "Make one with AI…" draws a bot, say what to change ("bigger ears", "a blue scarf") and it draws a new version, as often as you like. Every version stays in the chat to go back to, a change is made to the version shown, and "Try again" asks the last change once more. Each of your bots has Improve with AI (✦) for the same chat on a bot you already have; "Save changes" replaces it. A change sends that bot's pack to the AI panel's provider with what you write, nothing else.
+
 ### Fixed
 
 - **A failed job run could only be resumed while it was the newest:** a daily run that failed five days ago and was followed by runs for later days was resumed for today, or not at all. An earlier run that failed or was stopped now has a Resume button in the job's Runs: it runs that run's failed steps and the steps after them again for its own `:run_date` (and its other values), and runs the steps before them again too when their outputs are from a later day.
