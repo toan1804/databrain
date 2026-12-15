@@ -321,6 +321,27 @@ describe("BotPreview", () => {
       for (const [, at, rule] of body.matchAll(/((?:\d+%,?\s*)+)\{([^}]*)\}/g)) for (const p of at.match(/\d+/g)!) out.set(+p, rule);
       return out;
     };
+    // The line's end stays on the bobber while it dunks and is reeled up: 14 + 56 * the line's scale
+    // (from its top, 56 px long) = 70 + the reel + the bite (the bobber's centre), at each frame from the bite on.
+    const num = (rule: string) => parseFloat(rule.match(/\(([-\d.]+)/)![1]);
+    const at = (f: Map<number, string>, p: number) => {
+      const keys = [...f.keys()].sort((a, b) => a - b);
+      const hi = keys.find((k) => k >= p)!;
+      const lo = keys.filter((k) => k <= p).at(-1)!;
+      return hi === lo ? num(f.get(lo)!) : num(f.get(lo)!) + ((num(f.get(hi)!) - num(f.get(lo)!)) * (p - lo)) / (hi - lo);
+    };
+    const line = frames("bot-line-tug");
+    const bite = frames("bot-bob-bite");
+    const lifted = frames("bot-fish-reel");
+    const shared = [...new Set([70, ...line.keys(), ...bite.keys(), ...lifted.keys()])].filter((p) => p >= 70);
+    for (const p of shared) expect(14 + 56 * at(line, p), `at ${p}%`).toBeCloseTo(70 + at(lifted, p) + at(bite, p), 0);
+    // Before it: the line is still, the bobber only nibbles (at most 3 px down, inside its 4.5 px radius).
+    for (let p = 0; p <= 69; p++) {
+      expect(at(line, p)).toBe(1);
+      expect(at(lifted, p)).toBe(0);
+      expect(at(bite, p)).toBeLessThanOrEqual(3);
+    }
+
     const swim = frames("bot-fish-swim");
     const caught = frames("bot-catch");
     const reel = frames("bot-fish-reel");

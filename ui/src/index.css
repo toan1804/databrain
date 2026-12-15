@@ -1935,8 +1935,9 @@ textarea,
 .bot-bobber {
   animation: bot-bob-bite 6.4s ease-in-out both;
 }
+/* Floating on the water until the reel (4 times 1.2 s: 75% of the act), still on the line after. */
 .bot-bob {
-  animation: bot-bob-float 1.2s ease-in-out infinite;
+  animation: bot-bob-float 1.2s ease-in-out 4;
 }
 .bot-ripple {
   transform-box: fill-box;
@@ -2741,7 +2742,7 @@ textarea,
   73% {
     transform: translateY(6px);
   }
-  78%,
+  80%,
   100% {
     transform: translateY(0);
   }
