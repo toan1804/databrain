@@ -516,7 +516,12 @@ describe("SessionBot", () => {
       vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
       vi.spyOn(document, "hasFocus").mockReturnValue(true);
       render(<SessionBot />);
+      // A success dancing, then a failure: the dance is cut short.
+      jobEnds(106, "success");
+      expect(figure().dataset.act).toBe("dance");
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
       jobEnds(102, "error", "relation sales does not exist");
+      act(() => vi.advanceTimersByTime(50));
       exportEnds("e102");
       expect(bubble()!.dataset.tone).toBe("error");
       expect(bubble()!.textContent).toContain('Job "Nightly sales" failed');

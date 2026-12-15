@@ -184,6 +184,7 @@ test("the session bot tells in a bubble when a job run ends while the user works
   await emit(page, "job-run", { job_id: job.id, run: run(8, "error", { status: "error", error: 'relation "orders" does not exist' }, 'relation "orders" does not exist') });
   await expect(bubble).toHaveAttribute("data-tone", "error");
   await expect(bubble).toContainText('Job "Nightly sales" failed');
+  await expect(bot.locator(".bot-figure")).toHaveAttribute("data-act", "boom");
   await page.waitForTimeout(500);
   await page.screenshot({ path: "test-results/session-bot-notice-failed.png" });
   // Open goes to the run in its job's tab (the bot isn't shown there).

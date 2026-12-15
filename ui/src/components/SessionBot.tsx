@@ -359,8 +359,8 @@ export function SessionBot() {
     if (!n) return;
     toldNotices.add(n.key);
     if (n.tone === "success") cheer(1600);
-    if (tricksNow.current && !actNow.current && atHome()) {
-      // An export carries its parcel off already (its cue).
+    // A failure cuts a success's dance short; an export carries its parcel off already (its cue).
+    if (tricksNow.current && atHome() && (!actNow.current || (n.tone === "error" && actNow.current === "dance"))) {
       if (n.tone === "success" && !n.key.startsWith("export:")) play("dance");
       else if (n.tone === "error") play("boom");
     }
