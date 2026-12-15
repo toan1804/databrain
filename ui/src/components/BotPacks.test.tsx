@@ -314,7 +314,8 @@ describe("BotPreview", () => {
     expect(fish.querySelector(".bot-fish-rod .bot-fish-reel .bot-bobber")).toBeTruthy();
 
     // The timing (index.css, on the act's 6.4 s): the frames each animation has, by percent.
-    const css = readFileSync(`${process.cwd()}/src/index.css`, "utf8");
+    // Line ends as \n (a Windows checkout has \r\n).
+    const css = readFileSync(`${process.cwd()}/src/index.css`, "utf8").replace(/\r\n/g, "\n");
     const frames = (name: string) => {
       const body = css.slice(css.indexOf(`@keyframes ${name} {`)).split(/\n}\n/)[0];
       const out = new Map<number, string>();
