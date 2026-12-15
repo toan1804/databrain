@@ -5,7 +5,7 @@ import type { SessionBrief } from "../lib/bindings/SessionBrief";
 const { api } = await import("../lib/api");
 const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
-const { SessionBot, SLEEP_AFTER_MS, toastRight } = await import("./SessionBot");
+const { SessionBot, SLEEP_AFTER_MS, hookCeiling, toastRight } = await import("./SessionBot");
 const { Toasts } = await import("./ui");
 const { BOT_KINDS, DEFAULT_BOT_LOOK, HEAVY_ROWS, IDLE_ACTS, WAIT_AFTER_MS } = await import("../lib/botMotion");
 const { cueBot } = await import("../lib/botCue");
@@ -358,6 +358,35 @@ describe("SessionBot", () => {
     expect(parseFloat(dock().style.getPropertyValue("--line-len"))).toBeGreaterThan(300);
     expect(parseFloat(dock().style.getPropertyValue("--line-angle"))).toBeLessThan(-45); // up and to the right
     expect(modes(c, 150, 4000)).toEqual(["aim", "reel", "swing", "land", ""]);
+    expect(dock().querySelector(".bot-line")).toBeNull();
+  });
+
+  it("hooks the editor area's top edge, not above it, and goes another way when the rope can't reach", () => {
+    vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+    useStore.setState({ sessionBotLook: { ...LOOK, character: "dibi", way: "hook" } });
+    const c = clock();
+    render(<SessionBot />);
+    const area = dock().parentElement!;
+    const tall = (h: number) => Object.defineProperty(area, "clientHeight", { configurable: true, value: h });
+    // 700 px tall: the anchor is at most 700 - 12 - 64 + 10 - 16 = 618 px above the corner (the claw inside the edge).
+    expect(hookCeiling(700)).toBe(618);
+    tall(700);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 500 });
+    fireEvent.pointerUp(window);
+    c.tick(100);
+    expect(dock().dataset.way).toBe("hook");
+    // Let go on the floor 600 px across: the rope goes straight up to the anchor (618 px up, not 1,000+).
+    expect(parseFloat(dock().style.getPropertyValue("--ay"))).toBeCloseTo(-618, 0);
+    expect(modes(c, 150, 4000)).toEqual(["aim", "reel", "swing", "land", ""]);
+
+    // 500 px tall: 600 px across is farther than the rope reaches, so the usual way home.
+    tall(500);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Session bot" }), { button: 0, clientX: 900, clientY: 500 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 500 });
+    fireEvent.pointerUp(window);
+    c.tick(100);
+    expect(dock().dataset.way).toBe("classic");
     expect(dock().querySelector(".bot-line")).toBeNull();
   });
 

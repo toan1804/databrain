@@ -223,8 +223,13 @@ const FITS: Record<BotWay, readonly Zone[]> = {
   barrel: ["far", "near"],
 };
 
-/** The ways home that fit starting at `from`, for `kind` (a character's own way only for it). */
-export function waysFor(from: Pt, kind: BotId): BotWay[] {
+/**
+ * The ways home that fit starting at `from`, for `kind` (a character's own
+ * way only for it). `ceiling`: how far above the corner the hook's anchor
+ * can be (px, the editor area's top edge); farther across than that, its
+ * rope can't reach the corner.
+ */
+export function waysFor(from: Pt, kind: BotId, ceiling = Infinity): BotWay[] {
   const zone = zoneOf(from);
   const across = Math.abs(from.x);
   return BOT_WAYS.filter((w) => {
@@ -232,7 +237,7 @@ export function waysFor(from: Pt, kind: BotId): BotWay[] {
     if (OWN_WAY[w] && OWN_WAY[w] !== kind) return false;
     if (FLOOR_WAYS.includes(w) && across < 60) return false;
     // The rope swings it down from above the corner: it has to be at least as far across as up.
-    if (w === "hook" && (across < 120 || across < -from.y)) return false;
+    if (w === "hook" && (across < 120 || across < -from.y || across > ceiling)) return false;
     return true;
   });
 }
@@ -242,8 +247,8 @@ export function waysFor(from: Pt, kind: BotId): BotWay[] {
  * one), or for `random` (`random` 0..1) one of those that fit, a
  * character's own way three times as likely and the classic one twice.
  */
-export function pickWay(choice: WayChoice, from: Pt, kind: BotId, random: number): BotWay {
-  const fit = waysFor(from, kind);
+export function pickWay(choice: WayChoice, from: Pt, kind: BotId, random: number, ceiling = Infinity): BotWay {
+  const fit = waysFor(from, kind, ceiling);
   if (choice !== "random") return fit.includes(choice) ? choice : "classic";
   const bag = fit.flatMap((w) => Array<BotWay>(w === "classic" ? 2 : OWN_WAY[w] ? 3 : 1).fill(w));
   return bag[Math.min(bag.length - 1, Math.floor(clamp(random, 0, 1) * bag.length))];
@@ -274,16 +279,23 @@ export function hookAnchor(from: Pt): Pt {
   return { x: 0, y: -Math.round((from.x * from.x + y * y) / (2 * -y)) };
 }
 
-/** Another way home (pickWay), from where the user let go. */
-function wayPath(from: Pt, way: Exclude<BotWay, "classic">): Leg[] {
+/** Another way home (pickWay), from where the user let go; `ceiling` as in {@link waysFor}. */
+function wayPath(from: Pt, way: Exclude<BotWay, "classic">, ceiling: number): Leg[] {
   const dist = Math.hypot(from.x, from.y);
   const across = Math.abs(from.x);
   switch (way) {
     case "hook": {
       // Yanked up on the rope first when low (a swing from the floor would be flat), then a pendulum swing into the corner.
       const lift = Math.round(Math.min(across * 0.6, 200));
-      const start: Pt = -from.y >= lift ? from : { x: from.x, y: -lift };
-      const via = hookAnchor(start);
+      let start: Pt = -from.y >= lift ? from : { x: from.x, y: -lift };
+      let via = hookAnchor(start);
+      if (-via.y > ceiling) {
+        // The anchor would be above the editor area (the claw catching nothing): it hooks
+        // the top edge instead, and the bot is reeled up to where that rope reaches the corner.
+        const r = Math.max(ceiling, across);
+        via = { x: 0, y: -Math.round(r) };
+        start = { x: from.x, y: -Math.round(r - Math.sqrt(r * r - across * across)) };
+      }
       const r = -via.y;
       const arc = r * Math.abs(Math.atan2(start.y - via.y, start.x - via.x) - Math.PI / 2);
       const legs: Leg[] = [{ mode: "aim", from, to: from, ms: 420, via }];
@@ -377,13 +389,13 @@ function wayPath(from: Pt, way: Exclude<BotWay, "classic">): Leg[] {
  * along it (running, hopping or rolling). `how` is a built-in character or a
  * pack's moves. Another `way` (pickWay) has its own parts (Leg).
  */
-export function returnPath(from: Pt, how: BotKind | BotMoves, way: BotWay = "classic"): Leg[] {
+export function returnPath(from: Pt, how: BotKind | BotMoves, way: BotWay = "classic", ceiling = Infinity): Leg[] {
   const moves = typeof how === "string" ? movesOf(how) : how;
   const up = -from.y;
   const across = Math.abs(from.x);
   const dist = Math.hypot(from.x, from.y);
   if (dist <= 4 || (up <= 4 && across <= 4)) return [];
-  if (way !== "classic") return wayPath(from, way);
+  if (way !== "classic") return wayPath(from, way, ceiling);
   if (up > CHUTE_ABOVE) {
     const jet = moves.down === "jet";
     return [

@@ -142,6 +142,23 @@ test("the session bot can come home as a paper plane, chosen in its settings", a
   expect(Math.abs(back.y - home.y)).toBeLessThan(1);
 });
 
+test("the grappling hook catches the editor area's top edge, inside the area, from far along the floor", async ({ page }) => {
+  const { bot, dock, home } = await openWithBot(page, "brainy", { way: "hook" });
+  const area = (await dock.evaluate((d) => d.parentElement!.getBoundingClientRect().toJSON())) as DOMRect;
+  // As far across as the area is high, or nearly: the pendulum's own anchor would be far above the window.
+  const across = Math.min(area.height - 110, home.x - area.left - 40);
+  expect(across).toBeGreaterThan(200);
+  await dragBy(page, home, -across, 0);
+  await page.mouse.up();
+  await expect(dock).toHaveAttribute("data-way", "hook");
+  await expect(dock).toHaveAttribute("data-move", "swing");
+  const claw = (await bot.page().locator(".bot-claw").boundingBox())!;
+  expect(claw.y).toBeGreaterThanOrEqual(area.top);
+  expect(claw.y).toBeLessThan(area.top + 40);
+  await page.screenshot({ path: "test-results/session-bot-hook.png" });
+  await expect(dock).not.toHaveAttribute("data-move", /./, { timeout: 6000 });
+});
+
 test("thrown hard, the session bot goes splat against the edge, then comes home", async ({ page }) => {
   const { bot, dock, home } = await openWithBot(page, "mochi", { tricks: true });
   await page.mouse.move(home.x + home.width / 2, home.y + home.height / 2);
