@@ -492,19 +492,30 @@ function ActProps({ act, label }: { act: BotAct; label?: string }) {
         </svg>
       );
     case "fish":
+      // A fish swims up under the bobber, nibbles, bites; the rod is yanked up and it comes out on the line.
       return (
         <svg className="bot-act bot-fish" viewBox="0 0 120 90" aria-hidden="true">
-          <path d="M112 40Q70 8 22 14" stroke="#92400e" strokeWidth="3" fill="none" strokeLinecap="round" />
-          <path className="bot-fish-line" d="M22 14V70" stroke="currentColor" strokeOpacity=".5" strokeWidth="1" />
-          <g className="bot-bobber">
-            <circle cx="22" cy="70" r="4.5" fill="#fff" />
-            <path d="M17.5 70a4.5 4.5 0 0 1 9 0z" fill="#ef4444" />
+          <ellipse cx="22" cy="81" rx="24" ry="7" fill="#38bdf8" fillOpacity=".16" />
+          <g className="bot-fish-swim" transform="translate(9 83)">
+            <path d="M-7 0q7-5 14 0q-7 5-14 0zM-7 0l-5-4v8z" fill="#7dd3fc" fillOpacity=".7" />
           </g>
           <path className="bot-ripple" d="M8 76q14 4 28 0" stroke="#60a5fa" strokeWidth="1.5" fill="none" strokeLinecap="round" />
-          <g className="bot-catch">
-            <path d="M10 70q12-10 24 0q-12 10-24 0z" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
-            <path d="M34 70l7-6v12z" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
-            <circle cx="15" cy="68.5" r="1.3" fill="#0c4a6e" />
+          <g className="bot-fish-rod">
+            <path d="M112 40Q70 8 22 14" stroke="#92400e" strokeWidth="3" fill="none" strokeLinecap="round" />
+            <path className="bot-fish-line" d="M22 14V70" stroke="currentColor" strokeOpacity=".5" strokeWidth="1" />
+            <g className="bot-fish-reel">
+              <g className="bot-catch">
+                <path d="M22 72q-6 8 0 16q6-8 0-16z" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
+                <path d="M22 87l-5 6h10z" fill="#38bdf8" stroke="#0369a1" strokeWidth="1" />
+                <circle cx="20.4" cy="76.5" r="1.2" fill="#0c4a6e" />
+              </g>
+              <g className="bot-bobber">
+                <g className="bot-bob">
+                  <circle cx="22" cy="70" r="4.5" fill="#fff" />
+                  <path d="M17.5 70a4.5 4.5 0 0 1 9 0z" fill="#ef4444" />
+                </g>
+              </g>
+            </g>
           </g>
         </svg>
       );
