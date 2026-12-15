@@ -304,6 +304,38 @@ describe("BotPreview", () => {
     expect(fig().dataset.act).toBeUndefined();
   });
 
+  it("fishes a fish that was in the water all along: it swims up, bites, and comes up on the line", () => {
+    render(<BotPreview kind="brainy" />);
+    fireEvent.click(within(screen.getByRole("group", { name: "Acts" })).getByRole("button", { name: "Fishing" }));
+    const fish = screen.getByTestId("bot-preview").querySelector(".bot-fish")!;
+    expect(fish.querySelector(".bot-fish-swim")).toBeTruthy();
+    // The caught fish hangs from the line's end, which the yank lifts (not a fish thrown in the air).
+    expect(fish.querySelector(".bot-fish-rod .bot-fish-reel .bot-catch")).toBeTruthy();
+    expect(fish.querySelector(".bot-fish-rod .bot-fish-reel .bot-bobber")).toBeTruthy();
+
+    // The timing (index.css, on the act's 6.4 s): the frames each animation has, by percent.
+    const css = readFileSync(`${process.cwd()}/src/index.css`, "utf8");
+    const frames = (name: string) => {
+      const body = css.slice(css.indexOf(`@keyframes ${name} {`)).split(/\n}\n/)[0];
+      const out = new Map<number, string>();
+      for (const [, at, rule] of body.matchAll(/((?:\d+%,?\s*)+)\{([^}]*)\}/g)) for (const p of at.match(/\d+/g)!) out.set(+p, rule);
+      return out;
+    };
+    const swim = frames("bot-fish-swim");
+    const caught = frames("bot-catch");
+    const reel = frames("bot-fish-reel");
+    // Seen under the water from 10% (0.6 s), long before the pull, and gone once it bit.
+    expect(swim.get(10)).toContain("opacity: 1");
+    expect(swim.get(70)).toContain("opacity: 1");
+    expect(swim.get(72)).toContain("opacity: 0");
+    // On the line from the bite (70%), and not before; the line comes up after (73%) and the fish stays on it.
+    expect(caught.get(70)).toContain("opacity: 0");
+    expect(caught.get(73)).toContain("opacity: 1");
+    expect(caught.get(100)).toContain("opacity: 1");
+    expect(reel.get(73)).toContain("translateY(0)");
+    expect(reel.get(100)).toContain("translateY(-30px)");
+  });
+
   it("previews the tricks of the other ways home and after a drag, with what they draw", () => {
     const pack = checkPack(EXAMPLE).pack;
     render(<BotPreview kind="custom:whiskers" pack={pack} />);

@@ -1906,16 +1906,36 @@ textarea,
 .bot-figure[data-act="fly"] .bot-hopper {
   animation: bot-fly-jump 5.2s ease-in-out both;
 }
-/* Fishing off the edge, until something bites. */
+/* Fishing off the edge: a fish swims up under the bobber, nibbles twice and bites (the bobber dunks);
+   the rod is yanked up, the line reeled in, and the fish comes out hanging on it. All on the act's 6.4 s. */
 .bot-fish {
   right: 62%;
   bottom: 18%;
   width: 120%;
+  overflow: visible; /* the rod, yanked up, goes above its box */
   color: var(--text);
   animation: bot-grow-in 0.4s ease-out both;
   transform-origin: 100% 50%;
 }
+.bot-fish-swim {
+  animation: bot-fish-swim 6.4s ease-in-out both;
+}
+.bot-fish-rod {
+  transform-origin: 112px 40px;
+  animation: bot-fish-yank 6.4s ease-in-out both;
+}
+.bot-fish-line {
+  transform-box: fill-box;
+  transform-origin: 50% 0;
+  animation: bot-line-tug 6.4s ease-in-out both;
+}
+.bot-fish-reel {
+  animation: bot-fish-reel 6.4s ease-in-out both;
+}
 .bot-bobber {
+  animation: bot-bob-bite 6.4s ease-in-out both;
+}
+.bot-bob {
   animation: bot-bob-float 1.2s ease-in-out infinite;
 }
 .bot-ripple {
@@ -1923,17 +1943,17 @@ textarea,
   transform-origin: center;
   animation: bot-ripple 1.2s ease-out infinite;
 }
+/* With reduced motion (no animations): a still fish under the water, none on the line. */
 .bot-catch {
   opacity: 0;
-  animation: bot-catch 6.4s ease-out both;
-}
-.bot-fish-line {
-  animation: bot-line-tug 6.4s ease-in-out both;
-  transform-box: fill-box;
-  transform-origin: 50% 0;
+  transform-origin: 22px 72px;
+  animation: bot-catch 6.4s ease-in-out both;
 }
 .bot-figure[data-act="fish"] .bot-look {
   transform: translate(-3px, 2px);
+}
+.bot-figure[data-act="fish"] .bot-rig {
+  animation: bot-fish-pull 6.4s ease-in-out both;
 }
 /* Coffee: a sip now and then, steam rising. */
 .bot-coffee {
@@ -2670,36 +2690,155 @@ textarea,
     opacity: 0;
   }
 }
-@keyframes bot-catch {
-  0%,
-  74% {
-    transform: translate(0, 0) rotate(0);
+/* Under the water, from the left, up to the hook (its head under the bobber at 50%), nibbling, then it bites and is gone (on the line). */
+@keyframes bot-fish-swim {
+  0% {
+    transform: translate(6px, 85px);
     opacity: 0;
   }
-  78% {
-    transform: translate(0, -10px) rotate(-30deg);
+  10% {
+    transform: translate(9px, 85px);
     opacity: 1;
   }
-  88% {
-    transform: translate(20px, -40px) rotate(-120deg);
+  30% {
+    transform: translate(12px, 83px);
+  }
+  50%,
+  58% {
+    transform: translate(15px, 81px);
+  }
+  54%,
+  62% {
+    transform: translate(13px, 82px);
+  }
+  70% {
+    transform: translate(16px, 79px);
     opacity: 1;
   }
+  72%,
   100% {
-    transform: translate(40px, -10px) rotate(-200deg);
+    transform: translate(16px, 79px);
     opacity: 0;
+  }
+}
+/* Two nibbles (small dips), then the bite (it goes under). */
+@keyframes bot-bob-bite {
+  0%,
+  53%,
+  57%,
+  61%,
+  65%,
+  69% {
+    transform: translateY(0);
+  }
+  55% {
+    transform: translateY(2px);
+  }
+  63% {
+    transform: translateY(3px);
+  }
+  71%,
+  73% {
+    transform: translateY(6px);
+  }
+  78%,
+  100% {
+    transform: translateY(0);
+  }
+}
+/* The yank: the rod's tip goes up, swings back a little and stays up. */
+@keyframes bot-fish-yank {
+  0%,
+  72% {
+    transform: rotate(0);
+  }
+  77% {
+    transform: rotate(14deg);
+  }
+  82% {
+    transform: rotate(8deg);
+  }
+  88%,
+  100% {
+    transform: rotate(10deg);
+  }
+}
+/* The line's end (the bobber and the fish) comes up 30 px: 56 px of line before, 26 after. */
+@keyframes bot-fish-reel {
+  0%,
+  73% {
+    transform: translateY(0);
+  }
+  80% {
+    transform: translateY(-34px);
+  }
+  85% {
+    transform: translateY(-28px);
+  }
+  90%,
+  100% {
+    transform: translateY(-30px);
   }
 }
 @keyframes bot-line-tug {
   0%,
-  70% {
+  69% {
     transform: scaleY(1);
   }
-  74% {
-    transform: scaleY(1.15);
+  71%,
+  73% {
+    transform: scaleY(1.107);
   }
-  80%,
+  80% {
+    transform: scaleY(0.393);
+  }
+  85% {
+    transform: scaleY(0.5);
+  }
+  90%,
   100% {
-    transform: scaleY(0.6);
+    transform: scaleY(0.464);
+  }
+}
+/* Hooked: out of the water with the line, wriggling. */
+@keyframes bot-catch {
+  0%,
+  70% {
+    opacity: 0;
+    transform: rotate(0);
+  }
+  73% {
+    opacity: 1;
+  }
+  80% {
+    transform: rotate(-18deg);
+  }
+  85% {
+    transform: rotate(14deg);
+  }
+  90% {
+    transform: rotate(-10deg);
+  }
+  95% {
+    transform: rotate(8deg);
+  }
+  100% {
+    opacity: 1;
+    transform: rotate(-4deg);
+  }
+}
+/* The bot leans back as it yanks. */
+@keyframes bot-fish-pull {
+  0%,
+  72% {
+    transform: rotate(0);
+  }
+  77% {
+    transform: rotate(6deg);
+  }
+  86%,
+  100% {
+    transform: rotate(2deg);
   }
 }
 @keyframes bot-sip {
