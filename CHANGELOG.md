@@ -11,6 +11,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Fixed
 
+- **The AI audit log cut long entries short:** in Settings → AI audit log, a summary longer than its column ended in "…" and could not be read in full (hovering showed only the arguments). Click an entry to see its whole summary and all of its arguments; click again to fold it.
 - The session bot's fishing trick caught a fish out of nowhere: the fish only showed up in the air as the line got shorter, while the rod and the bobber didn't move. Now a fish swims up under the bobber, nibbles twice and bites, the bot yanks the rod up and leans back, and the fish comes out of the water hanging on the line, wriggling.
 - What the session bot came home with (the grappling hook's rope, the balloon, the slingshot) flashed back for a moment after it landed in its corner: the last frame showed it again before taking it away. It is now gone in the same frame.
 - The session bot's grappling hook could shoot its rope out of the editor area, so the claw caught nothing: let go far along the floor, the swing's anchor was hundreds of pixels above the window. The claw now catches the editor area's top edge, the bot is reeled up to where that rope swings it into the corner, and when it is let go nearly as far across as the area is high, or farther, it goes home another way.
