@@ -338,6 +338,47 @@ describe("ways home", () => {
     expect(returnPath({ x: -400, y: -300 }, "brainy", "hook").map((l) => l.mode)).toEqual(["aim", "swing", "land"]);
   });
 
+  it("hooks no higher than the editor area's top edge: reeled up higher instead, or another way when too far across", () => {
+    // Far across and low: the pendulum's anchor would be 1,350 px above the corner.
+    expect(-returnPath({ x: -900, y: 0 }, "brainy", "hook")[0].via!.y).toBeGreaterThan(1000);
+    const legs = returnPath({ x: -900, y: 0 }, "brainy", "hook", 1000);
+    expect(legs.map((l) => l.mode)).toEqual(["aim", "reel", "swing", "land"]);
+    const anchor = legs[0].via!;
+    expect(anchor).toEqual({ x: 0, y: -1000 });
+    // Reeled up to where the rope from the top edge reaches the corner at the bottom of its swing.
+    const reel = legs[1];
+    expect(reel.from).toEqual({ x: -900, y: 0 });
+    expect(reel.to.x).toBe(-900);
+    expect(Math.hypot(reel.to.x - anchor.x, reel.to.y - anchor.y)).toBeCloseTo(1000, -1);
+    for (const t of [0, 0.5, 1]) {
+      const p = legAt(legs[2], t);
+      expect(Math.hypot(p.x - anchor.x, p.y - anchor.y)).toBeCloseTo(1000, -1);
+    }
+    // Let go up high whose own anchor is too high: reeled up from there, not dropped.
+    const high = returnPath({ x: -700, y: -150 }, "brainy", "hook", 800);
+    expect(high[0].via).toEqual({ x: 0, y: -800 });
+    expect(high[1].mode).toBe("reel");
+    expect(high[1].to.y).toBeLessThan(-150);
+    // An anchor within reach is kept.
+    expect(returnPath({ x: -400, y: -300 }, "brainy", "hook", 600)[0].via).toEqual({ x: 0, y: -417 });
+    // Farther across than the area is high: the rope can't reach the corner, so no hook.
+    expect(waysFor({ x: -900, y: 0 }, "brainy", 1000)).toContain("hook");
+    expect(waysFor({ x: -900, y: 0 }, "brainy", 800)).not.toContain("hook");
+    expect(pickWay("hook", { x: -900, y: 0 }, "brainy", 0, 800)).toBe("classic");
+    for (let r = 0; r < 1; r += 0.05) expect(pickWay("random", { x: -900, y: 0 }, "brainy", r, 800)).not.toBe("hook");
+    // Just inside the ceiling: reeled up nearly to the anchor's height, a quarter circle into the corner, the reel taking its time.
+    const edge = returnPath({ x: -790, y: 0 }, "brainy", "hook", 800);
+    expect(edge.map((l) => l.mode)).toEqual(["aim", "reel", "swing", "land"]);
+    expect(edge[1].to.y).toBeLessThan(-600);
+    expect(edge[1].ms).toBeGreaterThan(800);
+    for (const t of [0, 0.5, 1]) {
+      const p = legAt(edge[2], t);
+      expect(Math.hypot(p.x - edge[0].via!.x, p.y - edge[0].via!.y)).toBeCloseTo(800, -1);
+    }
+    // The usual yank off the floor keeps its 300 ms.
+    expect(returnPath({ x: -500, y: 0 }, "brainy", "hook")[1].ms).toBe(300);
+  });
+
   it("stretches Mochi along the floor to the corner, then the rest of it comes after", () => {
     const legs = returnPath({ x: -280, y: 0 }, "mochi", "stretch");
     expect(legs.map((l) => l.mode)).toEqual(["reach", "snap"]);

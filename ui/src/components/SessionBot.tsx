@@ -64,6 +64,20 @@ export function toastRight(area: { right: number; bottom: number }, win: { width
   return Math.max(TOAST_MARGIN, win.width - (right - SIZE) + TOAST_GAP);
 }
 
+/** The bot's button (px, its h-16), and where the hook's rope starts on it (from its top: `.bot-line` in index.css). */
+const BUTTON = 64;
+const ROPE_TOP = 10;
+/** The rope's end keeps this far inside the editor area's top edge (px): the whole claw, turned along the rope, is inside. */
+const CLAW_ROOM = 16;
+
+/**
+ * How far above the corner the hook's anchor may be (px) in an editor area
+ * `height` tall: the claw catches its top edge, not something above it.
+ */
+export function hookCeiling(height: number): number {
+  return Math.max(0, height - MARGIN - BUTTON + ROPE_TOP - CLAW_ROOM);
+}
+
 /** "Random" picks once per app start, so the character stays the same while the app runs. */
 const LAUNCH_PICK = Math.random();
 /** That pick, kept while it exists: adding or deleting a pack doesn't change the bot in front of the user. */
@@ -589,8 +603,11 @@ export function SessionBot() {
       place({ x: 0, y: 0 });
       return;
     }
-    const w = pickWay(look.way, from, kind, Math.random());
-    const legs = [...before, ...returnPath(from, isKind(kind) ? kind : (pack?.moves ?? "brainy"), w)];
+    const area = dock.current?.parentElement;
+    // Not laid out (no height): no ceiling.
+    const ceiling = area?.clientHeight ? hookCeiling(area.clientHeight) : Infinity;
+    const w = pickWay(look.way, from, kind, Math.random(), ceiling);
+    const legs = [...before, ...returnPath(from, isKind(kind) ? kind : (pack?.moves ?? "brainy"), w, ceiling)];
     if (!legs.length) {
       place({ x: 0, y: 0 });
       return;

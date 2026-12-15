@@ -1212,7 +1212,8 @@ textarea,
   opacity: 1;
 }
 
-/* Grappling hook: the rope shoots up to its anchor, yanks the bot off the floor, and it swings into the corner. */
+/* Grappling hook: the rope shoots up to its anchor, yanks the bot off the floor, and it swings into the corner.
+   Its start (top) and the claw's size are in SessionBot.tsx hookCeiling (ROPE_TOP, CLAW_ROOM): keep them in step. */
 .bot-line {
   position: absolute;
   left: 32px;
