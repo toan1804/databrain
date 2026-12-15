@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { ArrowRight, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, toError } from "../lib/api";
 import type { SessionBrief } from "../lib/bindings/SessionBrief";
@@ -654,9 +654,13 @@ export function SessionBot() {
       delete d.dataset.end;
     }
     if (figure.current) delete figure.current.dataset.move;
-    setWay(null);
-    setGear((g) => (g.length ? [] : g));
-    setFast(false);
+    // At once, in this frame: what hides the rope and the gear on landing (`[data-move="land"]`) is gone
+    // now, and a later render would show them for a frame before taking them away.
+    flushSync(() => {
+      setWay(null);
+      setGear((g) => (g.length ? [] : g));
+      setFast(false);
+    });
   };
 
   /**
