@@ -144,6 +144,11 @@ mod tempdir_like {
 }
 
 async fn fixture(port: u16, policy: AiPolicy) -> Fixture {
+    fixture_with(port, policy, |_| {}).await
+}
+
+/// [`fixture`], with `connectors` changing the registry (a connector in place of SQLite's).
+async fn fixture_with(port: u16, policy: AiPolicy, connectors: impl FnOnce(&mut ConnectorRegistry)) -> Fixture {
     let dir = std::env::temp_dir().join(format!("databrain-ai-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("shop.db");
@@ -159,6 +164,7 @@ async fn fixture(port: u16, policy: AiPolicy) -> Fixture {
     }
     let mut reg = ConnectorRegistry::new();
     reg.register(Arc::new(databrain_connector_sqlite::SqliteConnector));
+    connectors(&mut reg);
     let ws = Arc::new(Workspace::open_in_memory().unwrap());
     let secrets: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
     let hub = EventHub::new(Arc::new(NullSink));
@@ -4138,4 +4144,95 @@ async fn making_a_bot_stopped_half_way_is_cancelled_and_counted() {
     assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
     let (input, output) = f.ws.ai_token_totals(&f.provider, 0).unwrap();
     assert!(input > 0 && output > 0, "estimated: {input}, {output}");
+}
+
+// ------------------------------------------------------------------ Stop
+
+/// SQLite's connector, its connect `slow` late while set.
+struct SlowConnect(Arc<std::sync::atomic::AtomicBool>);
+#[async_trait::async_trait]
+impl databrain_connector_core::Connector for SlowConnect {
+    fn info(&self) -> databrain_connector_core::ConnectorInfo {
+        databrain_connector_sqlite::SqliteConnector.info()
+    }
+    async fn connect(
+        &self,
+        cfg: &ConnectionConfig,
+        creds: Arc<dyn databrain_auth::CredentialSource>,
+    ) -> databrain_connector_core::Result<Box<dyn databrain_connector_core::Session>> {
+        if self.0.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        databrain_connector_sqlite::SqliteConnector.connect(cfg, creds).await
+    }
+}
+
+/// How long `agent.run` takes to end when it is stopped `after` its start.
+async fn stopped_after(agent: &Agent, r: AgentRequest, events: Arc<Events>, after: std::time::Duration) -> (std::time::Duration, databrain_ai::Result<String>) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        c.cancel();
+    });
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    let start = std::time::Instant::now();
+    let r = agent.run(r, "stop".into(), host, events, cancel).await;
+    (start.elapsed().saturating_sub(after), r)
+}
+
+/// Stop ends the turn at once while it waits to connect to the database
+/// (a slow server, or the explorer holding the catalog session), and the
+/// connect still finishes on its own, so the next question finds the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_does_not_wait_for_the_database_connect() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_openai(requests.clone()).await;
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = slow.clone();
+    let f = fixture_with(port, AiPolicy::default(), move |reg| reg.register(Arc::new(SlowConnect(s2)))).await;
+    slow.store(true, Ordering::SeqCst);
+    f.engine.disconnect(&f.conn);
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 8 };
+    let events = Arc::new(Events::default());
+    let (took, r) = stopped_after(&agent, req(&f), events.clone(), std::time::Duration::from_millis(300)).await;
+    assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
+    assert!(took < std::time::Duration::from_secs(1), "Stop took {took:?}");
+    // Nothing went to the model.
+    assert!(requests.lock().is_empty());
+    // Not stopped: the same turn waits for the connect and answers.
+    slow.store(false, Ordering::SeqCst);
+    let host = Arc::new(Host { approvals: AtomicUsize::new(0), approve: true });
+    agent.run(req(&f), "next".into(), host, events, Default::default()).await.unwrap();
+}
+
+/// With Kiro, Stop doesn't wait for `kiro-cli whoami` (a second or more on
+/// a real install), which runs first in each turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn kiro_stop_does_not_wait_for_the_sign_in_check() {
+    let Some(cli) = fake_kiro() else { return eprintln!("skipped: needs python3") };
+    let f = fixture(1, AiPolicy::default()).await;
+    let rec =
+        f.ws.save_ai_provider(AiProviderRecord {
+            id: String::new(),
+            kind: "kiro".into(),
+            name: "Kiro".into(),
+            config: serde_json::to_value(ProviderConfig {
+                base_url: Some(cli),
+                agents_dir: Some(f._dir.0.join("kiro-agents").to_string_lossy().into()),
+                cli_env: [("FAKE_KIRO_WHOAMI_SLEEP".to_string(), "5".to_string())].into_iter().collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    f.secrets.set(&SecretRef::for_ai_provider(&rec.id), &"ksk_test".to_string().into()).unwrap();
+    let agent = Agent { engine: f.engine.clone(), hub: f.hub.clone(), secrets: f.secrets.clone(), max_steps: 8 };
+    let mut r = req(&f);
+    r.provider_id = Some(rec.id);
+    let (took, r) = stopped_after(&agent, r, Arc::new(Events::default()), std::time::Duration::from_millis(300)).await;
+    assert!(matches!(r, Err(databrain_ai::AiError::Cancelled)), "{r:?}");
+    assert!(took < std::time::Duration::from_secs(1), "Stop took {took:?}");
 }

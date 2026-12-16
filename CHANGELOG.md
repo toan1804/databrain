@@ -9,6 +9,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 - **Change a bot without code:** the bot editor (Settings → Editor → Session bot → New bot… or a bot's Edit) opens on a new Simple tab. Each colour of the bot has a colour picker (named by what uses it: "tail", "skin gradient stop 2"), each animation has Slower, Faster and an On switch (off holds its first pose), and the moves (parachute or jets, run, hop or roll) are there too. It lists the mood parts the drawing has and the ones it is missing. Every change is written into the drawing and CSS, which the other tabs still show.
 - **Build a bot from parts:** Settings → Editor → Session bot → Build one… puts a session bot together without code. Pick a body (round, square, egg, blob, ghost), eyes, a mouth, an extra (antenna, cat ears, horns, top hat, bow, sprout), an animation (sway, bounce, wiggle), a colour set or your own colours, rosy cheeks and the moves, and the preview shows it in every mood and move as you go. Surprise me picks every part at random. Every bot built has the eyes and mouths the moods use; "Fine-tune in the editor…" opens it in the editor for anything the parts don't offer.
 
+### Fixed
+
+- **Stop in the AI panel is quicker:** a turn stopped while it starts no longer waits for the database connection (a slow server, or the explorer busy with the catalog) or for Kiro's sign-in check (`kiro-cli whoami`, a second or more), which took several seconds before the turn ended. The panel says "Stopping…" as soon as you press Stop.
+
 ## 0.5.10 - 2026-12-16
 
 ### Added
