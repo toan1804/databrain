@@ -98,12 +98,14 @@ describe("BotBuilder", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /Fine-tune in the editor/ }));
     expect(screen.queryByRole("dialog", { name: "Build a bot" })).toBeNull();
     const editor = screen.getByRole("dialog", { name: "New bot" });
-    const tab = within(editor).queryByRole("tab", { name: "Drawing (SVG)" });
-    if (tab) fireEvent.click(tab);
+    fireEvent.click(within(editor).getByRole("tab", { name: "Drawing (SVG)" }));
     expect((within(editor).getByRole("textbox", { name: "Drawing (SVG)" }) as HTMLTextAreaElement).value).toContain('<rect class="hat" x="36" y="10" width="28" height="16"');
     expect(within(editor).getByText("Not saved")).toBeTruthy();
-    // The jets field is on Details, or on Simple where the editor has it.
-    if (!within(editor).queryByLabelText("Jets at (40–100 %)")) fireEvent.click(within(editor).getByRole("tab", { name: "Details" }));
+    // The moves are on the editor's Simple tab.
+    fireEvent.click(within(editor).getByRole("tab", { name: "Simple" }));
+    // Its colours are named by its parts there.
+    expect(within(editor).getAllByLabelText(/^Colour of .*\bhat\b/).length).toBeGreaterThan(0);
+    expect(within(editor).queryByLabelText(/unnamed parts/)).toBeNull();
     expect(within(editor).getByLabelText("Jets at (40–100 %)")).toHaveValue(88);
     fireEvent.click(within(editor).getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("dialog", { name: "Close without saving?" }).textContent).toContain("My bot isn't added.");
