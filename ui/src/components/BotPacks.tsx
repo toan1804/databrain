@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Download, ExternalLink, Pencil, Plus, Sparkles, Trash2, Upload } from "lucide-react";
+import { Download, ExternalLink, Pencil, Plus, Shapes, Sparkles, Trash2, Upload } from "lucide-react";
 import { api, toError } from "../lib/api";
 import { MAX_PACKS, checkPack, packFile, packKind, type BotPack, type CheckedPack } from "../lib/botPack";
 import { useStore } from "../store";
@@ -8,7 +8,8 @@ import { BotFigure } from "./BotCharacter";
 import { Modal } from "./ui";
 import { BOT_PACKS_DOC, BotPreview, RemovedList } from "./BotPreview";
 import { BotMaker } from "./BotMaker";
-import { BotEditor, STARTER, draftOf } from "./BotEditor";
+import { BotEditor, STARTER, draftOf, type BotDraft } from "./BotEditor";
+import { BotBuilder } from "./BotBuilder";
 
 export { BotPreview, RemovedList };
 
@@ -83,8 +84,10 @@ export function BotPackList() {
   const [checked, setChecked] = useState<{ checked: CheckedPack; replaces?: BotPack } | null>(null);
   /** The AI dialog: a bot to improve, or a new one. */
   const [making, setMaking] = useState<{ pack?: BotPack } | null>(null);
-  /** The editor: a pack to change, or a new one. */
-  const [editing, setEditing] = useState<{ pack?: BotPack } | null>(null);
+  /** The editor: a pack to change, or a new one (from the starter, or what the builder made). */
+  const [editing, setEditing] = useState<{ pack?: BotPack; draft?: BotDraft } | null>(null);
+  /** Build one: a new bot from parts. */
+  const [building, setBuilding] = useState(false);
 
   const importFile = async () => {
     try {
@@ -162,6 +165,14 @@ export function BotPackList() {
         <button
           className="btn-ghost border border-line"
           disabled={packs.length >= MAX_PACKS}
+          title={packs.length >= MAX_PACKS ? `You have ${MAX_PACKS} bots already: delete one first.` : "Pick a body, eyes, a mouth and colours: no code"}
+          onClick={() => setBuilding(true)}
+        >
+          <Shapes size={13} /> Build one…
+        </button>
+        <button
+          className="btn-ghost border border-line"
+          disabled={packs.length >= MAX_PACKS}
           title={packs.length >= MAX_PACKS ? `You have ${MAX_PACKS} bots already: delete one first.` : undefined}
           onClick={() => setEditing({})}
         >
@@ -177,7 +188,18 @@ export function BotPackList() {
       </p>
       {checked && <BotPackDialog checked={checked.checked} replaces={checked.replaces} onClose={() => setChecked(null)} />}
       {making && <BotMaker start={making.pack} onClose={() => setMaking(null)} />}
-      {editing && <BotEditor start={editing.pack ? draftOf(editing.pack) : STARTER} editing={editing.pack} onClose={() => setEditing(null)} />}
+      {building && (
+        <BotBuilder
+          onClose={() => setBuilding(false)}
+          onFineTune={(draft) => {
+            setBuilding(false);
+            setEditing({ draft });
+          }}
+        />
+      )}
+      {editing && (
+        <BotEditor start={editing.pack ? draftOf(editing.pack) : (editing.draft ?? STARTER)} editing={editing.pack} unsaved={!!editing.draft} onClose={() => setEditing(null)} />
+      )}
     </div>
   );
 }

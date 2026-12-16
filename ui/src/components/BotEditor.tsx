@@ -104,21 +104,25 @@ const PREVIEW_ID = "-editing";
  * text, and its details, next to a live preview of every mood and move. The preview is the check's own result (lib/botPack.ts), with what it
  * takes out listed, so what is saved is what is shown. `editing`: the pack
  * changed in place (its id kept); without it a new pack is added.
+ * `unsaved`: `start` is kept nowhere else (a bot the builder made), so
+ * closing asks first even without a change.
  */
 export function BotEditor({
   start,
   editing,
+  unsaved,
   onClose,
 }: {
   start: BotDraft;
   editing?: BotPack;
+  unsaved?: boolean;
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState(start);
   const [field, setField] = useState<Field>("simple");
   const [shown, setShown] = useState(start);
   const [error, setError] = useState<string | null>(null);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(start);
+  const dirty = !!unsaved || JSON.stringify(draft) !== JSON.stringify(start);
 
   // The preview follows the text after a short pause (the check runs on each change).
   useEffect(() => {
