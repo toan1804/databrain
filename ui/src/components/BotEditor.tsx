@@ -190,7 +190,7 @@ export function BotEditor({
     if (!dirty) return onClose();
     useStore.getState().askConfirm({
       title: "Close without saving?",
-      reasons: [`Your changes to ${draft.name || "this bot"} are lost.`],
+      reasons: [unsaved && !editing ? `${draft.name || "The bot"} isn't added.` : `Your changes to ${draft.name || "this bot"} are lost.`],
       confirmLabel: "Close without saving",
       onConfirm: onClose,
     });

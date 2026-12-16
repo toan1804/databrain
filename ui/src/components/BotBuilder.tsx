@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Dices } from "lucide-react";
 import { toError } from "../lib/api";
 import { BOT_PACK_FORMAT, MAX_NAME, checkPack, packKind, type BotPack, type CheckedPack } from "../lib/botPack";
-import { BODIES, DEFAULT_PARTS, EXTRAS, EYES, IDLES, MOUTHS, PALETTES, buildBot, randomParts, type BotParts } from "../lib/botBuilder";
+import { BODIES, DEFAULT_PARTS, EXTRAS, EYES, IDLES, MOUTHS, PALETTES, buildBot, jetTopFor, randomParts, type BotParts } from "../lib/botBuilder";
 import { useStore } from "../store";
 import type { BotDraft } from "./BotEditor";
 import { BotPreview } from "./BotPreview";
@@ -31,13 +31,14 @@ function Choice<T extends string>({ label, options, value, onPick }: { label: st
 }
 
 /** The pack the builder makes (checked before it is shown or added). */
-const packFrom = (id: string, name: string, built: { svg: string; css: string }, moves: BotPack["moves"]) => ({
+const packFrom = (id: string, name: string, built: { svg: string; css: string }, moves: BotPack["moves"], body: BotParts["body"]) => ({
   format: BOT_PACK_FORMAT,
   version: 1,
   id,
   name: name.trim() || "My bot",
   ...built,
   moves,
+  jetTop: jetTopFor(body),
 });
 
 /** Ids a new pack may not take: the packs shown and the entries kept for a later version. */
@@ -61,28 +62,29 @@ export function BotBuilder({ onClose, onFineTune }: { onClose: () => void; onFin
   const [down, setDown] = useState<BotPack["moves"]["down"]>("chute");
   const [floor, setFloor] = useState<BotPack["moves"]["floor"]>("run");
   const [error, setError] = useState<string | null>(null);
-  const changed = parts !== DEFAULT_PARTS || name !== "My bot" || down !== "chute" || floor !== "run";
+  const changed = JSON.stringify(parts) !== JSON.stringify(DEFAULT_PARTS) || name !== "My bot" || down !== "chute" || floor !== "run";
 
   const set = (patch: Partial<BotParts>) => {
     setParts((p) => ({ ...p, ...patch }));
     setError(null);
   };
   const built = useMemo(() => buildBot(parts), [parts]);
-  const draft = (): BotDraft => ({ name: name.trim() || "My bot", author: "", description: "", ...built, down, floor, jetTop: "" });
-  const packOf = (id: string) => packFrom(id, name, built, { down, floor });
+  const draft = (): BotDraft => ({ name: name.trim() || "My bot", author: "", description: "", ...built, down, floor, jetTop: String(jetTopFor(parts.body)) });
+  const packOf = (id: string) => packFrom(id, name, built, { down, floor }, parts.body);
 
   const preview = useMemo((): CheckedPack | null => {
     try {
-      const checked = checkPack(packFrom("draft", name, built, { down, floor }));
+      const checked = checkPack(packFrom("draft", name, built, { down, floor }, parts.body));
       return { ...checked, pack: { ...checked.pack, id: PREVIEW_ID } };
     } catch {
       return null;
     }
-  }, [built, name, down, floor]);
+  }, [built, name, down, floor, parts.body]);
 
   const add = () => {
     try {
-      const { pack } = checkPack(packOf(name), takenIds());
+      // A blank name is "My bot", in its id too.
+      const { pack } = checkPack(packOf(name.trim() || "My bot"), takenIds());
       useStore.getState().saveBotPack(pack);
       useStore.getState().setSessionBotLook({ character: packKind(pack.id) });
       useStore.getState().toast(`Added ${pack.name}`, "success");
@@ -138,7 +140,7 @@ export function BotBuilder({ onClose, onFineTune }: { onClose: () => void; onFin
           <Choice label="Eyes" options={EYES} value={parts.eyes} onPick={(eyes) => set({ eyes })} />
           <Choice label="Mouth" options={MOUTHS} value={parts.mouth} onPick={(mouth) => set({ mouth })} />
           <Choice label="Extra" options={EXTRAS} value={parts.extra} onPick={(extra) => set({ extra })} />
-          <Choice label="While idle" options={IDLES} value={parts.idle} onPick={(idle) => set({ idle })} />
+          <Choice label="Animation" options={IDLES} value={parts.idle} onPick={(idle) => set({ idle })} />
           <div className="grid grid-cols-[84px_1fr] items-start gap-2">
             <span className="pt-0.5 text-[12px]">Colours</span>
             <div className="space-y-1.5">

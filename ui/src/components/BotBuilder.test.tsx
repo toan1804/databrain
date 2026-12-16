@@ -69,6 +69,29 @@ describe("BotBuilder", () => {
     expect(useStore.getState().botPacks.map((p) => p.id)).toEqual(["my-bot", "my-bot-2"]);
   });
 
+  it("names a bot with a blank name My bot, in its id too, and never takes a kept entry's id", () => {
+    useStore.setState({ botPackLeftovers: [{ id: "my-bot", format: "databrain-bot", version: 2 }] });
+    const dialog = open();
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "  " } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add bot" }));
+    expect(useStore.getState().botPacks.map((p) => [p.id, p.name])).toEqual([["my-bot-2", "My bot"]]);
+  });
+
+  it("puts the jets just under the body", () => {
+    const dialog = open();
+    pick(dialog, "Body", "Egg");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add bot" }));
+    expect(useStore.getState().botPacks[0].jetTop).toBe(91);
+  });
+
+  it("asks before closing only after a real change", () => {
+    const dialog = open();
+    // The part already picked, picked again: nothing changed.
+    pick(dialog, "Body", "Round");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("hands the bot to the editor to fine-tune, which asks before it is lost", () => {
     const dialog = open();
     pick(dialog, "Extra", "Top hat");
@@ -77,10 +100,13 @@ describe("BotBuilder", () => {
     const editor = screen.getByRole("dialog", { name: "New bot" });
     const tab = within(editor).queryByRole("tab", { name: "Drawing (SVG)" });
     if (tab) fireEvent.click(tab);
-    expect((within(editor).getByRole("textbox", { name: "Drawing (SVG)" }) as HTMLTextAreaElement).value).toContain('<rect x="36" y="10" width="28" height="16"');
+    expect((within(editor).getByRole("textbox", { name: "Drawing (SVG)" }) as HTMLTextAreaElement).value).toContain('<rect class="hat" x="36" y="10" width="28" height="16"');
     expect(within(editor).getByText("Not saved")).toBeTruthy();
+    // The jets field is on Details, or on Simple where the editor has it.
+    if (!within(editor).queryByLabelText("Jets at (40–100 %)")) fireEvent.click(within(editor).getByRole("tab", { name: "Details" }));
+    expect(within(editor).getByLabelText("Jets at (40–100 %)")).toHaveValue(88);
     fireEvent.click(within(editor).getByRole("button", { name: "Cancel" }));
-    expect(screen.getByRole("dialog", { name: "Close without saving?" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Close without saving?" }).textContent).toContain("My bot isn't added.");
   });
 
   it("asks before closing with a change, and closes at once without", () => {
@@ -104,7 +130,7 @@ describe("BotBuilder", () => {
       ["Eyes", "Ovals"],
       ["Mouth", "Cat"],
       ["Extra", "Sprout"],
-      ["While idle", "Wiggle"],
+      ["Animation", "Wiggle"],
       ["Colour sets", "Rose"],
     ])
       expect(within(within(dialog).getByRole("radiogroup", { name: group })).getByRole("radio", { name: option })).toHaveAttribute("aria-checked", "true");

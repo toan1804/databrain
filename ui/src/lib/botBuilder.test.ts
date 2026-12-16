@@ -33,6 +33,7 @@ describe("buildBot", () => {
     const sway = buildBot({ ...DEFAULT_PARTS, idle: "sway", extra: "antenna" }).css;
     expect(sway).toContain(".extra { transform-origin: 50px 26px; animation: sway 2s ease-in-out infinite; }");
     expect(sway).toContain(":scope.is-think .extra { animation-duration: 0.67s; }");
+    expect(sway).toContain(":scope.is-sleep .extra { animation-duration: 4s; }");
     expect(sway).toContain("@media (prefers-reduced-motion: reduce) { .extra { animation: none; } }");
     // Nothing on top to sway: the whole bot does, a little.
     expect(buildBot({ ...DEFAULT_PARTS, idle: "sway", extra: "none" }).css).toContain(".whole { transform-origin: 50px 88px; animation: sway");
@@ -53,6 +54,12 @@ describe("buildBot", () => {
     expect(svg.indexOf('class="extra"')).toBeGreaterThan(svg.indexOf('class="body"'));
     const ears = buildBot({ ...DEFAULT_PARTS, extra: "ears" }).svg;
     expect(ears.indexOf('class="extra"')).toBeLessThan(ears.indexOf('class="body"'));
+  });
+
+  it("names the shapes of each extra and the cheeks", () => {
+    const { svg } = buildBot({ ...DEFAULT_PARTS, extra: "horns", cheeks: true });
+    expect(svg.match(/<path class="horns" /g)).toHaveLength(2);
+    expect(svg.match(/<ellipse class="cheek" /g)).toHaveLength(2);
   });
 
   it("never writes a colour that isn't #rrggbb into the drawing", () => {

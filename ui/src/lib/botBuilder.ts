@@ -33,7 +33,7 @@ export const EXTRAS = [
   { id: "sprout", label: "Sprout" },
 ] as const;
 export const IDLES = [
-  { id: "still", label: "Still" },
+  { id: "still", label: "None" },
   { id: "sway", label: "Sway" },
   { id: "bounce", label: "Bounce" },
   { id: "wiggle", label: "Wiggle" },
@@ -92,16 +92,17 @@ export function mix(a: string, b: string, t: number): string {
     .join("")}`;
 }
 
-/** Each body: its shape (with the attributes given) and where its top is, for the extras. */
-const BODY: Record<BotParts["body"], { top: number; shape: (attrs: string) => string }> = {
-  round: { top: 26, shape: (a) => `<circle cx="50" cy="56" r="30" ${a}/>` },
-  square: { top: 28, shape: (a) => `<rect x="21" y="28" width="58" height="58" rx="14" ${a}/>` },
-  egg: { top: 27, shape: (a) => `<ellipse cx="50" cy="58" rx="26" ry="31" ${a}/>` },
+/** Each body: its shape (with the attributes given), where its top is (for the extras) and its bottom (for the jets). */
+const BODY: Record<BotParts["body"], { top: number; bottom: number; shape: (attrs: string) => string }> = {
+  round: { top: 26, bottom: 86, shape: (a) => `<circle cx="50" cy="56" r="30" ${a}/>` },
+  square: { top: 28, bottom: 86, shape: (a) => `<rect x="21" y="28" width="58" height="58" rx="14" ${a}/>` },
+  egg: { top: 27, bottom: 89, shape: (a) => `<ellipse cx="50" cy="58" rx="26" ry="31" ${a}/>` },
   blob: {
     top: 25,
+    bottom: 89,
     shape: (a) => `<path d="M50 25c16 0 31 10 31 28 0 10 3 14 3 20 0 10-14 16-34 16S16 83 16 73c0-6 3-10 3-20 0-18 15-28 31-28z" ${a}/>`,
   },
-  ghost: { top: 28, shape: (a) => `<path d="M22 56a28 28 0 0 1 56 0v30l-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5z" ${a}/>` },
+  ghost: { top: 28, bottom: 86, shape: (a) => `<path d="M22 56a28 28 0 0 1 56 0v30l-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5z" ${a}/>` },
 };
 
 /** Both eyes from one at x = 40 (the other mirrored at 60). */
@@ -188,6 +189,12 @@ function idleCss(p: BotParts, top: number): string {
   ].join("\n");
 }
 
+/** Where the jets go for a body: just under it (percent from the top of the box). */
+export const jetTopFor = (body: BotParts["body"]) => (BODY[body] ?? BODY.round).bottom + 2;
+
+/** Names each shape of a part (`<path class="horns" …>`), so the editor's Simple tab can say what uses a colour. */
+const named = (name: string, svg: string) => svg.replace(/<(\w+) /g, `<$1 class="${name}" `);
+
 /** The bot's drawing and CSS from the parts picked. */
 export function buildBot(parts: BotParts): { svg: string; css: string } {
   const body = color(parts.bodyColor, DEFAULT_PARTS.bodyColor);
@@ -198,6 +205,7 @@ export function buildBot(parts: BotParts): { svg: string; css: string } {
   const b = BODY[parts.body] ?? BODY.round;
   const top = b.top;
   const ex = extra(parts.extra, top, { body, accent, dark });
+  if (ex) ex.svg = named(parts.extra, ex.svg);
   const wrap = (svg: string) => `\n      <g class="extra">${svg}</g>`;
   const line = `stroke="${face}" stroke-width="2.6" stroke-linecap="round" fill="none"`;
   const svg = `<svg viewBox="0 0 100 100">
@@ -215,7 +223,7 @@ export function buildBot(parts: BotParts): { svg: string; css: string } {
       ${b.shape('class="body" fill="url(#skin)"')}
       ${b.shape('class="bot-tint"')}${
         parts.cheeks
-          ? `\n      <g class="cheeks"><ellipse cx="31" cy="62" rx="4.5" ry="2.8" fill="#f472b6" opacity=".55"/><ellipse cx="69" cy="62" rx="4.5" ry="2.8" fill="#f472b6" opacity=".55"/></g>`
+          ? `\n      <g class="cheeks"><ellipse class="cheek" cx="31" cy="62" rx="4.5" ry="2.8" fill="#f472b6" opacity=".55"/><ellipse class="cheek" cx="69" cy="62" rx="4.5" ry="2.8" fill="#f472b6" opacity=".55"/></g>`
           : ""
       }
       <g class="bot-look">

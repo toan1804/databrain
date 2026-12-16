@@ -535,7 +535,7 @@ test("Build one: a bot from parts, shown in every mood as it is built, added wit
   await choose("Body", "Egg");
   await choose("Extra", "Cat ears");
   await choose("Colour sets", "Peach");
-  await choose("While idle", "Wiggle");
+  await choose("Animation", "Wiggle");
   await builder.getByLabel("Name").fill("Peachy");
   const preview = builder.getByTestId("bot-preview");
   await expect(preview.locator("ellipse.body")).toBeAttached();
