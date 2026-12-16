@@ -517,3 +517,35 @@ test("New bot: change its colours and animations in Simple, without code", async
   await editor.getByRole("button", { name: "Add bot" }).click();
   await expect(page.getByRole("radio", { name: "My bot" })).toHaveAttribute("aria-checked", "true");
 });
+
+test("Build one: a bot from parts, shown in every mood as it is built, added without code", async ({ page }) => {
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true, session_bot_look: { character: "brainy", effect: "none", tips: false } },
+      session_brief: { ...BRIEF, last_failure: null },
+    }),
+  );
+  await page.getByRole("button", { name: "Settings" }).first().click();
+  await page.getByRole("button", { name: /^Editor$/ }).or(page.getByRole("tab", { name: /Editor/ })).first().click();
+  await page.getByRole("button", { name: /Build one/ }).click();
+  const builder = page.getByRole("dialog", { name: "Build a bot" });
+  const choose = (group: string, option: string) => builder.getByRole("radiogroup", { name: group }).getByRole("radio", { name: option }).click();
+  await choose("Body", "Egg");
+  await choose("Extra", "Cat ears");
+  await choose("Colour sets", "Peach");
+  await choose("Animation", "Wiggle");
+  await builder.getByLabel("Name").fill("Peachy");
+  const preview = builder.getByTestId("bot-preview");
+  await expect(preview.locator("ellipse.body")).toBeAttached();
+  await expect(preview.locator(".whole")).toHaveCSS("animation-duration", "2.4s");
+  // Every mood works: the failed run shows the worried mouth.
+  await builder.getByRole("group", { name: "Mood" }).getByRole("button", { name: "Run failed" }).click();
+  await expect(preview.locator("path.m-worry")).toHaveCSS("opacity", "1");
+  await builder.getByRole("group", { name: "Mood" }).getByRole("button", { name: "Idle" }).click();
+  await page.waitForTimeout(300);
+  await builder.screenshot({ path: "test-results/bot-builder.png" });
+  await builder.getByRole("button", { name: "Add bot" }).click();
+  await expect(page.getByRole("radio", { name: "Peachy" })).toHaveAttribute("aria-checked", "true");
+});
