@@ -15,8 +15,8 @@ describe("bot colours", () => {
   <rect id="nose-tip" fill="#ffffff" width="2" height="2"/>
 </svg>`;
     expect(colorsOf(svg, ":scope.is-alert .body { fill: #EA580C; }")).toEqual([
-      { hex: "#ffffff", uses: 3, parts: ["fur tone gradient stop 1", "happy eyes", "nose tip"] },
-      { hex: "#ea580c", uses: 3, parts: ["fur tone gradient stop 2", "body"] },
+      { hex: "#ffffff", uses: 3, parts: ["fur tone gradient stop 1", "happy eyes outline", "nose tip"] },
+      { hex: "#ea580c", uses: 3, parts: ["fur tone gradient stop 2", "body outline", "body"] },
     ]);
   });
 
@@ -46,11 +46,11 @@ describe("bot colours", () => {
 describe("bot animations", () => {
   it("lists the bot's own animations with what they move", () => {
     expect(animationsOf(whiskers().css)).toEqual([
-      { name: "wag", moves: [".tail"], off: false, used: true },
-      { name: "twitch", moves: [".whiskers"], off: false, used: true },
-      { name: "step", moves: [".paw"], off: false, used: true },
+      { name: "wag", moves: [".tail"], off: false, used: true, switchable: true },
+      { name: "twitch", moves: [".whiskers"], off: false, used: true, switchable: true },
+      { name: "step", moves: [".paw"], off: false, used: true, switchable: true },
     ]);
-    expect(animationsOf("@keyframes spin { to { rotate: 1turn; } } .a { animation-name: spin; }")).toEqual([{ name: "spin", moves: [], off: false, used: false }]);
+    expect(animationsOf("@keyframes spin { to { rotate: 1turn; } } .a { animation-name: spin; }")).toEqual([{ name: "spin", moves: [], off: false, used: false, switchable: false }]);
   });
 
   it("pauses an animation and plays it again, keeping its keyframes", () => {
@@ -89,14 +89,55 @@ describe("bot animations", () => {
     );
   });
 
-  it("keeps a time between 50 ms and a minute", () => {
-    expect(scaleAnimations(".a { animation: x 60ms; } .b { animation: y 50s; }", 0.1)).toBe(".a { animation: x 50ms; } .b { animation: y 5s; }");
+  it("keeps a loop between 100 ms and a minute, and leaves no time and one past a limit as they are", () => {
+    expect(scaleAnimations(".a { animation: x 120ms; } .b { animation: y 50s; }", 0.1)).toBe(".a { animation: x 100ms; } .b { animation: y 5s; }");
     expect(scaleAnimations(".b { animation: y 50s; }", 10)).toBe(".b { animation: y 60s; }");
+    const past = ".a { animation: x 40ms; } .b { animation: y 0s; } .c { animation: z 90s; }";
+    expect(scaleAnimations(past, 0.8)).toBe(".a { animation: x 40ms; } .b { animation: y 0s; } .c { animation: z 72s; }");
+    expect(scaleAnimations(past, 1.25)).toBe(".a { animation: x 50ms; } .b { animation: y 0s; } .c { animation: z 90s; }");
+  });
+
+  it("leaves what people who asked for less motion get as it is", () => {
+    const css = ".a { animation: wag 1s infinite; } @media (prefers-reduced-motion: reduce) { .a { animation: wag .01ms 1; } } @keyframes wag { to { rotate: 1deg; } }";
+    expect(scaleAnimations(css, 1.25)).toBe(css.replace("wag 1s", "wag 1.25s"));
+    expect(scaleAnimations(css, 1.25, "wag")).toBe(css.replace("wag 1s", "wag 1.25s"));
+  });
+
+  it("offers On and Off only where the switch decides", () => {
+    const frames = "@keyframes wag { to { rotate: 1deg; } }";
+    const switchable = (css: string) => animationsOf(`${css} ${frames}`)[0].switchable;
+    expect(switchable(".a { animation: wag 1s; }")).toBe(true);
+    // Paused or played by a longhand, or !important (where `paused` can't go after it).
+    expect(switchable(".a { animation: wag 1s; } :scope.is-think .a { animation-play-state: running; }")).toBe(false);
+    expect(switchable(".a { animation: wag 1s; } .b { animation-name: wag; }")).toBe(false);
+    expect(switchable(".a { animation: wag 1s !important; }")).toBe(false);
+    expect(switchable(".a { animation-name: wag; }")).toBe(false);
+  });
+
+  it("reads past comments in a value, and plays one again keeping how it is written", () => {
+    const css = ".a { animation: wag 1s /* not paused, white */ infinite; fill: /* red */ #00f; } @keyframes wag { to { rotate: 1deg; } }";
+    expect(animationsOf(css)[0].off).toBe(false);
+    expect(colorsOf("<svg/>", css).map((c) => c.hex)).toEqual(["#0000ff"]);
+    const off = setAnimationOff(css, "wag", true);
+    expect(off).toContain("infinite paused;");
+    expect(setAnimationOff(off, "wag", false)).toBe(css);
+    const lines = ".a {\n  animation: wag 1s\n    infinite paused;\n} @keyframes wag { to { rotate: 1deg; } }";
+    expect(setAnimationOff(lines, "wag", false)).toBe(lines.replace(" paused", ""));
+  });
+
+  it("scales a mood's duration for a selector list when the animation alone moves each", () => {
+    const css = ".tail, .paw { animation: wag 1s; } :scope.is-think .tail, :scope.is-think .paw { animation-duration: .5s; } @keyframes wag { to { rotate: 1deg; } }";
+    expect(scaleAnimations(css, 2, "wag")).toBe(css.replace("wag 1s", "wag 2s").replace(".5s", "1s"));
+    expect(animationsOf(css)[0].moves).toEqual([".tail", ".paw"]);
+  });
+
+  it("names a part's outline apart from its fill", () => {
+    expect(colorsOf('<svg><circle class="head" fill="#111111" stroke="#222222"/></svg>', ".head { stroke: #333333; }").map((c) => c.parts)).toEqual([["head"], ["head outline"], ["head outline"]]);
   });
 
   it("reads around comments and quotes", () => {
     const css = `/* the tail */ .tail { /* wags */ animation: wag 1s infinite; } :scope[data-move="run"] .tail { animation: wag .2s infinite; } @keyframes wag { to { rotate: 3deg; } }`;
-    expect(animationsOf(css)).toEqual([{ name: "wag", moves: [".tail"], off: false, used: true }]);
+    expect(animationsOf(css)).toEqual([{ name: "wag", moves: [".tail"], off: false, used: true, switchable: true }]);
     expect(scaleAnimations(css, 2, "wag")).toContain(`:scope[data-move="run"] .tail { animation: wag 0.4s infinite; }`);
     expect(scaleAnimations(css, 2, "wag")).toContain(`/* wags */ animation: wag 2s infinite;`);
   });

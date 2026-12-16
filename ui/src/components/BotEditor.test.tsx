@@ -203,10 +203,15 @@ describe("BotEditor", () => {
     fireEvent.change(paw, { target: { value: "#ea580c" } });
     expect(screen.getAllByLabelText(/^Colour of /)).toHaveLength(before);
     fireEvent.change(screen.getByLabelText(/^Colour of paw/), { target: { value: "#16a34a" } });
-    fireEvent.blur(screen.getByLabelText(/^Colour of paw/));
+    // No blur needed (a native colour panel may take the focus): the next colour picked starts anew.
     expect((screen.getByLabelText(/^Colour of .*tail/) as HTMLInputElement).value).toBe("#ea580c");
     expect((screen.getByLabelText(/^Colour of paw/) as HTMLInputElement).value).toBe("#16a34a");
     expect(screen.getAllByLabelText(/^Colour of /)).toHaveLength(before);
+    fireEvent.change(screen.getByLabelText(/^Colour of .*tail/), { target: { value: "#7c3aed" } });
+    expect((screen.getByLabelText(/^Colour of paw/) as HTMLInputElement).value).toBe("#16a34a");
+    openTab("Drawing (SVG)");
+    expect(box("Drawing (SVG)").value).toContain('class="paw" cx="41" cy="88" rx="6" ry="3.2" fill="#16a34a"');
+    expect(box("Drawing (SVG)").value).toContain('class="tail" d="M68 78Q90 74 85 54" stroke="#7c3aed"');
   });
 
   it("turns an animation off and on, and changes its speed, from Simple", () => {
@@ -234,7 +239,7 @@ describe("BotEditor", () => {
     const list = screen.getByRole("list", { name: "Mood parts" });
     expect(within(list).getByLabelText("Open eyes: in the drawing")).toBeTruthy();
     expect(within(list).getByLabelText("Happy eyes: missing")).toBeTruthy();
-    expect(screen.getByText(/Ask the AI to add a missing one/)).toBeTruthy();
+    expect(screen.getByText(/Draw a missing one in Drawing \(SVG\)/)).toBeTruthy();
     expect(screen.getByText(/no animations of its own/)).toBeTruthy();
   });
 

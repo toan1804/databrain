@@ -125,30 +125,36 @@ function svgColors(svg: string): Found[] {
     }
     if (/^(linear|radial)Gradient$/.test(tag)) gradient = { name: attrs.get("id")?.replace(/-/g, " ") ?? "", stops: 0 };
     const part = nameOf(tag, attrs, gradient);
-    for (const v of values) if (COLOR_PROPS.has(v.name)) out.push(...colorsIn(v.value, v.at, part));
+    for (const v of values) if (COLOR_PROPS.has(v.name)) out.push(...colorsIn(v.value, v.at, part && v.name === "stroke" ? `${part} outline` : part));
   }
   return out;
 }
 
 // ---------------------------------------------------------------- the CSS
 
-/** A declaration of the CSS: where its value is, and the selector of the rule it is in. */
+/** A declaration of the CSS: where its value is, and the rule it is in. */
 interface Decl {
   prop: string;
+  /** The value with its comments blanked (each character a space: offsets are the CSS's). */
   value: string;
-  /** Where the value starts and ends in the CSS (trimmed). */
+  /** Where the value starts in the CSS (trimmed). */
   start: number;
-  end: number;
   /** The rule's selector; null in a keyframe. */
   selector: string | null;
+  /** In `@media (prefers-reduced-motion: reduce)`: the bot's motion for people who asked for less. */
+  reduced: boolean;
 }
+
+/** The CSS with its comments blanked: the same length, so a place in one is the place in the other. */
+const blank = (css: string) => css.replace(/\/\*[\s\S]*?(\*\/|$)/g, (c) => c.replace(/[^\n]/g, " "));
 
 /**
  * The declarations of `css` in order, with where they are: what the Simple
  * tab reads and changes. It reads what the pack check keeps (style rules,
- * @media around them, @keyframes) and skips comments and quotes.
+ * @media around them, @keyframes), without comments, and skips quotes.
  */
 function declarations(css: string): Decl[] {
+  const src = blank(css);
   const out: Decl[] = [];
   const stack: string[] = [];
   let seg = 0;
@@ -157,34 +163,25 @@ function declarations(css: string): Decl[] {
     const head = stack[stack.length - 1];
     if (head == null || head.startsWith("@")) return;
     const inFrames = stack.length > 1 && /^@(-webkit-)?keyframes\b/i.test(stack[stack.length - 2]);
-    const text = css.slice(seg, i);
+    const text = src.slice(seg, i);
     const colon = text.indexOf(":");
     if (colon < 0) return;
     const prop = text.slice(0, colon).trim().toLowerCase();
     const raw = text.slice(colon + 1);
-    const lead = raw.length - raw.trimStart().length;
     const value = raw.trim();
     if (!prop || !value) return;
-    const start = seg + colon + 1 + lead;
-    out.push({ prop, value, start, end: start + value.length, selector: inFrames ? null : head });
+    const reduced = stack.some((h) => /^@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)$/i.test(h));
+    out.push({ prop, value, start: seg + colon + 1 + (raw.length - raw.trimStart().length), selector: inFrames ? null : head, reduced });
   };
-  for (let i = 0; i < css.length; i++) {
-    const c = css[i];
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
     if (quote) {
       if (c === quote) quote = "";
       continue;
     }
-    if (c === "/" && css[i + 1] === "*") {
-      const close = css.indexOf("*/", i + 2);
-      const to = close < 0 ? css.length : close + 2;
-      // A comment before a declaration's name isn't part of it.
-      if (!css.slice(seg, i).trim()) seg = to;
-      i = to - 1;
-      continue;
-    }
     if (c === '"' || c === "'") quote = c;
     else if (c === "{") {
-      stack.push(css.slice(seg, i).replace(/\/\*[\s\S]*?\*\//g, "").trim());
+      stack.push(src.slice(seg, i).trim());
       seg = i + 1;
     } else if (c === ";") {
       end(i);
@@ -201,16 +198,12 @@ function declarations(css: string): Decl[] {
 /** The keyframes the CSS defines, in order. */
 function keyframesOf(css: string): string[] {
   const out: string[] = [];
-  for (const m of css.replace(/\/\*[\s\S]*?(\*\/|$)/g, " ").matchAll(/@(?:-webkit-)?keyframes\s+([\w-]+)\s*\{/gi)) if (!out.includes(m[1])) out.push(m[1]);
+  for (const m of blank(css).matchAll(/@(?:-webkit-)?keyframes\s+([\w-]+)\s*\{/gi)) if (!out.includes(m[1])) out.push(m[1]);
   return out;
 }
 
-/** What a rule styles once its `:scope` state is taken off: `:scope.is-think .tail` styles `.tail`. */
-const target = (selector: string) =>
-  selector
-    .split(",")
-    .map((s) => s.trim().replace(/^:scope(?:\.is-[a-z]+|\[[^\]]*\])*\s+/, ""))
-    .join(", ");
+/** What a rule styles once its `:scope` state is taken off, one per selector: `:scope.is-think .tail` styles `.tail`. */
+const targets = (selector: string) => selector.split(",").map((s) => s.trim().replace(/^:scope(?:\.is-[a-z]+|\[[^\]]*\])*\s+/, ""));
 
 /** The parts of an `animation` value (one per animation, split at commas outside parentheses). */
 function parts(value: string): { text: string; start: number }[] {
@@ -223,8 +216,7 @@ function parts(value: string): { text: string; start: number }[] {
     else if (c === ")") depth = Math.max(0, depth - 1);
     else if ((c === "," && depth === 0) || i === value.length) {
       const raw = value.slice(from, i);
-      const lead = raw.length - raw.trimStart().length;
-      out.push({ text: raw.trim(), start: from + lead });
+      out.push({ text: raw.trim(), start: from + raw.length - raw.trimStart().length });
       from = i + 1;
     }
   }
@@ -232,10 +224,16 @@ function parts(value: string): { text: string; start: number }[] {
 }
 const words = (s: string) => s.split(/\s+/);
 const TIME = /(^|\s)(\d*\.?\d+)(ms|s)(?=\s|$)/;
+/** The shortest and the longest loop Slower and Faster make (one already past them is left as it is). */
+export const MIN_LOOP_MS = 100;
+export const MAX_LOOP_MS = 60_000;
 
-/** A time scaled by `by`, written as short as it reads (`2s` × 0.8 = `1.6s`), kept between 50 ms and a minute. */
-function scaleTime(n: string, unit: string, by: number): string {
-  const ms = Math.min(60_000, Math.max(50, Number(n) * (unit === "s" ? 1000 : 1) * by));
+/** A time scaled by `by`, written as short as it reads (`2s` × 0.8 = `1.6s`); null when it stays as it is. */
+function scaleTime(n: string, unit: string, by: number): string | null {
+  const was = Number(n) * (unit === "s" ? 1000 : 1);
+  // 0s is no time at all, and a time past a limit isn't pushed further past it.
+  if (!was || (by < 1 && was <= MIN_LOOP_MS) || (by > 1 && was >= MAX_LOOP_MS)) return null;
+  const ms = by < 1 ? Math.max(MIN_LOOP_MS, was * by) : Math.min(MAX_LOOP_MS, was * by);
   return unit === "s" ? `${Number((ms / 1000).toFixed(2))}s` : `${Math.round(ms)}ms`;
 }
 
@@ -243,8 +241,10 @@ function scaleTime(n: string, unit: string, by: number): string {
 function scaleFirst(text: string, offset: number, by: number): Edit | null {
   const m = TIME.exec(text);
   if (!m) return null;
+  const to = scaleTime(m[2], m[3], by);
+  if (to == null) return null;
   const start = offset + m.index + m[1].length;
-  return { start, end: start + m[2].length + m[3].length, text: scaleTime(m[2], m[3], by) };
+  return { start, end: start + m[2].length + m[3].length, text: to };
 }
 
 /** One of the bot's own animations, as the Simple tab shows it. */
@@ -254,8 +254,14 @@ export interface BotAnimation {
   moves: string[];
   /** Every `animation` that names it is paused. */
   off: boolean;
-  /** It is used in an `animation` shorthand (what On and Off and the speed change). */
+  /** It is used in an `animation` shorthand (what Slower and Faster change). */
   used: boolean;
+  /**
+   * On and Off can say it: it is named only in `animation` shorthands, and
+   * nothing it moves has its own `animation-play-state` or `animation-name`
+   * (or `!important`), which would play or pause it whatever the switch says.
+   */
+  switchable: boolean;
 }
 
 /** Where each animation is named in an `animation` shorthand: the part's text and its place in the CSS. */
@@ -283,9 +289,11 @@ export function colorsOf(svg: string, css: string): BotColor[] {
 }
 
 function cssColors(css: string): Found[] {
-  return declarations(css).flatMap((d) =>
-    COLOR_PROPS.has(d.prop) ? colorsIn(d.value, d.start, d.selector ? target(d.selector).replace(/[.#]/g, "").replace(/-/g, " ") : "an animation") : [],
-  );
+  return declarations(css).flatMap((d) => {
+    if (!COLOR_PROPS.has(d.prop)) return [];
+    const what = d.selector ? targets(d.selector).join(", ").replace(/[.#]/g, "").replace(/-/g, " ") : "an animation";
+    return colorsIn(d.value, d.start, d.prop === "stroke" ? `${what} outline` : what);
+  });
 }
 
 /** Every use of colour `from` (any way it is written) made `to`, in the drawing and the CSS. */
@@ -300,8 +308,22 @@ export function animationsOf(css: string): BotAnimation[] {
   const decls = declarations(css);
   return keyframesOf(css).map((name) => {
     const at = uses(decls, name);
-    const moves = [...new Set(at.map((u) => target(u.decl.selector!)))];
-    return { name, moves, off: at.length > 0 && at.every((u) => words(u.text).includes("paused")), used: at.length > 0 };
+    const moves = [...new Set(at.flatMap((u) => targets(u.decl.selector!)))];
+    const mine = new Set(moves);
+    const other = decls.some(
+      (d) =>
+        d.selector != null &&
+        ((d.prop === "animation-play-state" && targets(d.selector).some((t) => mine.has(t))) ||
+          (d.prop === "animation-name" && (words(d.value).includes(name) || targets(d.selector).some((t) => mine.has(t))))),
+    );
+    const important = at.some((u) => /!\s*important/i.test(u.decl.value));
+    return {
+      name,
+      moves,
+      off: at.length > 0 && at.every((u) => words(u.text).includes("paused")),
+      used: at.length > 0,
+      switchable: at.length > 0 && !other && !important,
+    };
   });
 }
 
@@ -313,9 +335,16 @@ export function animationsOf(css: string): BotAnimation[] {
 export function setAnimationOff(css: string, name: string, off: boolean): string {
   const edits: Edit[] = [];
   for (const u of uses(declarations(css), name)) {
-    const has = words(u.text).includes("paused");
-    if (off && !has) edits.push({ start: u.start + u.text.length, end: u.start + u.text.length, text: " paused" });
-    if (!off && has) edits.push({ start: u.start, end: u.start + u.text.length, text: words(u.text).filter((w) => w !== "paused").join(" ") });
+    if (off && !words(u.text).includes("paused")) {
+      const at = u.start + u.text.length;
+      edits.push({ start: at, end: at, text: " paused" });
+    }
+    // Only the word goes: the rest of the value stays as it is written.
+    if (!off)
+      for (const m of u.text.matchAll(/(^|\s+)paused(?=\s|$)/g)) {
+        const start = u.start + m.index!;
+        edits.push({ start, end: start + m[0].length, text: "" });
+      }
   }
   return apply(css, edits);
 }
@@ -324,45 +353,37 @@ export function setAnimationOff(css: string, name: string, off: boolean): string
  * Animations played `by` times as long (below 1: faster). `name`: only
  * that one, with the `animation-duration` of rules that style what it
  * moves (`:scope.is-think .tail { animation-duration: .4s }` for the tail's
- * wag) when nothing else animates there; without it, every animation.
+ * wag) when nothing else animates there; without it, every animation. The
+ * rules for reduced motion are left as they are.
  */
 export function scaleAnimations(css: string, by: number, name?: string): string {
-  const decls = declarations(css);
+  const decls = declarations(css).filter((d) => d.selector != null && !d.reduced);
   const edits: Edit[] = [];
+  const scale = (text: string, at: number) => {
+    const e = scaleFirst(text, at, by);
+    if (e) edits.push(e);
+  };
   if (name == null) {
-    for (const d of decls) {
-      if (d.selector == null || (d.prop !== "animation" && d.prop !== "animation-duration")) continue;
-      for (const p of parts(d.value)) {
-        const e = scaleFirst(p.text, d.start + p.start, by);
-        if (e) edits.push(e);
-      }
-    }
+    for (const d of decls) if (d.prop === "animation" || d.prop === "animation-duration") for (const p of parts(d.value)) scale(p.text, d.start + p.start);
     return apply(css, edits);
   }
   const at = uses(decls, name);
-  for (const u of at) {
-    const e = scaleFirst(u.text, u.start, by);
-    if (e) edits.push(e);
-  }
-  // What else animates each target: a duration there belongs to `name` only when it is alone.
+  for (const u of at) scale(u.text, u.start);
+  // What animates each target: a duration there belongs to `name` only when it is alone.
   const frames = keyframesOf(css);
   const named = new Map<string, Set<string>>();
   for (const d of decls)
-    if (d.selector != null && (d.prop === "animation" || d.prop === "animation-name"))
-      for (const p of parts(d.value)) {
-        const t = target(d.selector);
+    if (d.prop === "animation" || d.prop === "animation-name")
+      for (const t of targets(d.selector!)) {
         const set = named.get(t) ?? new Set<string>();
-        for (const w of words(p.text)) if (frames.includes(w)) set.add(w);
+        for (const w of words(d.value.replace(/,/g, " "))) if (frames.includes(w)) set.add(w);
         named.set(t, set);
       }
-  const mine = new Set(at.map((u) => target(u.decl.selector!)));
+  const mine = new Set(at.flatMap((u) => targets(u.decl.selector!)));
   for (const d of decls) {
-    if (d.prop !== "animation-duration" || d.selector == null) continue;
-    const t = target(d.selector);
-    const there = named.get(t);
-    if (!mine.has(t) || !there || there.size !== 1) continue;
-    const e = scaleFirst(d.value, d.start, by);
-    if (e) edits.push(e);
+    if (d.prop !== "animation-duration") continue;
+    const alone = targets(d.selector!).every((t) => mine.has(t) && named.get(t)?.size === 1);
+    if (alone) scale(d.value, d.start);
   }
   return apply(css, edits);
 }

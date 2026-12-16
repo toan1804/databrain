@@ -45,21 +45,26 @@ function Speed({ name, onScale }: { name?: string; onScale: (by: number) => void
  */
 export function BotSimple({ draft, set }: { draft: BotDraft; set: (patch: Partial<BotDraft>) => void }) {
   /**
-   * A colour being picked: the text before the picker opened, and the
-   * colour picked so far. Each step is made to that text, so a colour
-   * passed on the way to another (the picker's drag goes through many)
-   * isn't merged with the bot's other parts of that colour.
+   * A colour being picked: the text before its first step, the colour
+   * picked so far and the text that made. Each step is made to the text
+   * from before, so a colour passed on the way to another (the picker's
+   * drag goes through many) isn't merged with the bot's other parts of that
+   * colour. It ends when another colour is picked or the text changes some
+   * other way (not on blur: a native colour panel can take the focus while
+   * it is open).
    */
-  const [picking, setPicking] = useState<{ svg: string; css: string; from: string; index: number; to: string } | null>(null);
-  const colors = useMemo(() => (picking ? colorsOf(picking.svg, picking.css) : colorsOf(draft.svg, draft.css)), [picking, draft.svg, draft.css]);
+  const [picking, setPicking] = useState<{ svg: string; css: string; from: string; index: number; to: string; made: { svg: string; css: string } } | null>(null);
+  const live = picking && picking.made.svg === draft.svg && picking.made.css === draft.css ? picking : null;
+  const colors = useMemo(() => (live ? colorsOf(live.svg, live.css) : colorsOf(draft.svg, draft.css)), [live, draft.svg, draft.css]);
   const animations = useMemo(() => animationsOf(draft.css), [draft.css]);
   const has = useMemo(() => partsOf(draft.svg), [draft.svg]);
   const missing = MOOD_PARTS.filter((p) => !has.has(p.cls));
 
   const pick = (index: number, from: string, to: string) => {
-    const base = picking && picking.index === index ? picking : { svg: draft.svg, css: draft.css, from, index, to };
-    setPicking({ ...base, to });
-    set(setColor(base.svg, base.css, base.from, to));
+    const base = live && live.index === index ? live : { svg: draft.svg, css: draft.css, from, index };
+    const made = setColor(base.svg, base.css, base.from, to);
+    setPicking({ ...base, to, made });
+    set(made);
   };
 
   return (
@@ -69,7 +74,7 @@ export function BotSimple({ draft, set }: { draft: BotDraft; set: (patch: Partia
           <ul className="grid grid-cols-2 gap-x-3 gap-y-1.5">
             {colors.map((c, i) => {
               const what = c.parts.length ? c.parts.slice(0, 3).join(", ") + (c.parts.length > 3 ? "…" : "") : "unnamed parts";
-              const value = picking?.index === i ? picking.to : c.hex;
+              const value = live?.index === i ? live.to : c.hex;
               return (
                 <li key={i} className="flex min-w-0 items-center gap-2">
                   <input
@@ -78,7 +83,6 @@ export function BotSimple({ draft, set }: { draft: BotDraft; set: (patch: Partia
                     className="h-7 w-10 shrink-0 cursor-pointer rounded border border-line bg-transparent"
                     value={value}
                     onChange={(e) => pick(i, c.hex, e.target.value)}
-                    onBlur={() => setPicking(null)}
                   />
                   <span className="min-w-0">
                     <span className="block truncate text-[12px]" title={c.parts.join(", ")}>
@@ -110,13 +114,14 @@ export function BotSimple({ draft, set }: { draft: BotDraft; set: (patch: Partia
                   <input
                     type="checkbox"
                     aria-label={`Play ${a.name}`}
-                    disabled={!a.used}
+                    disabled={!a.switchable}
                     checked={!a.off}
                     onChange={(e) => set({ css: setAnimationOff(draft.css, a.name, !e.target.checked) })}
                   />
                   <span className="truncate">
                     <span className="font-mono">{a.name}</span>
-                    <span className="text-muted">{a.used ? (a.moves.length ? ` · moves ${a.moves.map(plain).join(", ")}` : "") : " · set by animation-name in the CSS"}</span>
+                    <span className="text-muted">{a.used ? (a.moves.length ? ` · moves ${a.moves.map(plain).join(", ")}` : "") : " · started by animation-name in the CSS"}
+                      {a.used && !a.switchable && " · On and Off are set in the CSS"}</span>
                   </span>
                 </label>
                 {a.used && <Speed name={a.name} onScale={(by) => set({ css: scaleAnimations(draft.css, by, a.name) })} />}
@@ -159,7 +164,7 @@ export function BotSimple({ draft, set }: { draft: BotDraft; set: (patch: Partia
         title="Mood parts"
         hint={
           missing.length
-            ? "The bot shows its mood with these parts of the drawing. Ask the AI to add a missing one (✦ Improve with AI), or draw it in Drawing (SVG)."
+            ? "The bot shows its mood with these parts of the drawing. Draw a missing one in Drawing (SVG), or save the bot and ask the AI to add it (✦ Improve with AI in the list of your bots)."
             : "The drawing has every part the moods use."
         }
       >
