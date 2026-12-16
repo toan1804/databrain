@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Change a bot without code:** the bot editor (Settings → Editor → Session bot → New bot… or a bot's Edit) opens on a new Simple tab. Each colour of the bot has a colour picker (named by what uses it: "tail", "skin gradient stop 2"), each animation has Slower, Faster and an On switch (off holds its first pose), and the moves (parachute or jets, run, hop or roll) are there too. It lists the mood parts the drawing has and the ones it is missing. Every change is written into the drawing and CSS, which the other tabs still show.
+
 ## 0.5.10 - 2026-12-16
 
 ### Added
