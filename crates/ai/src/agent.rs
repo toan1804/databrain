@@ -790,7 +790,17 @@ impl Agent {
             (NO_DATABASE_PROMPT.to_string(), vec![])
         } else {
             let examples: Vec<(String, String)> = ws.ai_examples(&profile.id)?.into_iter().map(|q| (q.name, q.sql)).collect();
-            let server = self.engine.connect(&profile.id).await.ok();
+            // Connecting (or waiting for the explorer's catalog session) can
+            // take seconds: Stop doesn't wait for it. It runs on its own task,
+            // which finishes the connect when the turn stops (a connect or
+            // version query dropped midway could leave a session mid-request).
+            let (engine, id) = (self.engine.clone(), profile.id.clone());
+            let connect = tokio::spawn(async move { engine.connect(&id).await.ok() });
+            let server = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                s = connect => s.ok().flatten(),
+            };
             (system_prompt(&profile, server.as_deref(), req.mode, &retrieved, &examples), specs(true))
         };
 
