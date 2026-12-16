@@ -20,6 +20,16 @@ describe("bot colours", () => {
     ]);
   });
 
+  it("names a shape without a name by its group", () => {
+    const svg = `<svg><g class="bot-floaty"><g class="eyes-open bot-blink"><circle fill="#ffffff"/><g><circle fill="#111111"/></g></g><g class="bot-look"><path fill="#222222"/></g><circle fill="#333333"/></g></svg>`;
+    expect(colorsOf(svg, "").map((c) => [c.hex, c.parts])).toEqual([
+      ["#ffffff", ["open eyes"]],
+      ["#111111", ["open eyes"]],
+      ["#222222", []],
+      ["#333333", []],
+    ]);
+  });
+
   it("never takes a gradient's or an element's id for a colour", () => {
     // `#abc` and `#bad` read as colours, but here they are ids.
     const svg = `<svg><defs><radialGradient id="abc"><stop stop-color="#123456"/></radialGradient></defs><circle fill="url(#abc)" href="#bad"/></svg>`;

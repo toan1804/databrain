@@ -110,10 +110,25 @@ function nameOf(tag: string, attrs: Map<string, string>, gradient: { name: strin
   return id ? id.replace(/-/g, " ") : null;
 }
 
+/** A `<g>` (named or not) opened, or one closed: what a shape without a name of its own is called by. */
+const GROUP = /<g\b((?:\s+[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|<\/g\s*>/g;
+
 function svgColors(svg: string): Found[] {
   const out: Found[] = [];
   let gradient: { name: string; stops: number } | null = null;
+  // The names of the groups open at each tag, read alongside the tags.
+  const groups: (string | null)[] = [];
+  const marks = [...svg.matchAll(GROUP)];
+  let mark = 0;
   for (const t of svg.matchAll(TAG)) {
+    for (; mark < marks.length && marks[mark].index! < t.index!; mark++) {
+      const g = marks[mark];
+      if (g[0].startsWith("</")) groups.pop();
+      else if (!g[2]) {
+        const attrs = new Map([...g[1].matchAll(ATTR)].map((a) => [a[1], a[3] ?? a[4]] as const));
+        groups.push(nameOf("g", attrs, null) ?? groups[groups.length - 1] ?? null);
+      }
+    }
     const tag = t[1];
     const attrs = new Map<string, string>();
     const values: { name: string; value: string; at: number }[] = [];
@@ -124,7 +139,8 @@ function svgColors(svg: string): Found[] {
       values.push({ name: a[1], value, at: t.index! + 1 + tag.length + a.index! + a[0].length - 1 - value.length });
     }
     if (/^(linear|radial)Gradient$/.test(tag)) gradient = { name: attrs.get("id")?.replace(/-/g, " ") ?? "", stops: 0 };
-    const part = nameOf(tag, attrs, gradient);
+    // A shape without a name of its own is named by its group (the whites of `<g class="eyes-open">`).
+    const part = nameOf(tag, attrs, gradient) ?? (tag === "g" ? null : (groups[groups.length - 1] ?? null));
     for (const v of values) if (COLOR_PROPS.has(v.name)) out.push(...colorsIn(v.value, v.at, part && v.name === "stroke" ? `${part} outline` : part));
   }
   return out;
