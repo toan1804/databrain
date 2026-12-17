@@ -70,6 +70,16 @@ export const PROVIDER_KINDS: ProviderSpec[] = [
     address: { label: "Workspace URL (required)", placeholder: "https://dbc-1234abcd-5678.cloud.databricks.com" },
     key: { label: "Personal access token", placeholder: "dapi… (User settings → Developer → Access tokens)" },
   },
+  {
+    kind: "snowflake_cortex",
+    label: "Snowflake Cortex",
+    base: "",
+    auth: ["api_key"],
+    model: "claude-sonnet-4-5",
+    hint: "Models run inside your Snowflake account (Cortex REST API), so prompts stay there. Your default role needs SNOWFLAKE.CORTEX_USER. The assistant needs a Claude or OpenAI model (claude-…, openai-…); other models can't call tools but can do inline edits.",
+    address: { label: "Account (required)", placeholder: "myorg-myaccount or https://myorg-myaccount.snowflakecomputing.com" },
+    key: { label: "Programmatic access token", placeholder: "Snowsight → Settings → Authentication → Programmatic access tokens" },
+  },
   { kind: "ollama", label: "Ollama (local)", base: "http://localhost:11434/v1", auth: ["none"], model: "qwen2.5-coder:14b" },
   { kind: "lm_studio", label: "LM Studio (local)", base: "http://localhost:1234/v1", auth: ["none"], model: "" },
   {
