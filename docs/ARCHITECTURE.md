@@ -340,7 +340,7 @@ pub trait LlmProvider: Send + Sync {
 
 | Adapter | `ProviderKind` | Wire API | Auth |
 |---|---|---|---|
-| `OpenAi` | `openai`, `azure_openai`, `openrouter`, `ollama`, `lm_studio`, `openai_compatible` | `/chat/completions` with streaming usage; Azure deployments with an `api-version` | API key; Entra ID token from `az` for Azure; OpenRouter browser sign-in (PKCE, returns a user key); none for local servers |
+| `OpenAi` | `openai`, `azure_openai`, `openrouter`, `databricks`, `ollama`, `lm_studio`, `openai_compatible` | `/chat/completions` with streaming usage; Azure deployments with an `api-version`; Databricks at `https://<workspace>/serving-endpoints` (the host checked like a connection's, no `stream_options`, tool schemas without bounds, models from `/api/2.0/serving-endpoints`) | API key; Entra ID token from `az` for Azure; OpenRouter browser sign-in (PKCE, returns a user key); none for local servers |
 | `Anthropic` | `anthropic` | Messages API | API key |
 | `Gemini` | `gemini` | `streamGenerateContent?alt=sse` | API key or Google ADC token |
 | `KiroProvider` | `kiro` | `kiro-cli acp` (section 13.7) | `kiro-cli login` or a `ksk_` API key |

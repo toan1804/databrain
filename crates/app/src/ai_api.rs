@@ -165,6 +165,11 @@ pub fn save_provider(state: &AppState, args: SaveProviderArgs) -> Result<AiProvi
     if kind == ProviderKind::AzureOpenai && cfg.base_url.as_deref().is_none_or(str::is_empty) {
         return Err(EngineError::new("invalid", "Azure OpenAI needs the resource endpoint URL"));
     }
+    // A workspace whose host would send the token elsewhere is refused before
+    // the token is saved for it.
+    if kind == ProviderKind::Databricks {
+        databrain_ai::providers::base_url(kind, &cfg).map_err(ai_err)?;
+    }
     // Validate the key before saving anything.
     let key = match args.api_key.as_deref().map(str::trim) {
         Some(k) if !k.is_empty() && kind == ProviderKind::Kiro => Some(databrain_ai::kiro::normalize_api_key(k).map_err(ai_err)?),

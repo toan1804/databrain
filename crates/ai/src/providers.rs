@@ -1,6 +1,6 @@
 //! LLM provider adapters. One OpenAI-compatible adapter covers OpenAI,
-//! Azure OpenAI, OpenRouter, Ollama, LM Studio, vLLM and llama.cpp; Anthropic
-//! and Gemini have dedicated adapters.
+//! Azure OpenAI, OpenRouter, Databricks, Ollama, LM Studio, vLLM and
+//! llama.cpp; Anthropic and Gemini have dedicated adapters.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,6 +29,9 @@ pub enum ProviderKind {
     LmStudio,
     /// Any other OpenAI-compatible endpoint (vLLM, llama.cpp, gateways).
     OpenaiCompatible,
+    /// A Databricks workspace's model serving endpoints (Foundation Model
+    /// APIs and external models), OpenAI-compatible.
+    Databricks,
     /// Kiro, driven through the local `kiro-cli` (Agent Client Protocol).
     Kiro,
 }
@@ -47,6 +50,7 @@ impl ProviderKind {
             ProviderKind::Ollama => "ollama",
             ProviderKind::LmStudio => "lm_studio",
             ProviderKind::OpenaiCompatible => "openai_compatible",
+            ProviderKind::Databricks => "databricks",
             ProviderKind::Kiro => "kiro",
         }
     }
@@ -60,6 +64,7 @@ impl ProviderKind {
             ProviderKind::Ollama => "http://localhost:11434/v1",
             ProviderKind::LmStudio => "http://localhost:1234/v1",
             ProviderKind::OpenaiCompatible => "",
+            ProviderKind::Databricks => "",
             ProviderKind::Kiro => "",
         }
     }
@@ -203,15 +208,49 @@ async fn check(resp: reqwest::Response, provider: &str) -> Result<reqwest::Respo
     Err(if status.as_u16() == 401 || status.as_u16() == 403 { AiError::Auth(err) } else { AiError::Provider(err) })
 }
 
+/// The address requests go to: the base URL set on the provider, else the
+/// kind's default. A platform's (Databricks) is built from the workspace
+/// the user typed, whose host is checked, as the token goes there.
+pub fn base_url(kind: ProviderKind, cfg: &ProviderConfig) -> Result<String> {
+    let typed = cfg.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    if kind == ProviderKind::Databricks {
+        let w = typed.ok_or_else(|| AiError::Config("Databricks needs the workspace URL (e.g. https://dbc-1234abcd-5678.cloud.databricks.com)".into()))?;
+        return Ok(format!("{}/serving-endpoints", platform_origin(w, &["/serving-endpoints"], "the Databricks workspace URL")?));
+    }
+    let base = typed.unwrap_or(kind.default_base_url()).trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err(AiError::Config("this provider needs a base URL".into()));
+    }
+    Ok(base)
+}
+
+/// `https://<host>` of a platform's address as typed: a host or URL, with
+/// one of `paths` the platform's own examples add (pasted from them).
+/// The host must be a host name (see [`databrain_auth::host::checked_host`]):
+/// anything that would send the token elsewhere is refused. `http://` only
+/// for this computer (a local proxy, tests).
+fn platform_origin(typed: &str, paths: &[&str], what: &str) -> Result<String> {
+    let t = typed.trim();
+    let plain = t.strip_prefix("http://");
+    let rest = plain.or_else(|| t.strip_prefix("https://")).unwrap_or(t).trim_end_matches('/');
+    let rest = paths.iter().find_map(|p| rest.strip_suffix(p)).unwrap_or(rest);
+    let host = databrain_auth::host::checked_host(rest).map_err(|e| AiError::Config(format!("{what}: {e}")))?.to_ascii_lowercase();
+    let name = host.rsplit_once(':').map_or(host.as_str(), |(n, _)| n);
+    if plain.is_some() {
+        if !matches!(name, "localhost" | "127.0.0.1") {
+            return Err(AiError::Config(format!("{what} must use https:// (the token would travel unencrypted)")));
+        }
+        return Ok(format!("http://{host}"));
+    }
+    Ok(format!("https://{host}"))
+}
+
 /// Build a provider from its record + key source.
 pub fn build(kind: ProviderKind, cfg: &ProviderConfig, key: KeySource) -> Result<Arc<dyn LlmProvider>> {
     if kind == ProviderKind::Kiro {
         return Ok(Arc::new(crate::kiro::KiroProvider::new(cfg, key)?));
     }
-    let base = cfg.base_url.clone().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| kind.default_base_url().to_string()).trim_end_matches('/').to_string();
-    if base.is_empty() {
-        return Err(AiError::Config("this provider needs a base URL".into()));
-    }
+    let base = base_url(kind, cfg)?;
     Ok(match kind {
         ProviderKind::Anthropic => Arc::new(Anthropic { base, key, http: http(), max_tokens: cfg.max_output_tokens.unwrap_or(8192) }),
         ProviderKind::Gemini => Arc::new(Gemini { base, key, http: http(), bearer: cfg.auth == ProviderAuth::GoogleAdc }),
@@ -245,6 +284,11 @@ impl OpenAi {
             Some(v) => format!("{}{path}?api-version={v}", self.base),
             None => format!("{}{path}", self.base),
         };
+        self.req_url(method, url).await
+    }
+
+    /// A request to `url` (on the provider's host) with its key and headers.
+    async fn req_url(&self, method: reqwest::Method, url: String) -> Result<reqwest::RequestBuilder> {
         let mut r = self.http.request(method, url);
         if let Some(k) = self.key.get().await? {
             r = if self.azure_api_version.is_some() && !self.azure_bearer { r.header("api-key", k) } else { r.bearer_auth(k) };
@@ -260,6 +304,16 @@ impl OpenAi {
 }
 
 impl OpenAi {
+    /// Databricks: the workspace's chat serving endpoints (the endpoint's
+    /// name is the model). No `/models` there; embedding and completion
+    /// endpoints can't hold a conversation.
+    async fn databricks_models(&self) -> Result<Vec<ModelInfo>> {
+        let origin = self.base.strip_suffix("/serving-endpoints").unwrap_or(&self.base);
+        let url = format!("{origin}/api/2.0/serving-endpoints");
+        let v: Value = check(self.req_url(reqwest::Method::GET, url).await?.send().await.map_err(net)?, "databricks").await?.json().await.map_err(net)?;
+        Ok(databricks_chat_endpoints(&v))
+    }
+
     /// OpenRouter: the key's spend and limit (`/key`), plus the account's
     /// purchased credits (`/credits`, when the key may read it).
     async fn openrouter_budget(&self) -> Result<Budget> {
@@ -274,6 +328,57 @@ impl OpenAi {
         }
         r.json::<Value>().await.ok().map(|v| v["data"].clone())
     }
+}
+
+/// The chat endpoints of a `GET /api/2.0/serving-endpoints` answer, by name.
+pub(crate) fn databricks_chat_endpoints(v: &Value) -> Vec<ModelInfo> {
+    let mut out: Vec<ModelInfo> = v["endpoints"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|e| e["task"].as_str() == Some("llm/v1/chat"))
+                .filter_map(|e| Some(ModelInfo { id: e["name"].as_str()?.to_string(), name: None }))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Tool parameters for a gateway that validates JSON Schema strictly
+/// (Databricks refuses `minimum` on an integer): bounds are dropped from
+/// the schema and said in the description instead. Each tool checks its
+/// own arguments, so nothing it relied on is lost.
+pub(crate) fn plain_schema(v: &Value) -> Value {
+    let Value::Object(m) = v else { return v.clone() };
+    let mut out = serde_json::Map::new();
+    let mut bounds = Vec::new();
+    for (k, x) in m {
+        match k.as_str() {
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "minItems" | "maxItems" | "minLength" | "maxLength" => {
+                bounds.push(format!("{k} {x}"));
+            }
+            // A map of property names to schemas: the names stay as they are.
+            "properties" => {
+                let props = x.as_object().map(|p| p.iter().map(|(n, s)| (n.clone(), plain_schema(s))).collect()).unwrap_or_default();
+                out.insert(k.clone(), Value::Object(props));
+            }
+            "items" | "additionalProperties" => {
+                out.insert(k.clone(), plain_schema(x));
+            }
+            "anyOf" | "oneOf" | "allOf" => {
+                out.insert(k.clone(), x.as_array().map(|a| Value::Array(a.iter().map(plain_schema).collect())).unwrap_or_else(|| x.clone()));
+            }
+            _ => {
+                out.insert(k.clone(), x.clone());
+            }
+        }
+    }
+    if !bounds.is_empty() {
+        let said = out.get("description").and_then(Value::as_str).map(|d| format!("{d} ")).unwrap_or_default();
+        out.insert("description".into(), Value::String(format!("{said}({})", bounds.join(", "))));
+    }
+    Value::Object(out)
 }
 
 pub(crate) fn openrouter_budget(key: &Value, credits: Option<Value>) -> Budget {
@@ -338,6 +443,9 @@ impl LlmProvider for OpenAi {
             // Azure lists deployments differently; the deployment is the model.
             return Ok(vec![]);
         }
+        if self.kind == ProviderKind::Databricks {
+            return self.databricks_models().await;
+        }
         let resp = check(self.req(reqwest::Method::GET, "/models").await?.send().await.map_err(net)?, "models").await?;
         let v: Value = resp.json().await.map_err(net)?;
         let mut out: Vec<ModelInfo> = v["data"]
@@ -382,21 +490,30 @@ impl LlmProvider for OpenAi {
 
     async fn chat_stream(&self, req: ChatRequest) -> Result<BoxStream<'static, Result<ChatEvent>>> {
         let path = if self.azure_api_version.is_some() { format!("/openai/deployments/{}/chat/completions", req.model) } else { "/chat/completions".into() };
+        let databricks = self.kind == ProviderKind::Databricks;
         let mut body = json!({
             "model": req.model,
             "messages": openai_messages(&req.system, &req.messages),
             "stream": true,
-            "stream_options": {"include_usage": true},
         });
+        // Databricks refuses fields it doesn't know ("Extra inputs are not
+        // permitted"); its stream may still end with the usage.
+        if !databricks {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if !req.tools.is_empty() {
             body["tools"] = req
                 .tools
                 .iter()
-                .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}))
+                .map(|t| {
+                    let parameters = if databricks { plain_schema(&t.parameters) } else { t.parameters.clone() };
+                    json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": parameters}})
+                })
                 .collect();
         }
-        // Reasoning models refuse `temperature` and `max_tokens`.
-        let reasoning = openai_reasoning_model(&req.model);
+        // Reasoning models refuse `temperature` and `max_tokens` (Databricks
+        // names its endpoints `databricks-gpt-5…`).
+        let reasoning = openai_reasoning_model(if databricks { req.model.strip_prefix("databricks-").unwrap_or(&req.model) } else { &req.model });
         if let Some(t) = req.temperature.filter(|_| !reasoning) {
             body["temperature"] = json!(t);
         }
@@ -1245,6 +1362,21 @@ mod tests {
         let r = report(openai_stream(bytes_stream(vec!["data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"])))
             .await;
         assert_eq!(r, ModelReport { input_tokens: Some(4), output_tokens: Some(2), ..Default::default() });
+        // Databricks (not asked with stream_options): the usage on the last chunk, with its id and model.
+        let r = report(openai_stream(bytes_stream(vec![
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"databricks-claude-sonnet-4-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n",
+        ])))
+        .await;
+        assert_eq!(
+            r,
+            ModelReport {
+                request_id: Some("chatcmpl_1".into()),
+                model: Some("databricks-claude-sonnet-4-5".into()),
+                input_tokens: Some(30),
+                output_tokens: Some(8),
+                ..Default::default()
+            }
+        );
         // A server that sends no usage at all: nothing.
         assert!(report(openai_stream(bytes_stream(vec!["data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n"]))).await.is_empty());
         // Anthropic: the model and cache reads from message_start, output at the end.
@@ -1309,5 +1441,151 @@ mod tests {
         let anthropic = h(&[("request-id", "req_011"), ("anthropic-ratelimit-requests-remaining", "49"), ("anthropic-ratelimit-tokens-remaining", "7000")]);
         assert_eq!((anthropic.request_id.as_deref(), anthropic.requests_remaining, anthropic.tokens_remaining), (Some("req_011"), Some(49), Some(7000)));
         assert!(h(&[("content-type", "text/event-stream")]).is_empty(), "none of them: nothing");
+    }
+
+    /// What the Databricks provider accepts as the workspace, and the
+    /// addresses it refuses because the token would go elsewhere (or travel
+    /// unencrypted).
+    #[test]
+    fn databricks_workspace_url_and_what_is_refused() {
+        let base = |u: &str| base_url(ProviderKind::Databricks, &ProviderConfig { base_url: Some(u.into()), ..Default::default() });
+        for (typed, want) in [
+            ("https://dbc-1234abcd-5678.cloud.databricks.com", "https://dbc-1234abcd-5678.cloud.databricks.com/serving-endpoints"),
+            ("adb-1.12.azuredatabricks.net", "https://adb-1.12.azuredatabricks.net/serving-endpoints"),
+            (" https://ADB-1.azuredatabricks.net/ ", "https://adb-1.azuredatabricks.net/serving-endpoints"),
+            ("https://dbc-1.cloud.databricks.com/serving-endpoints/", "https://dbc-1.cloud.databricks.com/serving-endpoints"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080/serving-endpoints"),
+        ] {
+            assert_eq!(base(typed).unwrap(), want, "{typed}");
+        }
+        for typed in [
+            "",
+            "  ",
+            "evil.com/a",
+            "dbc-1.cloud.databricks.com@evil.com",
+            "evil.com#dbc-1.cloud.databricks.com",
+            "dbc-1.cloud.databricks.com?x",
+            "https://dbc-1.cloud.databricks.com/api/2.0",
+            "http://dbc-1.cloud.databricks.com",
+        ] {
+            assert!(matches!(base(typed), Err(AiError::Config(_))), "{typed}");
+        }
+        assert!(build(ProviderKind::Databricks, &ProviderConfig::default(), KeySource::None).is_err(), "no workspace: no provider");
+        // Other kinds keep their base URL as it was.
+        assert_eq!(base_url(ProviderKind::Openai, &ProviderConfig::default()).unwrap(), "https://api.openai.com/v1");
+        assert_eq!(
+            base_url(ProviderKind::OpenaiCompatible, &ProviderConfig { base_url: Some("http://gpu:8000/v1/".into()), ..Default::default() }).unwrap(),
+            "http://gpu:8000/v1"
+        );
+    }
+
+    /// Bounds leave the schema for the description; property names that
+    /// happen to be keywords, and everything else, stay.
+    #[test]
+    fn plain_schema_moves_bounds_into_the_description() {
+        let s = json!({"type": "object", "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows"},
+            "minimum": {"type": "string"},
+            "days": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+            "pick": {"anyOf": [{"type": "integer", "exclusiveMinimum": 0}, {"type": "string", "maxLength": 9}]}
+        }, "required": ["limit"]});
+        assert_eq!(
+            plain_schema(&s),
+            json!({"type": "object", "properties": {
+                "limit": {"type": "integer", "description": "Rows (minimum 1, maximum 20)"},
+                "minimum": {"type": "string"},
+                "days": {"type": "array", "description": "(minItems 1)", "items": {"type": "integer", "description": "(minimum 0, maximum 6)"}},
+                "pick": {"anyOf": [{"type": "integer", "description": "(exclusiveMinimum 0)"}, {"type": "string", "description": "(maxLength 9)"}]}
+            }, "required": ["limit"]})
+        );
+        // Every tool DataBrain gives a model passes through without a bound left.
+        for t in crate::tools::specs(true) {
+            let p = plain_schema(&t.parameters).to_string();
+            assert!(!p.contains("\"minimum\":") && !p.contains("\"maximum\":") && !p.contains("\"minItems\":"), "{}: {p}", t.name);
+        }
+    }
+
+    /// Databricks lists its chat serving endpoints (with the token, on the
+    /// workspace's REST API): embedding and completion endpoints are left out.
+    #[tokio::test]
+    async fn databricks_models_are_its_chat_endpoints() {
+        let (url, seen) = http_mock(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+            r#"{"endpoints":[
+                {"name":"databricks-meta-llama-3-3-70b-instruct","task":"llm/v1/chat","state":{"ready":"READY"}},
+                {"name":"databricks-gte-large-en","task":"llm/v1/embeddings"},
+                {"name":"databricks-claude-sonnet-4-5","task":"llm/v1/chat"},
+                {"name":"my-sklearn-model"},
+                {"name":"legacy-completions","task":"llm/v1/completions"}
+            ]}"#,
+        )
+        .await;
+        let p =
+            build(ProviderKind::Databricks, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("dapi-secret".into())).unwrap();
+        let ids: Vec<String> = p.list_models().await.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["databricks-claude-sonnet-4-5", "databricks-meta-llama-3-3-70b-instruct"]);
+        let req = seen.lock()[0].clone();
+        assert!(req.starts_with("GET /api/2.0/serving-endpoints HTTP/1.1"), "{req}");
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer dapi-secret"), "{req}");
+    }
+
+    /// A Databricks chat: no `stream_options` (it refuses unknown fields),
+    /// tool parameters without bounds, GPT-5 endpoints get
+    /// `max_completion_tokens` and no temperature; the answer's text, tool
+    /// call and usage are read as from OpenAI.
+    #[tokio::test]
+    async fn databricks_chat_request_and_answer() {
+        let (url, seen) = http_mock(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+            concat!(
+                "data: {\"id\":\"r1\",\"model\":\"databricks-gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Looking\"}}]}\n\n",
+                "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_sample_rows\",\"arguments\":\"{\\\"table\\\":\\\"t\\\"}\"}}]}}]}\n\n",
+                "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+        let p =
+            build(ProviderKind::Databricks, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("dapi-secret".into())).unwrap();
+        let tool = ToolSpec {
+            name: "get_sample_rows".into(),
+            description: "Sample rows".into(),
+            parameters: json!({"type": "object", "properties": {"table": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}}),
+        };
+        let req = ChatRequest {
+            model: "databricks-gpt-5".into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![tool],
+            temperature: Some(0.2),
+            max_tokens: Some(1000),
+        };
+        let evs: Vec<ChatEvent> = p.chat_stream(req).await.unwrap().map(|e| e.unwrap()).collect().await;
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Looking")), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::ToolCall(c) if c.id == "call_1" && c.arguments == json!({"table": "t"}))), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::Usage { input: 12, output: 5 })), "{evs:?}");
+        let sent = seen.lock()[0].clone();
+        assert!(sent.starts_with("POST /serving-endpoints/chat/completions HTTP/1.1"), "{sent}");
+        let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert!(body.get("stream_options").is_none(), "{body}");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tools"][0]["function"]["parameters"]["properties"]["limit"], json!({"type": "integer", "description": "(minimum 1, maximum 20)"}));
+        assert_eq!(body["max_completion_tokens"], 1000);
+        assert!(body.get("max_tokens").is_none() && body.get("temperature").is_none(), "{body}");
+        // Other OpenAI-compatible providers still ask for the usage and get the schema as written.
+        let (url, seen) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: [DONE]\n\n").await;
+        let p = build(ProviderKind::OpenaiCompatible, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::None).unwrap();
+        let tool = ToolSpec {
+            name: "t".into(),
+            description: "".into(),
+            parameters: json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 1}}}),
+        };
+        let req =
+            ChatRequest { model: "m".into(), system: "s".into(), messages: vec![Message::user("q")], tools: vec![tool], temperature: None, max_tokens: None };
+        let _ = p.chat_stream(req).await.unwrap().collect::<Vec<_>>().await;
+        let sent = seen.lock()[0].clone();
+        let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        assert_eq!(body["tools"][0]["function"]["parameters"]["properties"]["n"]["minimum"], 1);
     }
 }

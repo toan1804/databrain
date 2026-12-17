@@ -19,7 +19,20 @@ import { BackgroundJobsSettings } from "./BackgroundJobsSettings";
 import { DbrCommandSettings } from "./DbrCommandSettings";
 import { ResultsMemorySettings } from "./ResultsMemorySettings";
 
-export const PROVIDER_KINDS: { kind: ProviderKind; label: string; base: string; auth: ProviderAuth[]; model: string; hint?: string }[] = [
+export type ProviderSpec = {
+  kind: ProviderKind;
+  label: string;
+  base: string;
+  auth: ProviderAuth[];
+  model: string;
+  hint?: string;
+  /** A platform's address field (its workspace or account), when it isn't a base URL. */
+  address?: { label: string; placeholder: string };
+  /** What the platform calls the token in the API key field. */
+  key?: { label: string; placeholder: string };
+};
+
+export const PROVIDER_KINDS: ProviderSpec[] = [
   {
     kind: "kiro",
     label: "Kiro",
@@ -46,6 +59,16 @@ export const PROVIDER_KINDS: { kind: ProviderKind; label: string; base: string; 
     auth: ["browser_openrouter", "api_key"],
     model: "anthropic/claude-sonnet-4.5",
     hint: "Sign in with your browser — no key copy/paste needed. Gives access to most hosted models.",
+  },
+  {
+    kind: "databricks",
+    label: "Databricks",
+    base: "",
+    auth: ["api_key"],
+    model: "databricks-claude-sonnet-4-5",
+    hint: "Models served in your Databricks workspace (Foundation Model APIs and external models), so prompts stay in your account. The model is the serving endpoint's name.",
+    address: { label: "Workspace URL (required)", placeholder: "https://dbc-1234abcd-5678.cloud.databricks.com" },
+    key: { label: "Personal access token", placeholder: "dapi… (User settings → Developer → Access tokens)" },
   },
   { kind: "ollama", label: "Ollama (local)", base: "http://localhost:11434/v1", auth: ["none"], model: "qwen2.5-coder:14b" },
   { kind: "lm_studio", label: "LM Studio (local)", base: "http://localhost:1234/v1", auth: ["none"], model: "" },
@@ -458,7 +481,7 @@ function Providers() {
   );
 }
 
-function ProviderForm({
+export function ProviderForm({
   initial,
   onSaved,
   onDeleted,
@@ -650,11 +673,12 @@ function ProviderForm({
         </div>
       </div>
       <div>
-        <L>{isKiro ? "kiro-cli path (optional)" : `Base URL ${kind === "azure_openai" || kind === "openai_compatible" ? "(required)" : ""}`}</L>
+        <L>{isKiro ? "kiro-cli path (optional)" : (spec.address?.label ?? `Base URL ${kind === "azure_openai" || kind === "openai_compatible" ? "(required)" : ""}`)}</L>
         <input
           className="field font-mono text-[12px]"
           value={baseUrl}
-          placeholder={isKiro ? "auto-detect (PATH, ~/.local/bin)" : spec.base || "https://…"}
+          aria-label={spec.address?.label}
+          placeholder={isKiro ? "auto-detect (PATH, ~/.local/bin)" : (spec.address?.placeholder ?? (spec.base || "https://…"))}
           onChange={(e) => setBaseUrl(e.target.value)}
         />
       </div>
@@ -682,13 +706,16 @@ function ProviderForm({
       )}
       {auth === "api_key" && (
         <div>
-          <L>{isKiro ? "Kiro API key" : "API key"}</L>
+          <L>{isKiro ? "Kiro API key" : (spec.key?.label ?? "API key")}</L>
           <input
             type="password"
             className="field"
             autoComplete="off"
             value={apiKey}
-            placeholder={initial?.has_key ? "•••••••• (saved in keychain)" : isKiro ? "ksk_… (create one at app.kiro.dev → API Keys)" : "Paste key"}
+            aria-label={spec.key?.label}
+            placeholder={
+              initial?.has_key ? "•••••••• (saved in keychain)" : isKiro ? "ksk_… (create one at app.kiro.dev → API Keys)" : (spec.key?.placeholder ?? "Paste key")
+            }
             onChange={(e) => setApiKey(e.target.value)}
           />
           <p className="mt-1 text-[11px] text-muted">Stored in the OS keychain, never in the workspace database.</p>
@@ -713,7 +740,7 @@ function ProviderForm({
       )}
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <L>{kind === "azure_openai" ? "Deployment" : isKiro ? "Model (auto = Kiro picks)" : "Default model"}</L>
+          <L>{kind === "azure_openai" ? "Deployment" : isKiro ? "Model (auto = Kiro picks)" : kind === "databricks" ? "Default model (serving endpoint)" : "Default model"}</L>
           <div className="flex gap-1">
             <ComboInput className="field" options={models} value={model} placeholder={spec.model} onChange={setModel} />
             {initial && (
