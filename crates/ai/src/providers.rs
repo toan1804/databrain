@@ -1,6 +1,6 @@
 //! LLM provider adapters. One OpenAI-compatible adapter covers OpenAI,
-//! Azure OpenAI, OpenRouter, Databricks, Ollama, LM Studio, vLLM and
-//! llama.cpp; Anthropic and Gemini have dedicated adapters.
+//! Azure OpenAI, OpenRouter, Databricks, Snowflake Cortex, Ollama, LM
+//! Studio, vLLM and llama.cpp; Anthropic and Gemini have dedicated adapters.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +32,9 @@ pub enum ProviderKind {
     /// A Databricks workspace's model serving endpoints (Foundation Model
     /// APIs and external models), OpenAI-compatible.
     Databricks,
+    /// Snowflake Cortex's Chat Completions API (Claude, OpenAI, Llama,
+    /// Mistral… run inside the Snowflake account).
+    SnowflakeCortex,
     /// Kiro, driven through the local `kiro-cli` (Agent Client Protocol).
     Kiro,
 }
@@ -51,6 +54,7 @@ impl ProviderKind {
             ProviderKind::LmStudio => "lm_studio",
             ProviderKind::OpenaiCompatible => "openai_compatible",
             ProviderKind::Databricks => "databricks",
+            ProviderKind::SnowflakeCortex => "snowflake_cortex",
             ProviderKind::Kiro => "kiro",
         }
     }
@@ -65,6 +69,7 @@ impl ProviderKind {
             ProviderKind::LmStudio => "http://localhost:1234/v1",
             ProviderKind::OpenaiCompatible => "",
             ProviderKind::Databricks => "",
+            ProviderKind::SnowflakeCortex => "",
             ProviderKind::Kiro => "",
         }
     }
@@ -209,13 +214,18 @@ async fn check(resp: reqwest::Response, provider: &str) -> Result<reqwest::Respo
 }
 
 /// The address requests go to: the base URL set on the provider, else the
-/// kind's default. A platform's (Databricks) is built from the workspace
-/// the user typed, whose host is checked, as the token goes there.
+/// kind's default. A platform's (Databricks, Snowflake) is built from the
+/// workspace or account the user typed, whose host is checked, as the
+/// token goes there.
 pub fn base_url(kind: ProviderKind, cfg: &ProviderConfig) -> Result<String> {
     let typed = cfg.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
     if kind == ProviderKind::Databricks {
         let w = typed.ok_or_else(|| AiError::Config("Databricks needs the workspace URL (e.g. https://dbc-1234abcd-5678.cloud.databricks.com)".into()))?;
         return Ok(format!("{}/serving-endpoints", platform_origin(w, &["/serving-endpoints"], "the Databricks workspace URL")?));
+    }
+    if kind == ProviderKind::SnowflakeCortex {
+        let a = typed.ok_or_else(|| AiError::Config("Snowflake Cortex needs the account identifier (e.g. myorg-myaccount)".into()))?;
+        return Ok(format!("{}/api/v2/cortex/v1", snowflake_origin(a)?));
     }
     let base = typed.unwrap_or(kind.default_base_url()).trim_end_matches('/').to_string();
     if base.is_empty() {
@@ -243,6 +253,31 @@ fn platform_origin(typed: &str, paths: &[&str], what: &str) -> Result<String> {
         return Ok(format!("http://{host}"));
     }
     Ok(format!("https://{host}"))
+}
+
+/// `https://<account>.snowflakecomputing.com` from an account identifier
+/// (`myorg-myaccount`, `xy12345.eu-west-1.aws`) or the account's URL (also
+/// with the API path Snowflake's examples use, or a privatelink host).
+/// Underscores in the account name become hyphens, as Snowflake's URLs
+/// have them.
+fn snowflake_origin(typed: &str) -> Result<String> {
+    const WHAT: &str = "the Snowflake account";
+    const PATHS: [&str; 2] = ["/api/v2/cortex/v1", "/api/v2/cortex"];
+    let t = typed.trim();
+    let bare = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t).trim_end_matches('/');
+    let bare = PATHS.iter().find_map(|p| bare.strip_suffix(p)).unwrap_or(bare).to_ascii_lowercase();
+    // A URL: the host as typed (checked).
+    if bare.contains(".snowflakecomputing.") || t.starts_with("http://") {
+        return platform_origin(t, &PATHS, WHAT);
+    }
+    // An account identifier: what the Snowflake connection accepts.
+    if !bare.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        return Err(AiError::Config(format!(
+            "\"{}\" is not a Snowflake account identifier: use letters, digits, '-', '_' and '.' (e.g. myorg-myaccount or xy12345.eu-west-1)",
+            typed.trim()
+        )));
+    }
+    platform_origin(&format!("{}.snowflakecomputing.com", bare.replace('_', "-")), &[], WHAT)
 }
 
 /// Build a provider from its record + key source.
@@ -314,6 +349,15 @@ impl OpenAi {
         Ok(databricks_chat_endpoints(&v))
     }
 
+    /// Snowflake: the models the session's role may use
+    /// (`GET /api/v2/cortex/models`), those that can call tools first.
+    async fn snowflake_models(&self) -> Result<Vec<ModelInfo>> {
+        let origin = self.base.strip_suffix("/api/v2/cortex/v1").unwrap_or(&self.base);
+        let url = format!("{origin}/api/v2/cortex/models");
+        let v: Value = check(self.req_url(reqwest::Method::GET, url).await?.send().await.map_err(net)?, "snowflake_cortex").await?.json().await.map_err(net)?;
+        Ok(snowflake_models(&v))
+    }
+
     /// OpenRouter: the key's spend and limit (`/key`), plus the account's
     /// purchased credits (`/credits`, when the key may read it).
     async fn openrouter_budget(&self) -> Result<Budget> {
@@ -343,6 +387,29 @@ pub(crate) fn databricks_chat_endpoints(v: &Value) -> Vec<ModelInfo> {
         .unwrap_or_default();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// The models of a `GET /api/v2/cortex/models` answer (names, or objects
+/// with a name): those that can call tools first, which the assistant
+/// needs; then the others (inline edits and titles don't use tools).
+pub(crate) fn snowflake_models(v: &Value) -> Vec<ModelInfo> {
+    let mut out: Vec<ModelInfo> = v["models"]
+        .as_array()
+        .or(v["data"].as_array())
+        .map(|a| {
+            a.iter().filter_map(|m| m.as_str().or(m["name"].as_str()).or(m["id"].as_str())).map(|id| ModelInfo { id: id.to_string(), name: None }).collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| (!snowflake_calls_tools(&a.id), &a.id).cmp(&(!snowflake_calls_tools(&b.id), &b.id)));
+    out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
+/// Snowflake's Chat Completions API takes tools for its OpenAI and Claude
+/// models only; others refuse a request with tools.
+pub(crate) fn snowflake_calls_tools(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.starts_with("claude-") || m.starts_with("openai-")
 }
 
 /// Tool parameters for a gateway that validates JSON Schema strictly
@@ -446,6 +513,9 @@ impl LlmProvider for OpenAi {
         if self.kind == ProviderKind::Databricks {
             return self.databricks_models().await;
         }
+        if self.kind == ProviderKind::SnowflakeCortex {
+            return self.snowflake_models().await;
+        }
         let resp = check(self.req(reqwest::Method::GET, "/models").await?.send().await.map_err(net)?, "models").await?;
         let v: Value = resp.json().await.map_err(net)?;
         let mut out: Vec<ModelInfo> = v["data"]
@@ -491,6 +561,7 @@ impl LlmProvider for OpenAi {
     async fn chat_stream(&self, req: ChatRequest) -> Result<BoxStream<'static, Result<ChatEvent>>> {
         let path = if self.azure_api_version.is_some() { format!("/openai/deployments/{}/chat/completions", req.model) } else { "/chat/completions".into() };
         let databricks = self.kind == ProviderKind::Databricks;
+        let snowflake = self.kind == ProviderKind::SnowflakeCortex;
         let mut body = json!({
             "model": req.model,
             "messages": openai_messages(&req.system, &req.messages),
@@ -512,16 +583,32 @@ impl LlmProvider for OpenAi {
                 .collect();
         }
         // Reasoning models refuse `temperature` and `max_tokens` (Databricks
-        // names its endpoints `databricks-gpt-5…`).
-        let reasoning = openai_reasoning_model(if databricks { req.model.strip_prefix("databricks-").unwrap_or(&req.model) } else { &req.model });
+        // names its endpoints `databricks-gpt-5…`, Snowflake `openai-gpt-5…`).
+        let bare = if databricks {
+            req.model.strip_prefix("databricks-")
+        } else if snowflake {
+            req.model.strip_prefix("openai-")
+        } else {
+            None
+        };
+        let reasoning = openai_reasoning_model(bare.unwrap_or(&req.model));
         if let Some(t) = req.temperature.filter(|_| !reasoning) {
             body["temperature"] = json!(t);
         }
+        // Snowflake has deprecated `max_tokens` for every model.
         if let Some(m) = req.max_tokens {
-            body[if reasoning { "max_completion_tokens" } else { "max_tokens" }] = json!(m);
+            body[if reasoning || snowflake { "max_completion_tokens" } else { "max_tokens" }] = json!(m);
         }
         let resp = self.req(reqwest::Method::POST, &path).await?.json(&body).send().await.map_err(net)?;
-        let resp = check(resp, self.kind.as_str()).await?;
+        let resp = match check(resp, self.kind.as_str()).await {
+            // Say why when tools went to a model that can't take them.
+            Err(AiError::Provider(m)) if snowflake && !req.tools.is_empty() && !snowflake_calls_tools(&req.model) => {
+                return Err(AiError::Provider(format!(
+                    "{m}. On Snowflake only the Claude and OpenAI models (claude-…, openai-…) can call tools, which the assistant needs: pick one of them as the model."
+                )));
+            }
+            other => other?,
+        };
         Ok(with_headers(resp, openai_stream))
     }
 }
@@ -1587,5 +1674,133 @@ mod tests {
         let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
         assert_eq!(body["tools"][0]["function"]["parameters"]["properties"]["n"]["minimum"], 1);
+    }
+
+    /// What the Snowflake provider accepts as the account, and what it
+    /// refuses because the token would go elsewhere (or unencrypted).
+    #[test]
+    fn snowflake_account_and_what_is_refused() {
+        let base = |u: &str| base_url(ProviderKind::SnowflakeCortex, &ProviderConfig { base_url: Some(u.into()), ..Default::default() });
+        for (typed, want) in [
+            ("myorg-myaccount", "https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1"),
+            (" MyOrg-My_Account ", "https://myorg-my-account.snowflakecomputing.com/api/v2/cortex/v1"),
+            ("xy12345.eu-west-1.aws", "https://xy12345.eu-west-1.aws.snowflakecomputing.com/api/v2/cortex/v1"),
+            ("https://myorg-myaccount.snowflakecomputing.com/", "https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1"),
+            ("https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1", "https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1"),
+            ("xy12345.privatelink.snowflakecomputing.com", "https://xy12345.privatelink.snowflakecomputing.com/api/v2/cortex/v1"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:9000/api/v2/cortex/v1"),
+            // Read as an account name: it stays on Snowflake's domain.
+            ("acct.evil.com/", "https://acct.evil.com.snowflakecomputing.com/api/v2/cortex/v1"),
+        ] {
+            assert_eq!(base(typed).unwrap(), want, "{typed}");
+        }
+        for typed in [
+            "",
+            "acct.evil.com/x",
+            "x@evil.com",
+            "acct?x",
+            "my account",
+            "acct.snowflakecomputing.com@evil.com",
+            "evil.com/acct.snowflakecomputing.com",
+            "http://myorg-myaccount.snowflakecomputing.com",
+            "https://myorg-myaccount.snowflakecomputing.com/api/v2/statements",
+        ] {
+            assert!(matches!(base(typed), Err(AiError::Config(_))), "{typed}");
+        }
+    }
+
+    /// Snowflake lists the models the role may use, those that can call
+    /// tools first; asked with the token at `/api/v2/cortex/models`.
+    #[tokio::test]
+    async fn snowflake_models_put_the_ones_with_tools_first() {
+        let (url, seen) = http_mock(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+            r#"{"models":["llama3.1-70b","claude-sonnet-4-5","mistral-large2","openai-gpt-4.1","claude-sonnet-4-5"]}"#,
+        )
+        .await;
+        let p = build(ProviderKind::SnowflakeCortex, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("pat-secret".into()))
+            .unwrap();
+        let ids: Vec<String> = p.list_models().await.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["claude-sonnet-4-5", "openai-gpt-4.1", "llama3.1-70b", "mistral-large2"]);
+        let req = seen.lock()[0].clone();
+        assert!(req.starts_with("GET /api/v2/cortex/models HTTP/1.1"), "{req}");
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer pat-secret"), "{req}");
+        // Objects with a name are read too.
+        assert_eq!(snowflake_models(&json!({"models": [{"name": "openai-gpt-5"}]}))[0].id, "openai-gpt-5");
+        assert!(snowflake_calls_tools("Claude-Opus-4-7") && snowflake_calls_tools("openai-gpt-5") && !snowflake_calls_tools("llama4-maverick"));
+    }
+
+    /// A Snowflake chat: `max_completion_tokens` (its `max_tokens` is
+    /// deprecated), the usage asked for, `openai-gpt-5` treated as a reasoning
+    /// model, the schema as written; the answer is read as from OpenAI.
+    #[tokio::test]
+    async fn snowflake_chat_request_and_answer() {
+        let (url, seen) = http_mock(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+            concat!(
+                "data: {\"id\":\"c1\",\"model\":\"claude-sonnet-4-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+        let p = build(ProviderKind::SnowflakeCortex, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("pat-secret".into()))
+            .unwrap();
+        let tool = ToolSpec {
+            name: "t".into(),
+            description: "".into(),
+            parameters: json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 1}}}),
+        };
+        let chat = |model: &str| ChatRequest {
+            model: model.into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![tool.clone()],
+            temperature: Some(0.2),
+            max_tokens: Some(800),
+        };
+        let evs: Vec<ChatEvent> = p.chat_stream(chat("claude-sonnet-4-5")).await.unwrap().map(|e| e.unwrap()).collect().await;
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Hi")), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::Usage { input: 9, output: 1 })), "{evs:?}");
+        let body = |i: usize| -> Value {
+            let sent = seen.lock()[i].clone();
+            assert!(sent.starts_with("POST /api/v2/cortex/v1/chat/completions HTTP/1.1"), "{sent}");
+            serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let b = body(0);
+        assert_eq!(b["max_completion_tokens"], 800);
+        assert!(b.get("max_tokens").is_none(), "{b}");
+        assert!(b["temperature"].as_f64().is_some_and(|t| (t - 0.2).abs() < 1e-6), "{b}");
+        assert_eq!(b["stream_options"], json!({"include_usage": true}));
+        assert_eq!(b["tools"][0]["function"]["parameters"]["properties"]["n"]["minimum"], 1);
+        let _ = p.chat_stream(chat("openai-gpt-5")).await.unwrap().collect::<Vec<_>>().await;
+        let b = body(1);
+        assert_eq!(b["max_completion_tokens"], 800);
+        assert!(b.get("temperature").is_none(), "a reasoning model: {b}");
+    }
+
+    /// A model that can't take tools, sent tools: Snowflake's refusal comes
+    /// with what to pick instead. Without tools (inline edits), or for a
+    /// Claude model, the refusal is passed on as it is.
+    #[tokio::test]
+    async fn snowflake_says_which_models_can_call_tools() {
+        let (url, _) = http_mock("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json", r#"{"message":"tools are not supported for this model"}"#).await;
+        let p = build(ProviderKind::SnowflakeCortex, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("pat".into())).unwrap();
+        let tool = ToolSpec { name: "t".into(), description: "".into(), parameters: json!({"type": "object"}) };
+        let chat = |model: &str, tools: Vec<ToolSpec>| ChatRequest {
+            model: model.into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools,
+            temperature: None,
+            max_tokens: None,
+        };
+        let e = p.chat_stream(chat("llama3.1-70b", vec![tool.clone()])).await.err().unwrap().to_string();
+        assert!(e.contains("tools are not supported") && e.contains("only the Claude and OpenAI models"), "{e}");
+        let e = p.chat_stream(chat("llama3.1-70b", vec![])).await.err().unwrap().to_string();
+        assert!(!e.contains("only the Claude"), "{e}");
+        let e = p.chat_stream(chat("claude-sonnet-4-5", vec![tool])).await.err().unwrap().to_string();
+        assert!(!e.contains("only the Claude"), "{e}");
     }
 }

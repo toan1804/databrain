@@ -167,7 +167,7 @@ pub fn save_provider(state: &AppState, args: SaveProviderArgs) -> Result<AiProvi
     }
     // A workspace whose host would send the token elsewhere is refused before
     // the token is saved for it.
-    if kind == ProviderKind::Databricks {
+    if matches!(kind, ProviderKind::Databricks | ProviderKind::SnowflakeCortex) {
         databrain_ai::providers::base_url(kind, &cfg).map_err(ai_err)?;
     }
     // Validate the key before saving anything.
