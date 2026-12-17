@@ -161,6 +161,8 @@ describe("aiStore: Stop, queued questions and History", () => {
     await useAi.getState().cancel();
     const shown = () => useAi.getState().chats.find((c) => c.id === useAi.getState().activeChatId)!;
     expect(shown().stopAsked).toBe(true);
+    // Said at once, before the backend answers.
+    expect(shown().stopping).toBe(true);
     expect(cancelCalls).toEqual([]);
     // The backend no longer knows the run: the conversation is not left "running".
     backendKnowsRun.value = false;
@@ -168,13 +170,15 @@ describe("aiStore: Stop, queued questions and History", () => {
     await useAi.getState().cancel();
     expect(cancelCalls).toEqual(["lost"]);
     expect(shown().running).toBe(false);
+    expect(shown().stopping).toBe(false);
     expect(shown().items[0]).toMatchObject({ streaming: false });
     // It does know it: its own end event finishes it, nothing changes here.
     backendKnowsRun.value = true;
     await setShown({ running: true, runId: "live" });
     await useAi.getState().cancel();
     expect(shown().running).toBe(true);
-    await setShown({ running: false, runId: null, items: [] });
+    expect(shown().stopping).toBe(true);
+    await setShown({ running: false, runId: null, items: [], stopping: false });
   });
 
   it("a History conversation opened into an empty chat doesn't inherit its Auto-approve", async () => {

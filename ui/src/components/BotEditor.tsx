@@ -10,9 +10,10 @@ import {
 } from "../lib/botPack";
 import { useStore } from "../store";
 import { BotPreview, RemovedList } from "./BotPreview";
+import { BotSimple } from "./BotSimple";
 import { Modal } from "./ui";
 
-type Field = "svg" | "css" | "details";
+type Field = "simple" | "svg" | "css" | "details";
 
 /** What the editor holds: the pack's fields as the user writes them. */
 export interface BotDraft {
@@ -98,26 +99,30 @@ export const STARTER: BotDraft = {
 const PREVIEW_ID = "-editing";
 
 /**
- * Settings → Editor → Session bot → Edit (or New bot): the pack's drawing,
- * animations and details as text next to a live preview of every mood and
- * move. The preview is the check's own result (lib/botPack.ts), with what it
+ * Settings → Editor → Session bot → Edit (or New bot): the pack's colours,
+ * animations and moves as controls (Simple), its drawing and animations as
+ * text, and its details, next to a live preview of every mood and move. The preview is the check's own result (lib/botPack.ts), with what it
  * takes out listed, so what is saved is what is shown. `editing`: the pack
  * changed in place (its id kept); without it a new pack is added.
+ * `unsaved`: `start` is kept nowhere else (a bot the builder made), so
+ * closing asks first even without a change.
  */
 export function BotEditor({
   start,
   editing,
+  unsaved,
   onClose,
 }: {
   start: BotDraft;
   editing?: BotPack;
+  unsaved?: boolean;
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState(start);
-  const [field, setField] = useState<Field>("svg");
+  const [field, setField] = useState<Field>("simple");
   const [shown, setShown] = useState(start);
   const [error, setError] = useState<string | null>(null);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(start);
+  const dirty = !!unsaved || JSON.stringify(draft) !== JSON.stringify(start);
 
   // The preview follows the text after a short pause (the check runs on each change).
   useEffect(() => {
@@ -185,7 +190,7 @@ export function BotEditor({
     if (!dirty) return onClose();
     useStore.getState().askConfirm({
       title: "Close without saving?",
-      reasons: [`Your changes to ${draft.name || "this bot"} are lost.`],
+      reasons: [unsaved && !editing ? `${draft.name || "The bot"} isn't added.` : `Your changes to ${draft.name || "this bot"} are lost.`],
       confirmLabel: "Close without saving",
       onConfirm: onClose,
     });
@@ -232,11 +237,14 @@ export function BotEditor({
             aria-label="Part of the bot"
             className="flex gap-1"
           >
+            {tab("simple", "Simple")}
             {tab("svg", "Drawing (SVG)")}
             {tab("css", "Animations (CSS)")}
             {tab("details", "Details")}
           </div>
-          {field === "details" ? (
+          {field === "simple" ? (
+            <BotSimple draft={draft} set={set} />
+          ) : field === "details" ? (
             <div
               className="grid grid-cols-[110px_1fr] items-center gap-x-3 gap-y-2"
               role="tabpanel"
@@ -265,42 +273,6 @@ export function BotEditor({
                 maxLength={200}
                 value={draft.description}
                 onChange={(e) => set({ description: e.target.value })}
-              />
-              <label htmlFor="bot-down">From high up</label>
-              <select
-                id="bot-down"
-                className="field"
-                value={draft.down}
-                onChange={(e) =>
-                  set({ down: e.target.value as BotDraft["down"] })
-                }
-              >
-                <option value="chute">Parachute</option>
-                <option value="jet">Jets</option>
-              </select>
-              <label htmlFor="bot-floor">Along the floor</label>
-              <select
-                id="bot-floor"
-                className="field"
-                value={draft.floor}
-                onChange={(e) =>
-                  set({ floor: e.target.value as BotDraft["floor"] })
-                }
-              >
-                <option value="run">Run</option>
-                <option value="hop">Hop</option>
-                <option value="roll">Roll</option>
-              </select>
-              <label htmlFor="bot-jet-top">Jets at (40–100 %)</label>
-              <input
-                id="bot-jet-top"
-                className="field w-24"
-                type="number"
-                min={40}
-                max={100}
-                placeholder="86"
-                value={draft.jetTop}
-                onChange={(e) => set({ jetTop: e.target.value })}
               />
             </div>
           ) : (
@@ -346,12 +318,14 @@ export function BotEditor({
               />
             </div>
           )}
-          <p className="text-[11.5px] text-muted">
-            The moods use class names in the drawing (eyes-open, eyes-happy,
-            m-smile…), and the CSS reaches the figure's mood or move with :scope
-            (:scope.is-think .tail). Everything else about the format is in How
-            to make one.
-          </p>
+          {(field === "svg" || field === "css") && (
+            <p className="text-[11.5px] text-muted">
+              The moods use class names in the drawing (eyes-open, eyes-happy,
+              m-smile…), and the CSS reaches the figure's mood or move with
+              :scope (:scope.is-think .tail). Everything else about the format
+              is in How to make one.
+            </p>
+          )}
         </div>
         <div className="flex min-w-0 flex-col gap-2">
           {preview ? (
