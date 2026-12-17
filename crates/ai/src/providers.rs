@@ -738,6 +738,15 @@ impl LlmProvider for OpenAi {
         if let Some(m) = req.max_tokens {
             body[if reasoning || snowflake { "max_completion_tokens" } else { "max_tokens" }] = json!(m);
         }
+        // "low": the one effort every OpenAI reasoning model takes (o-series,
+        // GPT-5 and later); a server that refuses it is asked again without.
+        if req.reasoning == ReasoningEffort::Least {
+            if self.kind == ProviderKind::Openrouter {
+                body["reasoning"] = json!({"effort": "low"});
+            } else {
+                body["reasoning_effort"] = json!("low");
+            }
+        }
         let resp = self.req(reqwest::Method::POST, &path).await?.json(&body).send().await.map_err(net)?;
         let resp = match check(resp, self.kind.as_str()).await {
             // Say why when tools went to a model that can't take them.
@@ -1134,6 +1143,13 @@ pub struct Gemini {
     bearer: bool,
 }
 
+/// Gemini's least thinking: a level for Gemini 3 and later, else a budget
+/// (0 turns it off; 2.5 Pro can't, and takes 128 at the least).
+fn gemini_least_thinking(model: &str) -> Value {
+    let m = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    if m.starts_with("gemini-2") { json!({"thinkingBudget": if m.contains("pro") { 128 } else { 0 }}) } else { json!({"thinkingLevel": "low"}) }
+}
+
 /// Gemini accepts a subset of JSON Schema; strip unsupported keywords.
 fn gemini_schema(v: &Value) -> Value {
     match v {
@@ -1223,6 +1239,9 @@ impl LlmProvider for Gemini {
         }
         if let Some(m) = req.max_tokens {
             gen_cfg["maxOutputTokens"] = json!(m);
+        }
+        if req.reasoning == ReasoningEffort::Least {
+            gen_cfg["thinkingConfig"] = gemini_least_thinking(&req.model);
         }
         body["generationConfig"] = gen_cfg;
         let r = self.auth(self.http.post(format!("{}/models/{}:streamGenerateContent?alt=sse", self.base, req.model))).await?;
@@ -1561,8 +1580,15 @@ mod tests {
         let (elsewhere, reached) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: [DONE]\n\n").await;
         let location: &'static str = Box::leak(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}/v1/chat/completions").into_boxed_str());
         let (base, asked) = http_mock(location, "").await;
-        let chat =
-            || ChatRequest { model: "m".into(), system: "s".into(), messages: vec![Message::user("q")], tools: vec![], temperature: None, max_tokens: None };
+        let chat = || ChatRequest {
+            model: "m".into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+            reasoning: ReasoningEffort::Default,
+        };
         let provider = |base: &str, kind: ProviderKind| {
             build(kind, &ProviderConfig { base_url: Some(format!("{base}/v1")), ..Default::default() }, KeySource::Inline("sk-secret".into())).unwrap()
         };
@@ -1855,6 +1881,7 @@ mod tests {
             tools: vec![tool],
             temperature: Some(0.2),
             max_tokens: Some(1000),
+            reasoning: ReasoningEffort::Default,
         };
         let evs: Vec<ChatEvent> = p.chat_stream(req).await.unwrap().map(|e| e.unwrap()).collect().await;
         assert!(evs.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Looking")), "{evs:?}");
@@ -1876,8 +1903,15 @@ mod tests {
             description: "".into(),
             parameters: json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 1}}}),
         };
-        let req =
-            ChatRequest { model: "m".into(), system: "s".into(), messages: vec![Message::user("q")], tools: vec![tool], temperature: None, max_tokens: None };
+        let req = ChatRequest {
+            model: "m".into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![tool],
+            temperature: None,
+            max_tokens: None,
+            reasoning: ReasoningEffort::Default,
+        };
         let _ = p.chat_stream(req).await.unwrap().collect::<Vec<_>>().await;
         let sent = seen.lock()[0].clone();
         let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
@@ -1980,6 +2014,7 @@ mod tests {
             tools: vec![tool.clone()],
             temperature: Some(0.2),
             max_tokens: Some(800),
+            reasoning: ReasoningEffort::Default,
         };
         let evs: Vec<ChatEvent> = p.chat_stream(chat("claude-sonnet-4-5")).await.unwrap().map(|e| e.unwrap()).collect().await;
         assert!(evs.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Hi")), "{evs:?}");
@@ -2016,6 +2051,7 @@ mod tests {
             tools,
             temperature: None,
             max_tokens: None,
+            reasoning: ReasoningEffort::Default,
         };
         let e = p.chat_stream(chat("llama3.1-70b", vec![tool.clone()])).await.err().unwrap().to_string();
         assert!(e.contains("tools are not supported") && e.contains("only the Claude and OpenAI models"), "{e}");
@@ -2088,6 +2124,7 @@ mod tests {
             tools: vec![],
             temperature: Some(0.3),
             max_tokens: Some(100),
+            reasoning: ReasoningEffort::Default,
         };
         let _ = p.chat_stream(chat("system.ai.gpt-5-6-sol")).await.unwrap().collect::<Vec<_>>().await;
         let sent = seen.lock()[0].clone();
@@ -2148,6 +2185,7 @@ mod tests {
             tools: vec![tool.clone()],
             temperature: None,
             max_tokens: Some(500),
+            reasoning: ReasoningEffort::Default,
         };
         let evs: Vec<ChatEvent> = p.chat_stream(chat("claude-sonnet-4-5")).await.unwrap().map(|e| e.unwrap()).collect().await;
         assert!(evs.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Hello")), "{evs:?}");
@@ -2193,6 +2231,7 @@ mod tests {
             tools: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning: ReasoningEffort::Default,
         };
         for model in ["claude-sonnet-4-5", "openai-gpt-5"] {
             let e = gw.chat_stream(chat(model)).await.err().unwrap();
@@ -2219,6 +2258,7 @@ mod tests {
             tools: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning: ReasoningEffort::Default,
         };
         let _ = p.chat_stream(req).await.unwrap().collect::<Vec<_>>().await;
         let head = seen.lock()[0].to_ascii_lowercase();
@@ -2285,5 +2325,52 @@ mod tests {
         .collect::<Vec<_>>()
         .await;
         assert_eq!(kinds(gemini), ["reasoning:think", "text:sql"]);
+    }
+
+    /// How each adapter asks a reasoning model to reason as little as it
+    /// may; nothing is sent by default.
+    #[tokio::test]
+    async fn least_reasoning_is_asked_the_way_each_api_takes_it() {
+        let sent_body = |sent: &str| -> Value { serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap() };
+        let chat = |model: &str, reasoning| ChatRequest {
+            model: model.into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+            reasoning,
+        };
+        for (kind, model, field, want) in [
+            (ProviderKind::Openai, "gpt-5-mini", "/reasoning_effort", json!("low")),
+            (ProviderKind::OpenaiCompatible, "deepseek-r1", "/reasoning_effort", json!("low")),
+            (ProviderKind::Openrouter, "openai/o4-mini", "/reasoning", json!({"effort": "low"})),
+        ] {
+            let (url, seen) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: [DONE]\n\n").await;
+            let p = build(kind, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::None).unwrap();
+            let _ = p.chat_stream(chat(model, ReasoningEffort::Least)).await.unwrap().collect::<Vec<_>>().await;
+            let _ = p.chat_stream(chat(model, ReasoningEffort::Default)).await.unwrap().collect::<Vec<_>>().await;
+            let sent = seen.lock().clone();
+            let (least, default) = (sent_body(&sent[0]), sent_body(&sent[1]));
+            assert_eq!(least.pointer(field), Some(&want), "{model}: {least}");
+            assert!(default.get("reasoning_effort").is_none() && default.get("reasoning").is_none(), "{model}: {default}");
+        }
+        for (model, want) in [
+            ("gemini-2.5-flash", json!({"thinkingBudget": 0})),
+            ("gemini-2.5-pro", json!({"thinkingBudget": 128})),
+            ("gemini-3-pro-preview", json!({"thinkingLevel": "low"})),
+        ] {
+            let (url, seen) = http_mock(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            )
+            .await;
+            let p = build(ProviderKind::Gemini, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("k".into())).unwrap();
+            let _ = p.chat_stream(chat(model, ReasoningEffort::Least)).await.unwrap().collect::<Vec<_>>().await;
+            let _ = p.chat_stream(chat(model, ReasoningEffort::Default)).await.unwrap().collect::<Vec<_>>().await;
+            let sent = seen.lock().clone();
+            assert_eq!(sent_body(&sent[0])["generationConfig"]["thinkingConfig"], want, "{model}");
+            assert!(sent_body(&sent[1])["generationConfig"].get("thinkingConfig").is_none(), "{model}");
+        }
     }
 }

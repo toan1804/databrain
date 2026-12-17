@@ -38,3 +38,19 @@ export function inlineTarget(
   }
   return { provider_id: panel.providerId, model: panel.model, exact_model: false };
 }
+
+/**
+ * A model that reasons before it answers (as `reasons_first` in
+ * crates/ai/src/ghost.rs): slower and costlier for inline completion, which
+ * asks it to reason as little as it may.
+ */
+export function reasonsFirst(model: string): boolean {
+  let m = (model.split("/").pop() ?? model).toLowerCase();
+  m = m.replace(/^system\.ai\./, "").replace(/^(databricks|openai)-/, "");
+  return (
+    /^(o1|o3|o4|gpt-5)($|[-.:])/.test(m) ||
+    m.startsWith("gemini-2.5") ||
+    m.startsWith("gemini-3") ||
+    ["reasoner", "-r1", "qwq", "qwen3", "magistral", "thinking"].some((k) => m.includes(k))
+  );
+}

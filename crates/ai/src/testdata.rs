@@ -158,8 +158,15 @@ pub async fn suggest_patterns(
 ) -> Result<std::collections::HashMap<String, String>> {
     let t = target(ws, secrets, connection_id, ai, ask)?;
     let (system, user) = suggest_prompt(ask, &t.checks);
-    let chat =
-        ChatRequest { model: t.model.clone(), system, messages: vec![Message::user(user)], tools: vec![], temperature: Some(0.2), max_tokens: Some(2_000) };
+    let chat = ChatRequest {
+        model: t.model.clone(),
+        system,
+        messages: vec![Message::user(user)],
+        tools: vec![],
+        temperature: Some(0.2),
+        max_tokens: Some(2_000),
+        reasoning: ReasoningEffort::Default,
+    };
     let meter = Meter::default();
     let r = tokio::select! {
         r = ask_model(&t.provider, chat, &meter) => r,
@@ -246,6 +253,7 @@ pub async fn sample(
                 tools: vec![],
                 temperature: Some(0.9),
                 max_tokens: Some(max_tokens(ask, n)),
+                reasoning: ReasoningEffort::Default,
             };
             let provider = provider.clone();
             let meter = Meter::default();
@@ -401,7 +409,15 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_calls_are_counted_by_estimate() {
-        let chat = || ChatRequest { model: "m".into(), system: "s".repeat(400), messages: vec![], tools: vec![], temperature: None, max_tokens: None };
+        let chat = || ChatRequest {
+            model: "m".into(),
+            system: "s".repeat(400),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+            reasoning: ReasoningEffort::Default,
+        };
         let stopped: Arc<dyn crate::providers::LlmProvider> = Arc::new(Slow { ends: false });
         let meter = Meter::default();
         let r = tokio::time::timeout(Duration::from_millis(50), ask_model(&stopped, chat(), &meter)).await;

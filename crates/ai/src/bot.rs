@@ -224,6 +224,7 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
         temperature: Some(0.7),
         // Within what the provider is set to send back (Anthropic's default is 8,192).
         max_tokens: Some(cfg.max_output_tokens.map_or(MAX_TOKENS, |m| m.min(MAX_TOKENS))),
+        reasoning: ReasoningEffort::Default,
     };
 
     let run = async {

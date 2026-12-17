@@ -899,6 +899,7 @@ impl Agent {
                 tools: tools.clone(),
                 temperature: Some(0.2),
                 max_tokens: cfg.max_output_tokens,
+                reasoning: ReasoningEffort::Default,
             };
             let stream = tokio::select! {
                 s = provider.chat_stream(chat) => s,

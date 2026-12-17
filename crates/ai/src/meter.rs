@@ -103,6 +103,7 @@ mod tests {
             tools: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning: crate::types::ReasoningEffort::Default,
         }
     }
 

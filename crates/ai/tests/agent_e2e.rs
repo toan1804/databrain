@@ -112,11 +112,16 @@ async fn mock_server(requests: Arc<Mutex<Vec<Value>>>, respond: impl Fn(&Value) 
                 let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 requests.lock().push(req.clone());
                 let out = respond(&req);
-                // A request id and a rate limit, as OpenAI sends them (the trace reads them).
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-request-id: req-mock\r\nx-ratelimit-remaining-requests: 99\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                    out.len()
-                );
+                // `HTTP-STATUS 400 {json}`: an error answer instead of a stream.
+                let resp = if let Some(err) = out.strip_prefix("HTTP-STATUS 400 ") {
+                    format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}", err.len())
+                } else {
+                    // A request id and a rate limit, as OpenAI sends them (the trace reads them).
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-request-id: req-mock\r\nx-ratelimit-remaining-requests: 99\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                        out.len()
+                    )
+                };
                 let _ = s.write_all(resp.as_bytes()).await;
             });
         }
@@ -3637,6 +3642,9 @@ async fn inline_completion_gives_a_reasoning_model_room() {
     assert_eq!(text, "group by country");
     let budgets = |r: &[Value]| r.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect::<Vec<_>>();
     assert_eq!(budgets(&requests.lock()), [160, 2048]);
+    // The second call also asks it to reason as little as it may.
+    let efforts: Vec<Value> = requests.lock().iter().map(|b| b["reasoning_effort"].clone()).collect();
+    assert_eq!(efforts, [Value::Null, json!("low")]);
     assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (200, 460), "both calls are billed");
     // Remembered: the next suggestion asks once, with the room.
     requests.lock().clear();
@@ -3664,6 +3672,7 @@ async fn inline_completion_says_when_reasoning_took_every_token() {
     let sent = requests.lock().clone();
     assert_eq!(sent.len(), 1, "no second try: it had the room");
     assert_eq!(sent[0]["max_completion_tokens"], 2048);
+    assert_eq!(sent[0]["reasoning_effort"], "low", "a known reasoner is asked to reason little from the first call");
     // An answer the provider stopped says so too; one with nothing to add stays empty.
     let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| sse(&[json!({"choices": [{"delta": {}, "finish_reason": "content_filter"}]})])).await;
     let f = fixture(port, AiPolicy::default()).await;
@@ -3672,6 +3681,69 @@ async fn inline_completion_says_when_reasoning_took_every_token() {
     let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| sse(&[json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})])).await;
     let f = fixture(port, AiPolicy::default()).await;
     assert_eq!(databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap(), "");
+}
+
+/// A server that refuses the reasoning effort (400) is asked again without
+/// it, and not told again for that model.
+#[tokio::test]
+async fn inline_completion_drops_a_reasoning_effort_the_server_refuses() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |body| {
+        if body.get("reasoning_effort").is_some() {
+            "HTTP-STATUS 400 {\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}".to_string()
+        } else {
+            sse(&[json!({"choices": [{"delta": {"content": "group by country"}, "finish_reason": "stop"}]})])
+        }
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let req = databrain_ai::ghost::GhostRequest { model: Some("deepseek-r1:7b".into()), exact_model: true, ..ghost_req(&f) };
+    assert_eq!(databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap(), "group by country");
+    let efforts = |r: &[Value]| r.iter().map(|b| b.get("reasoning_effort").is_some()).collect::<Vec<_>>();
+    assert_eq!(efforts(&requests.lock()), [true, false]);
+    requests.lock().clear();
+    databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap();
+    assert_eq!(efforts(&requests.lock()), [false], "remembered");
+}
+
+/// What a test logs, kept to read back.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// A failed inline completion call is in the log with the provider, the
+/// model and the provider's message (its key scrubbed), not the SQL; a
+/// cancelled one is not.
+#[tokio::test]
+async fn inline_completion_failures_go_to_the_log() {
+    let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| {
+        "HTTP-STATUS 400 {\"error\":{\"message\":\"temperature is deprecated for this model (key sk-proj-abcdefghijklmnopqrstuvwxyz0123)\"}}".to_string()
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let log = LogBuf::default();
+    let sub = tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let e = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap_err();
+    assert!(e.to_string().contains("temperature is deprecated"), "{e}");
+    let text = String::from_utf8(log.0.lock().clone()).unwrap();
+    assert!(text.contains("WARN") && text.contains("inline completion failed") && text.contains("temperature is deprecated"), "{text}");
+    assert!(text.contains("model=mock-1") && text.contains("kind=openai_compatible"), "{text}");
+    assert!(!text.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123") && !text.contains("select country"), "no key, no SQL: {text}");
 }
 
 /// Typing on cancels the call before the provider's report comes: what was

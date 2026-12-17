@@ -69,6 +69,39 @@ fn at_limit(stop: Option<&str>) -> bool {
     matches!(stop.map(str::to_ascii_lowercase).as_deref(), Some("length" | "max_tokens"))
 }
 
+/// Providers that refused to be told how much to reason (`provider id` +
+/// `model`: a 400 for the effort it doesn't know): asked without it.
+static NO_EFFORT: std::sync::LazyLock<parking_lot::Mutex<std::collections::BTreeSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The least reasoning, unless this provider and model refused to be told.
+fn least_effort(seen: &str) -> ReasoningEffort {
+    if NO_EFFORT.lock().contains(seen) { ReasoningEffort::Default } else { ReasoningEffort::Least }
+}
+
+/// One call, with its own meter. A server that refuses the reasoning effort
+/// (400: the field or its value unknown to it) is asked again without it,
+/// and isn't told again.
+async fn ask(
+    provider: &dyn crate::providers::LlmProvider,
+    chat: &ChatRequest,
+    meters: &parking_lot::Mutex<Vec<crate::meter::Meter>>,
+    seen: &str,
+) -> Result<Answer> {
+    let meter = || {
+        let m = crate::meter::Meter::default();
+        meters.lock().push(m.clone());
+        m
+    };
+    match read_answer(provider, chat, &meter()).await {
+        Err(AiError::Provider(m)) if chat.reasoning == ReasoningEffort::Least && m.contains("(400") => {
+            tracing::info!(model = %chat.model, "inline completion: the provider refused the reasoning effort ({}); asking without it", crate::trace::scrub_keys(&m));
+            NO_EFFORT.lock().insert(seen.to_string());
+            read_answer(provider, &ChatRequest { reasoning: ReasoningEffort::Default, ..chat.clone() }, &meter()).await
+        }
+        other => other,
+    }
+}
+
 /// What one call gave: the text, the first stop reason, whether the model reasoned.
 #[derive(Debug, Default)]
 struct Answer {
@@ -227,21 +260,33 @@ pub async fn complete(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &Ghost
     let user =
         format!("{}SQL (cursor at <CURSOR>):\n{prefix}<CURSOR>{suffix}", if schema.is_empty() { String::new() } else { format!("Schema:\n{schema}\n\n") });
     let seen = format!("{}\n{model}", rec.id);
-    let first = if reasons_first(&model) || REASONERS.lock().contains(&seen) { REASONING_MAX_TOKENS } else { MAX_TOKENS };
-    let chat = ChatRequest { model, system, messages: vec![Message::user(user)], tools: vec![], temperature: Some(0.0), max_tokens: Some(first) };
+    let reasoner = reasons_first(&model) || REASONERS.lock().contains(&seen);
+    let first = if reasoner { REASONING_MAX_TOKENS } else { MAX_TOKENS };
+    let chat = ChatRequest {
+        model,
+        system,
+        messages: vec![Message::user(user)],
+        tools: vec![],
+        temperature: Some(0.0),
+        max_tokens: Some(first),
+        reasoning: if reasoner { least_effort(&seen) } else { ReasoningEffort::Default },
+    };
 
     // Tokens counted in the provider's usage, per call: as reported, or
     // estimated when typing cancels the call before the report comes.
-    let meters = [crate::meter::Meter::default(), crate::meter::Meter::default()];
+    let meters = parking_lot::Mutex::new(Vec::<crate::meter::Meter>::new());
     let run = async {
-        let mut a = read_answer(provider.as_ref(), &chat, &meters[0]).await?;
+        let mut a = ask(provider.as_ref(), &chat, &meters, &seen).await?;
         let mut budget = first;
         // Cut off before any text: a model that reasons first. Once more,
-        // with room for its reasoning, and remembered for the next time.
+        // reasoning as little as it may, with room for that, and
+        // remembered for the next time.
         if a.text.trim().is_empty() && at_limit(a.stop.as_deref()) && first < REASONING_MAX_TOKENS {
+            tracing::info!(model = %chat.model, "inline completion: no text within {first} output tokens (a model that reasons first); asking again with {REASONING_MAX_TOKENS}");
             REASONERS.lock().insert(seen.clone());
             budget = REASONING_MAX_TOKENS;
-            a = read_answer(provider.as_ref(), &ChatRequest { max_tokens: Some(budget), ..chat.clone() }, &meters[1]).await?;
+            let again = ChatRequest { max_tokens: Some(budget), reasoning: least_effort(&seen), ..chat.clone() };
+            a = ask(provider.as_ref(), &again, &meters, &seen).await?;
         }
         match no_answer(&a, &chat.model, budget) {
             Some(e) => Err(e),
@@ -252,7 +297,22 @@ pub async fn complete(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &Ghost
         r = tokio::time::timeout(TIMEOUT, run) => r.map_err(|_| AiError::Network("the model took too long".into())).and_then(|r| r),
         _ = cancel.cancelled() => Err(AiError::Cancelled),
     };
-    let (i, o) = meters.iter().map(|m| m.tokens()).fold((0u32, 0u32), |(i, o), (a, b)| (i.saturating_add(a), o.saturating_add(b)));
+    // A failed model call goes to the log (Settings → Updates and logs), as
+    // the editor only toasts it once: the provider, the model and the
+    // provider's message (keys scrubbed), not the SQL.
+    match &r {
+        Err(e @ (AiError::Provider(_) | AiError::Auth(_) | AiError::Network(_) | AiError::Internal(_))) => tracing::warn!(
+            provider = %rec.name,
+            kind = %rec.kind,
+            model = %chat.model,
+            max_tokens = chat.max_tokens.unwrap_or_default(),
+            "inline completion failed: {}",
+            crate::trace::scrub_keys(&e.to_string())
+        ),
+        Err(AiError::Cancelled) | Ok(_) => {}
+        Err(e) => tracing::debug!(provider = %rec.name, model = %chat.model, "inline completion not asked: {e}"),
+    }
+    let (i, o) = meters.lock().iter().map(|m| m.tokens()).fold((0u32, 0u32), |(i, o), (a, b)| (i.saturating_add(a), o.saturating_add(b)));
     if let Err(e) = ws.record_ai_usage(&rec.id, "inline", i, o) {
         tracing::warn!("couldn't record AI usage: {e}");
     }

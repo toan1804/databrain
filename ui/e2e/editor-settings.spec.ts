@@ -24,6 +24,12 @@ test("Settings → Editor: inline completion can use another provider than the A
     .poll(async () => (await calls(page, "set_setting")).filter((c) => c.key === "inline_ai_provider").at(-1)?.value)
     .toEqual({ provider_id: "prov-ollama", model: "qwen2.5-coder:7b" });
   await page.screenshot({ path: "test-results/settings-inline-provider.png" });
+  // A model that reasons first is slow here: said, and gone with a fast one.
+  await expect(dialog.getByText(/reasons before it answers/)).toHaveCount(0);
+  await model.fill("qwen3:8b");
+  await expect(dialog.getByText("qwen3:8b reasons before it answers", { exact: false })).toBeVisible();
+  await model.fill("qwen2.5-coder:7b");
+  await expect(dialog.getByText(/reasons before it answers/)).toHaveCount(0);
   // Back to the panel's.
   await provider.selectOption("");
   await expect.poll(async () => (await calls(page, "set_setting")).filter((c) => c.key === "inline_ai_provider").at(-1)?.value).toBeNull();

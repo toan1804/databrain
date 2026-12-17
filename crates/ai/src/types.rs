@@ -63,6 +63,22 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// How much a reasoning model may think before it answers.
+    pub reasoning: ReasoningEffort,
+}
+
+/// How much a model that reasons may do so before answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningEffort {
+    /// What the provider does by default (nothing is sent).
+    #[default]
+    Default,
+    /// As little as the provider allows, for a short answer that must come
+    /// fast (inline completion): `reasoning_effort: "low"` (OpenAI and
+    /// OpenAI-compatible servers), `reasoning.effort` (OpenRouter), Gemini's
+    /// smallest thinking budget or level. Anthropic thinks only when asked,
+    /// so nothing is sent there. A model that can't be told reasons as usual.
+    Least,
 }
 
 #[derive(Debug, Clone, PartialEq)]
