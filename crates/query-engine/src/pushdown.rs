@@ -1116,7 +1116,7 @@ mod tests {
         // Oracle deliver them) is a decimal: DuckDB reads it as one.
         let field = |t: &str| {
             databrain_connector_core::arrow::datatypes::Field::new("total", Utf8, true)
-                .with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), t.to_string())].into())
+                .with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), t.to_string())])
         };
         assert_eq!(TypeClass::of_field(&field("numeric(12,2)"), Some("numeric(12,2)"), Postgres), Decimal);
         assert_eq!(TypeClass::of_field(&field("NUMBER(10,2)"), Some("NUMBER(10,2)"), Oracle), Decimal);

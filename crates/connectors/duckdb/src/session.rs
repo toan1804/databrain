@@ -670,7 +670,7 @@ mod tests {
         }
         // An exact decimal carried as text (`numeric` from another database).
         let decimal_text = Arc::new(Schema::new(vec![
-            Field::new("c", D::Utf8, true).with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), "numeric(12,2)".to_string())].into()),
+            Field::new("c", D::Utf8, true).with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), "numeric(12,2)".to_string())]),
         ]));
         assert!(s.append_rows_refused("T", &["v".into()], &decimal_text).await.unwrap().is_some(), "decimal text into varchar");
         assert_eq!(s.append_rows_refused("T", &["d".into()], &decimal_text).await.unwrap(), None, "decimal text into decimal");

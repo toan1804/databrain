@@ -13,7 +13,7 @@ workspace = true
 databrain-connector-core = { version = "0.5.10", path = "../connector-core" }
 parking_lot = "0.12.5"
 # Same version and features as the export crate: no new code in the app.
-parquet = { version = "59.3.0", default-features = false, features = ["arrow", "zstd"] }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 ts-rs = { version = "11.1", features = ["serde-json-impl", "no-serde-warnings"] }
