@@ -4,6 +4,8 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+## 0.5.11 - 2026-12-18
+
 ### Added
 
 - **Change a bot without code:** the bot editor (Settings → Editor → Session bot → New bot… or a bot's Edit) opens on a new Simple tab. Each colour of the bot has a colour picker (named by what uses it: "tail", "skin gradient stop 2"), each animation has Slower, Faster and an On switch (off holds its first pose), and the moves (parachute or jets, run, hop or roll) are there too. It lists the mood parts the drawing has and the ones it is missing. Every change is written into the drawing and CSS, which the other tabs still show.
@@ -19,6 +21,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 - **Inline completion with reasoning models:** a model that reasons before it answers (o-series, GPT-5, Gemini 2.5, DeepSeek R1, Qwen3…) spent the 160 output tokens of a suggestion on reasoning and stopped before any SQL, and nothing was shown. Such models now get room for their reasoning (2,048 tokens; a model not known to reason that stops at the limit with no text is asked once more with that room, and remembered). Such a model is also asked to reason as little as its provider allows (`reasoning_effort: low` for OpenAI and compatible servers, OpenRouter's `reasoning.effort`, Gemini's smallest thinking budget or level), so suggestions come faster and cost less; a server that refuses that is asked without it. When even that isn't enough, or the provider stops the answer, the editor says why, and Alt-\\ says so when the model has nothing to add. Settings → Editor says when the inline model reasons first. A failed inline completion call is now in the log (Settings → Updates and logs) with the provider, the model and the provider's message.
 - **Answers sent as a list of parts:** servers that stream the answer as parts (Mistral, Databricks) or the reasoning on its own field (DeepSeek, vLLM, OpenRouter, Ollama) had the answer dropped, or Gemini's thought summaries read as the answer. Only the answer's text parts are now the answer (AI panel, inline completion, test data, bot maker); an empty reply cut off while reasoning says so.
 - **Stop in the AI panel is quicker:** a turn stopped while it starts no longer waits for the database connection (a slow server, or the explorer busy with the catalog) or for Kiro's sign-in check (`kiro-cli whoami`, a second or more), which took several seconds before the turn ended. The panel says "Stopping…" as soon as you press Stop.
+
+### Speed
+
+- Excel export of 100,000 rows takes about 0.4 s, 1.3 to 1.4 times 0.5.10's (its budget is 6 s). It came with rust_xlsxwriter 0.105, which fixes files that Excel called corrupt when a cell's text looked like rich-text XML (`<r>abc</r>`): measured with arrow 60 and rust_xlsxwriter 0.102, the path was as fast as in 0.5.10.
 
 ## 0.5.10 - 2026-12-16
 
