@@ -669,8 +669,29 @@ impl LoadObserver for Tracer {
 /// app restarted or freed it), so the resumed steps have what they read.
 /// Empty when every step succeeded.
 pub fn resume_steps(ctx: &JobCtx, job: &Job) -> Vec<String> {
-    let ok = |n: &JobNode| n.last_run.as_ref().is_some_and(|r| r.status == "success");
+    steps_to_resume(ctx, job, |n| n.last_run.as_ref().is_some_and(|r| r.status == "success"), |_| true)
+}
+
+/// Steps a resume of the earlier run `run` of `job` runs, `runs` being the
+/// job's runs (newest first): those that did not succeed in it and
+/// everything downstream of them, plus each upstream step whose output is
+/// not that run's (a later run made it, for another day) or is gone.
+pub fn resume_run_steps(ctx: &JobCtx, job: &Job, run: &JobRun, runs: &[JobRun]) -> Vec<String> {
+    let in_run = |n: &JobNode| run.nodes.iter().find(|r| r.node_id == n.id);
+    // Steps the run didn't run (it ran some steps alone) are not resumed for it.
+    let ok = |n: &JobNode| in_run(n).is_none_or(|r| r.summary.status == "success");
+    // The output a step holds is its newest run's.
+    let ours = |n: &JobNode| runs.iter().find(|r| r.nodes.iter().any(|x| x.node_id == n.id)).is_some_and(|r| r.id == run.id);
+    steps_to_resume(ctx, job, ok, ours)
+}
+
+/// [`resume_steps`] with what counts as done (`ok`), and whether a step's
+/// output, when it still has one, is the one the resumed steps read (`ours`).
+fn steps_to_resume(ctx: &JobCtx, job: &Job, ok: impl Fn(&JobNode) -> bool, ours: impl Fn(&JobNode) -> bool) -> Vec<String> {
     let has_output = |n: &JobNode| {
+        if !ours(n) {
+            return false;
+        }
         let tab = node_tab(&job.id, &n.id);
         let here = ctx.engine.outputs().resolve(&n.name).is_some_and(|o| o.tab_id == tab && o.state != databrain_query_engine::OutputState::Evicted);
         // An incremental step whose pending mark came with rows this output
@@ -711,19 +732,33 @@ pub fn resume_steps(ctx: &JobCtx, job: &Job) -> Vec<String> {
 }
 
 /// Run again the steps of `job_id` that did not succeed (see [`resume_steps`]),
-/// e.g. after the user fixed what made them fail.
-pub fn resume(ctx: &JobCtx, job_id: &str) -> Result<JobRun> {
+/// e.g. after the user fixed what made them fail. `run_id`: of that run
+/// instead of the latest (see [`resume_run_steps`]): a daily run that failed
+/// five days ago is resumed for its day, though runs for later days came
+/// after it. The resume has the values of the run it resumes, `:run_date`
+/// above all.
+pub fn resume(ctx: &JobCtx, job_id: &str, run_id: Option<i64>) -> Result<JobRun> {
     let job = ctx.workspace.get_job(job_id)?;
-    if ctx.workspace.job_runs(job_id, 1)?.is_empty() {
+    let runs = ctx.workspace.job_runs(job_id, databrain_workspace::jobs::RUNS_KEPT)?;
+    let Some(newest) = runs.first() else {
         return Err(EngineError::new("invalid", "Nothing to resume: the job has not run yet"));
-    }
-    let steps = resume_steps(ctx, &job);
+    };
+    let (run, steps) = match run_id {
+        None => (newest, resume_steps(ctx, &job)),
+        Some(id) if id == newest.id => (newest, resume_steps(ctx, &job)),
+        Some(id) => {
+            let Some(run) = runs.iter().find(|r| r.id == id) else {
+                return Err(EngineError::new("not_found", "That run is no longer kept"));
+            };
+            (run, resume_run_steps(ctx, &job, run, &runs))
+        }
+    };
     if steps.is_empty() {
-        return Err(EngineError::new("invalid", "Nothing to resume: every step succeeded last time"));
+        let when = if run.id == newest.id { "last time" } else { "in that run" };
+        return Err(EngineError::new("invalid", format!("Nothing to resume: every step succeeded {when}")));
     }
-    // With the values the resumed run had.
-    let last = ctx.workspace.job_runs(job_id, 1)?.into_iter().next().map(|r| r.params).unwrap_or_default();
-    start_with(ctx, job_id, "resume", Some(steps), (!last.is_empty()).then_some(RunParams { set: None, values: last }))
+    let values = run.params.clone();
+    start_with(ctx, job_id, "resume", Some(steps), (!values.is_empty()).then_some(RunParams { set: None, values }))
 }
 
 /// Start a run in the background. `only`: run just these steps (their

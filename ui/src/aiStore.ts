@@ -111,6 +111,8 @@ export interface Conversation {
   contextPercent: number | null;
   /** Stop was pressed before the run's id came back: the run is stopped as soon as it does. */
   stopAsked?: boolean;
+  /** Stop was pressed: the run is ending (its last event clears this). */
+  stopping?: boolean;
   queued: (SendInput & { id: string })[];
   lastInput: SendInput | null;
   autoApprove: boolean;
@@ -606,6 +608,7 @@ export const useAi = create<AiState>((set, get) => {
         update(id, (c) => ({
           running: false,
           runId: null,
+          stopping: false,
           unread: c.id !== get().activeChatId || c.unread,
           items: [
             ...c.items.map((i): ChatItem => {
@@ -956,6 +959,7 @@ export const useAi = create<AiState>((set, get) => {
         items: [...c.items, { id: uid(), kind: "user", text: message, mode }],
         running: true,
         runId: null,
+        stopping: false,
         lastInput: plain,
         // What the assistant is shown of the editor (an edit it proposes is made for that).
         seen: key && snap ? { key, selection: snap.selection, doc: snap.sql } : null,
@@ -1019,6 +1023,7 @@ export const useAi = create<AiState>((set, get) => {
           running: false,
           // A Stop pressed while it was starting has nothing left to stop (the next question must not be stopped by it).
           stopAsked: false,
+          stopping: false,
           items: [...c.items, { id: uid(), kind: "error", text: err.message, providerId: needsProviderSettings(err) ? providerId : undefined, retry: plain }],
         }));
         settleEarly();
@@ -1029,6 +1034,8 @@ export const useAi = create<AiState>((set, get) => {
       const c = chat(chatId ?? get().activeChatId);
       if (!c?.running) return;
       const runId = c.runId;
+      // Said at once: the run ends when the backend's last event comes.
+      update(c.id, () => ({ stopping: true }));
       // Not started yet (its id isn't known): stopped when it comes back.
       if (!runId) {
         update(c.id, () => ({ stopAsked: true }));
@@ -1045,6 +1052,7 @@ export const useAi = create<AiState>((set, get) => {
           : {
               running: false,
               runId: null,
+              stopping: false,
               items: x.items.map((i): ChatItem => {
                 if (i.kind === "assistant") return { ...i, streaming: false };
                 if (i.kind === "tool" && !i.done) return { ...i, done: true };

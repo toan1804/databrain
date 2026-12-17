@@ -3475,6 +3475,8 @@ async fn sample_connection_is_added_once() {
     assert_eq!(count("select count(*) from pragma_foreign_key_list('orders')").await, 1, "the ER diagram has its links");
     s.execute(databrain_connector_core::Statement::internal("create table mine (x int)"), Default::default()).await.unwrap().collect().await.unwrap();
     st.engine.disconnect(&p.id);
+    // The test's own handle keeps the file open too (Windows will not delete an open file).
+    drop(s);
 
     let again = add_sample_connection(&st, dir.path()).unwrap();
     assert_eq!(again.id, p.id, "one sample connection");
@@ -3494,8 +3496,33 @@ async fn sample_connection_is_added_once() {
         "the user's table is kept"
     );
     st.engine.disconnect(&p.id);
+    drop(s);
 
     std::fs::remove_file(&file).unwrap();
     assert_eq!(add_sample_connection(&st, dir.path()).unwrap().id, p.id);
     assert!(file.exists(), "written again");
+}
+
+/// The session bot's brief through the app: the editor's tables, the
+/// user's recent ones; an unknown connection is an error.
+#[test]
+fn session_brief_reads_the_editor_and_history() {
+    use databrain_workspace::{NewHistory, Origin, RunStatus};
+    let (st, _, dir) = state();
+    let p = add_sample_connection(&st, dir.path()).unwrap();
+    st.workspace
+        .add_history(NewHistory {
+            origin: Origin::User,
+            connection_id: Some(p.id.clone()),
+            sql: "select * from customers".into(),
+            started_at: 1_000,
+            status: Some(RunStatus::Success),
+            ..Default::default()
+        })
+        .unwrap();
+    let b = crate::ai_api::session_brief(&st, &p.id, "select * from orders").unwrap();
+    assert_eq!(b.connection_name, SAMPLE_NAME);
+    assert_eq!(b.editor.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["orders"]);
+    assert_eq!(b.recent.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["customers"]);
+    assert!(crate::ai_api::session_brief(&st, "no-such-connection", "").is_err());
 }

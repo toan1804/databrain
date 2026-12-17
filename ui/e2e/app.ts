@@ -114,6 +114,8 @@ export function backend(over: Record<string, unknown> = {}): Record<string, unkn
     list_connections: [SHOP],
     load_tabs: [{ id: "tab-1", title: "Query 1", sql: "", connection_id: SHOP.id }],
     get_settings: { active_tab: "tab-1", update_check: false },
+    // Nothing handed over by `dbr` (null would toast "opens is not iterable" over the bottom-right corner).
+    take_dbr_opens: [],
     list_schemas: [{ name: "public", is_default: true }],
     list_objects: OBJECTS,
     describe_object: null,

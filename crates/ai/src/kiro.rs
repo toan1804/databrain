@@ -266,7 +266,13 @@ impl KiroProvider {
 
     /// One agent turn. `prompt` already contains DataBrain's context block.
     pub(crate) async fn run_turn(&self, t: KiroTurn) -> Result<String> {
-        let st = self.status().await;
+        // `kiro-cli whoami` takes a second or more: Stop doesn't wait for
+        // it (dropped, the child is killed).
+        let st = tokio::select! {
+            biased;
+            _ = t.cancel.cancelled() => return Err(AiError::Cancelled),
+            st = self.status() => st,
+        };
         if !st.signed_in {
             return Err(AiError::Auth(format!("Kiro: {}", st.message.unwrap_or_else(|| "not signed in".into()))));
         }

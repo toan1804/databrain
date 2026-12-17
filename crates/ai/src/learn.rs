@@ -190,7 +190,7 @@ fn split(name: &str) -> Vec<String> {
 /// knowledge index or explorer cache has it), cached for a pass. A bare
 /// name found in several schemas is only placed when one of them is the
 /// connection's default; otherwise it is not placed (never guessed).
-struct Resolver<'a> {
+pub(crate) struct Resolver<'a> {
     ws: &'a Workspace,
     connection_id: String,
     /// Default catalog/schema levels, outermost first (see `access::defaults`).
@@ -200,7 +200,7 @@ struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(ws: &'a Workspace, profile: &ConnectionProfile) -> Self {
+    pub(crate) fn new(ws: &'a Workspace, profile: &ConnectionProfile) -> Self {
         Self { ws, connection_id: profile.id.clone(), defaults: defaults(profile), cache: RefCell::default(), columns: RefCell::default() }
     }
 
@@ -209,7 +209,7 @@ impl<'a> Resolver<'a> {
         crate::access::is_default_schema(&self.defaults, schema)
     }
 
-    fn lookup(&self, parts: &[String]) -> Option<(String, String)> {
+    pub(crate) fn lookup(&self, parts: &[String]) -> Option<(String, String)> {
         let parts: Vec<String> = parts.iter().map(|p| p.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string()).collect();
         let key = parts.join(".").to_lowercase();
         if let Some(hit) = self.cache.borrow().get(&key) {

@@ -3,13 +3,13 @@ import { useEvent } from "../lib/hooks";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { AlertCircle, Bot, Braces, Database, Check, Copy, Download, Globe, KeyRound, Loader2, LogOut, Plug, Plus, RefreshCw, ScrollText, Server, ShieldCheck, Terminal, Trash2, Timer, Palette, Workflow } from "lucide-react";
 import { api, toError } from "../lib/api";
-import type { AuditEntry, TerminalLaunch, TerminalOption, TerminalSetting, CredentialStoreKind, CredentialStoreView, KiroStatus, ProviderAuth, ProviderKind, ProviderView } from "../lib/types";
-import { relativeTime } from "../lib/util";
+import type { TerminalLaunch, TerminalOption, TerminalSetting, CredentialStoreKind, CredentialStoreView, KiroStatus, ProviderAuth, ProviderKind, ProviderView } from "../lib/types";
 import { useStore } from "../store";
 import { useAi } from "../aiStore";
 import { ComboInput, Modal } from "./ui";
 import { AiQueryLimitSettings } from "./AiQueryLimitSettings";
 import { TraceSettings } from "./TraceSettings";
+import { AiAuditLog } from "./AiAuditLog";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { EditorSettings } from "./EditorSettings";
 import { UsageDetails } from "./ProviderUsage";
@@ -118,7 +118,7 @@ export function SettingsDialog() {
           )}
           {section === "security" && <CredentialStore />}
           {section === "mcp" && <Mcp />}
-          {section === "audit" && <Audit />}
+          {section === "audit" && <AiAuditLog />}
           {section === "updates" && <UpdateSettings />}
         </div>
       </div>
@@ -912,42 +912,6 @@ function Mcp() {
           </ul>
         )}
       </div>
-    </div>
-  );
-}
-
-function Audit() {
-  const [items, setItems] = useState<AuditEntry[]>([]);
-  const connections = useStore((s) => s.connections);
-  useEffect(() => {
-    api.aiAudit().then(setItems).catch(() => {});
-  }, []);
-  return (
-    <div className="max-h-[460px] overflow-auto text-[12px]">
-      {items.length === 0 && <div className="py-8 text-center text-muted">No AI tool calls yet</div>}
-      <table className="w-full">
-        <tbody>
-          {items.map((a) => (
-            <tr key={a.id} className="border-b border-line/60 align-top">
-              <td className="whitespace-nowrap py-1 pr-2 text-muted">{relativeTime(a.created_at)}</td>
-              <td className="py-1 pr-2 font-mono">{a.tool}</td>
-              <td className="py-1 pr-2">
-                <span
-                  className={`rounded px-1 text-[10.5px] ${
-                    a.decision === "denied" || a.decision === "blocked" ? "bg-danger/15 text-danger" : a.decision === "approved" ? "bg-success/15 text-success" : "bg-panel-2 text-muted"
-                  }`}
-                >
-                  {a.decision}
-                </span>
-              </td>
-              <td className="py-1 pr-2 text-muted">{connections.find((c) => c.id === a.connection_id)?.name ?? ""}</td>
-              <td className="max-w-[260px] truncate py-1 font-mono text-[11px] text-muted" title={JSON.stringify(a.args)}>
-                {a.summary ?? JSON.stringify(a.args)}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }

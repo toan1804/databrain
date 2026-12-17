@@ -10,7 +10,7 @@ Thanks for helping. Bug reports, fixes and new database types are welcome. For a
 
 ## Building and testing
 
-The requirements and commands are in the README ([Build from source](README.md#build-from-source), [Test](README.md#test)). Before opening a pull request, run:
+The requirements and build commands are in the README ([Build from source](README.md#build-from-source)). Before opening a pull request, run:
 
 ```sh
 cargo fmt --all -- --check
@@ -22,7 +22,17 @@ cd ui && npm run lint && npm test && npm run build
 CI runs the same checks, plus `cargo deny check`, the UI smoke tests, the database tests against service containers and the speed budgets (`cargo run --release -p databrain-bench -- --check`; see [docs/PERFORMANCE.md](docs/PERFORMANCE.md) when you change a path it times).
 
 - `cargo test` regenerates the TypeScript bindings in `ui/src/lib/bindings`. Commit them with the Rust change.
-- Tests that need a database server are `#[ignore]`d. Run the ones your change touches with `--ignored` and the `DATABRAIN_*` variables listed in the README.
+- `cargo +1.94 check --workspace --all-targets` checks the minimum Rust version; `cargo deny check` the advisories, licenses and sources (`deny.toml`).
+- `npm run lint` is ESLint with the React hooks rules; a suppression must say why (`// eslint-disable-next-line rule -- reason`). `npm test` runs two Vitest projects: `unit` (`*.test.ts`, Node) and `dom` (`*.test.tsx`, components rendered with Testing Library in jsdom).
+- The UI smoke tests (`npx playwright install chromium && npm run e2e` in `ui/`) run the app in Chromium against a mocked backend: `ui/e2e/tauri-mock.js` answers the Tauri commands from test data and lets a test push backend events.
+- Tests that need a database server are `#[ignore]`d. Run the ones your change touches with `--ignored` and the server's variables; a missing variable fails the test rather than skipping it:
+
+  ```sh
+  DATABRAIN_PG_HOST=localhost DATABRAIN_PG_USER=postgres DATABRAIN_PG_PASSWORD=... \
+    cargo test -p databrain-connector-postgres -- --ignored
+  ```
+
+  The variables are `DATABRAIN_PG_*`, `DATABRAIN_MYSQL_*`, `DATABRAIN_MSSQL_*`, `DATABRAIN_ORACLE_*`, `DATABRAIN_SF_*`, `DATABRAIN_DBX_*`, `DATABRAIN_BQ_PROJECT`, `DATABRAIN_MONGO_URI`, `DATABRAIN_NEO4J_*`, `DATABRAIN_CLICKHOUSE_*`, `DATABRAIN_REDSHIFT_*` and `DATABRAIN_SSH_*`. CI runs the Postgres, MySQL, MariaDB, MongoDB, ClickHouse, SQL Server, Oracle and Neo4j ones against service containers. A sample dataset for trying the app is in `examples/data`.
 - The Oracle driver helper (`crates/connectors/oracle/agent`, Go) is pinned by `agent/SHA256SUMS`. Changing it, or its Go dependencies, needs a new helper release; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Fuzzing and coverage

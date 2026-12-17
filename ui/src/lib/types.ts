@@ -153,6 +153,7 @@ import type { JoinStatus } from "./bindings/JoinStatus";
 import type { LearnedJoin } from "./bindings/LearnedJoin";
 import type { LearnedJoinView } from "./bindings/LearnedJoinView";
 import type { LearnedView } from "./bindings/LearnedView";
+import type { SessionBrief } from "./bindings/SessionBrief";
 import type { LearnReport } from "./bindings/LearnReport";
 import type { LearnState } from "./bindings/LearnState";
 import type { TableUsage } from "./bindings/TableUsage";
@@ -201,6 +202,8 @@ import type { UpdateInfo } from "./bindings/UpdateInfo";
 export type AgentRequest = AiSendArgs;
 import type { GhostRequest } from "./bindings/GhostRequest";
 export type { GhostRequest };
+import type { BotRequest } from "./bindings/BotRequest";
+export type { BotRequest };
 import type { AiProviderRecord } from "./bindings/AiProviderRecord";
 export type {
   JobNodeKind,
@@ -353,6 +356,7 @@ export type {
   LearnedJoin,
   LearnedJoinView,
   LearnedView,
+  SessionBrief,
   LearnReport,
   LearnState,
   TableUsage,

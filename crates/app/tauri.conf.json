@@ -1,13 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DataBrain",
-  "version": "0.5.7",
+  "version": "0.5.10",
   "identifier": "dev.databrain.app",
   "build": {
     "frontendDist": "../../ui/dist",
     "devUrl": "http://localhost:1420",
     "beforeDevCommand": "npm run fetch:duckdb-ext && npm run build:oracle-agent -- --host --if-go && npm run dev",
-    "beforeBuildCommand": "npm run fetch:duckdb-ext && npm run build:oracle-agent -- --host --if-go && npm run build"
+    "beforeBuildCommand": "npm run fetch:duckdb-ext && npm run build:oracle-agent -- --host --if-go && npm run build",
+    "beforeBundleCommand": "node ../scripts/sign-macos-binaries.mjs"
   },
   "app": {
     "windows": [

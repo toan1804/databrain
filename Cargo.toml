@@ -26,9 +26,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.7"
+version = "0.5.10"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 publish = false
 

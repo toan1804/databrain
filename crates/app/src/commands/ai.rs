@@ -82,6 +82,11 @@ pub(crate) async fn ai_ghost(state: State<'_, AppState>, request_id: String, req
 }
 
 #[tauri::command]
+pub(crate) async fn ai_make_bot(state: State<'_, AppState>, request_id: String, request: databrain_ai::bot::BotRequest) -> R<String> {
+    ai_api::ai_make_bot(&state, request_id, request).await
+}
+
+#[tauri::command]
 pub(crate) async fn ai_cancel(state: State<'_, AppState>, run_id: String) -> R<bool> {
     Ok(ai_api::ai_cancel(&state, &run_id))
 }
@@ -204,6 +209,13 @@ pub(crate) async fn kn_plan(state: State<'_, AppState>, connection_id: String) -
 #[tauri::command]
 pub(crate) async fn kn_cancel(state: State<'_, AppState>, connection_id: String) -> R<bool> {
     Ok(ai_api::cancel_index(&state, &connection_id))
+}
+
+/// What the session bot shows about the editor in front: its tables, the
+/// user's recent ones, the most used ones and the last failed run.
+#[tauri::command]
+pub(crate) async fn session_brief(state: State<'_, AppState>, connection_id: String, sql: String) -> R<databrain_ai::brief::SessionBrief> {
+    ai_api::session_brief(&state, &connection_id, &sql)
 }
 
 #[tauri::command]

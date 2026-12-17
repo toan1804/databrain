@@ -26,6 +26,9 @@ export function trapTab(e: ReactKeyboardEvent, root: HTMLElement | null) {
   }
 }
 
+/** The dialogs open now, the last on top. */
+const openModals: object[] = [];
+
 export function Modal({
   title,
   onClose,
@@ -47,8 +50,12 @@ export function Modal({
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
+    // Escape closes the dialog on top only (one opened from Settings closes, Settings stays).
+    const me = {};
+    openModals.push(me);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (openModals[openModals.length - 1] !== me) return;
         // An open suggestion list (ComboInput) closes first, not the dialog.
         const t = e.target as HTMLElement | null;
         if (t?.getAttribute?.("role") === "combobox" && t.getAttribute("aria-expanded") === "true") return;
@@ -57,7 +64,10 @@ export function Modal({
       }
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      openModals.splice(openModals.indexOf(me), 1);
+    };
   }, []);
   // Focus once when opened: an autoFocus field, else the first field in the body.
   // Closing gives focus back to what had it (the button that opened the dialog).
@@ -624,11 +634,24 @@ export function ListPicker({
   );
 }
 
+/** The toasts' column in the window's bottom-right corner (px): its width, and its distance from the edges. */
+export const TOAST_WIDTH = 360;
+export const TOAST_MARGIN = 16;
+
+/**
+ * Messages in the window's bottom-right corner. The session bot sits there
+ * too: while it does, it sets `--bot-avoid` (SessionBot.tsx) and the
+ * toasts keep to its left.
+ */
 export function Toasts() {
   const toasts = useStore((s) => s.toasts);
   const dismiss = useStore((s) => s.dismissToast);
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[360px] flex-col gap-2" aria-live="polite">
+    <div
+      className="pointer-events-none fixed z-[60] flex flex-col gap-2 transition-[right] duration-200"
+      style={{ bottom: TOAST_MARGIN, right: `var(--bot-avoid, ${TOAST_MARGIN}px)`, width: TOAST_WIDTH }}
+      aria-live="polite"
+    >
       {toasts.map((t) => (
         <div
           key={t.id}

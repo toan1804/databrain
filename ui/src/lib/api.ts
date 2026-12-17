@@ -26,6 +26,7 @@ import type {
   AgentEvent,
   AgentRequest,
   GhostRequest,
+  BotRequest,
   AiMessageRecord,
   AiProviderRecord,
   AiSessionRecord,
@@ -124,6 +125,7 @@ import type {
   HistoryClear,
   JoinStatus,
   LearnedView,
+  SessionBrief,
   LearnReport,
   DuckdbEngineStatus,
   TerminalLaunch,
@@ -441,8 +443,8 @@ export const api = {
   listParamSets: () => call<ParamSet[]>("list_param_sets"),
   saveParamSet: (set: ParamSet) => call<ParamSet>("save_param_set", { set }),
   deleteParamSet: (id: string) => call<void>("delete_param_set", { id }),
-  /** Run again the steps that did not succeed last time, and what follows them. */
-  resumeJob: (id: string) => call<JobRun>("resume_job", { id }),
+  /** Run again the steps that did not succeed last time (or in the run `runId`, with its values), and what follows them. */
+  resumeJob: (id: string, runId?: number) => call<JobRun>("resume_job", { id, runId: runId ?? null }),
   cancelJob: (id: string) => call<boolean>("cancel_job", { id }),
   /** A desktop notification that a run ended (sent while the window isn't focused). */
   /** `run`: the job run a click on the notification opens (macOS). */
@@ -542,6 +544,8 @@ export const api = {
   aiCancel: (runId: string) => call<boolean>("ai_cancel", { runId }),
   /** Inline completion at the cursor; cancel with `aiCancel(requestId)`. */
   aiGhost: (requestId: string, request: GhostRequest) => call<string>("ai_ghost", { requestId, request }),
+  /** A bot pack the AI writes from a description (its JSON, not checked yet); cancel with `aiCancel(requestId)`. */
+  aiMakeBot: (requestId: string, request: BotRequest) => call<string>("ai_make_bot", { requestId, request }),
   aiRespond: (requestId: string, response: unknown) => call<boolean>("ai_respond", { requestId, response }),
   aiSessions: (connectionId: string | null) => call<AiSessionRecord[]>("ai_sessions", { connectionId }),
   aiSessionMessages: (sessionId: string) => call<AiMessageRecord[]>("ai_session_messages", { sessionId }),
@@ -586,6 +590,8 @@ export const api = {
   knSaveNote: (note: KnNote) => call<KnNote>("kn_save_note", { note }),
   knDeleteNote: (id: string) => call<void>("kn_delete_note", { id }),
   knLearned: (connectionId: string) => call<LearnedView>("kn_learned", { connectionId }),
+  /** The session bot's brief of the tab in front: its tables, recent and most used ones, the last failed run (local data only). */
+  sessionBrief: (connectionId: string, sql: string) => call<SessionBrief>("session_brief", { connectionId, sql }),
   knSetJoinStatus: (id: number, status: JoinStatus) => call<void>("kn_set_join_status", { id, status }),
   knReviewJoin: (id: number, approve: boolean) => call<void>("kn_review_join", { id, approve }),
   knJoinEvidence: (joinId: number) => call<HistoryEntry[]>("kn_join_evidence", { joinId }),

@@ -6,13 +6,56 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Added
 
+- **Change a bot without code:** the bot editor (Settings → Editor → Session bot → New bot… or a bot's Edit) opens on a new Simple tab. Each colour of the bot has a colour picker (named by what uses it: "tail", "skin gradient stop 2"), each animation has Slower, Faster and an On switch (off holds its first pose), and the moves (parachute or jets, run, hop or roll) are there too. It lists the mood parts the drawing has and the ones it is missing. Every change is written into the drawing and CSS, which the other tabs still show.
+- **Build a bot from parts:** Settings → Editor → Session bot → Build one… puts a session bot together without code. Pick a body (round, square, egg, blob, ghost), eyes, a mouth, an extra (antenna, cat ears, horns, top hat, bow, sprout), an animation (sway, bounce, wiggle), a colour set or your own colours, rosy cheeks and the moves, and the preview shows it in every mood and move as you go. Surprise me picks every part at random. Every bot built has the eyes and mouths the moods use; "Fine-tune in the editor…" opens it in the editor for anything the parts don't offer.
+
+### Fixed
+
+- **Stop in the AI panel is quicker:** a turn stopped while it starts no longer waits for the database connection (a slow server, or the explorer busy with the catalog) or for Kiro's sign-in check (`kiro-cli whoami`, a second or more), which took several seconds before the turn ended. The panel says "Stopping…" as soon as you press Stop.
+
+## 0.5.10 - 2026-12-16
+
+### Added
+
+- **Change an AI-made bot by chatting:** after "Make one with AI…" draws a bot, say what to change ("bigger ears", "a blue scarf") and it draws a new version, as often as you like. Every version stays in the chat to go back to, a change is made to the version shown, and "Try again" asks the last change once more. Each of your bots has Improve with AI (✦) for the same chat on a bot you already have; "Save changes" replaces it. A change sends that bot's pack to the AI panel's provider with what you write, nothing else.
+- **The session bot tells you when background work ends:** while the bot is shown (a query or table tab in front), a job run that finishes or fails (in the app or the background runner), a full export or a load that ends, and a query that ends in another tab get a bubble above the bot saying how it went (time, rows, or why it failed), with Open (the run, or the tab) or Show file. The bot dances for a success and goes up in smoke for a failure (with Tricks on). A failure stays up 15 s, the rest 7 s, and a bubble stays while the pointer or the keyboard focus is on it. What ends while another kind of tab is in front or the bot's card is open waits its turn (up to 5 minutes). Only while DataBrain's window is focused: when it isn't, the desktop notifications tell job runs as before. Work you stopped isn't told, and work you hid from the activity bar that ends well keeps its toast instead. Turn it off in Settings → Editor → Session bot.
+
+### Changed
+
+- **The session bot's card says what's worth knowing:** instead of naming the editor's tables again ("This editor reads orders.", listed right under it), its bubble says the one thing that matters most, or nothing: your last run failed (the error is below and Ask AI can explain it), the query changes data (with the table and its size when it changes one), it names `schema.table` where the explorer has listed that schema and the table isn't in it (a typo, or refresh the explorer), a SQL query reads a table of a million rows or more with no WHERE or LIMIT, or a table has notes in the knowledge index. The list of tables is now headed "In this query".
+
+### Fixed
+
+- **The AI audit log cut long entries short:** in Settings → AI audit log, a summary longer than its column ended in "…" and could not be read in full (hovering showed only the arguments). Click an entry to see its whole summary and all of its arguments; click again to fold it.
+- The session bot's fishing trick caught a fish out of nowhere: the fish only showed up in the air as the line got shorter, while the rod and the bobber didn't move. Now a fish swims up under the bobber, nibbles twice and bites, the bot yanks the rod up and leans back, and the fish comes out of the water hanging on the line, wriggling.
+- What the session bot came home with (the grappling hook's rope, the balloon, the slingshot) flashed back for a moment after it landed in its corner: the last frame showed it again before taking it away. It is now gone in the same frame.
+- The session bot's grappling hook could shoot its rope out of the editor area, so the claw caught nothing: let go far along the floor, the swing's anchor was hundreds of pixels above the window. The claw now catches the editor area's top edge, the bot is reeled up to where that rope swings it into the corner, and when it is let go nearly as far across as the area is high, or farther, it goes home another way.
+- **A failed job run could only be resumed while it was the newest:** a daily run that failed five days ago and was followed by runs for later days was resumed for today, or not at all. An earlier run that failed or was stopped now has a Resume button in the job's Runs: it runs that run's failed steps and the steps after them again for its own `:run_date` (and its other values), and runs the steps before them again too when their outputs are from a later day.
+
+## 0.5.9 - 2026-12-14
+
+### Added
+
+- **Session bot tricks:** more ways home after a drag, picked in Settings → Editor → Session bot → Way home, or a different fitting one each time (the default): a grappling hook it swings on, a teleport, a slingshot, a skateboard, digging like a mole, a paper plane that loops the loop, a balloon that pops above the corner, and a belly slide, besides the parachute, jets and run. Each character has one of its own: Brainy lifts itself home by telekinesis, Nova goes through a portal, Mochi stretches to the corner, Bolt turns into a car and Dibi rolls home as a barrel. Thrown hard, the bot goes splat against the edge; shaken, it is dizzy; let go at the top edge, it hangs on by its hands. Landings wobble like a jelly. While idle in its corner it now and then yawns, stretches, sneezes, chases a fly, fishes, drinks a coffee, reads or juggles. It checks its watch during a long run, dances when a run works, lifts big results like a weight, goes up in a cartoon explosion when a run fails, carries off a parcel when an export finishes, turns its back when clicked too often, and Mochi hides its face when the pointer comes close. "Tricks" in the same settings turns off the acts and reactions; with "reduce motion" set in the system, none of it plays. Bot packs can animate their drawing along with the acts (`:scope[data-act="…"]`). The pack preview plays the new tricks and acts.
+
+### Fixed
+
+- Toasts no longer cover the session bot: while it sits in the window's bottom-right corner, they appear just left of it, so it can still be clicked and dragged.
+
+## 0.5.8 - 2026-12-14
+
+### Added
+
+- **Bot packs:** session bot characters can come from a bot pack, a JSON file with the drawing (SVG), its animations (CSS) and how it comes home (parachute or jets; run, hop or roll). Settings → Editor → Session bot → Import a bot… reads a pack file and shows it in every mood and move before adding it, with what was taken out of it, if anything. Added packs show next to the built-in characters (Random picks among them too), and can be exported to share or deleted. The format is in docs/BOT_PACKS.md, with an example cat in docs/examples. "Make one with AI…" asks the AI panel's provider to draw a bot from a description you write. Only the description is sent, and the bot that comes back is checked and previewed like a file before it is added. "New bot…" and each bot's Edit button open an editor: the drawing (SVG), animations (CSS) and details as text, next to a live preview of every mood and move that shows what the check would take out as you type. A pack never runs code: DataBrain removes scripts, event handlers, outside links and files, and any CSS that isn't drawing or animating, every time it shows one. Its styles only reach its own drawing, which can't paint over the app.
+- **Session bot characters:** the session bot now comes as five animated characters to pick from in Settings → Editor → Session bot: Brainy (a brain on little feet), Nova (a glowing orb), Mochi (a jelly), Bolt (a robot) and Dibi (a little database), or Random for a new one each time DataBrain starts. They follow the pointer with their eyes, look busy while the tab runs, worried after a failed run (with a speech bubble you can turn off), happy after a good one, and doze off when left alone. A click plays sparkles, confetti or a ripple (or nothing). Drag the bot anywhere and it comes back to its corner: from high up it glides straight into the corner under a parachute (Bolt on its jets); far along the bottom, sparks light jets under it (like Iron Man's boots) and it flies home on them, leaning into the flight; close by it runs, hops (Mochi) or rolls (Nova). With "reduce motion" set in the system, nothing moves.
+- **Session bot:** a small character in the corner of the editor area. Click it for what DataBrain knows about the tab in front: the tables its SQL reads or changes (with their row estimates, comments and knowledge notes), the tables you used lately and most on that connection, and your last error. It reads only this computer's history, explorer cache and knowledge index; its "Ask AI" questions (why the last run failed, explain these tables, summarize what I worked on) go to the assistant under the connection's AI settings. Off by default: turn it on in Settings → Editor → Session bot ("Hide the bot" in its card turns it off again).
 - **Diagnostics for a bug report** (Settings → Updates and logs → Show diagnostics): the version, system, connection types and the last week's warnings and errors, with secrets hidden, shown to read and then copy.
 - **Try DataBrain with sample data:** with no connections yet, the explorer offers "Try with sample data", which adds a small SQLite shop database (customers, orders, products) as the connection "Sample shop" and opens a query on it. Also on the explorer's right-click menu. The database adds about 0.2 MB to the download.
 - **Vim keys in the SQL editor** (Settings → Editor → Keys): normal, insert and visual modes in query tabs and notebook cells, with the mode and `:` commands shown under the editor. Off by default; its code (39 KB gzipped) loads only when turned on.
 
 ### Changed
 
-- Tauri updated from 2.11 to 2.13 (with its dialog, clipboard, opener and updater plugins). Building DataBrain from source now needs Rust 1.92 or newer (was 1.89).
+- Tauri updated from 2.11 to 2.13 (with its dialog, clipboard, opener and updater plugins). Building DataBrain from source now needs Rust 1.94 or newer (was 1.89): Tauri 2.13 needs 1.92 and its dialog plugin 1.94.
 
 ### Fixed
 

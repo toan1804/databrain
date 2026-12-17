@@ -3,9 +3,40 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useStore } from "../store";
 import { TabErrorBoundary } from "./TabErrorBoundary";
-import { MenuItem, Popover, SubMenu, Toasts, placePopover } from "./ui";
+import { MenuItem, Modal, Popover, SubMenu, Toasts, placePopover } from "./ui";
 
 afterEach(() => useStore.setState({ toasts: [] }));
+
+describe("Modal", () => {
+  it("Escape closes the dialog on top only, then the one under it", () => {
+    const outer = vi.fn();
+    const inner = vi.fn();
+    // Settings first, then a dialog opened from it (the order they open in the app).
+    const { rerender } = render(
+      <Modal title="Settings" onClose={outer}>
+        y
+      </Modal>,
+    );
+    rerender(
+      <Modal title="Settings" onClose={outer}>
+        <Modal title="Add Whiskers" onClose={inner}>
+          x
+        </Modal>
+      </Modal>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(outer).not.toHaveBeenCalled();
+    rerender(
+      <Modal title="Settings" onClose={outer}>
+        y
+      </Modal>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(outer).toHaveBeenCalledTimes(1);
+    expect(inner).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("Toasts", () => {
   it("shows errors as alerts and dismisses on click", async () => {
