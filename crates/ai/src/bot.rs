@@ -244,6 +244,8 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
                         text.push_str(&t);
                     }
                 }
+                // Billed as output, not part of the pack.
+                ChatEvent::Reasoning(t) => meter.text(&t),
                 ChatEvent::Usage { input, output } => meter.reported(input, output),
                 // The first reason given (a closing [DONE] may say "stop" after "length").
                 ChatEvent::Done { stop_reason } if stopped.is_none() && !stop_reason.is_empty() => stopped = Some(stop_reason),

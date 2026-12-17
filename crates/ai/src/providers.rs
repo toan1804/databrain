@@ -858,8 +858,12 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
             }
             if let Some(choice) = v["choices"].get(0) {
                 let d = &choice["delta"];
-                if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
-                    out.push(Ok(ChatEvent::TextDelta(t.to_string())));
+                let (said, reasoned) = openai_delta(d);
+                if !reasoned.is_empty() {
+                    out.push(Ok(ChatEvent::Reasoning(reasoned)));
+                }
+                if !said.is_empty() {
+                    out.push(Ok(ChatEvent::TextDelta(said)));
                 }
                 for tc in d["tool_calls"].as_array().cloned().unwrap_or_default() {
                     // Servers that leave `index` out: a new id is a new call
@@ -895,6 +899,48 @@ pub fn openai_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
     })
     .flatten()
     .boxed()
+}
+
+/// The answer's text and the reasoning in one streamed `delta`. Servers
+/// differ: the text is `content` as a string, or a list of parts (Mistral,
+/// Databricks) where only `text` parts are the answer and `thinking` or
+/// `reasoning` parts are reasoning; reasoning may also come on its own field
+/// (`reasoning_content`: DeepSeek, vLLM; `reasoning`: OpenRouter, Ollama;
+/// `reasoning_details`: OpenRouter). A part of a kind not known here is
+/// left out of the answer, which goes into the user's SQL.
+pub(crate) fn openai_delta(d: &Value) -> (String, String) {
+    fn texts(v: &Value, out: &mut String) {
+        match v {
+            Value::String(s) => out.push_str(s),
+            Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+            Value::Object(o) => {
+                for k in ["text", "thinking", "summary", "content"] {
+                    if let Some(x) = o.get(k) {
+                        texts(x, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut said, mut reasoned) = (String::new(), String::new());
+    match &d["content"] {
+        Value::String(s) => said.push_str(s),
+        Value::Array(parts) => {
+            for p in parts {
+                match p.as_str().map(|_| "text").or(p["type"].as_str()) {
+                    Some("text" | "output_text") => texts(p.get("text").unwrap_or(p), &mut said),
+                    Some("thinking" | "reasoning" | "reasoning_text" | "summary_text") => texts(p, &mut reasoned),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    for k in ["reasoning_content", "reasoning", "reasoning_details"] {
+        texts(&d[k], &mut reasoned);
+    }
+    (said, reasoned)
 }
 
 fn parse_call(id: String, name: String, args: &str) -> ToolCall {
@@ -1041,6 +1087,7 @@ pub fn anthropic_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>
                     let d = &v["delta"];
                     match d["type"].as_str() {
                         Some("text_delta") => out.push(Ok(ChatEvent::TextDelta(d["text"].as_str().unwrap_or("").into()))),
+                        Some("thinking_delta") => out.push(Ok(ChatEvent::Reasoning(d["thinking"].as_str().unwrap_or("").into()))),
                         Some("input_json_delta") => {
                             if let Some(b) = blocks.get_mut(&v["index"].as_u64().unwrap_or(0)) {
                                 b.2.push_str(d["partial_json"].as_str().unwrap_or(""));
@@ -1203,8 +1250,9 @@ pub fn gemini_stream(bytes: BoxStream<'static, reqwest::Result<bytes::Bytes>>) -
             }
             let mut out = Vec::new();
             for p in v.pointer("/candidates/0/content/parts").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
+                // A thought summary (`thought: true`) is reasoning, not the answer.
                 if let Some(t) = p["text"].as_str() {
-                    out.push(Ok(ChatEvent::TextDelta(t.into())));
+                    out.push(Ok(if p["thought"].as_bool() == Some(true) { ChatEvent::Reasoning(t.into()) } else { ChatEvent::TextDelta(t.into()) }));
                 }
                 if let Some(fc) = p.get("functionCall") {
                     out.push(Ok(ChatEvent::ToolCall(ToolCall {
@@ -2175,5 +2223,67 @@ mod tests {
         let _ = p.chat_stream(req).await.unwrap().collect::<Vec<_>>().await;
         let head = seen.lock()[0].to_ascii_lowercase();
         assert!(head.contains("x-api-key: sk-ant") && !head.contains("authorization:"), "{head}");
+    }
+
+    /// The answer's text and the reasoning, however a server streams them:
+    /// `content` as a string or as parts, reasoning on its own field or as
+    /// thinking parts. Only text parts are the answer.
+    #[test]
+    fn openai_deltas_tell_the_answer_from_the_reasoning() {
+        let d = |v: Value| openai_delta(&v);
+        let both = |a: &str, r: &str| (a.to_string(), r.to_string());
+        assert_eq!(d(json!({"content": "group by"})), both("group by", ""));
+        assert_eq!(d(json!({"content": null, "reasoning_content": "first, the"})), both("", "first, the"));
+        assert_eq!(d(json!({"reasoning": "hmm"})), both("", "hmm"));
+        assert_eq!(d(json!({"reasoning_details": [{"type": "reasoning.text", "text": "a"}, {"type": "reasoning.summary", "summary": "b"}]})), both("", "ab"));
+        // Mistral: thinking parts, then text parts.
+        assert_eq!(
+            d(json!({"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "plan"}]}, {"type": "text", "text": " from orders"}]})),
+            both(" from orders", "plan")
+        );
+        // Databricks (Claude with reasoning): reasoning parts with a summary.
+        assert_eq!(
+            d(json!({"content": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "why"}]}, {"type": "text", "text": "x"}]})),
+            both("x", "why")
+        );
+        // A part of an unknown kind isn't put into the SQL.
+        assert_eq!(d(json!({"content": [{"type": "image_url", "image_url": {"url": "u"}}, "plain"]})), both("plain", ""));
+        assert_eq!(d(json!({})), both("", ""));
+    }
+
+    /// Reasoning reaches the stream as `Reasoning`, from each adapter; the
+    /// answer's text stays `TextDelta`.
+    #[tokio::test]
+    async fn every_adapter_streams_reasoning_apart_from_the_answer() {
+        let kinds = |evs: Vec<Result<ChatEvent>>| -> Vec<String> {
+            evs.into_iter()
+                .filter_map(|e| match e.unwrap() {
+                    ChatEvent::TextDelta(t) => Some(format!("text:{t}")),
+                    ChatEvent::Reasoning(t) => Some(format!("reasoning:{t}")),
+                    _ => None,
+                })
+                .collect()
+        };
+        let openai = openai_stream(bytes_stream(vec![
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"sql\"}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ]))
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(kinds(openai), ["reasoning:think", "text:sql"]);
+        let anthropic = anthropic_stream(bytes_stream(vec![
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"sql\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ]))
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(kinds(anthropic), ["reasoning:think", "text:sql"]);
+        let gemini = gemini_stream(bytes_stream(vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true},{\"text\":\"sql\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ]))
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(kinds(gemini), ["reasoning:think", "text:sql"]);
     }
 }

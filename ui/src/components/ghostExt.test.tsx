@@ -124,4 +124,30 @@ describe("ghost text", () => {
     await answer(0, "\nselect 2");
     expect(ghostOf(v.state)?.text).toBe("\nselect 2");
   });
+
+  it("says when an asked-for suggestion comes back empty, and stays quiet when it wasn't asked for", async () => {
+    useStore.setState({ toasts: [] });
+    const v = editor("select id ");
+    type(v, "f");
+    await pause();
+    await answer(0, "");
+    expect(ghostOf(v.state)).toBeNull();
+    expect(useStore.getState().toasts).toHaveLength(0);
+    key(v, { key: "\\", altKey: true });
+    await vi.advanceTimersByTimeAsync(0);
+    await answer(1, "");
+    expect(useStore.getState().toasts.map((t) => t.message)).toEqual(["Inline completion: the model has nothing to add here"]);
+  });
+
+  it("shows why there is no suggestion when the backend says so (reasoning took every token)", async () => {
+    useStore.setState({ toasts: [] });
+    vi.spyOn(api, "aiGhost").mockRejectedValue({ kind: "provider", message: "o4-mini spent its 2048 output tokens before writing any SQL. Choose a faster model without reasoning for inline completion (Settings → Editor)." });
+    const v = editor("select id ");
+    type(v, "f");
+    await pause();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(useStore.getState().toasts.map((t) => t.message)).toEqual([
+      "Inline completion: o4-mini spent its 2048 output tokens before writing any SQL. Choose a faster model without reasoning for inline completion (Settings → Editor).",
+    ]);
+  });
 });

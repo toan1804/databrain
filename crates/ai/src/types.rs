@@ -68,6 +68,10 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatEvent {
     TextDelta(String),
+    /// The model's reasoning ("thinking") as the provider sends it: not part
+    /// of the answer. Reasoning counts toward the output tokens, so a short
+    /// limit can end a reply here, before any text.
+    Reasoning(String),
     /// A complete tool call (adapters assemble streamed argument deltas).
     ToolCall(ToolCall),
     Usage {

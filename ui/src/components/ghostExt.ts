@@ -153,6 +153,8 @@ function ghostPlugin(getConnId: () => string | null | undefined) {
           if (my !== this.seq || view.state.doc.toString() !== doc || view.state.selection.main.head !== pos) return;
           const text = fitGhost(raw, prefix, suffix);
           if (text) view.dispatch({ effects: setGhost.of({ pos, text }) });
+          // Asked for (Alt-\\): an empty answer is said, not left as nothing happening.
+          else if (explicit) useStore.getState().toast("Inline completion: the model has nothing to add here", "info");
         } catch (e) {
           const err = toError(e);
           if (err.kind === "cancelled" || my !== this.seq) return;

@@ -123,6 +123,8 @@ async fn ask_model(provider: &Arc<dyn crate::providers::LlmProvider>, chat: Chat
                     meter.text(&t);
                     text.push_str(&t);
                 }
+                // Billed as output, not part of the answer.
+                ChatEvent::Reasoning(t) => meter.text(&t),
                 ChatEvent::Usage { input, output } => meter.reported(input, output),
                 _ => {}
             }

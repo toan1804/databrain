@@ -3610,6 +3610,70 @@ async fn inline_completion_counts_its_tokens() {
     assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (120, 4));
 }
 
+/// A model that reasons first: its 160 output tokens go to reasoning (sent
+/// as `reasoning_content`) and the answer stops at the limit with no SQL.
+/// It is asked once more with room for its reasoning, the answer's text
+/// parts (not its thinking parts) are the suggestion, both calls count, and
+/// the next suggestion starts with the room.
+#[tokio::test]
+async fn inline_completion_gives_a_reasoning_model_room() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |body| {
+        if body["max_tokens"] == 160 {
+            sse(&[
+                json!({"choices": [{"delta": {"reasoning_content": "The user wants totals per country, so"}}]}),
+                json!({"choices": [{"delta": {}, "finish_reason": "length"}], "usage": {"prompt_tokens": 100, "completion_tokens": 160}}),
+            ])
+        } else {
+            sse(&[
+                json!({"choices": [{"delta": {"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "Group the sum."}]}]}}]}),
+                json!({"choices": [{"delta": {"content": [{"type": "text", "text": "group by country"}]}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 300}}),
+            ])
+        }
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let text = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap();
+    assert_eq!(text, "group by country");
+    let budgets = |r: &[Value]| r.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(budgets(&requests.lock()), [160, 2048]);
+    assert_eq!(f.ws.ai_token_totals(&f.provider, 0).unwrap(), (200, 460), "both calls are billed");
+    // Remembered: the next suggestion asks once, with the room.
+    requests.lock().clear();
+    databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap();
+    assert_eq!(budgets(&requests.lock()), [2048]);
+}
+
+/// A model known to reason (here o4-mini) gets the room from the first
+/// call; one that spends even that on reasoning says so instead of showing
+/// nothing.
+#[tokio::test]
+async fn inline_completion_says_when_reasoning_took_every_token() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let port = mock_server(requests.clone(), |_| {
+        sse(&[
+            json!({"choices": [{"delta": {"reasoning": "Let me think about the schema first."}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+        ])
+    })
+    .await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let req = databrain_ai::ghost::GhostRequest { model: Some("o4-mini".into()), exact_model: true, ..ghost_req(&f) };
+    let e = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &req, &Default::default()).await.unwrap_err();
+    assert!(e.to_string().contains("o4-mini spent its 2048 output tokens before writing any SQL"), "{e}");
+    let sent = requests.lock().clone();
+    assert_eq!(sent.len(), 1, "no second try: it had the room");
+    assert_eq!(sent[0]["max_completion_tokens"], 2048);
+    // An answer the provider stopped says so too; one with nothing to add stays empty.
+    let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| sse(&[json!({"choices": [{"delta": {}, "finish_reason": "content_filter"}]})])).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    let e = databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap_err();
+    assert!(e.to_string().contains("(content_filter)"), "{e}");
+    let port = mock_server(Arc::new(Mutex::new(Vec::new())), |_| sse(&[json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})])).await;
+    let f = fixture(port, AiPolicy::default()).await;
+    assert_eq!(databrain_ai::ghost::complete(&f.ws, f.secrets.clone(), &ghost_req(&f), &Default::default()).await.unwrap(), "");
+}
+
 /// Typing on cancels the call before the provider's report comes: what was
 /// sent and received so far is estimated and counted.
 #[tokio::test]
