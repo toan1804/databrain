@@ -48,8 +48,13 @@ export default defineConfig({
     projects: [
       // Pure logic: no DOM.
       { extends: true, test: { name: "unit", environment: "node", include: ["src/**/*.test.ts"] } },
-      // Components: rendered with Testing Library in jsdom.
-      { extends: true, test: { name: "dom", environment: "jsdom", include: ["src/**/*.test.tsx"], setupFiles: ["src/test/setup.ts"] } },
+      // Components: rendered with Testing Library in jsdom. The Windows CI runner is
+      // several times slower, and a file's first test also pays for loading its
+      // components (SessionBot's took 5.2 s there, 0.6 s on a Mac): 15 s, not 5.
+      {
+        extends: true,
+        test: { name: "dom", environment: "jsdom", include: ["src/**/*.test.tsx"], setupFiles: ["src/test/setup.ts"], testTimeout: 15_000 },
+      },
     ],
   },
 });
