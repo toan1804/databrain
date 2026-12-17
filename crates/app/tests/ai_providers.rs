@@ -1,5 +1,6 @@
 //! AI providers through the app's commands: saving one checks where its
-//! token would go, and a saved platform provider lists its models.
+//! token would go, and a saved platform provider (Databricks, Snowflake)
+//! lists its models.
 
 use std::sync::Arc;
 
@@ -68,6 +69,34 @@ fn saving_databricks_checks_the_workspace_before_the_token() {
     .unwrap();
     let key = st.secrets.get(&SecretRef::for_ai_provider(&saved.id)).unwrap().unwrap();
     assert_eq!(databrain_auth::ExposeSecret::expose_secret(&key), "dapi-secret");
+}
+
+/// The same for a Snowflake account: an account identifier is saved, a
+/// host that leaves Snowflake is refused with its token.
+#[test]
+fn saving_snowflake_checks_the_account_before_the_token() {
+    let st = state();
+    for bad in ["", "acct.snowflakecomputing.com@evil.com", "evil.com/acct", "http://myorg-myaccount.snowflakecomputing.com"] {
+        let e = ai_api::save_provider(&st, SaveProviderArgs { record: record("snowflake_cortex", bad), api_key: Some("pat-secret".into()) }).unwrap_err();
+        assert_eq!(e.kind, "config", "{bad}: {e:?}");
+    }
+    assert!(st.workspace.list_ai_providers().unwrap().is_empty(), "nothing saved");
+    let saved =
+        ai_api::save_provider(&st, SaveProviderArgs { record: record("snowflake_cortex", "myorg-myaccount"), api_key: Some("pat-secret".into()) }).unwrap();
+    assert!(st.secrets.get(&SecretRef::for_ai_provider(&saved.id)).unwrap().is_some());
+}
+
+/// A saved Snowflake provider lists the models its role may use, with the token.
+#[tokio::test]
+async fn a_snowflake_provider_lists_its_models() {
+    let (url, seen) = serve(r#"{"models":["mistral-large2","claude-sonnet-4-5"]}"#).await;
+    let st = state();
+    let saved = ai_api::save_provider(&st, SaveProviderArgs { record: record("snowflake_cortex", &url), api_key: Some("pat-secret".into()) }).unwrap();
+    let models: Vec<String> = ai_api::list_models(&st, &saved.id).await.unwrap().into_iter().map(|m| m.id).collect();
+    assert_eq!(models, ["claude-sonnet-4-5", "mistral-large2"]);
+    let req = seen.lock()[0].to_ascii_lowercase();
+    assert!(req.starts_with("get /api/v2/cortex/models "), "{req}");
+    assert!(req.contains("authorization: bearer pat-secret"), "{req}");
 }
 
 /// A saved Databricks provider lists the workspace's chat endpoints, asking
