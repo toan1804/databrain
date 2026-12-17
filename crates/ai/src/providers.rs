@@ -731,7 +731,7 @@ impl LlmProvider for OpenAi {
             None
         };
         let reasoning = openai_reasoning_model(bare.unwrap_or(&req.model));
-        if let Some(t) = req.temperature.filter(|_| !reasoning) {
+        if let Some(t) = req.temperature.filter(|_| !reasoning && takes_temperature(&req.model)) {
             body["temperature"] = json!(t);
         }
         // Snowflake has deprecated `max_tokens` for every model.
@@ -766,6 +766,31 @@ impl LlmProvider for OpenAi {
             other => other?,
         };
         Ok(with_headers(resp, openai_stream))
+    }
+}
+
+/// Whether `model` may be sent a temperature. Anthropic removed sampling
+/// parameters from Claude Opus 4.7 on (and refuses any but the default on
+/// Sonnet 5): a temperature there is a 400 for every request. A Claude
+/// model is told one only when its name says it is older than 4.7, under
+/// any provider's name for it (`claude-opus-4-7`, `anthropic/claude-opus-4.7`,
+/// `anthropic.claude-opus-4-7-v1:0`, `databricks-claude-…`,
+/// `system.ai.claude-…`, `claude-3-7-sonnet-20250219`). Other models take it.
+pub(crate) fn takes_temperature(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let Some(at) = m.find("claude") else { return true };
+    // The version: its first numbers of one or two digits (not a date, not `v1`).
+    let nums: Vec<u32> = m[at + "claude".len()..]
+        .split(['-', '.', '_', ':', '@'])
+        .filter(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|p| p.parse().ok())
+        .take(2)
+        .collect();
+    match nums[..] {
+        [major, minor] => (major, minor) < (4, 7),
+        [major] => (major, 0) < (4, 7),
+        // No version in the name (an alias): not sent, which every Claude model takes.
+        _ => false,
     }
 }
 
@@ -1053,7 +1078,7 @@ impl LlmProvider for Anthropic {
         if !req.tools.is_empty() {
             body["tools"] = req.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.parameters})).collect();
         }
-        if let Some(t) = req.temperature {
+        if let Some(t) = req.temperature.filter(|_| takes_temperature(&req.model)) {
             body["temperature"] = json!(t);
         }
         let resp = self.with_key(self.http.post(format!("{}/messages", self.base)), key).json(&body).send().await.map_err(net)?;
@@ -2371,6 +2396,68 @@ mod tests {
             let sent = seen.lock().clone();
             assert_eq!(sent_body(&sent[0])["generationConfig"]["thinkingConfig"], want, "{model}");
             assert!(sent_body(&sent[1])["generationConfig"].get("thinkingConfig").is_none(), "{model}");
+        }
+    }
+
+    /// Claude 4.7 and later refuse a temperature, under every provider's
+    /// name for them; older Claude models and other models still get it.
+    #[test]
+    fn claude_4_7_and_later_get_no_temperature() {
+        for m in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-opus-5-20261101",
+            "anthropic/claude-opus-4.7",
+            "anthropic.claude-opus-4-7-v1:0",
+            "databricks-claude-opus-4-7",
+            "system.ai.claude-sonnet-5",
+            "claude-latest",
+        ] {
+            assert!(!takes_temperature(m), "{m}");
+        }
+        for m in [
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-6",
+            "claude-opus-4-20250514",
+            "claude-haiku-4-5",
+            "claude-3-7-sonnet-20250219",
+            "anthropic/claude-sonnet-4.5",
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            "databricks-claude-sonnet-4-5",
+            "gpt-4.1",
+            "gemini-2.5-flash",
+            "llama3.1-70b",
+        ] {
+            assert!(takes_temperature(m), "{m}");
+        }
+    }
+
+    /// The request itself: no temperature for Claude Opus 4.7 from the
+    /// Anthropic adapter or an OpenAI-compatible one; Sonnet 4.5 keeps it.
+    #[tokio::test]
+    async fn claude_requests_leave_the_temperature_out_from_4_7() {
+        let body = |sent: &str| -> Value { serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap() };
+        let chat = |model: &str| ChatRequest {
+            model: model.into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![],
+            temperature: Some(0.2),
+            max_tokens: Some(100),
+            reasoning: ReasoningEffort::Default,
+        };
+        for kind in [ProviderKind::Anthropic, ProviderKind::Openrouter] {
+            let stream = if kind == ProviderKind::Anthropic { "data: {\"type\":\"message_stop\"}\n\n" } else { "data: [DONE]\n\n" };
+            let (url, seen) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", stream).await;
+            let p = build(kind, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("k".into())).unwrap();
+            let name = |m: &str| if kind == ProviderKind::Openrouter { format!("anthropic/{m}") } else { m.to_string() };
+            let _ = p.chat_stream(chat(&name("claude-opus-4-7"))).await.unwrap().collect::<Vec<_>>().await;
+            let _ = p.chat_stream(chat(&name("claude-sonnet-4-5"))).await.unwrap().collect::<Vec<_>>().await;
+            let sent = seen.lock().clone();
+            assert!(body(&sent[0]).get("temperature").is_none(), "{kind:?}: {}", body(&sent[0]));
+            assert!(body(&sent[1])["temperature"].as_f64().is_some_and(|t| (t - 0.2).abs() < 1e-6), "{kind:?}: {}", body(&sent[1]));
         }
     }
 }
