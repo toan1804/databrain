@@ -452,7 +452,7 @@ mod tests {
             (f(D::Int64), var(VarLenType::NVarchar, 100)),
             // A decimal carried as text: the INSERT writes it as a number.
             (
-                f(D::Utf8).with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), "numeric(12,2)".to_string())].into()),
+                f(D::Utf8).with_metadata([(databrain_connector_core::value::META_DB_TYPE.to_string(), "numeric(12,2)".to_string())]),
                 var(VarLenType::NVarchar, 100),
             ),
             // More digits than the column: the literal rounds.
