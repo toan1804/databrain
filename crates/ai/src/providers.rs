@@ -221,7 +221,10 @@ pub fn base_url(kind: ProviderKind, cfg: &ProviderConfig) -> Result<String> {
     let typed = cfg.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
     if kind == ProviderKind::Databricks {
         let w = typed.ok_or_else(|| AiError::Config("Databricks needs the workspace URL (e.g. https://dbc-1234abcd-5678.cloud.databricks.com)".into()))?;
-        return Ok(format!("{}/serving-endpoints", platform_origin(w, &["/serving-endpoints"], "the Databricks workspace URL")?));
+        let origin = platform_origin(w, &[DATABRICKS_SERVING, DATABRICKS_GATEWAY], "the Databricks workspace URL")?;
+        // Unity Gateway when its path is given, else the serving endpoints.
+        let gateway = w.trim_end_matches('/').to_ascii_lowercase().ends_with(DATABRICKS_GATEWAY);
+        return Ok(format!("{origin}{}", if gateway { DATABRICKS_GATEWAY } else { DATABRICKS_SERVING }));
     }
     if kind == ProviderKind::SnowflakeCortex {
         let a = typed.ok_or_else(|| AiError::Config("Snowflake Cortex needs the account identifier (e.g. myorg-myaccount)".into()))?;
@@ -234,6 +237,13 @@ pub fn base_url(kind: ProviderKind, cfg: &ProviderConfig) -> Result<String> {
     Ok(base)
 }
 
+/// Databricks' model serving endpoints (`databricks-claude-…`, named by endpoint).
+const DATABRICKS_SERVING: &str = "/serving-endpoints";
+/// Databricks' Unity Gateway (model services named `catalog.schema.service`,
+/// such as `system.ai.claude-sonnet-4-5`), for workspaces that govern model
+/// access there instead of on serving endpoints.
+const DATABRICKS_GATEWAY: &str = "/ai-gateway/mlflow/v1";
+
 /// `https://<host>` of a platform's address as typed: a host or URL, with
 /// one of `paths` the platform's own examples add (pasted from them).
 /// The host must be a host name (see [`databrain_auth::host::checked_host`]):
@@ -243,7 +253,8 @@ fn platform_origin(typed: &str, paths: &[&str], what: &str) -> Result<String> {
     let t = typed.trim();
     let plain = t.strip_prefix("http://");
     let rest = plain.or_else(|| t.strip_prefix("https://")).unwrap_or(t).trim_end_matches('/');
-    let rest = paths.iter().find_map(|p| rest.strip_suffix(p)).unwrap_or(rest);
+    let lower = rest.to_ascii_lowercase();
+    let rest = paths.iter().find(|p| lower.ends_with(&p.to_ascii_lowercase())).map_or(rest, |p| &rest[..rest.len() - p.len()]);
     let host = databrain_auth::host::checked_host(rest).map_err(|e| AiError::Config(format!("{what}: {e}")))?.to_ascii_lowercase();
     let name = host.rsplit_once(':').map_or(host.as_str(), |(n, _)| n);
     if plain.is_some() {
@@ -297,8 +308,29 @@ pub fn build(kind: ProviderKind, cfg: &ProviderConfig, key: KeySource) -> Result
             azure_api_version: (kind == ProviderKind::AzureOpenai).then(|| cfg.api_version.clone().unwrap_or_else(|| "2024-10-21".into())),
             azure_bearer: cfg.auth == ProviderAuth::AzureCli,
             headers: cfg.extra_headers.clone(),
+            model_schemas: gateway_schemas(cfg),
         }),
     })
+}
+
+/// The Unity Catalog schemas whose model services a Databricks gateway
+/// provider lists: Databricks' own (`system.ai`), and those of the models
+/// set on the provider (`main.ai.support_bot` → `main.ai`), as the API lists
+/// one schema at a time.
+fn gateway_schemas(cfg: &ProviderConfig) -> Vec<String> {
+    let mut out = vec!["system.ai".to_string()];
+    for m in [&cfg.default_model, &cfg.fast_model].into_iter().flatten() {
+        let parts: Vec<&str> = m.trim().split('.').collect();
+        if let [catalog, schema, service] = parts[..]
+            && ![catalog, schema, service].iter().any(|p| p.is_empty())
+        {
+            let s = format!("{catalog}.{schema}").to_ascii_lowercase();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ OpenAI-compatible
@@ -311,6 +343,8 @@ pub struct OpenAi {
     azure_api_version: Option<String>,
     azure_bearer: bool,
     headers: BTreeMap<String, String>,
+    /// Databricks through Unity Gateway: the schemas to list models from.
+    model_schemas: Vec<String>,
 }
 
 impl OpenAi {
@@ -343,10 +377,62 @@ impl OpenAi {
     /// name is the model). No `/models` there; embedding and completion
     /// endpoints can't hold a conversation.
     async fn databricks_models(&self) -> Result<Vec<ModelInfo>> {
-        let origin = self.base.strip_suffix("/serving-endpoints").unwrap_or(&self.base);
+        if let Some(origin) = self.base.strip_suffix(DATABRICKS_GATEWAY) {
+            return self.gateway_models(origin).await;
+        }
+        let origin = self.base.strip_suffix(DATABRICKS_SERVING).unwrap_or(&self.base);
         let url = format!("{origin}/api/2.0/serving-endpoints");
         let v: Value = check(self.req_url(reqwest::Method::GET, url).await?.send().await.map_err(net)?, "databricks").await?.json().await.map_err(net)?;
         Ok(databricks_chat_endpoints(&v))
+    }
+
+    /// Unity Gateway: the chat model services of each schema in
+    /// `model_schemas` the token may use (`GET /api/2.1/unity-catalog/
+    /// model-services`, page by page). A schema it can't read is skipped;
+    /// when none can be read, the first error is the answer.
+    async fn gateway_models(&self, origin: &str) -> Result<Vec<ModelInfo>> {
+        let mut out = Vec::new();
+        let mut first_error = None;
+        for schema in &self.model_schemas {
+            match self.gateway_schema_models(origin, schema).await {
+                Ok(m) => out.extend(m),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if out.is_empty()
+            && let Some(e) = first_error
+        {
+            return Err(e);
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
+    async fn gateway_schema_models(&self, origin: &str, schema: &str) -> Result<Vec<ModelInfo>> {
+        /// Enough for any schema (200 a page); a server that keeps sending
+        /// a next page doesn't keep the list loading.
+        const MAX_PAGES: usize = 20;
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut q = vec![("parent", format!("schemas/{schema}")), ("page_size", "200".to_string())];
+            if let Some(t) = &token {
+                q.push(("page_token", t.clone()));
+            }
+            let url =
+                reqwest::Url::parse_with_params(&format!("{origin}/api/2.1/unity-catalog/model-services"), &q).map_err(|e| AiError::Config(e.to_string()))?;
+            let v: Value =
+                check(self.req_url(reqwest::Method::GET, url.to_string()).await?.send().await.map_err(net)?, "databricks").await?.json().await.map_err(net)?;
+            out.extend(gateway_chat_services(&v));
+            token = v["next_page_token"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+            if token.is_none() {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Snowflake: the models the session's role may use
@@ -410,6 +496,24 @@ pub(crate) fn snowflake_models(v: &Value) -> Vec<ModelInfo> {
 pub(crate) fn snowflake_calls_tools(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m.starts_with("claude-") || m.starts_with("openai-")
+}
+
+/// The chat model services of a `GET /api/2.1/unity-catalog/model-services`
+/// page, by their three-part name (`model-services/system.ai.x` → `system.ai.x`).
+/// A service that says which APIs it takes is kept only with the chat one.
+pub(crate) fn gateway_chat_services(v: &Value) -> Vec<ModelInfo> {
+    v["model_services"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|s| s["supported_api_types"].as_array().is_none_or(|t| t.iter().filter_map(Value::as_str).any(|t| t.ends_with("/chat/completions"))))
+                .filter_map(|s| {
+                    let name = s["name"].as_str()?;
+                    Some(ModelInfo { id: name.strip_prefix("model-services/").unwrap_or(name).to_string(), name: None })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Tool parameters for a gateway that validates JSON Schema strictly
@@ -583,9 +687,11 @@ impl LlmProvider for OpenAi {
                 .collect();
         }
         // Reasoning models refuse `temperature` and `max_tokens` (Databricks
-        // names its endpoints `databricks-gpt-5…`, Snowflake `openai-gpt-5…`).
+        // names its endpoints `databricks-gpt-5…` and its gateway's models
+        // `system.ai.gpt-5…`, Snowflake `openai-gpt-5…`).
         let bare = if databricks {
-            req.model.strip_prefix("databricks-")
+            let last = req.model.rsplit('.').next().unwrap_or(&req.model);
+            Some(last.strip_prefix("databricks-").unwrap_or(last))
         } else if snowflake {
             req.model.strip_prefix("openai-")
         } else {
@@ -605,6 +711,13 @@ impl LlmProvider for OpenAi {
             Err(AiError::Provider(m)) if snowflake && !req.tools.is_empty() && !snowflake_calls_tools(&req.model) => {
                 return Err(AiError::Provider(format!(
                     "{m}. On Snowflake only the Claude and OpenAI models (claude-…, openai-…) can call tools, which the assistant needs: pick one of them as the model."
+                )));
+            }
+            // Unity Gateway governs each model service: say what's missing.
+            Err(AiError::Auth(m)) if databricks && self.base.ends_with(DATABRICKS_GATEWAY) && m.contains("403") => {
+                return Err(AiError::Auth(format!(
+                    "{m}. Through Unity Gateway the token's user needs EXECUTE on the model service {} (and USE CATALOG and USE SCHEMA on its catalog and schema); ask the workspace admin.",
+                    req.model
                 )));
             }
             other => other?,
@@ -1318,6 +1431,11 @@ mod tests {
     /// A local server answering every request with `head` (status line and
     /// headers) and `body`; the requests it got, as text.
     async fn http_mock(head: &'static str, body: &'static str) -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
+        http_mock_seq(head, vec![body]).await
+    }
+
+    /// [`http_mock`] answering each request with the next body (the last one again after that).
+    async fn http_mock_seq(head: &'static str, bodies: Vec<&'static str>) -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -1341,7 +1459,11 @@ mod tests {
                         break;
                     }
                 }
-                got.lock().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = {
+                    let mut g = got.lock();
+                    g.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    bodies[(g.len() - 1).min(bodies.len() - 1)]
+                };
                 let resp = format!("{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
             }
@@ -1542,6 +1664,9 @@ mod tests {
             (" https://ADB-1.azuredatabricks.net/ ", "https://adb-1.azuredatabricks.net/serving-endpoints"),
             ("https://dbc-1.cloud.databricks.com/serving-endpoints/", "https://dbc-1.cloud.databricks.com/serving-endpoints"),
             ("http://127.0.0.1:8080", "http://127.0.0.1:8080/serving-endpoints"),
+            // Unity Gateway, when its path is given.
+            ("https://dbc-1.cloud.databricks.com/ai-gateway/mlflow/v1", "https://dbc-1.cloud.databricks.com/ai-gateway/mlflow/v1"),
+            ("dbc-1.cloud.databricks.com/AI-Gateway/mlflow/v1/", "https://dbc-1.cloud.databricks.com/ai-gateway/mlflow/v1"),
         ] {
             assert_eq!(base(typed).unwrap(), want, "{typed}");
         }
@@ -1553,6 +1678,8 @@ mod tests {
             "evil.com#dbc-1.cloud.databricks.com",
             "dbc-1.cloud.databricks.com?x",
             "https://dbc-1.cloud.databricks.com/api/2.0",
+            "https://dbc-1.cloud.databricks.com/ai-gateway",
+            "evil.com/x/ai-gateway/mlflow/v1",
             "http://dbc-1.cloud.databricks.com",
         ] {
             assert!(matches!(base(typed), Err(AiError::Config(_))), "{typed}");
@@ -1802,5 +1929,99 @@ mod tests {
         assert!(!e.contains("only the Claude"), "{e}");
         let e = p.chat_stream(chat("claude-sonnet-4-5", vec![tool])).await.err().unwrap().to_string();
         assert!(!e.contains("only the Claude"), "{e}");
+    }
+
+    /// Through Unity Gateway: the chat model services of `system.ai` and of
+    /// the provider's own models' schemas, page by page, by their
+    /// three-part names; embedding services are left out.
+    #[tokio::test]
+    async fn databricks_gateway_lists_model_services() {
+        let (url, seen) = http_mock_seq(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+            vec![
+                r#"{"model_services":[
+                    {"name":"model-services/system.ai.claude-sonnet-4-5","supported_api_types":["mlflow/v1/chat/completions","anthropic/v1/messages"]},
+                    {"name":"model-services/system.ai.gte-large-en","supported_api_types":["mlflow/v1/embeddings"]}
+                ],"next_page_token":"p/2=="}"#,
+                r#"{"model_services":[{"name":"model-services/system.ai.gpt-5-6-sol","supported_api_types":["openai/v1/chat/completions"]}]}"#,
+                r#"{"model_services":[{"name":"model-services/main.ai.support_bot"}]}"#,
+            ],
+        )
+        .await;
+        let cfg = ProviderConfig {
+            base_url: Some(format!("{url}/ai-gateway/mlflow/v1")),
+            default_model: Some("main.ai.support_bot".into()),
+            fast_model: Some("system.ai.claude-haiku-4-5".into()),
+            ..Default::default()
+        };
+        let p = build(ProviderKind::Databricks, &cfg, KeySource::Inline("dapi-secret".into())).unwrap();
+        let ids: Vec<String> = p.list_models().await.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["main.ai.support_bot", "system.ai.claude-sonnet-4-5", "system.ai.gpt-5-6-sol"]);
+        let asked: Vec<String> = seen.lock().iter().map(|r| r.lines().next().unwrap().to_string()).collect();
+        assert_eq!(
+            asked,
+            [
+                "GET /api/2.1/unity-catalog/model-services?parent=schemas%2Fsystem.ai&page_size=200 HTTP/1.1",
+                "GET /api/2.1/unity-catalog/model-services?parent=schemas%2Fsystem.ai&page_size=200&page_token=p%2F2%3D%3D HTTP/1.1",
+                "GET /api/2.1/unity-catalog/model-services?parent=schemas%2Fmain.ai&page_size=200 HTTP/1.1",
+            ]
+        );
+        assert!(seen.lock()[0].to_ascii_lowercase().contains("authorization: bearer dapi-secret"));
+        // Only system.ai when the provider names no model of another schema.
+        assert_eq!(gateway_schemas(&ProviderConfig { default_model: Some("databricks-claude-sonnet-4-5".into()), ..Default::default() }), ["system.ai"]);
+        assert_eq!(
+            gateway_schemas(&ProviderConfig { default_model: Some("Main.AI.bot".into()), fast_model: Some("main.ai.other".into()), ..Default::default() }),
+            ["system.ai", "main.ai"]
+        );
+    }
+
+    /// Through Unity Gateway, chat goes to its Chat Completions API with the
+    /// model service's name (GPT-5 there is a reasoning model too), and a
+    /// 403 says the user needs EXECUTE on that model service.
+    #[tokio::test]
+    async fn databricks_gateway_chat_and_its_refusal() {
+        let (url, seen) = http_mock(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        let cfg = ProviderConfig { base_url: Some(format!("{url}/ai-gateway/mlflow/v1")), ..Default::default() };
+        let p = build(ProviderKind::Databricks, &cfg, KeySource::Inline("dapi".into())).unwrap();
+        let chat = |model: &str| ChatRequest {
+            model: model.into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![],
+            temperature: Some(0.3),
+            max_tokens: Some(100),
+        };
+        let _ = p.chat_stream(chat("system.ai.gpt-5-6-sol")).await.unwrap().collect::<Vec<_>>().await;
+        let sent = seen.lock()[0].clone();
+        assert!(sent.starts_with("POST /ai-gateway/mlflow/v1/chat/completions HTTP/1.1"), "{sent}");
+        let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body["model"], "system.ai.gpt-5-6-sol");
+        assert_eq!(body["max_completion_tokens"], 100);
+        assert!(body.get("temperature").is_none() && body.get("stream_options").is_none(), "{body}");
+
+        let (url, _) = http_mock(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json",
+            r#"{"error_code":"PERMISSION_DENIED","message":"User does not have EXECUTE"}"#,
+        )
+        .await;
+        let gw = build(
+            ProviderKind::Databricks,
+            &ProviderConfig { base_url: Some(format!("{url}/ai-gateway/mlflow/v1")), ..Default::default() },
+            KeySource::Inline("dapi".into()),
+        )
+        .unwrap();
+        let e = gw.chat_stream(chat("main.ai.support_bot")).await.err().unwrap();
+        assert!(
+            matches!(&e, AiError::Auth(m) if m.contains("User does not have EXECUTE") && m.contains("EXECUTE on the model service main.ai.support_bot")),
+            "{e}"
+        );
+        // Serving endpoints keep Databricks' message as it is.
+        let se = build(ProviderKind::Databricks, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("dapi".into())).unwrap();
+        let e = se.chat_stream(chat("databricks-claude-sonnet-4-5")).await.err().unwrap().to_string();
+        assert!(!e.contains("model service"), "{e}");
     }
 }
