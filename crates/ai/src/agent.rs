@@ -421,11 +421,15 @@ pub fn repair_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
 
 /// The error shown when the model's reply has no text and no tool calls,
 /// saying why it stopped when the provider said so.
-fn empty_reply_error(stop_reason: Option<&str>) -> AiError {
+fn empty_reply_error(stop_reason: Option<&str>, reasoned: bool) -> AiError {
     let r = stop_reason.map(str::trim).filter(|r| !r.is_empty());
     let msg = match r.map(str::to_ascii_lowercase).as_deref() {
         Some("safety" | "refusal" | "content_filter" | "recitation" | "blocklist" | "prohibited_content" | "spii" | "image_safety" | "language") => {
             format!("The model sent no answer: the provider stopped the reply ({}). Rephrase the question and try again.", r.unwrap_or_default())
+        }
+        Some("max_tokens" | "length") if reasoned => {
+            "The model spent its output tokens on reasoning before answering. Raise the provider's max output tokens, or choose a model that reasons less."
+                .to_string()
         }
         Some("max_tokens" | "length") => {
             "The model ran out of output tokens before answering. Raise the provider's max output tokens or ask for less.".to_string()
@@ -895,6 +899,7 @@ impl Agent {
                 tools: tools.clone(),
                 temperature: Some(0.2),
                 max_tokens: cfg.max_output_tokens,
+                reasoning: ReasoningEffort::Default,
             };
             let stream = tokio::select! {
                 s = provider.chat_stream(chat) => s,
@@ -910,6 +915,7 @@ impl Agent {
             step.headers();
             let mut text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
+            let mut reasoned = false;
             let mut usage = (None, None);
             // The first reason given is the specific one (the stream's own end follows).
             let mut stop_reason: Option<String> = None;
@@ -932,6 +938,12 @@ impl Agent {
                         step.chars_received += t.len();
                         text.push_str(&t);
                         sink.emit(AgentEvent::TextDelta { session_id: sid.clone(), run_id: run_id.clone(), text: t });
+                    }
+                    // Not shown or kept: it isn't the answer. It says why a
+                    // reply cut off at the output limit has no text.
+                    ChatEvent::Reasoning(_) => {
+                        step.first();
+                        reasoned = true;
                     }
                     ChatEvent::ToolCall(c) => {
                         step.first();
@@ -961,7 +973,7 @@ impl Agent {
                     sink.emit(AgentEvent::Finished { session_id: sid.clone(), run_id: run_id.clone(), text: final_text.clone() });
                     return Ok(final_text);
                 }
-                return Err(empty_reply_error(stop_reason.as_deref()));
+                return Err(empty_reply_error(stop_reason.as_deref(), reasoned));
             }
             let mid = ws.add_ai_message(&sid, "assistant", &serde_json::to_value(&assistant).unwrap_or_default(), usage)?;
             record(&step, "ok", stop_reason.as_deref(), None, Some(mid));
@@ -1165,7 +1177,7 @@ mod tests {
 
     #[test]
     fn empty_replies_say_why() {
-        let msg = |r: Option<&str>| empty_reply_error(r).to_string();
+        let msg = |r: Option<&str>| empty_reply_error(r, false).to_string();
         assert!(msg(Some("safety")).contains("provider stopped the reply (safety)"), "{}", msg(Some("safety")));
         assert!(msg(Some("refusal")).contains("(refusal)"));
         assert!(msg(Some("content_filter")).contains("(content_filter)"));
@@ -1173,7 +1185,10 @@ mod tests {
         assert!(msg(Some("length")).contains("ran out of output tokens"));
         assert_eq!(msg(Some("stop")), msg(None));
         assert!(msg(Some("malformed_function_call")).contains("(stopped: malformed_function_call)"));
-        assert!(matches!(empty_reply_error(None), AiError::Provider(_)));
+        assert!(matches!(empty_reply_error(None, false), AiError::Provider(_)));
+        // Cut off while reasoning: says so (a stop that isn't the limit doesn't).
+        assert!(empty_reply_error(Some("length"), true).to_string().contains("spent its output tokens on reasoning"));
+        assert_eq!(empty_reply_error(Some("stop"), true).to_string(), msg(None));
         assert!(empty_reply_is_normal(None) && empty_reply_is_normal(Some("end_turn")) && empty_reply_is_normal(Some("STOP")));
         assert!(!empty_reply_is_normal(Some("safety")) && !empty_reply_is_normal(Some("max_tokens")));
     }

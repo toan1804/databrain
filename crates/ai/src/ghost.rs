@@ -41,6 +41,130 @@ pub struct GhostRequest {
 const MAX_PREFIX: usize = 4_000;
 const MAX_SUFFIX: usize = 1_500;
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Output tokens for a suggestion (at most 6 lines of SQL).
+const MAX_TOKENS: u32 = 160;
+/// For a model that reasons before it answers: its reasoning counts toward
+/// the output tokens, and 160 can go to reasoning alone.
+const REASONING_MAX_TOKENS: u32 = 2_048;
+
+/// Models seen to reason first (`provider id` + `model`): a 160-token answer
+/// ended at the limit with no text. They get the reasoning budget from then
+/// on, without the wasted first call.
+static REASONERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::BTreeSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Models known to reason before answering (OpenAI's o-series and GPT-5,
+/// also as Databricks' or Snowflake's names; Gemini 2.5 and later; DeepSeek
+/// R1, QwQ, Qwen3, Magistral, `…thinking…`).
+fn reasons_first(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let m = m.strip_prefix("system.ai.").unwrap_or(&m);
+    let m = m.strip_prefix("databricks-").or_else(|| m.strip_prefix("openai-")).unwrap_or(m);
+    crate::providers::openai_reasoning_model(m)
+        || m.starts_with("gemini-2.5")
+        || m.starts_with("gemini-3")
+        || ["reasoner", "-r1", "qwq", "qwen3", "magistral", "thinking"].iter().any(|k| m.contains(k))
+}
+
+fn at_limit(stop: Option<&str>) -> bool {
+    matches!(stop.map(str::to_ascii_lowercase).as_deref(), Some("length" | "max_tokens"))
+}
+
+/// Providers that refused to be told how much to reason (`provider id` +
+/// `model`: a 400 for the effort it doesn't know): asked without it.
+static NO_EFFORT: std::sync::LazyLock<parking_lot::Mutex<std::collections::BTreeSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The least reasoning, unless this provider and model refused to be told.
+fn least_effort(seen: &str) -> ReasoningEffort {
+    if NO_EFFORT.lock().contains(seen) { ReasoningEffort::Default } else { ReasoningEffort::Least }
+}
+
+/// One call, with its own meter. A server that refuses the reasoning effort
+/// (400: the field or its value unknown to it) is asked again without it,
+/// and isn't told again.
+async fn ask(
+    provider: &dyn crate::providers::LlmProvider,
+    chat: &ChatRequest,
+    meters: &parking_lot::Mutex<Vec<crate::meter::Meter>>,
+    seen: &str,
+) -> Result<Answer> {
+    let meter = || {
+        let m = crate::meter::Meter::default();
+        meters.lock().push(m.clone());
+        m
+    };
+    match read_answer(provider, chat, &meter()).await {
+        Err(AiError::Provider(m)) if chat.reasoning == ReasoningEffort::Least && m.contains("(400") => {
+            tracing::info!(model = %chat.model, "inline completion: the provider refused the reasoning effort ({}); asking without it", crate::trace::scrub_keys(&m));
+            NO_EFFORT.lock().insert(seen.to_string());
+            read_answer(provider, &ChatRequest { reasoning: ReasoningEffort::Default, ..chat.clone() }, &meter()).await
+        }
+        other => other,
+    }
+}
+
+/// What one call gave: the text, the first stop reason, whether the model reasoned.
+#[derive(Debug, Default)]
+struct Answer {
+    text: String,
+    stop: Option<String>,
+    reasoned: bool,
+}
+
+/// Read one suggestion's stream to its end.
+async fn read_answer(provider: &dyn crate::providers::LlmProvider, chat: &ChatRequest, meter: &crate::meter::Meter) -> Result<Answer> {
+    let mut stream = provider.chat_stream(chat.clone()).await?;
+    meter.sent(chat);
+    let mut a = Answer::default();
+    // Providers report usage after Done: read to the end.
+    while let Some(ev) = stream.next().await {
+        // An error the provider sends ends the call: what it reported
+        // counts, no estimate. A broken connection keeps the estimate.
+        let ev = ev.inspect_err(|e| {
+            if !matches!(e, AiError::Network(_)) {
+                meter.finished()
+            }
+        })?;
+        match ev {
+            ChatEvent::TextDelta(t) => {
+                meter.text(&t);
+                if a.text.len() <= 2_000 {
+                    a.text.push_str(&t);
+                }
+            }
+            // Billed as output, never inserted.
+            ChatEvent::Reasoning(t) => {
+                meter.text(&t);
+                a.reasoned = true;
+            }
+            ChatEvent::Usage { input, output } => meter.reported(input, output),
+            ChatEvent::Report(r) if r.reasoning_tokens.is_some_and(|n| n > 0) => a.reasoned = true,
+            // The first reason given (a closing [DONE] may say "stop" after "length").
+            ChatEvent::Done { stop_reason } if a.stop.is_none() && !stop_reason.is_empty() => a.stop = Some(stop_reason),
+            _ => {}
+        }
+    }
+    meter.finished();
+    Ok(a)
+}
+
+/// No suggestion, and why, when the model gave none for a reason the user
+/// can act on (it spent its output on reasoning; the provider stopped it).
+fn no_answer(a: &Answer, model: &str, budget: u32) -> Option<AiError> {
+    if !a.text.trim().is_empty() {
+        return None;
+    }
+    let stop = a.stop.as_deref().map(str::to_ascii_lowercase);
+    match stop.as_deref() {
+        Some("length" | "max_tokens") => Some(AiError::Provider(format!(
+            "{model} {} its {budget} output tokens before writing any SQL. Choose a faster model without reasoning for inline completion (Settings → Editor).",
+            if a.reasoned { "spent" } else { "used up" }
+        ))),
+        Some(r @ ("content_filter" | "safety" | "refusal" | "recitation" | "blocklist" | "prohibited_content")) => {
+            Some(AiError::Provider(format!("the provider stopped {model}'s answer ({r})")))
+        }
+        _ => None,
+    }
+}
 
 fn tail(s: &str, n: usize) -> &str {
     if s.len() <= n {
@@ -135,43 +259,60 @@ pub async fn complete(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &Ghost
     );
     let user =
         format!("{}SQL (cursor at <CURSOR>):\n{prefix}<CURSOR>{suffix}", if schema.is_empty() { String::new() } else { format!("Schema:\n{schema}\n\n") });
-    let chat = ChatRequest { model, system, messages: vec![Message::user(user)], tools: vec![], temperature: Some(0.0), max_tokens: Some(160) };
+    let seen = format!("{}\n{model}", rec.id);
+    let reasoner = reasons_first(&model) || REASONERS.lock().contains(&seen);
+    let first = if reasoner { REASONING_MAX_TOKENS } else { MAX_TOKENS };
+    let chat = ChatRequest {
+        model,
+        system,
+        messages: vec![Message::user(user)],
+        tools: vec![],
+        temperature: Some(0.0),
+        max_tokens: Some(first),
+        reasoning: if reasoner { least_effort(&seen) } else { ReasoningEffort::Default },
+    };
 
-    // Tokens counted in the provider's usage: as reported, or estimated
-    // when typing cancels the call before the report comes.
-    let meter = crate::meter::Meter::default();
+    // Tokens counted in the provider's usage, per call: as reported, or
+    // estimated when typing cancels the call before the report comes.
+    let meters = parking_lot::Mutex::new(Vec::<crate::meter::Meter>::new());
     let run = async {
-        let mut stream = provider.chat_stream(chat.clone()).await?;
-        meter.sent(&chat);
-        let mut text = String::new();
-        // Providers report usage after Done: read to the end.
-        while let Some(ev) = stream.next().await {
-            // An error the provider sends ends the call: what it reported
-            // counts, no estimate. A broken connection keeps the estimate.
-            let ev = ev.inspect_err(|e| {
-                if !matches!(e, AiError::Network(_)) {
-                    meter.finished()
-                }
-            })?;
-            match ev {
-                ChatEvent::TextDelta(t) => {
-                    meter.text(&t);
-                    if text.len() <= 2_000 {
-                        text.push_str(&t);
-                    }
-                }
-                ChatEvent::Usage { input, output } => meter.reported(input, output),
-                _ => {}
-            }
+        let mut a = ask(provider.as_ref(), &chat, &meters, &seen).await?;
+        let mut budget = first;
+        // Cut off before any text: a model that reasons first. Once more,
+        // reasoning as little as it may, with room for that, and
+        // remembered for the next time.
+        if a.text.trim().is_empty() && at_limit(a.stop.as_deref()) && first < REASONING_MAX_TOKENS {
+            tracing::info!(model = %chat.model, "inline completion: no text within {first} output tokens (a model that reasons first); asking again with {REASONING_MAX_TOKENS}");
+            REASONERS.lock().insert(seen.clone());
+            budget = REASONING_MAX_TOKENS;
+            let again = ChatRequest { max_tokens: Some(budget), reasoning: least_effort(&seen), ..chat.clone() };
+            a = ask(provider.as_ref(), &again, &meters, &seen).await?;
         }
-        meter.finished();
-        Ok::<_, AiError>(text)
+        match no_answer(&a, &chat.model, budget) {
+            Some(e) => Err(e),
+            None => Ok(a.text),
+        }
     };
     let r = tokio::select! {
         r = tokio::time::timeout(TIMEOUT, run) => r.map_err(|_| AiError::Network("the model took too long".into())).and_then(|r| r),
         _ = cancel.cancelled() => Err(AiError::Cancelled),
     };
-    let (i, o) = meter.tokens();
+    // A failed model call goes to the log (Settings → Updates and logs), as
+    // the editor only toasts it once: the provider, the model and the
+    // provider's message (keys scrubbed), not the SQL.
+    match &r {
+        Err(e @ (AiError::Provider(_) | AiError::Auth(_) | AiError::Network(_) | AiError::Internal(_))) => tracing::warn!(
+            provider = %rec.name,
+            kind = %rec.kind,
+            model = %chat.model,
+            max_tokens = chat.max_tokens.unwrap_or_default(),
+            "inline completion failed: {}",
+            crate::trace::scrub_keys(&e.to_string())
+        ),
+        Err(AiError::Cancelled) | Ok(_) => {}
+        Err(e) => tracing::debug!(provider = %rec.name, model = %chat.model, "inline completion not asked: {e}"),
+    }
+    let (i, o) = meters.lock().iter().map(|m| m.tokens()).fold((0u32, 0u32), |(i, o), (a, b)| (i.saturating_add(a), o.saturating_add(b)));
     if let Err(e) = ws.record_ai_usage(&rec.id, "inline", i, o) {
         tracing::warn!("couldn't record AI usage: {e}");
     }
@@ -189,6 +330,29 @@ mod tests {
         assert_eq!(pick_model(None, true, Some("gpt-mini"), Some("gpt-x")).as_deref(), Some("gpt-mini"));
         assert_eq!(pick_model(Some(" "), true, None, Some("gpt-x")).as_deref(), Some("gpt-x"));
         assert_eq!(pick_model(None, false, None, None), None);
+    }
+
+    #[test]
+    fn knows_models_that_reason_first() {
+        for m in [
+            "o4-mini",
+            "gpt-5-mini",
+            "openai/gpt-5",
+            "databricks-gpt-5",
+            "system.ai.gpt-5-6-sol",
+            "openai-gpt-5",
+            "gemini-2.5-flash",
+            "deepseek-reasoner",
+            "deepseek-r1:7b",
+            "qwen3:8b",
+            "magistral-small",
+            "claude-3-7-sonnet-thinking",
+        ] {
+            assert!(reasons_first(m), "{m}");
+        }
+        for m in ["gpt-4.1-mini", "claude-haiku-4-5", "qwen2.5-coder:7b", "gemini-2.0-flash", "databricks-claude-sonnet-4-5", "llama3.1-70b"] {
+            assert!(!reasons_first(m), "{m}");
+        }
     }
 
     #[test]

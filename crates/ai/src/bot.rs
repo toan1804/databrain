@@ -224,6 +224,7 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
         temperature: Some(0.7),
         // Within what the provider is set to send back (Anthropic's default is 8,192).
         max_tokens: Some(cfg.max_output_tokens.map_or(MAX_TOKENS, |m| m.min(MAX_TOKENS))),
+        reasoning: ReasoningEffort::Default,
     };
 
     let run = async {
@@ -244,6 +245,8 @@ pub async fn make(ws: &Workspace, secrets: Arc<dyn SecretStore>, req: &BotReques
                         text.push_str(&t);
                     }
                 }
+                // Billed as output, not part of the pack.
+                ChatEvent::Reasoning(t) => meter.text(&t),
                 ChatEvent::Usage { input, output } => meter.reported(input, output),
                 // The first reason given (a closing [DONE] may say "stop" after "length").
                 ChatEvent::Done { stop_reason } if stopped.is_none() && !stop_reason.is_empty() => stopped = Some(stop_reason),

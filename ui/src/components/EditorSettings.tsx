@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useAi } from "../aiStore";
-import { inlineCapable } from "../lib/inlineAi";
+import { inlineCapable, reasonsFirst } from "../lib/inlineAi";
 import { Plus, Shuffle, Trash2 } from "lucide-react";
 import { kbd } from "../lib/platform";
 import { BUILTIN_SNIPPETS, snippetPreview, type Snippet } from "../lib/snippets";
@@ -38,6 +38,8 @@ export function EditorSettings() {
   }, [chosenId, loadModels]);
   const chosenView = chosen ? capable.find((p) => p.id === chosen.provider_id) : undefined;
   const defaultModel = chosenView?.config.fast_model || chosenView?.config.default_model || "";
+  // The model suggestions come from: the one chosen here, else its provider's, else the AI panel's.
+  const inlineModel = chosen ? chosen.model.trim() || defaultModel : panel?.config.fast_model || panel?.config.default_model || "";
   const vimKeys = useStore((s) => s.vimKeys);
   const setVimKeys = useStore((s) => s.setVimKeys);
   const sessionBot = useStore((s) => s.sessionBot);
@@ -197,6 +199,12 @@ export function EditorSettings() {
           </>
         )}
       </div>
+      {reasonsFirst(inlineModel) && (
+        <p className="text-[11.5px] text-warning">
+          {inlineModel} reasons before it answers, so suggestions come slower and cost more (it is asked to reason as little as it may). A fast model without
+          reasoning suits inline completion best.
+        </p>
+      )}
       {!chosen && panel?.kind === "kiro" && (
         <p className="text-[11.5px] text-warning">
           The AI panel uses Kiro, which runs as an agent and can't complete inline: choose another provider here (a local model in Ollama or LM Studio

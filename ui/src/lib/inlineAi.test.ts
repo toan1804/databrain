@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProviderView } from "./types";
-import { inlineCapable, inlineTarget, parseInlineAiProvider } from "./inlineAi";
+import { inlineCapable, inlineTarget, parseInlineAiProvider, reasonsFirst } from "./inlineAi";
 
 const prov = (id: string, kind: string) => ({ id, kind, name: id, has_key: true, config: { auth: { type: "api_key" } }, created_at: 0, updated_at: 0 }) as unknown as ProviderView;
 const PROVIDERS = [prov("kiro", "kiro"), prov("ollama", "ollama"), prov("openai", "openai")];
@@ -25,5 +25,13 @@ describe("inline completion provider", () => {
     expect(inlineTarget(null, PROVIDERS, PANEL)).toEqual({ provider_id: "kiro", model: "auto", exact_model: false });
     expect(inlineTarget({ provider_id: "gone", model: "x" }, PROVIDERS, PANEL)).toEqual({ provider_id: "kiro", model: "auto", exact_model: false });
     expect(inlineTarget({ provider_id: "kiro", model: "" }, PROVIDERS, PANEL).exact_model).toBe(false);
+  });
+});
+
+describe("reasonsFirst", () => {
+  it("knows the models that reason before answering, as the backend does", () => {
+    for (const m of ["o4-mini", "gpt-5-mini", "openai/gpt-5", "databricks-gpt-5", "system.ai.gpt-5-6-sol", "openai-gpt-5", "gemini-2.5-flash", "deepseek-reasoner", "deepseek-r1:7b", "qwen3:8b", "magistral-small", "claude-3-7-sonnet-thinking"])
+      expect(reasonsFirst(m), m).toBe(true);
+    for (const m of ["gpt-4.1-mini", "claude-haiku-4-5", "qwen2.5-coder:7b", "gemini-2.0-flash", "databricks-claude-sonnet-4-5", "llama3.1-70b", ""]) expect(reasonsFirst(m), m).toBe(false);
   });
 });
