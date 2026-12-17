@@ -29,6 +29,20 @@ test.describe("AI panel", () => {
     await expect(page.locator("strong", { hasText: "Binh" }).first()).toBeVisible();
   });
 
+  test("Stop says Stopping at once, and the panel is free again when the run ends", async ({ page }) => {
+    await openApp(page);
+    await answer(page, "ai_cancel", true);
+    await ask(page, "Count the orders");
+    const bar = page.getByRole("status").filter({ has: page.getByRole("button", { name: "Stop the assistant" }) });
+    await bar.getByRole("button", { name: "Stop the assistant" }).click();
+    await expect.poll(async () => (await calls(page, "ai_cancel")).map((c) => c.runId)).toEqual([RUN]);
+    // Before the backend's last event: said, and Stop can't be pressed twice.
+    await expect(bar).toContainText("Stopping…");
+    await expect(bar.getByRole("button", { name: "Stop the assistant" })).toBeDisabled();
+    await emit(page, "ai-event", { type: "failed", session_id: SESSION, run_id: RUN, error: { kind: "cancelled", message: "stopped" } });
+    await expect(page.getByRole("button", { name: "Stop the assistant" })).toHaveCount(0);
+  });
+
   test("a query the assistant wants to run waits for approval", async ({ page }) => {
     await openApp(page);
     await ask(page, "Count the orders");

@@ -30,6 +30,7 @@ export function Chat({ chatId }: { chatId: string }) {
   const sendQueued = useAi((s) => s.sendQueued);
   const send = useAi((s) => s.send);
   const cancel = useAi((s) => s.cancel);
+  const stopping = useAi((s) => !!s.chats.find((c) => c.id === chatId)?.stopping);
   const providers = useAi((s) => s.providers);
   const providerId = useAi((s) => s.providerId);
   const model = useAi((s) => s.model);
@@ -184,7 +185,7 @@ export function Chat({ chatId }: { chatId: string }) {
       </div>
 
       <div className="shrink-0 border-t border-line p-2">
-        {running && <WorkingBar items={items} onStop={() => void cancel(chatId)} />}
+        {running && <WorkingBar items={items} stopping={stopping} onStop={() => void cancel(chatId)} />}
         {queued.length > 0 && (
           <div className="mb-1.5 space-y-1" aria-label="Waiting questions">
             {queued.map((q, i) => (
@@ -339,15 +340,15 @@ export function Chat({ chatId }: { chatId: string }) {
   );
 }
 
-/** Status line while the assistant works: what it is doing, for how long, and Stop. */
-function WorkingBar({ items, onStop }: { items: ChatItem[]; onStop: () => void }) {
+/** Status line while the assistant works: what it is doing, for how long, and Stop (once pressed, "Stopping…" until the run ends). */
+function WorkingBar({ items, stopping, onStop }: { items: ChatItem[]; stopping: boolean; onStop: () => void }) {
   const [started] = useState(() => Date.now());
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
-  const st = workingStatus(items);
+  const st = stopping ? { text: "Stopping…", waitingForYou: false } : workingStatus(items);
   const secs = Math.max(0, Math.round((now - started) / 1000));
   return (
     <div
@@ -358,7 +359,7 @@ function WorkingBar({ items, onStop }: { items: ChatItem[]; onStop: () => void }
       <Loader2 size={12} className={st.waitingForYou ? "" : "animate-spin"} />
       <span className="min-w-0 flex-1 truncate">{st.text}</span>
       <span className="shrink-0 tabular-nums opacity-75">{secs < 60 ? `${secs} s` : `${Math.floor(secs / 60)} min ${secs % 60} s`}</span>
-      <button className="btn-danger h-5 shrink-0 px-1.5 py-0 text-[11px]" onClick={onStop} aria-label="Stop the assistant">
+      <button className="btn-danger h-5 shrink-0 px-1.5 py-0 text-[11px]" disabled={stopping} onClick={onStop} aria-label="Stop the assistant">
         <Square size={9} fill="currentColor" /> Stop
       </button>
     </div>
