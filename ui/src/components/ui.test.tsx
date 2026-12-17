@@ -144,7 +144,8 @@ describe("Popover", () => {
     resized();
     expect(panel.style.top).toBe("4px");
     expect(panel.style.overflowY).toBe("auto");
-    expect(panel.style.maxHeight).toBe("calc(100vh - 12px)");
+    // The window's height less 12 px (jsdom 31 writes it `calc(-12px + 100vh)`).
+    expect(panel.style.maxHeight).toMatch(/^calc\((100vh - 12px|-12px \+ 100vh)\)$/);
     // Capped, it is measured again: the content (scrollHeight) plus the
     // borders is still 789px, so the cap stays (no flicker).
     height = 788;
