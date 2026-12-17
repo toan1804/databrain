@@ -101,6 +101,16 @@ export const PROVIDER_KINDS: ProviderSpec[] = [
     hint: "Models run inside your Snowflake account (Cortex REST API), so prompts stay there. Your default role needs SNOWFLAKE.CORTEX_USER. The assistant needs a Claude or OpenAI model (claude-…, openai-…); other models can't call tools but can do inline edits.",
     address: { label: "Account (required)", placeholder: "myorg-myaccount or https://myorg-myaccount.snowflakecomputing.com" },
     key: { label: "Programmatic access token", placeholder: "Snowsight → Settings → Authentication → Programmatic access tokens" },
+    routes: [
+      { label: "Cortex REST API", path: "", model: "claude-sonnet-4-5", modelLabel: "Default model" },
+      {
+        label: "Cortex AI Gateway",
+        path: "/api/v2/aigateways/SNOWFLAKE/v1",
+        model: "claude-sonnet-4-5",
+        modelLabel: "Default model",
+        note: "For accounts that send AI traffic through the gateway (its traces, cost attribution and budgets). Your user needs USAGE on the gateway and access to the model. With private connectivity, enter the host DESCRIBE AI GATEWAY SNOWFLAKE shows.",
+      },
+    ],
   },
   { kind: "ollama", label: "Ollama (local)", base: "http://localhost:11434/v1", auth: ["none"], model: "qwen2.5-coder:14b" },
   { kind: "lm_studio", label: "LM Studio (local)", base: "http://localhost:1234/v1", auth: ["none"], model: "" },

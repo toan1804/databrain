@@ -96,6 +96,12 @@ fn saving_snowflake_checks_the_account_before_the_token() {
     let saved =
         ai_api::save_provider(&st, SaveProviderArgs { record: record("snowflake_cortex", "myorg-myaccount"), api_key: Some("pat-secret".into()) }).unwrap();
     assert!(st.secrets.get(&SecretRef::for_ai_provider(&saved.id)).unwrap().is_some());
+    // Through Cortex AI Gateway: the account with the gateway's path.
+    ai_api::save_provider(
+        &st,
+        SaveProviderArgs { record: record("snowflake_cortex", "myorg-myaccount/api/v2/aigateways/SNOWFLAKE/v1"), api_key: Some("pat".into()) },
+    )
+    .unwrap();
 }
 
 /// A saved Snowflake provider lists the models its role may use, with the token.
