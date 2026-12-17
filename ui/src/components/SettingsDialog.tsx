@@ -30,7 +30,19 @@ export type ProviderSpec = {
   address?: { label: string; placeholder: string };
   /** What the platform calls the token in the API key field. */
   key?: { label: string; placeholder: string };
+  /** Ways into the platform (the first is the default): each adds its path to the address. */
+  routes?: ProviderRoute[];
 };
+
+export type ProviderRoute = { label: string; path: string; model: string; modelLabel: string; note?: string };
+
+/** The address as typed and the route its path picks (a pasted gateway URL picks the gateway). */
+export function splitRoute(spec: ProviderSpec, base: string): { address: string; route: number } {
+  const t = base.trim().replace(/\/+$/, "");
+  const i = spec.routes?.findIndex((r) => r.path && t.toLowerCase().endsWith(r.path.toLowerCase())) ?? -1;
+  if (i < 0 || !spec.routes) return { address: base, route: 0 };
+  return { address: t.slice(0, t.length - spec.routes[i].path.length), route: i };
+}
 
 export const PROVIDER_KINDS: ProviderSpec[] = [
   {
@@ -69,6 +81,16 @@ export const PROVIDER_KINDS: ProviderSpec[] = [
     hint: "Models served in your Databricks workspace (Foundation Model APIs and external models), so prompts stay in your account. The model is the serving endpoint's name.",
     address: { label: "Workspace URL (required)", placeholder: "https://dbc-1234abcd-5678.cloud.databricks.com" },
     key: { label: "Personal access token", placeholder: "dapi… (User settings → Developer → Access tokens)" },
+    routes: [
+      { label: "Model serving endpoints", path: "", model: "databricks-claude-sonnet-4-5", modelLabel: "Default model (serving endpoint)" },
+      {
+        label: "Unity Gateway",
+        path: "/ai-gateway/mlflow/v1",
+        model: "system.ai.claude-sonnet-4-5",
+        modelLabel: "Default model (model service)",
+        note: "For workspaces that govern models in Unity Gateway. Models are model services named catalog.schema.service; the list shows system.ai and the schemas of the models set here. Your user needs EXECUTE on the model service.",
+      },
+    ],
   },
   {
     kind: "snowflake_cortex",
@@ -504,7 +526,10 @@ export function ProviderForm({
   const [kind, setKind] = useState<ProviderKind>(initial?.kind ?? "openai");
   const spec = PROVIDER_KINDS.find((k) => k.kind === kind)!;
   const [name, setName] = useState(initial?.name ?? "");
-  const [baseUrl, setBaseUrl] = useState(initial?.config.base_url ?? "");
+  const [split] = useState(() => splitRoute(spec, initial?.config.base_url ?? ""));
+  const [baseUrl, setBaseUrl] = useState(split.address);
+  const [routeIdx, setRouteIdx] = useState(split.route);
+  const route = spec.routes?.[routeIdx];
   const [auth, setAuth] = useState<ProviderAuth>(initial?.config.auth ?? spec.auth[0]);
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(initial?.config.default_model ?? "");
@@ -539,7 +564,24 @@ export function ProviderForm({
     setAuth(s.auth[0]);
     setModel(s.model);
     setBaseUrl("");
+    setRouteIdx(0);
     setApiVersion(k === "azure_openai" ? "2024-10-21" : "");
+  };
+
+  // Another route: its default model, unless one of your own is set.
+  const changeRoute = (i: number) => {
+    if (!model.trim() || model === route?.model) setModel(spec.routes?.[i].model ?? model);
+    setRouteIdx(i);
+  };
+  const typeAddress = (v: string) => {
+    const s = splitRoute(spec, v);
+    if (s.route !== routeIdx && spec.routes?.[s.route].path) changeRoute(s.route);
+    setBaseUrl(spec.routes?.[s.route].path ? s.address : v);
+  };
+  const savedBase = () => {
+    const b = baseUrl.trim();
+    if (!b) return null;
+    return route?.path ? b.replace(/\/+$/, "") + route.path : b;
   };
 
   const save = async (): Promise<string | null> => {
@@ -551,7 +593,7 @@ export function ProviderForm({
           kind,
           name: name.trim() || spec.label,
           config: {
-            base_url: baseUrl.trim() || null,
+            base_url: savedBase(),
             auth,
             default_model: model.trim() || null,
             fast_model: fastModel.trim() || null,
@@ -689,9 +731,22 @@ export function ProviderForm({
           value={baseUrl}
           aria-label={spec.address?.label}
           placeholder={isKiro ? "auto-detect (PATH, ~/.local/bin)" : (spec.address?.placeholder ?? (spec.base || "https://…"))}
-          onChange={(e) => setBaseUrl(e.target.value)}
+          onChange={(e) => typeAddress(e.target.value)}
         />
       </div>
+      {spec.routes && (
+        <div>
+          <L>Route</L>
+          <select className="field" aria-label="Route" value={routeIdx} onChange={(e) => changeRoute(Number(e.target.value))}>
+            {spec.routes.map((r, i) => (
+              <option key={r.label} value={i}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+          {route?.note && <p className="mt-1 text-[11px] text-muted">{route.note}</p>}
+        </div>
+      )}
       {isKiro && (
         <KiroPanel
           status={kiro}
@@ -750,9 +805,9 @@ export function ProviderForm({
       )}
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <L>{kind === "azure_openai" ? "Deployment" : isKiro ? "Model (auto = Kiro picks)" : kind === "databricks" ? "Default model (serving endpoint)" : "Default model"}</L>
+          <L>{kind === "azure_openai" ? "Deployment" : isKiro ? "Model (auto = Kiro picks)" : (route?.modelLabel ?? "Default model")}</L>
           <div className="flex gap-1">
-            <ComboInput className="field" options={models} value={model} placeholder={spec.model} onChange={setModel} />
+            <ComboInput className="field" options={models} value={model} placeholder={route?.model ?? spec.model} onChange={setModel} />
             {initial && (
               <button className="btn-ghost shrink-0 border border-line px-2" title="Load models" onClick={loadModels} disabled={!!busy}>
                 {busy === "models" ? <Loader2 size={12} className="animate-spin" /> : <Server size={12} />}

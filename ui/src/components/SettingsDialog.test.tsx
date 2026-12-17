@@ -1,9 +1,9 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
-import type { AiProviderRecord } from "../lib/types";
+import type { AiProviderRecord, ProviderView } from "../lib/types";
 import { useStore } from "../store";
-import { ProviderForm } from "./SettingsDialog";
+import { PROVIDER_KINDS, ProviderForm, splitRoute } from "./SettingsDialog";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -55,6 +55,70 @@ describe("ProviderForm: data platforms", () => {
     expect(rec.config.base_url).toBe("myorg-myaccount");
     expect(rec.config.default_model).toBe("claude-sonnet-4-5");
     expect(key).toBe("pat-secret");
+  });
+
+  it("Databricks through Unity Gateway: the gateway's path goes with the workspace, and model services are the models", async () => {
+    useStore.setState({ toasts: [] });
+    const save = vi
+      .spyOn(api, "aiSaveProvider")
+      .mockImplementation(async (r: AiProviderRecord) => ({ ...r, id: "p3", created_at: 1, updated_at: 1 }));
+    vi.spyOn(api, "aiListModels").mockResolvedValue([]);
+    const onSaved = vi.fn(async () => {});
+    render(<ProviderForm initial={null} onSaved={onSaved} onDeleted={async () => {}} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Databricks" }));
+    fireEvent.change(screen.getByLabelText("Route"), { target: { value: "1" } });
+    expect(screen.getByText(/EXECUTE on the model service/)).toBeInTheDocument();
+    expect(screen.getByText("Default model (model service)")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Workspace URL (required)"), { target: { value: "https://dbc-1.cloud.databricks.com/" } });
+    fireEvent.change(screen.getByLabelText("Personal access token"), { target: { value: "dapi-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add provider/ }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("p3"));
+    const [rec] = save.mock.calls[0];
+    expect(rec.config.base_url).toBe("https://dbc-1.cloud.databricks.com/ai-gateway/mlflow/v1");
+    expect(rec.config.default_model).toBe("system.ai.claude-sonnet-4-5");
+  });
+
+  it("a pasted gateway URL picks Unity Gateway, and a saved one opens on it", () => {
+    render(<ProviderForm initial={null} onSaved={async () => {}} onDeleted={async () => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Databricks" }));
+    const address = screen.getByLabelText("Workspace URL (required)") as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "https://dbc-1.cloud.databricks.com/ai-gateway/mlflow/v1" } });
+    expect(address.value).toBe("https://dbc-1.cloud.databricks.com");
+    expect((screen.getByLabelText("Route") as HTMLSelectElement).value).toBe("1");
+    expect(screen.getByPlaceholderText("system.ai.claude-sonnet-4-5")).toBeInTheDocument();
+    cleanup();
+
+    const saved: ProviderView = {
+      id: "p4",
+      kind: "databricks",
+      name: "Gateway",
+      has_key: true,
+      created_at: 1,
+      updated_at: 1,
+      config: {
+        base_url: "https://dbc-1.cloud.databricks.com/ai-gateway/mlflow/v1",
+        auth: "api_key",
+        default_model: "main.ai.bot",
+        fast_model: null,
+        api_version: null,
+        extra_headers: {},
+        max_output_tokens: null,
+      },
+    };
+    vi.spyOn(api, "aiListModels").mockResolvedValue([]);
+    render(<ProviderForm initial={saved} onSaved={async () => {}} onDeleted={async () => {}} />);
+    expect((screen.getByLabelText("Workspace URL (required)") as HTMLInputElement).value).toBe("https://dbc-1.cloud.databricks.com");
+    expect((screen.getByLabelText("Route") as HTMLSelectElement).value).toBe("1");
+  });
+
+  it("splits a route's path off the address", () => {
+    const dbx = PROVIDER_KINDS.find((k) => k.kind === "databricks")!;
+    expect(splitRoute(dbx, "https://h.cloud.databricks.com")).toEqual({ address: "https://h.cloud.databricks.com", route: 0 });
+    expect(splitRoute(dbx, "https://h.cloud.databricks.com/AI-Gateway/mlflow/v1/")).toEqual({ address: "https://h.cloud.databricks.com", route: 1 });
+    const openai = PROVIDER_KINDS.find((k) => k.kind === "openai")!;
+    expect(splitRoute(openai, "https://x/ai-gateway/mlflow/v1")).toEqual({ address: "https://x/ai-gateway/mlflow/v1", route: 0 });
   });
 
   it("keeps the base URL field for other providers", () => {

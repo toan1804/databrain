@@ -69,6 +69,18 @@ fn saving_databricks_checks_the_workspace_before_the_token() {
     .unwrap();
     let key = st.secrets.get(&SecretRef::for_ai_provider(&saved.id)).unwrap().unwrap();
     assert_eq!(databrain_auth::ExposeSecret::expose_secret(&key), "dapi-secret");
+    // Unity Gateway's address is a workspace URL too.
+    ai_api::save_provider(
+        &st,
+        SaveProviderArgs {
+            record: record("databricks", "https://dbc-1234abcd-5678.cloud.databricks.com/ai-gateway/mlflow/v1"),
+            api_key: Some("dapi-secret".into()),
+        },
+    )
+    .unwrap();
+    let e = ai_api::save_provider(&st, SaveProviderArgs { record: record("databricks", "evil.com/x/ai-gateway/mlflow/v1"), api_key: Some("dapi".into()) })
+        .unwrap_err();
+    assert_eq!(e.kind, "config");
 }
 
 /// The same for a Snowflake account: an account identifier is saved, a
