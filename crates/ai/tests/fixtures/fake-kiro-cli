@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stand-in for kiro-cli used by DataBrain's tests.
 
-whoami: signed in only when KIRO_API_KEY == ksk_test (checks env passing).
+whoami: signed in only when KIRO_API_KEY == ksk_test (checks env passing);
+        FAKE_KIRO_WHOAMI_SLEEP seconds late (a slow sign-in check).
 acp:    a prompt with no MCP server gets FAKE_KIRO_REPLY back (test data);
         otherwise it speaks enough ACP to drive DataBrain's MCP endpoint: lists tools,
         asks permission for a DataBrain tool (must be allowed) and a shell
@@ -12,6 +13,8 @@ import json, os, sys, urllib.request, urllib.error
 
 args = sys.argv[1:]
 if args[:1] == ["whoami"]:
+    import time
+    time.sleep(float(os.environ.get("FAKE_KIRO_WHOAMI_SLEEP", "0")))
     if os.environ.get("KIRO_API_KEY") == "ksk_test":
         print(json.dumps({"accountType": "ApiKey", "email": "tester@example.com"}))
         sys.exit(0)
