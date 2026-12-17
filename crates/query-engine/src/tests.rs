@@ -388,9 +388,10 @@ async fn one_run_per_tab_even_when_started_at_once() {
 #[tokio::test]
 async fn safety_confirmation() {
     let f = fixture(EnvTag::Prod);
-    let r = f.engine.run(req(&f, "select 1")).unwrap();
-    assert!(matches!(r, RunResponse::Started { .. }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A read runs without asking. Waited for, not slept on: on a slow runner
+    // it was still running and the confirmed run below found the tab busy.
+    let first = started(f.engine.run(req(&f, "select 1")).unwrap());
+    wait_job(&f, &first).await;
     match f.engine.run(req(&f, "create table x(a int); delete from x")).unwrap() {
         RunResponse::NeedsConfirmation { reasons, .. } => {
             assert_eq!(reasons.len(), 2, "{reasons:?}");
