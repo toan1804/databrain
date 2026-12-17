@@ -481,7 +481,8 @@ describe("SessionBot", () => {
     c.tick(400);
     expect(dock().dataset.move).toBe("splat");
     expect(dock().dataset.wall).toBe("left");
-    expect(dock().style.transform).toBe("translate(-712px, 0px)"); // flat against the left edge
+    // Flat against the left edge (jsdom 31 writes a zero y as `translate(-712px)`).
+    expect(dock().style.transform).toMatch(/^translate\(-712px(, 0px)?\)$/);
     c.tick(1700);
     expect(dock().dataset.wall).toBeUndefined();
     expect(["ignite", "fly"]).toContain(dock().dataset.move); // then home, far along the floor
