@@ -48,7 +48,7 @@ Made from the UI with sample data: `cd ui && npm run screenshots`.
 - **Results:** a virtualized, editable grid, charts and dashboards, and export to CSV, JSON, Parquet, XLSX and more. Every result can be queried as `results.<name>`, and one query can join tables from several connections.
 - **Lineage:** column lineage of SQL scripts, exported to draw.io, Mermaid, DOT, SVG or PNG.
 - **Notebooks and jobs:** SQL and Markdown cells in one session; jobs whose steps query, load into another database or save files, on a schedule, with logs and resume after a failure.
-- **AI assistant:** Kiro, OpenAI, Anthropic, Gemini, Azure OpenAI, OpenRouter, Ollama, LM Studio or any OpenAI-compatible server. It uses your schema and notes and runs only what each connection's policy allows. `databrain-mcp` gives Kiro CLI, Claude Code, Cursor and other MCP clients the connections you choose.
+- **AI assistant:** Kiro, OpenAI, Anthropic, Gemini, Azure OpenAI, OpenRouter, Databricks, Ollama, LM Studio or any OpenAI-compatible server. It uses your schema and notes and runs only what each connection's policy allows. `databrain-mcp` gives Kiro CLI, Claude Code, Cursor and other MCP clients the connections you choose.
 - **Session bot:** a character in the corner that knows the tab in front and hands questions about it to the assistant. Five characters, or your own as a [bot pack](docs/BOT_PACKS.md).
 
 The full reference is [docs/FEATURES.md](docs/FEATURES.md).

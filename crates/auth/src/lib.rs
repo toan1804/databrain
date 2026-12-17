@@ -7,6 +7,7 @@
 //! existing cloud CLI logins.
 
 pub mod cloud;
+pub mod host;
 pub mod jwt;
 pub mod loopback;
 pub mod oauth;

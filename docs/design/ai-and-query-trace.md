@@ -221,6 +221,7 @@ ModelReport {
 | OpenAI | OpenAI | `x-request-id` header | `usage` (`stream_options.include_usage`, sent today) | `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens` | no | `x-ratelimit-*` headers |
 | Azure OpenAI | OpenAI | `apim-request-id` / `x-request-id` | `usage` | as OpenAI | no | `x-ratelimit-*` where the deployment sends them |
 | OpenRouter | OpenAI | the generation id (`id` in the stream) | `usage` | as reported by the routed model | `usage.cost` with usage accounting on in the request | `429` with Retry-After |
+| Databricks | OpenAI | the chunks' `id` | `usage` on the last chunk (`stream_options` is refused, so not asked for) | if sent | no | if sent |
 | Ollama, LM Studio, other OpenAI-compatible (vLLM, llama.cpp, gateways) | OpenAI | whatever `id` the server sends | `usage` if the server sends it | if sent | no | if sent |
 | Anthropic | Anthropic | `request-id` header | `message_start` / `message_delta` usage (read today) | `cache_read_input_tokens`, `cache_creation_input_tokens`; thinking tokens are part of output | no | `anthropic-ratelimit-*` headers |
 | Gemini | Gemini | `responseId` in the body | `usageMetadata` (read today) | `cachedContentTokenCount`, `thoughtsTokenCount` | no | `429` with the retry delay in the error body |
