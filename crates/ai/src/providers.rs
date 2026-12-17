@@ -228,7 +228,9 @@ pub fn base_url(kind: ProviderKind, cfg: &ProviderConfig) -> Result<String> {
     }
     if kind == ProviderKind::SnowflakeCortex {
         let a = typed.ok_or_else(|| AiError::Config("Snowflake Cortex needs the account identifier (e.g. myorg-myaccount)".into()))?;
-        return Ok(format!("{}/api/v2/cortex/v1", snowflake_origin(a)?));
+        // Cortex AI Gateway when its path is given, else the Cortex REST API.
+        let gateway = a.trim_end_matches('/').to_ascii_lowercase().ends_with(&SNOWFLAKE_GATEWAY.to_ascii_lowercase());
+        return Ok(format!("{}{}", snowflake_origin(a)?, if gateway { SNOWFLAKE_GATEWAY } else { SNOWFLAKE_CORTEX }));
     }
     let base = typed.unwrap_or(kind.default_base_url()).trim_end_matches('/').to_string();
     if base.is_empty() {
@@ -243,6 +245,14 @@ const DATABRICKS_SERVING: &str = "/serving-endpoints";
 /// such as `system.ai.claude-sonnet-4-5`), for workspaces that govern model
 /// access there instead of on serving endpoints.
 const DATABRICKS_GATEWAY: &str = "/ai-gateway/mlflow/v1";
+
+/// Snowflake's Cortex REST API (Chat Completions for every model).
+const SNOWFLAKE_CORTEX: &str = "/api/v2/cortex/v1";
+/// Snowflake's Cortex AI Gateway, for accounts that send AI traffic through
+/// it (its access control, traces and cost attribution). Its Chat
+/// Completions API serves every model but Claude, which it serves through
+/// its Anthropic Messages API (`/v1/messages`).
+const SNOWFLAKE_GATEWAY: &str = "/api/v2/aigateways/SNOWFLAKE/v1";
 
 /// `https://<host>` of a platform's address as typed: a host or URL, with
 /// one of `paths` the platform's own examples add (pasted from them).
@@ -273,10 +283,11 @@ fn platform_origin(typed: &str, paths: &[&str], what: &str) -> Result<String> {
 /// have them.
 fn snowflake_origin(typed: &str) -> Result<String> {
     const WHAT: &str = "the Snowflake account";
-    const PATHS: [&str; 2] = ["/api/v2/cortex/v1", "/api/v2/cortex"];
+    const PATHS: [&str; 3] = ["/api/v2/cortex/v1", "/api/v2/cortex", "/api/v2/aigateways/snowflake/v1"];
     let t = typed.trim();
     let bare = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t).trim_end_matches('/');
-    let bare = PATHS.iter().find_map(|p| bare.strip_suffix(p)).unwrap_or(bare).to_ascii_lowercase();
+    let bare = bare.to_ascii_lowercase();
+    let bare = PATHS.iter().find_map(|p| bare.strip_suffix(p)).unwrap_or(&bare).to_string();
     // A URL: the host as typed (checked).
     if bare.contains(".snowflakecomputing.") || t.starts_with("http://") {
         return platform_origin(t, &PATHS, WHAT);
@@ -298,17 +309,23 @@ pub fn build(kind: ProviderKind, cfg: &ProviderConfig, key: KeySource) -> Result
     }
     let base = base_url(kind, cfg)?;
     Ok(match kind {
-        ProviderKind::Anthropic => Arc::new(Anthropic { base, key, http: http(), max_tokens: cfg.max_output_tokens.unwrap_or(8192) }),
+        ProviderKind::Anthropic => Arc::new(Anthropic::new(base, key, cfg)),
         ProviderKind::Gemini => Arc::new(Gemini { base, key, http: http(), bearer: cfg.auth == ProviderAuth::GoogleAdc }),
         _ => Arc::new(OpenAi {
             kind,
-            base,
-            key,
             http: http(),
             azure_api_version: (kind == ProviderKind::AzureOpenai).then(|| cfg.api_version.clone().unwrap_or_else(|| "2024-10-21".into())),
             azure_bearer: cfg.auth == ProviderAuth::AzureCli,
             headers: cfg.extra_headers.clone(),
             model_schemas: gateway_schemas(cfg),
+            // Claude through Snowflake's gateway: its Messages API, with the token as the bearer.
+            claude: (kind == ProviderKind::SnowflakeCortex && base.ends_with(SNOWFLAKE_GATEWAY)).then(|| Anthropic {
+                bearer: true,
+                label: "snowflake_cortex",
+                ..Anthropic::new(base.clone(), key.clone(), cfg)
+            }),
+            base,
+            key,
         }),
     })
 }
@@ -345,6 +362,8 @@ pub struct OpenAi {
     headers: BTreeMap<String, String>,
     /// Databricks through Unity Gateway: the schemas to list models from.
     model_schemas: Vec<String>,
+    /// Snowflake through its gateway: where Claude models go.
+    claude: Option<Anthropic>,
 }
 
 impl OpenAi {
@@ -438,7 +457,7 @@ impl OpenAi {
     /// Snowflake: the models the session's role may use
     /// (`GET /api/v2/cortex/models`), those that can call tools first.
     async fn snowflake_models(&self) -> Result<Vec<ModelInfo>> {
-        let origin = self.base.strip_suffix("/api/v2/cortex/v1").unwrap_or(&self.base);
+        let origin = self.base.strip_suffix(SNOWFLAKE_CORTEX).or_else(|| self.base.strip_suffix(SNOWFLAKE_GATEWAY)).unwrap_or(&self.base);
         let url = format!("{origin}/api/v2/cortex/models");
         let v: Value = check(self.req_url(reqwest::Method::GET, url).await?.send().await.map_err(net)?, "snowflake_cortex").await?.json().await.map_err(net)?;
         Ok(snowflake_models(&v))
@@ -496,6 +515,16 @@ pub(crate) fn snowflake_models(v: &Value) -> Vec<ModelInfo> {
 pub(crate) fn snowflake_calls_tools(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m.starts_with("claude-") || m.starts_with("openai-")
+}
+
+/// A 403 from Snowflake's gateway: say what access it needs.
+fn snowflake_gateway_refusal(e: AiError, model: &str) -> AiError {
+    match e {
+        AiError::Auth(m) if m.contains("403") => AiError::Auth(format!(
+            "{m}. Through Cortex AI Gateway the user needs USAGE on the gateway (SNOWFLAKE) and access to the model {model} (the SNOWFLAKE.CORTEX_USER database role, or the model's own grant); ask the account admin."
+        )),
+        other => other,
+    }
 }
 
 /// The chat model services of a `GET /api/2.1/unity-catalog/model-services`
@@ -663,6 +692,10 @@ impl LlmProvider for OpenAi {
     }
 
     async fn chat_stream(&self, req: ChatRequest) -> Result<BoxStream<'static, Result<ChatEvent>>> {
+        if let Some(claude) = self.claude.as_ref().filter(|_| req.model.to_ascii_lowercase().starts_with("claude-")) {
+            let model = req.model.clone();
+            return claude.chat_stream(req).await.map_err(|e| snowflake_gateway_refusal(e, &model));
+        }
         let path = if self.azure_api_version.is_some() { format!("/openai/deployments/{}/chat/completions", req.model) } else { "/chat/completions".into() };
         let databricks = self.kind == ProviderKind::Databricks;
         let snowflake = self.kind == ProviderKind::SnowflakeCortex;
@@ -713,6 +746,7 @@ impl LlmProvider for OpenAi {
                     "{m}. On Snowflake only the Claude and OpenAI models (claude-…, openai-…) can call tools, which the assistant needs: pick one of them as the model."
                 )));
             }
+            Err(e @ AiError::Auth(_)) if snowflake && self.claude.is_some() => return Err(snowflake_gateway_refusal(e, &req.model)),
             // Unity Gateway governs each model service: say what's missing.
             Err(AiError::Auth(m)) if databricks && self.base.ends_with(DATABRICKS_GATEWAY) && m.contains("403") => {
                 return Err(AiError::Auth(format!(
@@ -885,6 +919,21 @@ pub struct Anthropic {
     key: KeySource,
     http: reqwest::Client,
     max_tokens: u32,
+    /// The key as `Authorization: Bearer` (Snowflake's gateway), not `x-api-key`.
+    bearer: bool,
+    /// Who answers, in errors.
+    label: &'static str,
+}
+
+impl Anthropic {
+    fn new(base: String, key: KeySource, cfg: &ProviderConfig) -> Self {
+        Anthropic { base, key, http: http(), max_tokens: cfg.max_output_tokens.unwrap_or(8192), bearer: false, label: "Anthropic" }
+    }
+
+    fn with_key(&self, r: reqwest::RequestBuilder, key: String) -> reqwest::RequestBuilder {
+        let r = if self.bearer { r.bearer_auth(key) } else { r.header("x-api-key", key) };
+        r.header("anthropic-version", "2023-06-01")
+    }
 }
 
 pub fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
@@ -929,15 +978,8 @@ impl LlmProvider for Anthropic {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         let key = self.key.get().await?.ok_or_else(|| AiError::Auth("API key is not set".into()))?;
-        let resp = self
-            .http
-            .get(format!("{}/models?limit=100", self.base))
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01")
-            .send()
-            .await
-            .map_err(net)?;
-        let v: Value = check(resp, "Anthropic").await?.json().await.map_err(net)?;
+        let resp = self.with_key(self.http.get(format!("{}/models?limit=100", self.base)), key).send().await.map_err(net)?;
+        let v: Value = check(resp, self.label).await?.json().await.map_err(net)?;
         Ok(v["data"]
             .as_array()
             .map(|a| a.iter().filter_map(|m| Some(ModelInfo { id: m["id"].as_str()?.into(), name: m["display_name"].as_str().map(str::to_string) })).collect())
@@ -959,16 +1001,8 @@ impl LlmProvider for Anthropic {
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
         }
-        let resp = self
-            .http
-            .post(format!("{}/messages", self.base))
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .map_err(net)?;
-        let resp = check(resp, "Anthropic").await?;
+        let resp = self.with_key(self.http.post(format!("{}/messages", self.base)), key).json(&body).send().await.map_err(net)?;
+        let resp = check(resp, self.label).await?;
         Ok(with_headers(resp, anthropic_stream))
     }
 }
@@ -1816,6 +1850,16 @@ mod tests {
             ("https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1", "https://myorg-myaccount.snowflakecomputing.com/api/v2/cortex/v1"),
             ("xy12345.privatelink.snowflakecomputing.com", "https://xy12345.privatelink.snowflakecomputing.com/api/v2/cortex/v1"),
             ("http://127.0.0.1:9000", "http://127.0.0.1:9000/api/v2/cortex/v1"),
+            // Cortex AI Gateway, when its path is given (with an account or a URL).
+            ("myorg-myaccount/api/v2/aigateways/SNOWFLAKE/v1", "https://myorg-myaccount.snowflakecomputing.com/api/v2/aigateways/SNOWFLAKE/v1"),
+            (
+                "https://MyOrg-MyAccount.snowflakecomputing.com/api/v2/aigateways/snowflake/v1/",
+                "https://myorg-myaccount.snowflakecomputing.com/api/v2/aigateways/SNOWFLAKE/v1",
+            ),
+            (
+                "xy12345.privatelink.snowflakecomputing.com/api/v2/aigateways/SNOWFLAKE/v1",
+                "https://xy12345.privatelink.snowflakecomputing.com/api/v2/aigateways/SNOWFLAKE/v1",
+            ),
             // Read as an account name: it stays on Snowflake's domain.
             ("acct.evil.com/", "https://acct.evil.com.snowflakecomputing.com/api/v2/cortex/v1"),
         ] {
@@ -1831,6 +1875,8 @@ mod tests {
             "evil.com/acct.snowflakecomputing.com",
             "http://myorg-myaccount.snowflakecomputing.com",
             "https://myorg-myaccount.snowflakecomputing.com/api/v2/statements",
+            "https://myorg-myaccount.snowflakecomputing.com/api/v2/aigateways/OTHER/v1",
+            "evil.com/x/api/v2/aigateways/SNOWFLAKE/v1",
         ] {
             assert!(matches!(base(typed), Err(AiError::Config(_))), "{typed}");
         }
@@ -2023,5 +2069,111 @@ mod tests {
         let se = build(ProviderKind::Databricks, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("dapi".into())).unwrap();
         let e = se.chat_stream(chat("databricks-claude-sonnet-4-5")).await.err().unwrap().to_string();
         assert!(!e.contains("model service"), "{e}");
+    }
+
+    /// Through Snowflake's Cortex AI Gateway: Claude goes to its Messages
+    /// API (the token as the bearer, not `x-api-key`), every other model to
+    /// its Chat Completions API, and the model list is the account's.
+    #[tokio::test]
+    async fn snowflake_gateway_sends_claude_to_its_messages_api() {
+        let (url, seen) = http_mock_seq(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+            vec![
+                concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":11}}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ),
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                r#"{"models":["openai-gpt-5","claude-sonnet-4-5"]}"#,
+            ],
+        )
+        .await;
+        let cfg = ProviderConfig { base_url: Some(format!("{url}/api/v2/aigateways/SNOWFLAKE/v1")), ..Default::default() };
+        let p = build(ProviderKind::SnowflakeCortex, &cfg, KeySource::Inline("pat-secret".into())).unwrap();
+        let tool = ToolSpec { name: "t".into(), description: "d".into(), parameters: json!({"type": "object"}) };
+        let chat = |model: &str| ChatRequest {
+            model: model.into(),
+            system: "sys".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![tool.clone()],
+            temperature: None,
+            max_tokens: Some(500),
+        };
+        let evs: Vec<ChatEvent> = p.chat_stream(chat("claude-sonnet-4-5")).await.unwrap().map(|e| e.unwrap()).collect().await;
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Hello")), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, ChatEvent::Done { .. })), "{evs:?}");
+        let sent = seen.lock()[0].clone();
+        assert!(sent.starts_with("POST /api/v2/aigateways/SNOWFLAKE/v1/messages HTTP/1.1"), "{sent}");
+        let head = sent[..sent.find("\r\n\r\n").unwrap()].to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer pat-secret") && !head.contains("x-api-key"), "{head}");
+        let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!((body["system"].as_str(), body["max_tokens"].as_u64()), (Some("sys"), Some(500)));
+        assert_eq!(body["tools"][0]["input_schema"], json!({"type": "object"}));
+
+        let _ = p.chat_stream(chat("openai-gpt-5")).await.unwrap().collect::<Vec<_>>().await;
+        assert!(seen.lock()[1].starts_with("POST /api/v2/aigateways/SNOWFLAKE/v1/chat/completions HTTP/1.1"), "{}", seen.lock()[1]);
+
+        let ids: Vec<String> = p.list_models().await.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["claude-sonnet-4-5", "openai-gpt-5"]);
+        assert!(seen.lock()[2].starts_with("GET /api/v2/cortex/models HTTP/1.1"), "{}", seen.lock()[2]);
+
+        // The Cortex REST API takes Claude on Chat Completions: nothing goes to /messages there.
+        let (url, seen) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: [DONE]\n\n").await;
+        let rest =
+            build(ProviderKind::SnowflakeCortex, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("pat".into())).unwrap();
+        let _ = rest.chat_stream(chat("claude-sonnet-4-5")).await.unwrap().collect::<Vec<_>>().await;
+        assert!(seen.lock()[0].starts_with("POST /api/v2/cortex/v1/chat/completions HTTP/1.1"), "{}", seen.lock()[0]);
+    }
+
+    /// A 403 through the gateway, on either API, says the user needs USAGE
+    /// on it and access to the model; the REST API's 403 is passed on as it is.
+    #[tokio::test]
+    async fn snowflake_gateway_says_what_access_it_needs() {
+        let (url, _) = http_mock("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json", r#"{"message":"Insufficient privileges"}"#).await;
+        let gw = build(
+            ProviderKind::SnowflakeCortex,
+            &ProviderConfig { base_url: Some(format!("{url}/api/v2/aigateways/SNOWFLAKE/v1")), ..Default::default() },
+            KeySource::Inline("pat".into()),
+        )
+        .unwrap();
+        let chat = |model: &str| ChatRequest {
+            model: model.into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        };
+        for model in ["claude-sonnet-4-5", "openai-gpt-5"] {
+            let e = gw.chat_stream(chat(model)).await.err().unwrap();
+            assert!(
+                matches!(&e, AiError::Auth(m) if m.contains("Insufficient privileges") && m.contains("USAGE on the gateway") && m.contains(model) && m.starts_with("snowflake_cortex")),
+                "{model}: {e}"
+            );
+        }
+        let rest =
+            build(ProviderKind::SnowflakeCortex, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("pat".into())).unwrap();
+        let e = rest.chat_stream(chat("openai-gpt-5")).await.err().unwrap().to_string();
+        assert!(!e.contains("USAGE on the gateway"), "{e}");
+    }
+
+    /// Anthropic itself still gets its key as `x-api-key`.
+    #[tokio::test]
+    async fn anthropic_keeps_its_api_key_header() {
+        let (url, seen) = http_mock("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream", "data: {\"type\":\"message_stop\"}\n\n").await;
+        let p = build(ProviderKind::Anthropic, &ProviderConfig { base_url: Some(url), ..Default::default() }, KeySource::Inline("sk-ant".into())).unwrap();
+        let req = ChatRequest {
+            model: "claude-sonnet-4-5".into(),
+            system: "s".into(),
+            messages: vec![Message::user("q")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        };
+        let _ = p.chat_stream(req).await.unwrap().collect::<Vec<_>>().await;
+        let head = seen.lock()[0].to_ascii_lowercase();
+        assert!(head.contains("x-api-key: sk-ant") && !head.contains("authorization:"), "{head}");
     }
 }

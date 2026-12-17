@@ -113,6 +113,28 @@ describe("ProviderForm: data platforms", () => {
     expect((screen.getByLabelText("Route") as HTMLSelectElement).value).toBe("1");
   });
 
+  it("Snowflake through Cortex AI Gateway: the gateway's path goes with the account", async () => {
+    useStore.setState({ toasts: [] });
+    const save = vi
+      .spyOn(api, "aiSaveProvider")
+      .mockImplementation(async (r: AiProviderRecord) => ({ ...r, id: "p5", created_at: 1, updated_at: 1 }));
+    vi.spyOn(api, "aiListModels").mockResolvedValue([]);
+    const onSaved = vi.fn(async () => {});
+    render(<ProviderForm initial={null} onSaved={onSaved} onDeleted={async () => {}} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Snowflake Cortex" }));
+    fireEvent.change(screen.getByLabelText("Route"), { target: { value: "1" } });
+    expect(screen.getByText(/USAGE on the gateway/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Account (required)"), { target: { value: "myorg-myaccount" } });
+    fireEvent.change(screen.getByLabelText("Programmatic access token"), { target: { value: "pat" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add provider/ }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("p5"));
+    expect(save.mock.calls[0][0].config.base_url).toBe("myorg-myaccount/api/v2/aigateways/SNOWFLAKE/v1");
+    const sf = PROVIDER_KINDS.find((k) => k.kind === "snowflake_cortex")!;
+    expect(splitRoute(sf, "https://a.snowflakecomputing.com/api/v2/aigateways/snowflake/v1")).toEqual({ address: "https://a.snowflakecomputing.com", route: 1 });
+  });
+
   it("splits a route's path off the address", () => {
     const dbx = PROVIDER_KINDS.find((k) => k.kind === "databricks")!;
     expect(splitRoute(dbx, "https://h.cloud.databricks.com")).toEqual({ address: "https://h.cloud.databricks.com", route: 0 });
