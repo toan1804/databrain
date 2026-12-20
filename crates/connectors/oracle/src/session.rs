@@ -28,7 +28,6 @@ use oracle::Connection;
 use oracle::sql_type::ToSql;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 
 pub(crate) enum Backend {
     Thick {
@@ -92,15 +91,13 @@ impl OracleSession {
         let mut guard = BreakOnDrop { conn: conn.clone(), state: state.clone(), armed: true };
         let r = blocking(move || {
             let _g = lock.lock().map_err(|_| ConnectorError::internal("lock poisoned"))?;
-            // Running first, then the check: a caller that gives up in
-            // between sees it running and breaks it, or it sees the caller gone.
-            state.running.store(true, Ordering::SeqCst);
-            if state.abandoned.load(Ordering::SeqCst) {
-                state.running.store(false, Ordering::SeqCst);
+            // A caller gone already: it doesn't run. From here a caller that
+            // gives up breaks it, and the break is answered before the next caller.
+            if !state.start() {
                 return Err(ConnectorError::cancelled());
             }
             let r = f(&conn);
-            state.running.store(false, Ordering::SeqCst);
+            state.finish(&*conn);
             r
         })
         .await;
@@ -306,9 +303,7 @@ impl Session for OracleSession {
         tokio::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    if st.running.load(Ordering::SeqCst) {
-                        let _ = tokio::task::spawn_blocking(move || breaker.break_execution()).await;
-                    }
+                    let _ = tokio::task::spawn_blocking(move || st.stop(&*breaker)).await;
                 }
                 _ = done2.cancelled() => {}
             }
@@ -320,9 +315,9 @@ impl Session for OracleSession {
                 return;
             };
             // Stopped while it waited for the session: it doesn't run.
-            // Running is set first, so a Stop from now on breaks it.
-            state.running.store(true, Ordering::SeqCst);
-            if opts.cancel.is_cancelled() {
+            // A Stop from now on breaks it.
+            if !state.start() || opts.cancel.is_cancelled() {
+                state.finish(&*conn);
                 tx.blocking_send(Err(ConnectorError::cancelled()));
                 return;
             }
@@ -331,10 +326,15 @@ impl Session for OracleSession {
             // start, which was the connect), and a COMMIT run in it can't
             // leave the session writable.
             if read_only && let Err(e) = conn.rollback().and_then(|_| conn.execute("set transaction read only", &[]).map(|_| ())) {
+                state.finish(&*conn);
                 tx.blocking_send(Err(map_err(e)));
                 return;
             }
             let r = run(&conn, &sql, &opts, &tx);
+            // A Stop's break the server answers after the statement ended
+            // (it stopped at the Stop on its own, between two fetches): answered
+            // here, else the next statement fails with ORA-01013.
+            state.finish(&*conn);
             // And ends with it: what a block ran after a COMMIT inside it
             // (no longer read-only), not committed, is rolled back now.
             if read_only {

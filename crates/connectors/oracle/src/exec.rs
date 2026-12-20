@@ -17,15 +17,92 @@ use databrain_connector_core::StreamSender;
 use databrain_connector_core::value::Column;
 use oracle::Connection;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
+/// What can stop a blocking call: the Instant Client connection (a trait so
+/// the tests can count breaks without a database).
+pub(crate) trait Breakable {
+    /// OCIBreak: the call running on the connection ends with ORA-01013.
+    fn send_break(&self);
+    /// A round trip; false when it failed (a break's ORA-01013 among others).
+    fn round_trip(&self) -> bool;
+}
+
+impl Breakable for Connection {
+    fn send_break(&self) {
+        let _ = self.break_execution();
+    }
+    fn round_trip(&self) -> bool {
+        self.ping().is_ok()
+    }
+}
+
+/// A blocking call on the Instant Client connection, and a Stop of it.
+///
+/// A break the server sees after the call ended (the call had just finished
+/// its fetch, or stopped on its own at the Stop) is answered on the next
+/// round trip: the next statement would fail with ORA-01013. So a break is
+/// sent only while the call holds the connection, and a call that was sent
+/// one answers it before letting the connection go ([`CallState::finish`]).
 #[derive(Default)]
 pub(crate) struct CallState {
-    /// The caller stopped waiting.
-    pub(crate) abandoned: AtomicBool,
-    /// The statement holds the connection now.
-    pub(crate) running: AtomicBool,
+    phase: std::sync::Mutex<CallPhase>,
+}
+
+#[derive(Default)]
+struct CallPhase {
+    /// Stop asked (or the caller stopped waiting).
+    stopped: bool,
+    /// The call holds the connection now.
+    running: bool,
+    /// A break was sent for it.
+    broke: bool,
+}
+
+/// Breaks that fail the round trip in [`CallState::finish`] at most (one is
+/// expected; the server may answer a late one on the second).
+const DRAIN_TRIES: usize = 3;
+
+impl CallState {
+    fn phase(&self) -> std::sync::MutexGuard<'_, CallPhase> {
+        self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The call takes the connection: false when it was stopped already
+    /// (it doesn't run). From now on a Stop breaks it.
+    pub(crate) fn start(&self) -> bool {
+        let mut p = self.phase();
+        p.running = !p.stopped;
+        p.running
+    }
+
+    /// Stop: the call doesn't start, or the running one is broken (once).
+    pub(crate) fn stop(&self, conn: &impl Breakable) {
+        let mut p = self.phase();
+        p.stopped = true;
+        if p.running && !p.broke {
+            // Under the lock: the call can't end in between and leave the
+            // break to the next statement.
+            conn.send_break();
+            p.broke = true;
+        }
+    }
+
+    /// The call ended: a break sent for it is answered now, so it doesn't
+    /// fail the next statement on the connection.
+    pub(crate) fn finish(&self, conn: &impl Breakable) {
+        let broke = {
+            let mut p = self.phase();
+            p.running = false;
+            p.broke
+        };
+        if broke {
+            for _ in 0..DRAIN_TRIES {
+                if conn.round_trip() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct BreakOnDrop {
@@ -39,10 +116,7 @@ impl Drop for BreakOnDrop {
         if !self.armed {
             return;
         }
-        self.state.abandoned.store(true, Ordering::SeqCst);
-        if self.state.running.load(Ordering::SeqCst) {
-            let _ = self.conn.break_execution();
-        }
+        self.state.stop(&*self.conn);
     }
 }
 
@@ -380,6 +454,83 @@ pub(crate) fn tokio_util_token() -> databrain_connector_core::CancellationToken 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts breaks; the first `pending` round trips fail (a break's ORA-01013).
+    #[derive(Default)]
+    struct FakeConn {
+        breaks: std::sync::atomic::AtomicUsize,
+        trips: std::sync::atomic::AtomicUsize,
+        pending: std::sync::Mutex<usize>,
+    }
+
+    impl Breakable for FakeConn {
+        fn send_break(&self) {
+            self.breaks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.pending.lock().unwrap() += 1;
+        }
+        fn round_trip(&self) -> bool {
+            self.trips.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut p = self.pending.lock().unwrap();
+            if *p == 0 {
+                return true;
+            }
+            *p -= 1;
+            false
+        }
+    }
+
+    impl FakeConn {
+        fn counts(&self) -> (usize, usize) {
+            (self.breaks.load(std::sync::atomic::Ordering::SeqCst), self.trips.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    /// A Stop while the call runs breaks it once, and the call answers the
+    /// break before letting the connection go (the next statement doesn't
+    /// get its ORA-01013).
+    #[test]
+    fn a_stop_while_running_breaks_and_is_answered() {
+        let (c, st) = (FakeConn::default(), CallState::default());
+        assert!(st.start());
+        st.stop(&c);
+        st.stop(&c);
+        assert_eq!(c.counts(), (1, 0), "one break");
+        st.finish(&c);
+        assert_eq!(c.counts(), (1, 2), "the failed round trip, then one that works");
+        assert_eq!(*c.pending.lock().unwrap(), 0);
+    }
+
+    /// A Stop after the call ended sends no break: it would land on the next
+    /// statement. Nor does an ended call make a round trip.
+    #[test]
+    fn a_stop_after_the_end_sends_nothing() {
+        let (c, st) = (FakeConn::default(), CallState::default());
+        assert!(st.start());
+        st.finish(&c);
+        st.stop(&c);
+        assert_eq!(c.counts(), (0, 0));
+    }
+
+    /// Stopped before it took the connection: it doesn't start, and nothing is sent.
+    #[test]
+    fn a_stop_before_the_start_refuses_it() {
+        let (c, st) = (FakeConn::default(), CallState::default());
+        st.stop(&c);
+        assert!(!st.start());
+        st.finish(&c);
+        assert_eq!(c.counts(), (0, 0));
+    }
+
+    /// A break the server never answers: the round trips stop after a few.
+    #[test]
+    fn an_unanswered_break_is_tried_a_few_times() {
+        let (c, st) = (FakeConn::default(), CallState::default());
+        assert!(st.start());
+        st.stop(&c);
+        *c.pending.lock().unwrap() = 100;
+        st.finish(&c);
+        assert_eq!(c.counts(), (1, DRAIN_TRIES));
+    }
 
     /// PL/SQL keeps its final `;` wherever `end;` stands; SQL loses it, a
     /// `CASE … END` in a view included.
