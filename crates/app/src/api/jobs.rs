@@ -149,6 +149,12 @@ pub fn resume_job(state: &AppState, id: &str, run_id: Option<i64>) -> Result<dat
     crate::jobs::resume(&state.job_ctx(), id, run_id)
 }
 
+/// Resume several earlier runs one after another, each for its own day
+/// (Runs → Resume all): see [`crate::jobs::resume_runs`].
+pub fn resume_job_runs(state: &AppState, id: &str, run_ids: &[i64]) -> Result<databrain_workspace::JobRun> {
+    crate::jobs::resume_runs(&state.job_ctx(), id, run_ids)
+}
+
 /// What `:run_date` / `:run_time` are in a step's SQL for a run for `date`.
 pub fn run_moment_preview(state: &AppState, job: databrain_workspace::Job, node_id: &str, date: Option<&str>) -> Result<crate::jobs::RunMomentPreview> {
     crate::jobs::run_moment_preview(&state.job_ctx(), &job, node_id, date)

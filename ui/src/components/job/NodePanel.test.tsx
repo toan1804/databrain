@@ -4,7 +4,7 @@ import { api } from "../../lib/api";
 import type { ConnectionView, Job } from "../../lib/types";
 import { useStore } from "../../store";
 import { newNode } from "../../lib/jobGraph";
-import { NodePanel } from "./NodePanel";
+import { NodePanel, advancedSummary } from "./NodePanel";
 
 // jsdom has no layout; the panel's SQL editor measures text ranges.
 Range.prototype.getClientRects = () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
@@ -31,7 +31,7 @@ describe("job step panel", () => {
     vi.spyOn(api, "outputNameUser").mockResolvedValue(null);
     useStore.setState({ connections: [conn("c1", "Sales")] });
     const { onChange } = panel("c1");
-    const input = screen.getByLabelText("Step (output name)");
+    const input = screen.getByLabelText("Step name");
     fireEvent.change(input, { target: { value: "orders_eu" } });
     fireEvent.blur(input);
     await waitFor(() => expect(onChange).toHaveBeenCalledWith({ name: "orders_eu" }));
@@ -41,7 +41,7 @@ describe("job step panel", () => {
     vi.spyOn(api, "outputNameUser").mockResolvedValue("job Other");
     useStore.setState({ connections: [conn("c1", "Sales")] });
     const { onChange } = panel("c1");
-    const input = screen.getByLabelText("Step (output name)");
+    const input = screen.getByLabelText("Step name");
     fireEvent.change(input, { target: { value: "taken_name" } });
     fireEvent.blur(input);
     await new Promise((r) => setTimeout(r, 20));
@@ -72,5 +72,46 @@ describe("job step panel", () => {
     useStore.setState({ connections: [conn("c1", "Sales")] });
     panel("c1");
     expect((screen.getByLabelText("Connection") as HTMLSelectElement).value).toBe("c1");
+  });
+
+  it("shows the main fields; the rest is folded under Advanced, with what it holds", () => {
+    useStore.setState({ connections: [conn("c1", "Sales")] });
+    const job = emptyJob();
+    const node = { ...newNode(job, { x: 0, y: 0, name: "orders" }), connection_id: "c1", limits: { retries: 2 }, incremental_column: "updated_at" };
+    job.nodes = [node];
+    render(<NodePanel job={job} taken={new Map()} node={node} status={null} running={false} onChange={() => {}} onRun={() => {}} onSelect={() => {}} onDelete={() => {}} />);
+    expect(screen.getByLabelText("Connection")).toBeInTheDocument();
+    expect(screen.getByText("Runs first")).toBeInTheDocument();
+    // Folded: the step's limits and the rest aren't shown until opened.
+    const advanced = screen.getByRole("button", { name: /Advanced/ });
+    expect(advanced).toHaveAttribute("aria-expanded", "false");
+    expect(advanced).toHaveTextContent("only new rows by updated_at · 2 retries");
+    expect(screen.queryByLabelText("Retries")).toBeNull();
+    fireEvent.click(advanced);
+    expect(screen.getByLabelText("Retries")).toBeInTheDocument();
+    expect(screen.getByLabelText("Copy SQL from a query tab")).toBeInTheDocument();
+  });
+
+  it("says nothing about the last run until there is something to say; a failure links to its run", () => {
+    useStore.setState({ connections: [conn("c1", "Sales")] });
+    const job = emptyJob();
+    const node = { ...newNode(job, { x: 0, y: 0, name: "orders" }), connection_id: "c1" };
+    job.nodes = [node];
+    const onShowRun = vi.fn();
+    const { rerender } = render(<NodePanel job={job} taken={new Map()} node={node} status={null} running={false} onChange={() => {}} onRun={() => {}} onSelect={() => {}} onDelete={() => {}} onShowRun={onShowRun} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "See in Runs" })).toBeNull();
+    const failed = { status: "error" as const, finished_at: 1, duration_ms: 5, error: "relation orders does not exist" };
+    rerender(<NodePanel job={job} taken={new Map()} node={node} status={failed} running={false} onChange={() => {}} onRun={() => {}} onSelect={() => {}} onDelete={() => {}} onShowRun={onShowRun} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("relation orders does not exist");
+    fireEvent.click(screen.getByRole("button", { name: "See in Runs" }));
+    expect(onShowRun).toHaveBeenCalled();
+  });
+
+  it("sums up Advanced: only what is set", () => {
+    const n = newNode(emptyJob(), { x: 0, y: 0, name: "load" });
+    expect(advancedSummary(n)).toBe("");
+    expect(advancedSummary({ ...n, kind: "load", load_before_sql: "delete from t", load_insert_only: true, limits: { timeout_secs: 600 } })).toBe("before SQL · time limit 10m · INSERTs only");
+    expect(advancedSummary({ ...n, limits: { timeout_secs: 0, retries: 1 } })).toBe("no time limit · 1 retry");
   });
 });

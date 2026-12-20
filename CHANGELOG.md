@@ -6,6 +6,7 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ### Changed
 
+- **A clearer job tab:** a job now has three tabs. Runs shows the last days as a grid, a row per step and a column per day; a red banner lists the days that were never loaded with one Resume all (each day resumed in turn, the oldest first), and each failed day has its own "Resume Dec 13". Steps shows the diagram with the clicked step's main fields and SQL beside it, the rest folded under Advanced, or the steps as a list. Schedule & Settings says the schedule in one sentence ("Every day at 10:00") with Change…, and folds run after, parameters, limits and the terminal command. Long help moved behind ⓘ icons. The header's Resume, which hid older failures, is gone.
 - **Clearer `dbr -h`:** the options are grouped by what they're for (connection, open in the app, print here), each on one line with its default, and the help is in colour on a terminal (plain when piped or with `NO_COLOR` set). The install paths moved out of the help; the exit codes are one line.
 
 ## 0.5.11 - 2026-12-18

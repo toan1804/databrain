@@ -761,6 +761,60 @@ pub fn resume(ctx: &JobCtx, job_id: &str, run_id: Option<i64>) -> Result<JobRun>
     start_with(ctx, job_id, "resume", Some(steps), (!values.is_empty()).then_some(RunParams { set: None, values }))
 }
 
+/// Resume several earlier runs of `job_id`, each for its own day (see
+/// [`resume`]), one after another in the order given (the UI sends the
+/// oldest day first). The next starts once the one before has ended and
+/// succeeded: a resume that fails or is stopped ends the chain, and the days
+/// left stay as they were, to resume once the cause is fixed. A run with
+/// nothing left to resume (resumed elsewhere meanwhile) or no longer kept is
+/// passed over. Returns the first resume; the rest start in the background.
+pub fn resume_runs(ctx: &JobCtx, job_id: &str, run_ids: &[i64]) -> Result<JobRun> {
+    let mut seen = HashSet::new();
+    let ids: Vec<i64> = run_ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let Some((&first, rest)) = ids.split_first() else {
+        return Err(EngineError::new("invalid", "Nothing to resume: no runs given"));
+    };
+    let run = resume(ctx, job_id, Some(first))?;
+    if rest.is_empty() {
+        return Ok(run);
+    }
+    let (c, id, rest, first_run) = (ctx.clone(), job_id.to_string(), rest.to_vec(), run.id);
+    tokio::spawn(async move {
+        let mut current = first_run;
+        for next in rest {
+            let done = ended_run(&c, &id, current).await;
+            if done.as_ref().is_none_or(|r| r.status != "success") {
+                tracing::info!(job = %id, run = current, "resuming several days stopped: a resume did not succeed");
+                return;
+            }
+            match resume(&c, &id, Some(next)) {
+                Ok(r) => current = r.id,
+                // Nothing left in it, or no longer kept: the next day.
+                Err(e) if matches!(e.kind.as_str(), "invalid" | "not_found") => {
+                    tracing::info!(job = %id, run = next, error = %e.message, "run passed over while resuming several days")
+                }
+                Err(e) => {
+                    tracing::warn!(job = %id, run = next, error = %e.message, "resuming several days stopped: a resume did not start");
+                    return;
+                }
+            }
+        }
+    });
+    Ok(run)
+}
+
+/// The run `run_id` of `job_id` once it has ended and the job has let go of
+/// its slot; `None` when it is no longer recorded.
+async fn ended_run(ctx: &JobCtx, job_id: &str, run_id: i64) -> Option<JobRun> {
+    loop {
+        let run = ctx.workspace.job_run(job_id, run_id).ok().flatten()?;
+        if run.status != "running" && !ctx.jobs.is_running(job_id) {
+            return Some(run);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Start a run in the background. `only`: run just these steps (their
 /// upstream outputs must already exist); `None` runs the whole job.
 pub fn start(ctx: &JobCtx, job_id: &str, trigger: &str, only: Option<Vec<String>>) -> Result<JobRun> {

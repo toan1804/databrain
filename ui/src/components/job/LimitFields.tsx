@@ -1,9 +1,8 @@
 // Time limits, retries and steps at once: the job's (JobLimits) and a
 // step's own over them (StepLimitFields).
 import { useEffect, useState } from "react";
-import { Timer } from "lucide-react";
 import type { Job, JobNode, RunLimits, StepLimits } from "../../lib/types";
-import { field, label, useCommitOnUnmount, type Patch } from "./shared";
+import { InfoTip, field, label, useCommitOnUnmount, type Patch } from "./shared";
 
 /** Most retries a step may have (the runner's `MAX_RETRIES`). */
 export const MAX_RETRIES = 10;
@@ -126,6 +125,19 @@ export function compactLimits<T extends object>(o: T): T | undefined {
   return Object.keys(kept).length ? (kept as T) : undefined;
 }
 
+/** One line for the folded section: "Step 10m · 2 retries", or "None". */
+export function limitsSummary(l: RunLimits | undefined): string {
+  if (!l) return "None";
+  const parts = [
+    l.run_timeout_secs ? `run ${durationText(l.run_timeout_secs)}` : "",
+    l.step_timeout_secs ? `step ${durationText(l.step_timeout_secs)}` : "",
+    l.retries ? `${l.retries} ${l.retries === 1 ? "retry" : "retries"}` : "",
+    l.max_parallel ? `${l.max_parallel} at once` : "",
+    l.max_per_connection ? `${l.max_per_connection} per connection` : "",
+  ].filter(Boolean);
+  return parts.length ? parts.join(" · ").replace(/^./, (c) => c.toUpperCase()) : "None";
+}
+
 /** The job's time limits, retries and steps at once. */
 export function JobLimits({ job, onChange }: { job: Job; onChange: (patch: Patch<Job>) => void }) {
   const l: RunLimits = job.limits ?? {};
@@ -137,13 +149,11 @@ export function JobLimits({ job, onChange }: { job: Job; onChange: (patch: Patch
   const name = "pt-1 text-[12px]";
   return (
     <section className="space-y-1.5" aria-label="Limits">
-      <div className={`${label} flex items-center gap-1`}>
-        <Timer size={11} /> Limits
-      </div>
       <div className={row}>
-        <label className={name} htmlFor={`run-timeout-${job.id}`}>
-          Run time limit
-        </label>
+        <span className={`${name} flex items-center gap-1`}>
+          <label htmlFor={`run-timeout-${job.id}`}>Run time limit</label>
+          <InfoTip text="A run or step past its time limit is stopped and fails. Write 30s, 10m or 2h." />
+        </span>
         <LimitInput id={`run-timeout-${job.id}`} value={l.run_timeout_secs} parse={parseDuration} show={durationText} placeholder="none" problem={DURATION_PROBLEM} onCommit={(v) => set({ run_timeout_secs: v })} onLeave={leave("run_timeout_secs")} />
       </div>
       <div className={row}>
@@ -153,9 +163,10 @@ export function JobLimits({ job, onChange }: { job: Job; onChange: (patch: Patch
         <LimitInput id={`step-timeout-${job.id}`} value={l.step_timeout_secs} parse={parseDuration} show={durationText} placeholder="none" problem={DURATION_PROBLEM} onCommit={(v) => set({ step_timeout_secs: v })} onLeave={leave("step_timeout_secs")} />
       </div>
       <div className={row}>
-        <label className={name} htmlFor={`retries-${job.id}`} title="After a connection error, only for steps that can't write twice">
-          Retries after a connection error
-        </label>
+        <span className={`${name} flex items-center gap-1`}>
+          <label htmlFor={`retries-${job.id}`}>Retries after a connection error</label>
+          <InfoTip text="Retries wait 30 s, then 2 min, 8 min, 30 min. Only steps that can't write twice are tried again: reads, exports, and loads rolled back as a whole." />
+        </span>
         <LimitInput
           id={`retries-${job.id}`}
           value={l.retries}
@@ -167,9 +178,10 @@ export function JobLimits({ job, onChange }: { job: Job; onChange: (patch: Patch
         />
       </div>
       <div className={row}>
-        <label className={name} htmlFor={`parallel-${job.id}`}>
-          Steps at once
-        </label>
+        <span className={`${name} flex items-center gap-1`}>
+          <label htmlFor={`parallel-${job.id}`}>Steps at once</label>
+          <InfoTip text="Steps over a limit wait for a free slot. The Results DuckDB isn't limited per connection." />
+        </span>
         <LimitInput
           id={`parallel-${job.id}`}
           value={l.max_parallel}
@@ -193,9 +205,6 @@ export function JobLimits({ job, onChange }: { job: Job; onChange: (patch: Patch
           problem="A whole number from 1 to 64"
           onCommit={(v) => set({ max_per_connection: v })} onLeave={leave("max_per_connection")}
         />
-      </div>
-      <div className="text-[11.5px] text-muted">
-        A run or step past its time limit is stopped and fails. Retries wait 30 s, then 2 min, 8 min, 30 min; only steps that read, exports, and loads rolled back as a whole are tried again, never a write that may have been kept. Steps over a limit wait for a free slot.
       </div>
     </section>
   );

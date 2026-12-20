@@ -230,6 +230,51 @@ export function scheduleText(s: Job["schedule"], jobName?: (id: string) => strin
   return `${text}${tz}${afterText ? `, and ${afterText}` : ""}`;
 }
 
+/**
+ * The job's steps in the order they run: each after the steps it runs
+ * after, those that could run together top to bottom, then left to right,
+ * as the diagram places them. Steps in a loop (refused on save) come last.
+ */
+export function stepOrder(job: Pick<Job, "nodes" | "edges">): JobNode[] {
+  const byPlace = [...job.nodes].sort((a, b) => a.y - b.y || a.x - b.x);
+  const waiting = new Map(job.nodes.map((n) => [n.id, 0]));
+  for (const e of job.edges) if (waiting.has(e.from) && waiting.has(e.to)) waiting.set(e.to, waiting.get(e.to)! + 1);
+  const out: JobNode[] = [];
+  const done = new Set<string>();
+  while (out.length < job.nodes.length) {
+    const next = byPlace.find((n) => !done.has(n.id) && waiting.get(n.id) === 0);
+    if (!next) break;
+    done.add(next.id);
+    out.push(next);
+    for (const e of job.edges) if (e.from === next.id && waiting.has(e.to)) waiting.set(e.to, waiting.get(e.to)! - 1);
+  }
+  return [...out, ...byPlace.filter((n) => !done.has(n.id))];
+}
+
+/**
+ * The schedule as one sentence for the job's settings: "Every day at
+ * 10:00", "Every 15 minutes", "Mon, Wed at 09:00", "Monthly on the 1st at
+ * 06:00", "Cron 30 6 * * 1-5"; "Not scheduled" when it is off. Without the
+ * time zone and the jobs it runs after (said beside it).
+ */
+export function scheduleSentence(s: Job["schedule"]): string {
+  if (!s.enabled) return "Not scheduled";
+  if (s.mode === "interval") {
+    const m = Math.max(1, s.minutes);
+    if (m % 1440 === 0) return m === 1440 ? "Every day" : `Every ${m / 1440} days`;
+    if (m % 60 === 0) return m === 60 ? "Every hour" : `Every ${m / 60} hours`;
+    return m === 1 ? "Every minute" : `Every ${m} minutes`;
+  }
+  if (s.mode === "cron") return `Cron ${s.cron?.trim() || "(empty)"}`;
+  const at = `at ${scheduleTimes(s).join(", ")}`;
+  if (s.mode === "monthly") return `Monthly on the ${sortMonthDays(s.month_days?.length ? s.month_days : [1]).map(monthDayText).join(", ")} ${at}`;
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const wd = [...s.weekdays].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7));
+  if (wd.length === 0 || wd.length === 7) return `Every day ${at}`;
+  if (wd.join() === "1,2,3,4,5") return `Weekdays ${at}`;
+  return `${wd.map((d) => days[d]).join(", ")} ${at}`;
+}
+
 /** Sign-in methods that need someone at the computer (browser or device code). */
 const INTERACTIVE_SIGN_IN = ["oauth_browser", "device_code", "external_browser"];
 

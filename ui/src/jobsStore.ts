@@ -58,6 +58,8 @@ interface JobsState {
   /** Run again the steps that did not succeed last time (after a fix). */
   /** `runId`: resume that run (for its day) instead of the newest. */
   resume: (id: string, runId?: number) => Promise<void>;
+  /** Resume these runs one after another, each for its own day (Runs → Resume all). */
+  resumeAll: (id: string, runIds: number[]) => Promise<void>;
   cancel: (id: string) => Promise<void>;
   /** Stop one running step (the others go on). */
   cancelStep: (id: string, nodeId: string) => Promise<void>;
@@ -159,7 +161,7 @@ export const useJobs = create<JobsState>((set, get) => ({
   refresh: async () => {
     if (!isTauri()) return;
     const { jobs, running, elsewhere } = await api.listJobs();
-    // A list read before a run started (e.g. the save right before "Run job")
+    // A list read before a run started (e.g. the save right before "Run now")
     // must not hide that run: runs whose events say "running" stay running.
     // But a run the app saved as finished (an event that never arrived) must
     // not stay "running" here, with its steps "Waiting for upstream steps".
@@ -341,6 +343,14 @@ export const useJobs = create<JobsState>((set, get) => ({
   resume: async (id, runId) => {
     try {
       const run = await api.resumeJob(id, runId);
+      set((s) => (s.runs[id] && s.runs[id].id >= run.id ? {} : { runs: { ...s.runs, [id]: run }, running: { ...s.running, [id]: true } }));
+    } catch (e) {
+      useStore.getState().toast(toError(e).message, "error");
+    }
+  },
+  resumeAll: async (id, runIds) => {
+    try {
+      const run = await api.resumeJobRuns(id, runIds);
       set((s) => (s.runs[id] && s.runs[id].id >= run.id ? {} : { runs: { ...s.runs, [id]: run }, running: { ...s.running, [id]: true } }));
     } catch (e) {
       useStore.getState().toast(toError(e).message, "error");

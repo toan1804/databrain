@@ -494,6 +494,7 @@ pub fn run() {
             commands::jobs::delete_param_set,
             commands::jobs::run_job,
             commands::jobs::resume_job,
+            commands::jobs::resume_job_runs,
             commands::system::reveal_logs,
             commands::system::diagnostics,
             commands::jobs::cancel_job,

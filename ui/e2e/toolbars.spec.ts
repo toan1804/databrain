@@ -322,10 +322,10 @@ const TOOLBARS: Record<string, Toolbar> = {
       await openApp(page, backend({ list_connections: [PROD], __jobs: [job, before] }));
       await page.getByRole("button", { name: "Jobs", exact: true }).click();
       await page.getByText(job.name, { exact: true }).click();
-      await expect(page.getByRole("button", { name: "Run job" })).toBeVisible();
-      return rowOf(page.getByRole("button", { name: "Run job" }));
+      await expect(page.getByRole("button", { name: "Run now" })).toBeVisible();
+      return rowOf(page.getByRole("button", { name: "Run now" }));
     },
-    label: ["Run job", "Run job"],
+    label: ["Run now", "Run now"],
     keepsLabels: true,
   },
 };

@@ -445,6 +445,8 @@ export const api = {
   deleteParamSet: (id: string) => call<void>("delete_param_set", { id }),
   /** Run again the steps that did not succeed last time (or in the run `runId`, with its values), and what follows them. */
   resumeJob: (id: string, runId?: number) => call<JobRun>("resume_job", { id, runId: runId ?? null }),
+  /** Resume these runs one after another (each for its own day), in this order. */
+  resumeJobRuns: (id: string, runIds: number[]) => call<JobRun>("resume_job_runs", { id, runIds }),
   cancelJob: (id: string) => call<boolean>("cancel_job", { id }),
   /** A desktop notification that a run ended (sent while the window isn't focused). */
   /** `run`: the job run a click on the notification opens (macOS). */

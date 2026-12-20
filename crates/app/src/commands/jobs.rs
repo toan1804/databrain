@@ -73,6 +73,11 @@ pub(crate) async fn resume_job(state: State<'_, AppState>, id: String, run_id: O
 }
 
 #[tauri::command]
+pub(crate) async fn resume_job_runs(state: State<'_, AppState>, id: String, run_ids: Vec<i64>) -> R<databrain_workspace::JobRun> {
+    api::resume_job_runs(&state, &id, &run_ids)
+}
+
+#[tauri::command]
 pub(crate) async fn run_moment_preview(
     state: State<'_, AppState>,
     job: databrain_workspace::Job,

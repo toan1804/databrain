@@ -1,9 +1,9 @@
 // Pieces the job editor's parts share: status icon and text, progress bar,
-// step lists, field styles.
-import { AlertTriangle, FileDown, ArrowDownToLine, CheckCircle2, CircleDashed, Database, Hourglass, Loader2, XCircle } from "lucide-react";
+// step lists, field styles, info tips and folded sections.
+import { AlertTriangle, ChevronRight, FileDown, ArrowDownToLine, CheckCircle2, CircleDashed, Database, Hourglass, Info, Loader2, XCircle } from "lucide-react";
 import type { JobNode, JobRun, NodeRunSummary, StepProgress } from "../../lib/types";
 import { formatCount, formatDuration, relativeTime } from "../../lib/util";
-import { useLayoutEffect, useRef } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useStore } from "../../store";
 import { flushDrafts } from "../../drafts";
 
@@ -214,5 +214,60 @@ export function NodeList({ title, nodes, onSelect, empty }: { title: string; nod
         ))
       )}
     </div>
+  );
+}
+
+/**
+ * An ⓘ that shows `text` on hover or focus: help that would otherwise be a
+ * paragraph under a field. The text is the button's accessible description;
+ * the bubble is placed in the window (a panel that scrolls doesn't cut it).
+ */
+export function InfoTip({ text, className = "" }: { text: string; className?: string }) {
+  const id = useId();
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null);
+  const show = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    const w = 288;
+    setAt({ x: Math.max(8, Math.min(r.right + 6, window.innerWidth - w - 8)), y: Math.max(8, Math.min(r.top - 4, window.innerHeight - 120)) });
+  };
+  return (
+    <span className={`inline-flex align-middle ${className}`}>
+      <button
+        type="button"
+        className="inline-flex text-muted hover:text-fg focus:text-fg focus:outline-none"
+        aria-label="More about this"
+        aria-describedby={id}
+        onMouseEnter={(e) => show(e.currentTarget)}
+        onFocus={(e) => show(e.currentTarget)}
+        onMouseLeave={() => setAt(null)}
+        onBlur={() => setAt(null)}
+      >
+        <Info size={12} />
+      </button>
+      <span
+        id={id}
+        role="tooltip"
+        hidden={!at}
+        style={at ? { left: at.x, top: at.y } : undefined}
+        className="pointer-events-none fixed z-50 w-72 whitespace-normal rounded-md border border-line bg-panel-2 px-2.5 py-2 text-[11.5px] font-normal normal-case leading-snug tracking-normal text-fg shadow-lg"
+      >
+        {text}
+      </span>
+    </span>
+  );
+}
+
+/** A section folded under its title, with a one-line summary of what it holds. */
+export function Fold({ title, summary, open: initial = false, children, className = "" }: { title: string; summary?: string; open?: boolean; children: ReactNode; className?: string }) {
+  const [open, setOpen] = useState(initial);
+  return (
+    <section className={className} aria-label={title}>
+      <button type="button" className="flex w-full items-center gap-1.5 py-1.5 text-left text-[12px]" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        <ChevronRight size={13} className={`shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`} />
+        <span className="font-medium">{title}</span>
+        {summary && <span className="min-w-0 truncate text-[11.5px] text-muted">{summary}</span>}
+      </button>
+      {open && <div className="space-y-2 pb-2 pl-5 pt-1">{children}</div>}
+    </section>
   );
 }

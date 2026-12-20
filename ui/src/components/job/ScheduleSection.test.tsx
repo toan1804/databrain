@@ -7,7 +7,7 @@ import { applyPatch } from "./shared";
 import type { ConnectionView, Job, JobSchedule, JobSummary } from "../../lib/types";
 import { useStore } from "../../store";
 import { useJobs } from "../../jobsStore";
-import { MAX_MINUTES, ScheduleSection, parseMinutes } from "./ScheduleSection";
+import { MAX_MINUTES, NextRun, RunAfterField, ScheduleEditor, SignInWarning, parseMinutes } from "./ScheduleSection";
 
 const schedule = (patch: Partial<JobSchedule> = {}): JobSchedule => ({ enabled: true, mode: "interval", minutes: 60, at: "08:00", weekdays: [], ...patch });
 const job = (patch: Partial<JobSchedule> = {}, connectionId = "c1"): Job =>
@@ -15,10 +15,22 @@ const job = (patch: Partial<JobSchedule> = {}, connectionId = "c1"): Job =>
 const conn = (id: string, name: string, method: string): ConnectionView => ({ id, name, env: "none", config: { kind: "snowflake", read_only: false, auth: { method }, options: {} } }) as never;
 const summary = (id: string, name: string, after: string[] = []): JobSummary => ({ id, name, node_count: 1, step_names: [], schedule: schedule({ enabled: false, after_jobs: after }), updated_at: 0 }) as JobSummary;
 
+/** The schedule's parts as Schedule & Settings shows them. */
+function Schedule({ job, nextRunAt, onChange }: { job: Job; nextRunAt: number | null; onChange: (p: unknown) => void }) {
+  return (
+    <>
+      <NextRun job={job} nextRunAt={nextRunAt} />
+      <ScheduleEditor job={job} onChange={onChange} />
+      <RunAfterField job={job} onChange={onChange} />
+      <SignInWarning job={job} />
+    </>
+  );
+}
+
 function show(j: Job, nextRunAt: number | null = null) {
   const onChange = vi.fn();
-  const r = render(<ScheduleSection job={j} nextRunAt={nextRunAt} onChange={onChange} />);
-  return Object.assign(onChange, { unmount: r.unmount, rerender: (k: Job) => r.rerender(<ScheduleSection job={k} nextRunAt={nextRunAt} onChange={onChange} />) });
+  const r = render(<Schedule job={j} nextRunAt={nextRunAt} onChange={onChange} />);
+  return Object.assign(onChange, { unmount: r.unmount, rerender: (k: Job) => r.rerender(<Schedule job={k} nextRunAt={nextRunAt} onChange={onChange} />) });
 }
 
 /** The schedule `j` has once the last change was applied to it. */
@@ -44,7 +56,7 @@ describe("job schedule editor", () => {
     document.body.innerHTML = "";
 
     onChange = show(job({ mode: "monthly", at: "05:00" }));
-    fireEvent.click(screen.getByRole("button", { name: /time/ }));
+    fireEvent.click(screen.getByTitle("Run at another time of day too"));
     expect(onChange).toHaveBeenLastCalledWith({ schedule: expect.objectContaining({ times: ["05:00", "06:00"], at: "05:00" }) });
     fireEvent.click(screen.getByRole("button", { name: "Last" }));
     expect(onChange).toHaveBeenLastCalledWith({ schedule: expect.objectContaining({ month_days: [1, -1] }) });
@@ -67,7 +79,7 @@ describe("job schedule editor", () => {
     fireEvent.blur(cron);
     await Promise.resolve();
     expect(onChange).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText("Missed runs"), { target: { value: "each" } });
+    fireEvent.change(screen.getByLabelText("If the computer was off"), { target: { value: "each" } });
     expect(onChange).toHaveBeenLastCalledWith({ schedule: expect.objectContaining({ missed: "each" }) });
   });
 
@@ -127,12 +139,12 @@ describe("job schedule editor", () => {
   });
 
   it("on close, a typed field doesn't undo a change made elsewhere meanwhile", async () => {
-    // Minutes typed, not left; the assistant turns the schedule off (the field goes away).
+    // Minutes typed, not left; the editor closes, and the assistant had turned the schedule off.
     const j = job({ minutes: 60 });
     let onChange = show(j);
     fireEvent.change(screen.getByLabelText("Minutes"), { target: { value: "45" } });
     const off = job({ minutes: 60, enabled: false });
-    onChange.rerender(off);
+    onChange.unmount();
     expect(onChange).toHaveBeenCalledTimes(1);
     // Patched alone onto the assistant's version: still off.
     expect(applied(onChange, off)).toMatchObject({ enabled: false, mode: "interval", minutes: 45 });
