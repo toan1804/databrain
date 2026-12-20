@@ -13,6 +13,7 @@ pub mod completions;
 pub mod jobs;
 pub mod mcp;
 pub mod query;
+pub mod style;
 
 /// `work` as a process that runs queries as `kind` (`cli`, `jobs`, `mcp`):
 /// what it runs is listed in the other processes' Running now under that

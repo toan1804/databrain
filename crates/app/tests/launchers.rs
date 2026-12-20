@@ -32,6 +32,18 @@ fn databrain_jobs_runs_the_jobs_mode() {
 }
 
 #[test]
+fn dbr_help_is_plain_text_in_a_pipe() {
+    // Piped (not a terminal): no colour codes, whatever NO_COLOR says.
+    for args in [&["--help"][..], &["-h"], &[]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_dbr")).args(args).env_remove("NO_COLOR").output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("\nUsage:\n") && text.contains("  -c, --conn <NAME>"), "{args:?}: {text}");
+        assert!(!text.contains('\x1b'), "{args:?}: colour codes in a pipe");
+    }
+}
+
+#[test]
 fn databrain_mcp_serves_mcp_on_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_databrain-mcp"))

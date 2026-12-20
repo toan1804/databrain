@@ -33,6 +33,7 @@ use databrain_workspace::{ConnectionProfile, Origin};
 
 use crate::api::AppState;
 use crate::background;
+use crate::cli::style;
 
 const USAGE: &str = "usage: dbr [-c <connection>] [--run] [-p name=value]… <sql | file.sql | data file>…   (opens them in DataBrain)
        dbr [-c <connection>] -i [--csv|--json|--tsv|-x] [--limit N] [-p name=value]… [--yes] <sql | file.sql | data file>…
@@ -40,67 +41,66 @@ const USAGE: &str = "usage: dbr [-c <connection>] [--run] [-p name=value]… <sq
        dbr completions zsh|bash   (Tab completion, connection names too)
        dbr --help | --version";
 
-/// `dbr --help`: what it does, its options, examples and exit codes.
-const HELP: &str = "dbr: open data files and SQL in DataBrain, or run SQL on a DataBrain
-connection and print the rows here (-i).
+/// `dbr --help`: what it does, its options, examples and exit codes,
+/// marked up for [`style::paint`] (`{version}` is filled in by [`help`]).
+/// The descriptions start at column 28, and no line is wider than 85.
+const HELP: &str = r#"{b}dbr{r} {version} · DataBrain from the terminal
+Open files and SQL in DataBrain, or run SQL and print the rows here.
 
-usage: dbr [-c <connection>] [--run] [-p name=value]… <sql | file.sql | data file>…
-       dbr [-c <connection>] -i [options] <sql | file.sql | data file>…
-       dbr jobs list | run <job> | runs <job> | stop <job>
+{h}Usage:{r}
+  {f}dbr{r} {p}[OPTIONS] <SQL | FILE.sql | DATA FILE>...{r}       {d}open in the app{r}
+  {f}dbr -i{r} {p}[OPTIONS] <SQL | FILE.sql | DATA FILE>...{r}    {d}print the rows here{r}
+  {f}dbr jobs{r} {p}<COMMAND>{r}                                  {d}list, run, runs, stop{r}
+  {f}dbr completions{r} {p}<zsh | bash>{r}                        {d}Tab completion script{r}
 
-Without -i, the running DataBrain (started when it isn't) opens each one in a
-tab: a data file's rows as a result; a .sql file in its file tab (on -c's
-connection when given; run too with --run); SQL run on the connection (the
-local DuckDB without -c). They run as the editor runs them.
+{h}Connection:{r}
+  {f}-c, --conn{r} {p}<NAME>{r}         Saved connection, by name or id {d}[default: local DuckDB]{r}
+      {f}--connections{r}         List the saved connections, one a line
+  {f}-p, --param{r} {p}<N=V>{r}         Value for :N in the SQL {d}(repeatable){r}
+  {f}-e, --execute{r} {p}<SQL>{r}       Read the text as SQL, even if it looks like a file name
 
-options:
-  -c, --conn <name>    a saved connection: its name (any case) or its id;
-                       checked before anything runs; default: the local
-                       DuckDB
-  -i, --inline         print the rows here instead of opening them in the app
-  --run                without -i: run the .sql files the app opens
-  -e, --execute <sql>  this text is SQL (when it could be read as a file name)
-  --csv, --json, --tsv with -i: every row in that format (CSV by default
-                       when piped)
-  -x, --expanded       with -i: each row as a record, a line per column,
-                       long values whole (a table cuts them at 40
-                       characters); rows as for a table
-  --limit <n>          with -i: at most n rows: a table shows 100 by default
-                       and at most 1,000; CSV, JSON and TSV every row unless
-                       given
-  -p, --param <n=v>    a value for :n in the SQL (repeatable)
-  -y, --yes            with -i: run on a production connection without asking
-  --connections        the saved connections' names, one a line
-  -h, --help           this help
-  -v, --version        the version
+{h}Open in the app{r} {d}(default){r}{h}:{r}
+      {f}--run{r}                 Also run the .sql files it opens
+  {d}Each argument opens in a tab of the running DataBrain (started when it isn't):
+  a data file as a result, a .sql file in its file tab, SQL run on the connection.{r}
 
-With -i it runs as the app's editor does: a read-only connection refuses
-writes, and what the app would confirm on a production connection is asked
-here ([y/N]; refused without a terminal unless --yes). Each run is in the
-app's query history as \"Terminal\".
+{h}Print here{r} {d}(-i){r}{h}:{r}
+  {f}-i, --inline{r}              Print the rows in this terminal instead of the app
+  {f}-x, --expanded{r}            One record per row, a line per column, long values whole
+      {f}--csv{r}, {f}--json{r}, {f}--tsv{r}  Every row in that format {d}[default when piped: --csv]{r}
+      {f}--limit{r} {p}<N>{r}           At most N rows {d}[table: 100 by default, 1,000 at most]{r}
+  {f}-y, --yes{r}                 Run on a production connection without asking
 
-examples:
-  dbr orders.csv                               (opens it in DataBrain)
-  dbr -c Sales report.sql --run                (opens and runs it there)
-  dbr -c Sales -i \"select * from orders limit 10\"
-  dbr -c Sales -i report.sql -p day=2026-11-20
-  dbr -c Sales -i -x \"select * from orders where id = 42\"
-  dbr -c Sales -i --csv \"select * from orders\" > orders.csv
-  dbr -i data.parquet orders.xlsx events/      (CSV, Parquet, JSON, Excel,
-                                               Delta/Iceberg folders)
-  dbr jobs run \"Daily load\"
+{h}General:{r}
+  {f}-h, --help{r}                Show this help
+  {f}-v, --version{r}             Show the version
 
-Tab completion (options, and the connections' names after -c): add
-  eval \"$(dbr completions zsh)\"    to ~/.zshrc (after compinit), or
-  eval \"$(dbr completions bash)\"   to ~/.bashrc (~/.bash_profile on macOS).
+{h}Safety{r} {d}(-i){r}{h}:{r}
+  Runs as the app's editor does: a read-only connection refuses writes, and what
+  the app would confirm on a production connection is asked here {d}[y/N]{r}; without
+  a terminal it is refused unless {f}--yes{r}. Each run goes into the query history
+  as "Terminal".
 
-exit codes: 0 done (opened in the app), 1 a statement failed, 2 bad
-arguments (an unknown connection too), a question answered no or the app
-not reached, 130 stopped (Ctrl-C).
+{h}Examples:{r}
+  {d}${r} dbr orders.csv                                   {d}# open a file in DataBrain{r}
+  {d}${r} dbr -c Sales report.sql --run                    {d}# open a script and run it{r}
+  {d}${r} dbr -c Sales -i "select * from orders limit 10"  {d}# print rows here{r}
+  {d}${r} dbr -c Sales -i report.sql -p day=2026-11-20     {d}# with a parameter{r}
+  {d}${r} dbr -c Sales -i -x "select * from orders where id = 42"
+  {d}${r} dbr -c Sales -i --csv "select * from orders" > orders.csv
+  {d}${r} dbr -i data.parquet orders.xlsx events/          {d}# Parquet, Excel, a Delta folder{r}
+  {d}${r} dbr jobs run "Daily load"
 
-where it is: macOS DataBrain.app/Contents/MacOS/dbr (link it into your
-PATH); Windows the install folder (add it to PATH); Linux /usr/bin/dbr
-from the .deb or .rpm.";
+{h}Tab completion:{r}
+  {f}zsh{r}   eval "$(dbr completions zsh)"    {d}# in ~/.zshrc, after compinit{r}
+  {f}bash{r}  eval "$(dbr completions bash)"   {d}# in ~/.bashrc (~/.bash_profile on macOS){r}
+
+{h}Exit codes:{r} {f}0{r} done · {f}1{r} a statement failed · {f}2{r} bad arguments, or refused · {f}130{r} Ctrl-C"#;
+
+/// [`HELP`] for this version, coloured or plain.
+fn help(colour: bool) -> String {
+    style::paint(&HELP.replace("{version}", env!("CARGO_PKG_VERSION")), colour)
+}
 
 /// Most rows a table in the terminal shows.
 pub const TABLE_MAX: usize = 1_000;
@@ -547,7 +547,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
     }
     // Nothing to run: what dbr does, rather than an error.
     if args.is_empty() {
-        println!("{HELP}");
+        println!("{}", help(style::stdout_colour()));
         return ExitCode::SUCCESS;
     }
     // A folder is a data source (Delta, Iceberg, Parquet files), whatever its name.
@@ -559,7 +559,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
         }
     };
     if opts.help {
-        println!("{HELP}");
+        println!("{}", help(style::stdout_colour()));
         return ExitCode::SUCCESS;
     }
     if opts.version {
@@ -1622,5 +1622,43 @@ mod tests {
         assert_eq!(n("0.1000000000000000055"), serde_json::json!("0.1000000000000000055"));
         assert_eq!(n("123456789012345678901234"), serde_json::json!("123456789012345678901234"));
         assert_eq!(n("NaN"), serde_json::json!("NaN"));
+    }
+
+    #[test]
+    fn help_is_aligned_and_plain_when_not_coloured() {
+        let plain = help(false);
+        assert!(plain.starts_with(&format!("dbr {} · DataBrain from the terminal\n", env!("CARGO_PKG_VERSION"))));
+        assert!(!plain.contains('\x1b'), "no colour codes in plain help");
+        assert!(!plain.contains('{'), "every tag is taken out");
+        // Coloured, it is the same text.
+        let coloured = help(true);
+        assert!(coloured.contains("\x1b[1;32mUsage:\x1b[0m") && coloured.contains("\x1b[1;36m-c, --conn\x1b[0m"));
+        assert_eq!(style::strip(&coloured), plain);
+        for line in plain.lines() {
+            assert!(line.chars().count() <= 85, "too wide: {line:?}");
+            // An option's description starts at column 28.
+            if line.starts_with("  -") || line.starts_with("      --") {
+                let (flag, desc) = line.split_at(28);
+                assert!(flag.ends_with(' ') && !desc.starts_with(' '), "not at column 28: {line:?}");
+            }
+        }
+        // Every option parse takes is there.
+        for flag in [
+            "-c, --conn",
+            "--connections",
+            "-p, --param",
+            "-e, --execute",
+            "--run",
+            "-i, --inline",
+            "-x, --expanded",
+            "--csv, --json, --tsv",
+            "--limit",
+            "-y, --yes",
+            "-h, --help",
+            "-v, --version",
+        ] {
+            assert!(plain.contains(&format!("  {flag} ")), "{flag} missing");
+        }
+        assert!(plain.contains("Exit codes: 0 done · 1 a statement failed · 2 bad arguments, or refused · 130 Ctrl-C"));
     }
 }
