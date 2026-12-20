@@ -56,7 +56,10 @@ const TIP_MS = 6000;
 export const NOTICE_MS = 7000;
 export const NOTICE_ERROR_MS = 15_000;
 const NOTICE_LEAVE_MS = 2500;
-/** Notices waiting their turn, at most (the oldest go), and for this long (the bot hidden meanwhile: another kind of tab in front). */
+/**
+ * Notices waiting their turn, at most (the oldest go), and for this long (the bot hidden meanwhile: another kind of tab in front).
+ * "While you were away" waits as long as it takes, and goes last: it is told once.
+ */
 const NOTICE_QUEUE = 3;
 const NOTICE_STALE_MS = 5 * 60_000;
 /** Whether the card's "More" is open (kept between openings). */
@@ -108,6 +111,17 @@ const tipped = new Set<number>();
 const toldNotices = new Set<string>();
 
 const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+const isAway = (n: BotNotice) => n.key.startsWith("away:");
+/** At most {@link NOTICE_QUEUE} waiting: the oldest go, a "While you were away" last. */
+function keepQueue<T extends { n: BotNotice }>(q: T[]): T[] {
+  const out = [...q];
+  while (out.length > NOTICE_QUEUE) {
+    const i = out.findIndex((x) => !isAway(x.n));
+    out.splice(i < 0 ? 0 : i, 1);
+  }
+  return out;
+}
 
 /** What a way home draws besides the character (the rope and the slingshot are the dock's). */
 const WAY_GEAR: Record<BotWay, BotGear[]> = {
@@ -410,7 +424,7 @@ export function SessionBot() {
     clearTimeout(noticeTimer.current);
     noticeTimer.current = undefined;
     const fresh = Date.now() - NOTICE_STALE_MS;
-    noticeQueue.current = noticeQueue.current.filter((q) => q.at >= fresh);
+    noticeQueue.current = noticeQueue.current.filter((q) => q.at >= fresh || isAway(q.n));
     const n = noticesShown.current ? (noticeQueue.current.shift()?.n ?? null) : null;
     noticeNow.current = n;
     setNotice(n);
@@ -441,7 +455,7 @@ export function SessionBot() {
     const tell = (n: BotNotice) => {
       const known = toldNotices.has(n.key) || noticeNow.current?.key === n.key || noticeQueue.current.some((q) => q.n.key === n.key);
       if (known || !document.hasFocus()) return;
-      noticeQueue.current = [...noticeQueue.current, { n, at: Date.now() }].slice(-NOTICE_QUEUE);
+      noticeQueue.current = keepQueue([...noticeQueue.current, { n, at: Date.now() }]);
       if (!noticeNow.current) nextNotice();
     };
     const off = watchBotNotices(tell);
@@ -1151,7 +1165,7 @@ export function SessionBot() {
           aria-label="Session bot"
           aria-expanded={open}
           // Only while it is about the text there now (the brief isn't read again while the card is closed).
-          title={`${needTitle ?? ((briefSql === sql && greeting) || "What I know about this session")}\n${DRAG_HINT}`}
+          title={[needTitle, (briefSql === sql && greeting) || "What I know about this session", DRAG_HINT].filter(Boolean).join("\n")}
           onPointerDown={pointerDown}
           onClick={click}
           onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}

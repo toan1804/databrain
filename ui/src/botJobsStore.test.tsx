@@ -103,11 +103,38 @@ describe("watchAway", () => {
     off();
   });
 
+  it("the user left again while it read: told on the next return, from the first time away", async () => {
+    const run = failed(1, day(-1, 3));
+    const listed = vi.spyOn(api, "listJobs").mockResolvedValue({ jobs: [job("j1", true, run)], running: [], elsewhere: [] } as never);
+    vi.spyOn(api, "getJob").mockResolvedValue({ id: "j1", name: "job_a", nodes: [{ id: "n1" }] } as never);
+    vi.spyOn(api, "jobRuns").mockResolvedValue([run]);
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const seen = day(-1, 3) - 60_000;
+    localStorage.setItem(SEEN_KEY, String(seen));
+    // Away again before the list came back.
+    listed.mockImplementationOnce(async () => {
+      focused.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      return { jobs: [job("j1", true, run)], running: [], elsewhere: [] } as never;
+    });
+    const tell = vi.fn();
+    const off = watchAway(tell, vi.fn());
+    await vi.waitFor(() => expect(listed).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(tell).not.toHaveBeenCalled();
+    expect(Number(localStorage.getItem(SEEN_KEY))).toBe(seen);
+    focused.mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(tell).toHaveBeenCalledTimes(1));
+    expect(tell.mock.calls[0][0].key).toBe(`away:${seen}`);
+    off();
+  });
+
   it("says nothing for failures from before, nor on a first start", async () => {
     const run = failed(1, day(-1, 3));
     vi.spyOn(api, "listJobs").mockResolvedValue({ jobs: [job("j1", true, run)], running: [], elsewhere: [] } as never);
     vi.spyOn(api, "getJob").mockResolvedValue({ id: "j1", name: "job_a", nodes: [{ id: "n1" }] } as never);
-    const runs = vi.spyOn(api, "jobRuns").mockResolvedValue([run]);
+    vi.spyOn(api, "jobRuns").mockResolvedValue([run]);
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const tell = vi.fn();
     // First start: nothing kept.
@@ -117,8 +144,7 @@ describe("watchAway", () => {
     // Seen after the failure.
     localStorage.setItem(SEEN_KEY, String(day(-1, 3) + 60_000));
     off = watchAway(tell, vi.fn());
-    await vi.waitFor(() => expect(runs).toHaveBeenCalled());
-    await new Promise((r) => setTimeout(r, 0));
+    await vi.waitFor(() => expect(Number(localStorage.getItem(SEEN_KEY))).toBeGreaterThan(day(-1, 3) + 60_000));
     expect(tell).not.toHaveBeenCalled();
     off();
   });

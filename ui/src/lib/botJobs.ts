@@ -34,16 +34,19 @@ export const isScheduled = (j: Pick<JobSummary, "schedule">): boolean => j.sched
 
 const endOf = (r: JobRun) => r.finished_at ?? r.started_at;
 
-/** The days of the last {@link ATTENTION_DAYS} that `runs` (newest first or not) left unloaded, or null. */
+/**
+ * The days of the last {@link ATTENTION_DAYS} that `runs` (newest first or
+ * not) left unloaded, or null: those the Runs banner lists (a failed or
+ * stopped run to resume), so the dot goes when the banner does.
+ */
 export function jobAttention(job: { id: string; name: string }, stepIds: string[], runs: JobRun[], now = new Date()): JobAttention | null {
-  const days = runDays(runs, stepIds, lastDays(ATTENTION_DAYS, today(now))).filter((d) => d.failed);
+  const days = runDays(runs, stepIds, lastDays(ATTENTION_DAYS, today(now))).filter((d) => d.failed && d.resume);
   if (!days.length) return null;
   let newest: JobRun | null = null;
   const failed = days.map((d) => {
     const bad = d.runs.filter((r) => r.status === "error" || r.status === "cancelled");
     for (const r of bad) if (!newest || endOf(r) > endOf(newest)) newest = r;
-    // A day can be unfinished by a run that ended well (a step skipped): then its newest run.
-    return { day: d.day, at: Math.max(0, ...(bad.length ? bad : d.runs).map(endOf)) };
+    return { day: d.day, at: Math.max(0, ...bad.map(endOf)) };
   });
   const last = newest as JobRun | null;
   const error = last ? (last.error ?? last.nodes.find((n) => n.error)?.error ?? null) : null;
@@ -78,11 +81,14 @@ export function attentionTitle(list: JobAttention[]): string | null {
 }
 
 /**
- * The bubble for jobs of `list` that failed after `since` and still need
- * the user (null: none). `open` opens a job's tab, `showAll` the bot's card.
+ * The bubble for the days of `list` that failed after `since` and still
+ * need the user (null: none). `open` opens a job's tab, `showAll` the bot's card.
  */
 export function awayNotice(list: JobAttention[], since: number, open: (a: JobAttention) => void, showAll: () => void): BotNotice | null {
-  const failed = list.filter((a) => a.days.some((d) => d.at > since)).sort((a, b) => lastFailure(b) - lastFailure(a));
+  const failed = list
+    .map((a) => ({ ...a, days: a.days.filter((d) => d.at > since) }))
+    .filter((a) => a.days.length)
+    .sort((a, b) => lastFailure(b) - lastFailure(a));
   if (!failed.length) return null;
   const base = { key: `away:${since}`, tone: "error" as const, kicker: "While you were away" };
   const first = failed[0];

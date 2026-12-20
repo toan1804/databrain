@@ -46,6 +46,12 @@ describe("jobAttention", () => {
     expect(jobAttention(JOB, ["a"], [], NOW)).toBeNull();
   });
 
+  it("leaves out a day the Runs banner leaves out: no failed or stopped run to resume", () => {
+    // The run ended well, but a step was skipped: the banner has no Resume for it, nor the dot.
+    const runs = [run(15, "success", { a: "success", b: "skipped" })];
+    expect(jobAttention(JOB, ["a", "b"], runs, NOW)).toBeNull();
+  });
+
   it("takes a step's error when the run has none, and leaves out a day still running", () => {
     const runs = [run(16, "error", { a: "error" }), { ...run(17, "running", { a: "running" }), finished_at: null }];
     const a = jobAttention(JOB, ["a"], runs, NOW)!;
@@ -85,12 +91,16 @@ describe("awayNotice", () => {
 
   it("tells one job's failure since the user left, and Open opens it", () => {
     const open = vi.fn();
-    const n = awayNotice(list.slice(0, 1), 150, open, vi.fn())!;
-    expect(n).toMatchObject({ key: "away:150", tone: "error", kicker: "While you were away", text: "job_a failed on 2 days" });
+    const n = awayNotice(list.slice(0, 1), 50, open, vi.fn())!;
+    expect(n).toMatchObject({ key: "away:50", tone: "error", kicker: "While you were away", text: "job_a failed on 2 days" });
     expect(n.detail).toBe(`${dayList(list[0].days)} aren't loaded`);
     expect(n.more).toBeUndefined();
     n.action!.run();
-    expect(open).toHaveBeenCalledWith(list[0]);
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ jobId: "j1", name: "job_a" }));
+    // Only the days that failed while the user was away: Dec 13 failed before (100 < 150).
+    const later = awayNotice(list.slice(0, 1), 150, open, vi.fn())!;
+    expect(later.text).toBe("job_a failed");
+    expect(later.detail).toBe(`${dayList(list[0].days.slice(1))} isn't loaded`);
     const one = awayNotice([att("j2", "daily_sales", [["2026-12-14", 300]])], 150, open, vi.fn())!;
     expect(one.text).toBe("daily_sales failed");
     expect(one.detail).toMatch(/isn't loaded$/);
@@ -105,7 +115,7 @@ describe("awayNotice", () => {
     expect(n.detail).toBe("daily_sales, job_a (2 days)");
     expect(n.action!.label).toBe("Open daily_sales");
     n.action!.run();
-    expect(open).toHaveBeenCalledWith(list[1]);
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ jobId: "j2" }));
     expect(n.more!.label).toBe("Show all");
     n.more!.run();
     expect(all).toHaveBeenCalled();

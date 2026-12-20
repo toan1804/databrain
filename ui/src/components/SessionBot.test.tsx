@@ -645,7 +645,14 @@ describe("SessionBot", () => {
       vi.spyOn(api, "jobRuns").mockImplementation(async (id) => [runs[id as "j1" | "j2"]] as never);
       const open = vi.spyOn(useJobs.getState(), "open").mockImplementation(() => {});
       localStorage.setItem("db.bot.seenAt", String(at - 60_000));
+      // Another kind of tab in front at first, for longer than a notice waits: told once the bot is back.
+      useStore.setState({ tabs: [{ id: "t1", title: "Query", sql: "", connection_id: null }] });
       render(<SessionBot />);
+      await waitFor(() => expect(localStorage.getItem("db.bot.seenAt")).not.toBe(String(at - 60_000)));
+      expect(screen.queryByTestId("bot-notice")).toBeNull();
+      const later = Date.now() + 10 * 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(later);
+      act(() => useStore.setState({ tabs: [{ id: "t1", title: "Query", sql: "select * from orders", connection_id: "c1" }] }));
       const bubble = await screen.findByTestId("bot-notice");
       expect(bubble.textContent).toContain("While you were away");
       expect(bubble.textContent).toContain("2 jobs failed");

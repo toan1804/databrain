@@ -105,17 +105,19 @@ export function watchAway(tell: (n: BotNotice) => void, showAll: () => void): ()
   const check = async () => {
     const from = since;
     if (from == null) return saveSeen();
+    // The list read again: a job whose last run changed has its runs read again too.
     await useJobs
       .getState()
       .refresh()
       .catch(() => {});
     const list = await useBotJobs
       .getState()
-      .read(true)
+      .read()
       .catch(() => []);
-    // Stopped meanwhile (the bot turned off, or set up again): the time
-    // stays as it was, for the next watch to tell.
-    if (!alive) return;
+    // Stopped meanwhile (the bot turned off, or set up again), or the user
+    // left again before it was read: the time stays as it was, to be told
+    // from on the next return.
+    if (!alive || !document.hasFocus()) return;
     if (since === from) since = null;
     saveSeen();
     const n = awayNotice(list, from, open, showAll);
@@ -131,6 +133,7 @@ export function watchAway(tell: (n: BotNotice) => void, showAll: () => void): ()
   window.addEventListener("focus", focus);
   window.addEventListener("blur", away);
   window.addEventListener("pagehide", away);
+  window.addEventListener("beforeunload", away);
   document.addEventListener("visibilitychange", shown);
   if (document.hasFocus()) void check();
   return () => {
@@ -139,6 +142,7 @@ export function watchAway(tell: (n: BotNotice) => void, showAll: () => void): ()
     window.removeEventListener("focus", focus);
     window.removeEventListener("blur", away);
     window.removeEventListener("pagehide", away);
+    window.removeEventListener("beforeunload", away);
     document.removeEventListener("visibilitychange", shown);
     if (since == null && document.hasFocus()) saveSeen();
   };
