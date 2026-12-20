@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Changed
+
+- **Clearer `dbr -h`:** the options are grouped by what they're for (connection, open in the app, print here), each on one line with its default, and the help is in colour on a terminal (plain when piped or with `NO_COLOR` set). The install paths moved out of the help; the exit codes are one line.
+
 ## 0.5.11 - 2026-12-18
 
 ### Added
