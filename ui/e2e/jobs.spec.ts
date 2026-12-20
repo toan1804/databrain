@@ -24,7 +24,7 @@ test.describe("job canvas", () => {
     await expect(cards).toHaveCount(1);
     await expect(cards.first()).toContainText("Shop");
 
-    await page.getByRole("button", { name: "Step", exact: true }).click();
+    await page.getByRole("button", { name: "Add step", exact: true }).click();
     await expect(cards).toHaveCount(2);
     await expect.poll(async () => (await lastSaved(page))?.nodes.length).toBe(2);
 
@@ -77,7 +77,7 @@ test.describe("job canvas", () => {
       error: null,
     });
     await answer(page, "run_job", run(7, "running", { status: "running" }));
-    await page.getByRole("button", { name: "Run job" }).click();
+    await page.getByRole("button", { name: "Run now" }).click();
     await expect.poll(async () => (await calls(page, "run_job")).length).toBe(1);
     expect((await calls(page, "run_job"))[0]).toMatchObject({ id: job.id });
 
@@ -397,7 +397,8 @@ test.describe("a click on a job run's notification", () => {
     await expect(page.getByRole("tab", { name: /Orders/ })).toBeVisible();
     await expect(page.getByText("disk full on the server")).toBeVisible();
 
-    // A step selected (its settings in the side panel): the click shows the run anyway.
+    // On Steps, a step selected: the click shows the run in Runs anyway.
+    await page.getByRole("tab", { name: "Steps" }).click();
     await page.getByLabel("Job steps").locator("[data-node]").first().click();
     await expect(page.getByText("disk full on the server")).toHaveCount(0);
     await answer(page, "take_job_run_opens", [{ job_id: job.id, run_id: 7 }]);

@@ -1,14 +1,16 @@
 // The job's schedule: when it runs (every N minutes, times of day, days of
-// the month, cron) in which time zone, what happens to missed runs, and the
-// jobs it runs after.
+// the month, cron) in which time zone and what happens to missed runs
+// (ScheduleEditor, behind Change…), when the next run is (NextRun), the
+// jobs it runs after (RunAfterField), and a sign-in that unattended runs
+// lose (SignInWarning).
 import { useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, CalendarClock, Info, Plus, X } from "lucide-react";
+import { AlertTriangle, Plus, X } from "lucide-react";
 import { api, isTauri } from "../../lib/api";
 import type { Job, JobSchedule, MissedRuns, ScheduleMode } from "../../lib/types";
 import { useStore } from "../../store";
 import { useJobs } from "../../jobsStore";
 import { afterLoopJobs, browserSignInConnections, cronProblem, monthDayText, sameSchedule, scheduleTimes, timeZoneProblem, toggleMonthDay } from "../../lib/jobGraph";
-import { field, label, useCommitOnUnmount, type Patch } from "./shared";
+import { InfoTip, field, useCommitOnUnmount, type Patch } from "./shared";
 
 /**
  * The connections the job's query steps read through combined queries'
@@ -47,14 +49,14 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const ORDER = [1, 2, 3, 4, 5, 6, 0];
 const MODES: [ScheduleMode, string][] = [
   ["interval", "Every…"],
-  ["daily", "Times of day"],
+  ["daily", "Days and times"],
   ["monthly", "Monthly"],
   ["cron", "Cron"],
 ];
 const MISSED: [MissedRuns, string][] = [
   ["once", "Run once"],
   ["skip", "Skip them"],
-  ["each", "Run each (up to 24)"],
+  ["each", "Run each missed time (up to 24)"],
 ];
 
 /** IANA time zones the browser knows (only while the backend's list can't be had). */
@@ -92,7 +94,23 @@ function useTimeZones(): string[] {
 const checkCron = (v: string) => api.checkJobCron(v).catch(() => cronProblem(v));
 const checkTimeZone = (v: string) => api.checkJobTimeZone(v).catch(() => timeZoneProblem(v));
 
-export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRunAt: number | null; onChange: (patch: Patch<Job>) => void }) {
+/** "Next run …", "No run due", or "Next run: after saving" while the schedule shown isn't the saved one. */
+export function nextRunText(job: Job, saved: JobSchedule | undefined, known: Set<string> | null, nextRunAt: number | null): string {
+  const s = job.schedule;
+  // Jobs deleted since are dropped from the list when saved: not a difference.
+  const live = known ? { ...s, after_jobs: (s.after_jobs ?? []).filter((id) => known.has(id)) } : s;
+  return !sameSchedule(live, saved) ? "Next run: after saving" : nextRunAt ? `Next run ${new Date(nextRunAt).toLocaleString()}` : "No run due";
+}
+
+/** When the job runs next, as saved. */
+export function NextRun({ job, nextRunAt }: { job: Job; nextRunAt: number | null }) {
+  const jobs = useJobs((st) => st.jobs);
+  const saved = jobs.find((j) => j.id === job.id)?.schedule;
+  return <span>{nextRunText(job, saved, jobs.length ? new Set(jobs.map((j) => j.id)) : null, nextRunAt)}</span>;
+}
+
+/** How often and when the job runs, in which time zone, and what a missed run does. */
+export function ScheduleEditor({ job, onChange }: { job: Job; onChange: (patch: Patch<Job>) => void }) {
   const s = job.schedule;
   const set = (patch: Partial<JobSchedule>) => onChange({ schedule: { ...s, ...patch } });
   // A field saved when the panel closes: onto the schedule as it is then
@@ -100,12 +118,7 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
   // that field still holds what it was typed over.
   const leave = (unchanged: (cur: JobSchedule) => boolean, patch: (cur: JobSchedule) => Partial<JobSchedule>) =>
     onChange((j) => (unchanged(j.schedule) ? { schedule: { ...j.schedule, ...patch(j.schedule) } } : null));
-  const connections = useStore((st) => st.connections);
-  const jobs = useJobs((st) => st.jobs);
-  const saved = jobs.find((j) => j.id === job.id)?.schedule;
   const zones = useTimeZones();
-  const after = s.after_jobs ?? [];
-  const signIn = browserSignInConnections(job, connections, useStepPartConnections(job));
   const times = scheduleTimes(s);
   const setTimes = (next: string[]) => {
     const sorted = [...next].sort();
@@ -144,24 +157,9 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
     draftFrom.current = null;
     if (m !== s.mode) set({ mode: m });
   };
-  // Jobs this one can't run after: they (through theirs) already run after it.
-  const loops = afterLoopJobs(job.id, jobs);
-  const others = jobs.filter((j) => !loops.has(j.id) && !after.includes(j.id));
-  // Jobs deleted since are dropped from the list when saved: not a difference.
-  const known = new Set(jobs.map((j) => j.id));
-  const live = jobs.length ? { ...s, after_jobs: after.filter((id) => known.has(id)) } : s;
-  const nextText = !sameSchedule(live, saved) || cronDraft ? "Next run: after saving" : nextRunAt ? `Next run ${new Date(nextRunAt).toLocaleString()}` : "No run due";
 
   return (
-    <section className="space-y-2">
-      <div className="flex items-center justify-between">
-        <div className={label}>Schedule</div>
-        <label className="flex items-center gap-1.5 text-[12px]">
-          <input type="checkbox" checked={s.enabled} onChange={(e) => set({ enabled: e.target.checked })} /> Run on a schedule
-        </label>
-      </div>
-      {s.enabled && (
-        <div className="space-y-2">
+    <section className="space-y-2" aria-label="Schedule">
           <div className="flex rounded-md border border-line p-0.5" role="group" aria-label="Schedule kind">
             {MODES.map(([m, text]) => (
               <button key={m} aria-pressed={mode === m} className={`flex-1 rounded px-2 py-1 text-[11.5px] ${mode === m ? "bg-accent/15 font-medium text-accent" : "text-muted hover:text-fg"}`} onClick={() => pickMode(m)}>
@@ -270,7 +268,9 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
                   );
                 }}
               />
-              <div className="text-[11px] text-muted">minute hour day-of-month month day-of-week, e.g. 30 6 * * 1-5 (weekdays at 06:30), */15 * * * *, 0 0 1 * *, @daily.</div>
+              <div className="flex items-center gap-1 text-[11px] text-muted">
+                minute hour day month weekday <InfoTip text="Five fields: minute hour day-of-month month day-of-week. 30 6 * * 1-5 is weekdays at 06:30, */15 * * * * every 15 minutes, 0 0 1 * * the 1st of each month at midnight; @daily works too." />
+              </div>
             </div>
           )}
           <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1.5">
@@ -298,9 +298,10 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
                 <option key={z} value={z} />
               ))}
             </datalist>
-            <label htmlFor={`missed-${job.id}`} className="text-[12px] text-muted" title="Runs missed while neither DataBrain nor its background runner was running (the computer was off or asleep)">
-              Missed runs
-            </label>
+            <span className="flex items-center gap-1 text-[12px] text-muted">
+              <label htmlFor={`missed-${job.id}`}>If the computer was off</label>
+              <InfoTip text="Runs missed while neither DataBrain nor its background runner was running (the computer was off or asleep). Each missed time runs for its own :run_date." />
+            </span>
             <select id={`missed-${job.id}`} className={field} value={s.missed ?? "once"} onChange={(e) => set({ missed: e.target.value as MissedRuns })}>
               {MISSED.map(([m, text]) => (
                 <option key={m} value={m}>
@@ -309,19 +310,23 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
               ))}
             </select>
           </div>
-          <div
-            className="flex items-center gap-1 text-[11.5px] text-muted"
-            title="Runs while DataBrain is open (or by the background runner). A time skipped when clocks go forward runs at the first time after it; a time repeated when clocks go back runs once."
-          >
-            <CalendarClock size={12} />
-            {nextText}
-            <Info size={11} className="shrink-0" />
-          </div>
-        </div>
-      )}
-      <div className="space-y-1">
+    </section>
+  );
+}
+
+/** The jobs whose successful run starts this one. */
+export function RunAfterField({ job, onChange }: { job: Job; onChange: (patch: Patch<Job>) => void }) {
+  const s = job.schedule;
+  const set = (patch: Partial<JobSchedule>) => onChange({ schedule: { ...s, ...patch } });
+  const jobs = useJobs((st) => st.jobs);
+  const after = s.after_jobs ?? [];
+  // Jobs this one can't run after: they (through theirs) already run after it.
+  const loops = afterLoopJobs(job.id, jobs);
+  const others = jobs.filter((j) => !loops.has(j.id) && !after.includes(j.id));
+  return (
+    <div className="space-y-1">
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Run after jobs">
-          <span className="text-[12px] text-muted">Run after</span>
+          <span className="text-[12px] text-muted">Start when this succeeds:</span>
           {after.map((id) => (
             <span key={id} className="flex items-center gap-0.5 rounded border border-line px-1.5 py-0.5 text-[11.5px]">
               {jobs.find((j) => j.id === id)?.name ?? "a job"}
@@ -342,17 +347,23 @@ export function ScheduleSection({ job, nextRunAt, onChange }: { job: Job; nextRu
           )}
           {!others.length && !after.length && <span className="text-[11.5px] text-muted">(no other jobs yet)</span>}
         </div>
-        {after.length > 0 && <div className="text-[11px] text-muted">Starts when a run of any of these jobs, as a whole, succeeds{s.enabled ? ", and on its schedule" : ""}.</div>}
       </div>
-      {(s.enabled || after.length > 0) && signIn.length > 0 && (
+  );
+}
+
+/** Steps that sign in through the browser: unattended runs fail once that sign-in ends. */
+export function SignInWarning({ job }: { job: Job }) {
+  const s = job.schedule;
+  const connections = useStore((st) => st.connections);
+  const signIn = browserSignInConnections(job, connections, useStepPartConnections(job));
+  if (!(s.enabled || (s.after_jobs ?? []).length > 0) || !signIn.length) return null;
+  return (
         <div className="flex items-start gap-1.5 rounded-md border border-warning/50 bg-warning/5 p-1.5 text-[11.5px]" role="note">
           <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warning" />
           <span>
             {signIn.map((n) => `"${n}"`).join(", ")} sign{signIn.length === 1 ? "s" : ""} in through the browser. Runs nobody watches fail once that sign-in ends, until you sign in again: for scheduled jobs prefer a key, token or service account.
           </span>
         </div>
-      )}
-    </section>
   );
 }
 

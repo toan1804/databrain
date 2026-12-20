@@ -2501,6 +2501,62 @@ async fn runs_are_for_their_date() {
     .await;
 }
 
+/// Resume all (Runs): several failed days resumed one after another, the
+/// oldest first, each for its own day; a resume that fails ends the chain,
+/// so the days after it are not run on what is still broken.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_days_resume_one_after_another() {
+    guarded(async {
+        use databrain_app::jobs::RunParams;
+        use databrain_connector_core::sql::ParamValue;
+        let st = state();
+        let for_date = |d: &str| RunParams { set: None, values: [("run_date".to_string(), ParamValue { value: d.into(), raw: false, typed: None })].into() };
+        let broken = "select cast(:run_date as varchar) as d, error('broken') as x";
+        let mut job = st.workspace.save_job(plain_job("Daily", vec![node("d", "day_rows", JobNodeKind::Query, None, broken)])).unwrap();
+        let mut failed = Vec::new();
+        for day in ["2026-11-10", "2026-11-11", "2026-11-12"] {
+            api::run_job_with(&st, &job.id, None, Some(for_date(day))).unwrap();
+            let run = finished(&st, &job.id).await;
+            assert_eq!(run.status, "error", "{run:?}");
+            failed.push(run.id);
+        }
+        assert!(api::resume_job_runs(&st, &job.id, &[]).unwrap_err().message.contains("no runs given"));
+
+        // Fixed, then all three resumed: in the order given, each for its day.
+        job.nodes[0].sql = "select cast(:run_date as varchar) as d".into();
+        let job = st.workspace.save_job(job).unwrap();
+        let first = api::resume_job_runs(&st, &job.id, &failed).unwrap();
+        assert_eq!(first.trigger, "resume");
+        until("three resumes ended", 60, || {
+            let runs = st.workspace.job_runs(&job.id, 10).unwrap();
+            runs.len() == 6 && runs.iter().all(|r| r.status != "running") && !st.jobs.is_running(&job.id)
+        })
+        .await;
+        let runs = st.workspace.job_runs(&job.id, 3).unwrap();
+        let resumed: Vec<(&str, &str, &str)> =
+            runs.iter().rev().map(|r| (r.trigger.as_str(), r.status.as_str(), r.params["run_date"].value.as_str())).collect();
+        assert_eq!(resumed, [("resume", "success", "2026-11-10"), ("resume", "success", "2026-11-11"), ("resume", "success", "2026-11-12")]);
+
+        // Still broken: the first resume fails and the second day is left alone.
+        let mut job = job;
+        job.nodes[0].sql = broken.into();
+        let job = st.workspace.save_job(job).unwrap();
+        let mut failed = Vec::new();
+        for day in ["2026-11-13", "2026-11-14"] {
+            api::run_job_with(&st, &job.id, None, Some(for_date(day))).unwrap();
+            failed.push(finished(&st, &job.id).await.id);
+        }
+        api::resume_job_runs(&st, &job.id, &failed).unwrap();
+        let after = finished(&st, &job.id).await;
+        assert_eq!((after.status.as_str(), after.params["run_date"].value.as_str()), ("error", "2026-11-13"), "{after:?}");
+        // Time for a second resume to start, were it going to.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let newest = st.workspace.job_runs(&job.id, 1).unwrap().remove(0);
+        assert_eq!(newest.id, after.id, "no resume after the one that failed: {newest:?}");
+    })
+    .await;
+}
+
 /// A scheduled run that fails on a connection with browser sign-in says so
 /// in its log; a run by hand doesn't.
 #[tokio::test(flavor = "multi_thread")]

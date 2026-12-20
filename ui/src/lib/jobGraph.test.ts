@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cellStepBase, stepsFromCells, addDownstream, addEdge, exportFileName, nameProblem, newNode, updateStep, ancestors, descendants, cappedReads, edgeProblem, missingLinks, nodeStatus, parseKeyColumns, changeAction, actionSettings, usesDefaultRows, batchValue, removeNode, scheduleText, uniqueName, browserSignInConnections, monthDayText, scheduleTimes, toggleMonthDay, triggerText, cronProblem, timeZoneProblem, afterLoopJobs, sameSchedule, rebaseClashes, rebaseDeleted, rebaseJob } from "./jobGraph";
+import { cellStepBase, stepsFromCells, addDownstream, addEdge, exportFileName, nameProblem, newNode, updateStep, ancestors, descendants, cappedReads, edgeProblem, missingLinks, nodeStatus, parseKeyColumns, changeAction, actionSettings, usesDefaultRows, batchValue, removeNode, scheduleText, scheduleSentence, stepOrder, uniqueName, browserSignInConnections, monthDayText, scheduleTimes, toggleMonthDay, triggerText, cronProblem, timeZoneProblem, afterLoopJobs, sameSchedule, rebaseClashes, rebaseDeleted, rebaseJob } from "./jobGraph";
 import type { Job, JobNode, OutputInfo } from "./types";
 
 const n = (id: string, name: string, sql = "", x = 0, y = 0): JobNode => ({ id, name, kind: "query", sql, x, y, load_mode: "append" });
@@ -90,6 +90,31 @@ describe("job graph", () => {
     expect(scheduleText({ ...s, enabled: true, minutes: 120 })).toBe("every 2 h");
     expect(scheduleText({ ...s, enabled: true, mode: "daily", weekdays: [5, 1] })).toBe("Mon, Fri at 08:00");
     expect(scheduleText({ ...s, enabled: true, mode: "daily" })).toBe("daily at 08:00");
+  });
+
+  it("steps in the order they run, then as the diagram places them", () => {
+    const at = (id: string, x: number, y: number) => ({ ...n(id, id), x, y });
+    // c is drawn first but runs after a and b; b is left of a.
+    const k = { nodes: [at("c", 0, 0), at("a", 300, 100), at("b", 0, 100), at("d", 0, 400)], edges: [{ from: "a", to: "c" }, { from: "b", to: "c" }] };
+    expect(stepOrder(k).map((x) => x.id)).toEqual(["b", "a", "c", "d"]);
+    // A loop (refused on save) still lists every step.
+    expect(stepOrder({ nodes: [at("a", 0, 0), at("b", 0, 1)], edges: [{ from: "a", to: "b" }, { from: "b", to: "a" }] }).map((x) => x.id)).toEqual(["a", "b"]);
+  });
+
+  it("the schedule as one sentence", () => {
+    const s = { ...j.schedule, enabled: true };
+    expect(scheduleSentence({ ...s, enabled: false })).toBe("Not scheduled");
+    expect(scheduleSentence({ ...s, mode: "daily", at: "10:00" })).toBe("Every day at 10:00");
+    expect(scheduleSentence({ ...s, mode: "daily", weekdays: [1, 2, 3, 4, 5, 6, 0] })).toBe("Every day at 08:00");
+    expect(scheduleSentence({ ...s, mode: "daily", weekdays: [5, 4, 3, 2, 1] })).toBe("Weekdays at 08:00");
+    expect(scheduleSentence({ ...s, mode: "daily", weekdays: [0, 1] })).toBe("Mon, Sun at 08:00");
+    expect(scheduleSentence({ ...s, mode: "daily", times: ["06:00", "18:00"] })).toBe("Every day at 06:00, 18:00");
+    expect(scheduleSentence({ ...s, minutes: 15 })).toBe("Every 15 minutes");
+    expect(scheduleSentence({ ...s, minutes: 60 })).toBe("Every hour");
+    expect(scheduleSentence({ ...s, minutes: 180 })).toBe("Every 3 hours");
+    expect(scheduleSentence({ ...s, minutes: 2880 })).toBe("Every 2 days");
+    expect(scheduleSentence({ ...s, mode: "monthly", month_days: [-1, 1], at: "06:00" })).toBe("Monthly on the 1st, last day at 06:00");
+    expect(scheduleSentence({ ...s, mode: "cron", cron: "30 6 * * 1-5" })).toBe("Cron 30 6 * * 1-5");
   });
 
   it("renaming a step renames it in the SQL of steps that read it", () => {

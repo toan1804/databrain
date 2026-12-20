@@ -1,27 +1,35 @@
-// Job editor tab: steps (nodes) on a canvas you can pan, zoom and drag, with
-// links from upstream to downstream steps (drag a step's bottom handle onto
-// another step), a side panel to edit the selected step's connection and SQL
-// (or the job's schedule and runs), and runs with live status per step.
+// Job editor tab, in three tabs. Runs: the last days as a grid of steps by
+// day, failed days to resume. Steps: what the job does, as a diagram you can
+// pan, zoom and drag (link steps by dragging a step's bottom handle onto
+// another) with the selected step's settings beside it, or as a list.
+// Schedule & Settings: when it runs, and the options most jobs never change.
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { AlertTriangle, FileDown, ArrowDownToLine, CalendarClock, Copy, Database, Eye, Loader2, Maximize2, Play, PlayCircle, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
+import { AlertTriangle, FileDown, ArrowDownToLine, CalendarClock, Copy, Database, Eye, List, Loader2, Maximize2, Play, PlayCircle, Plus, Square, Trash2, Workflow } from "lucide-react";
 import { api, toError } from "../lib/api";
 import { kbd, modalOpen } from "../lib/platform";
 import type { RunParams, Job, JobEdge, JobNode } from "../lib/types";
-import { NODE_H, NODE_W, actionSettings, addDownstream, addEdge, ancestors, cappedReads, descendants, edgeProblem, missingLinks, newNode, nodeStatus, readSql, rebaseClashes, rebaseDeleted, rebaseJob, removeEdge, removeNode, scheduleText, updateStep, upstreamOf } from "../lib/jobGraph";
+import { NODE_H, NODE_W, actionSettings, addDownstream, addEdge, ancestors, cappedReads, descendants, edgeProblem, missingLinks, newNode, nodeStatus, readSql, rebaseClashes, rebaseDeleted, rebaseJob, removeEdge, removeNode, stepOrder, updateStep, upstreamOf } from "../lib/jobGraph";
 import { isQueryTab, useStore } from "../store";
 import { useJobs } from "../jobsStore";
 import { openOutput, resultsConnection } from "../outputs";
 import { SplitHandle } from "./SplitHandle";
 import { MenuItem, MenuSeparator, Popover } from "./ui";
-import { JobPanel } from "./job/JobPanel";
 import { NodeCard } from "./job/NodeCard";
 import { NodePanel } from "./job/NodePanel";
-import { EDITOR_KEY, applyPatch, isResults, latestTab, type Patch } from "./job/shared";
+import { RunsView, DAY_RANGES, useJobRuns, useRunDays } from "./job/RunsView";
+import { SettingsView } from "./job/SettingsView";
+import { useJobParamNames, usesRunDate } from "./job/JobParams";
+import { EDITOR_KEY, InfoTip, applyPatch, isResults, latestTab, type Patch } from "./job/shared";
 import { saveBeforeQuit } from "../quit";
 
 const SAVE_DELAY = 600;
 const PANEL_KEY = "db.job.panel";
 const PANEL_DEFAULT = 440;
+const STEPS_VIEW_KEY = "db.job.stepsView";
+const DAYS_KEY = "db.job.days";
+type View = "runs" | "steps" | "settings";
+/** Stands for the job while it loads (hooks run before it is there). */
+const NO_JOB: Job = { id: "", name: "", nodes: [], edges: [], schedule: { enabled: false, mode: "daily", minutes: 60, at: "08:00", weekdays: [] }, created_at: 0, updated_at: 0 };
 type Selection = { node: string } | { edge: JobEdge } | null;
 type Menu = { x: number; y: number; node?: string; at?: { x: number; y: number } } | null;
 
@@ -29,14 +37,11 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   const toast = useStore((s) => s.toast);
   const connections = useStore((s) => s.connections);
   const run = useJobs((s) => s.runs[jobId]);
-  const jobNames = useJobs((s) => s.jobs);
   const taken = useTakenNames(jobId);
   // Running per the run's own events too (the job list can lag behind).
   // Running here, or in the background runner (Stop asks it to stop).
   const running = useJobs((s) => !!s.running[jobId] || s.runs[jobId]?.status === "running" || !!s.elsewhere[jobId]);
-  // The last run, also one from before this session (for "Resume").
-  const savedRun = useJobs((s) => s.jobs.find((j) => j.id === jobId)?.last_run ?? undefined);
-  const jobSavedAt = useJobs((s) => s.jobs.find((j) => j.id === jobId)?.updated_at ?? 0);
+  const nextRunAt = useJobs((s) => s.jobs.find((j) => j.id === jobId)?.next_run_at ?? null);
   const [job, setJob] = useState<Job | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [save, setSave] = useState<{ state: "saved" | "pending" | "saving" | "error"; message?: string }>({ state: "saved" });
@@ -44,11 +49,22 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   // A run to show (its notification was clicked): the side panel shows the
   // job's runs, so no step stays selected.
   const runToShow = useJobs((s) => s.shownRun[jobId]);
+  // Runs, Steps or Schedule & Settings: chosen once the runs are read (a
+  // job that has run opens on Runs, one that never ran on Steps).
+  const [view, setView] = useState<View | null>(null);
+  const [stepsView, setStepsView] = useState<"diagram" | "list">(() => (localStorage.getItem(STEPS_VIEW_KEY) === "list" ? "list" : "diagram"));
+  const [range, setRange] = useState(() => {
+    const n = Number(localStorage.getItem(DAYS_KEY));
+    return (DAY_RANGES as readonly number[]).includes(n) ? n : DAY_RANGES[0];
+  });
+  // A run asked for: Runs shows it.
   useEffect(() => {
-    if (runToShow != null) setSel(null);
+    if (runToShow != null) setView("runs");
   }, [runToShow]);
+  /** A step's run to show in Runs ("See in Runs"). */
+  const [focus, setFocus] = useState<{ run: number; node: string } | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
-  const [view, setView] = useState({ x: 40, y: 30, k: 1 });
+  const [cam, setCam] = useState({ x: 40, y: 30, k: 1 });
   const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null);
   const [panelW, setPanelW] = useState(() => Number(localStorage.getItem(PANEL_KEY)) || PANEL_DEFAULT);
   const box = useRef<HTMLDivElement>(null);
@@ -286,16 +302,12 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     if (!(await persist())) return toast("Fix the job first: " + (save.message ?? "it could not be saved"), "error");
     await useJobs.getState().run(jobId, nodes, params);
   };
-  const resume = async (runId?: number) => {
-    if (!(await persist())) return toast("Fix the job first: " + (save.message ?? "it could not be saved"), "error");
-    await useJobs.getState().resume(jobId, runId);
-  };
 
   // ---------------------------------------------------------------- canvas
 
   const toCanvas = (cx: number, cy: number) => {
     const r = box.current!.getBoundingClientRect();
-    return { x: (cx - r.left - view.x) / view.k, y: (cy - r.top - view.y) / view.k };
+    return { x: (cx - r.left - cam.x) / cam.k, y: (cy - r.top - cam.y) / cam.k };
   };
 
   const fit = useCallback(() => {
@@ -307,21 +319,22 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     const maxX = Math.max(...j.nodes.map((n) => n.x + NODE_W));
     const maxY = Math.max(...j.nodes.map((n) => n.y + NODE_H));
     const k = Math.min(1.2, Math.max(0.3, Math.min((r.width - 80) / (maxX - minX), (r.height - 80) / (maxY - minY))));
-    setView({ k, x: (r.width - (maxX - minX) * k) / 2 - minX * k, y: (r.height - (maxY - minY) * k) / 2 - minY * k });
+    setCam({ k, x: (r.width - (maxX - minX) * k) / 2 - minX * k, y: (r.height - (maxY - minY) * k) / 2 - minY * k });
   }, []);
   const fitted = useRef(false);
+  const diagramShown = visible && view === "steps" && stepsView === "diagram";
   useEffect(() => {
-    if (job && visible && !fitted.current) {
+    if (job && diagramShown && !fitted.current) {
       fitted.current = true;
       requestAnimationFrame(fit);
     }
-  }, [job, visible, fit]);
+  }, [job, diagramShown, fit]);
 
   const onBackgroundDown = (e: ReactPointerEvent) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest("[data-node],[data-edge]")) return;
     setSel(null);
-    const start = { cx: e.clientX, cy: e.clientY, ...view };
-    const move = (ev: PointerEvent) => setView((v) => ({ ...v, x: start.x + ev.clientX - start.cx, y: start.y + ev.clientY - start.cy }));
+    const start = { cx: e.clientX, cy: e.clientY, ...cam };
+    const move = (ev: PointerEvent) => setCam((v) => ({ ...v, x: start.x + ev.clientX - start.cx, y: start.y + ev.clientY - start.cy }));
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
@@ -334,22 +347,22 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   const loaded = job !== null;
   useEffect(() => {
     const el = box.current;
-    if (!el) return;
+    if (!el || !diagramShown) return;
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
       const r = el.getBoundingClientRect();
       if (e.ctrlKey || e.metaKey) {
-        setView((v) => {
+        setCam((v) => {
           const k = Math.min(2, Math.max(0.25, v.k * Math.exp(-e.deltaY / 300)));
           const px = e.clientX - r.left;
           const py = e.clientY - r.top;
           return { k, x: px - ((px - v.x) * k) / v.k, y: py - ((py - v.y) * k) / v.k };
         });
-      } else setView((v) => ({ ...v, x: v.x - e.deltaX, y: v.y - e.deltaY }));
+      } else setCam((v) => ({ ...v, x: v.x - e.deltaX, y: v.y - e.deltaY }));
     };
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
-  }, [loaded]);
+  }, [loaded, diagramShown]);
 
   const onNodeDown = (e: ReactPointerEvent, n: JobNode) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest("[data-port],button,input,select")) return;
@@ -358,8 +371,8 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     const start = { cx: e.clientX, cy: e.clientY, x: n.x, y: n.y };
     let moved = false;
     const move = (ev: PointerEvent) => {
-      const dx = (ev.clientX - start.cx) / view.k;
-      const dy = (ev.clientY - start.cy) / view.k;
+      const dx = (ev.clientX - start.cx) / cam.k;
+      const dy = (ev.clientY - start.cy) / cam.k;
       if (!moved && Math.hypot(dx, dy) < 3) return;
       moved = true;
       const x = Math.round(start.x + dx);
@@ -488,6 +501,19 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     return job ? cappedReads(job, outputs, resultsId) : [];
   }, [job, outputs, connections]);
 
+  // Runs by day, and the job's `:name` parameters.
+  const { runs, reload } = useJobRuns(jobId, run);
+  const nodes = job?.nodes;
+  const edges = job?.edges;
+  const steps = useMemo(() => (nodes && edges ? stepOrder({ nodes, edges }) : []), [nodes, edges]);
+  const days = useRunDays(runs, steps, range);
+  const failedDays = days.filter((d) => d.failed && d.resume).length;
+  const paramNames = useJobParamNames(job ?? NO_JOB);
+  // The tab it opens on, once the runs are read.
+  useEffect(() => {
+    if (view === null && runs !== null) setView(runs.length ? "runs" : "steps");
+  }, [view, runs]);
+
   if (loadError) return <div className="p-6 text-[13px] text-danger">{loadError}</div>;
   if (!job) {
     return (
@@ -498,14 +524,25 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
   }
 
   const byId = new Map(job.nodes.map((n) => [n.id, n]));
-  // A run that failed or was stopped can be resumed: the steps that did not
-  // succeed run again, the others keep their outputs. Suggested first once
-  // the job or a connection it uses changed since (the user fixed something).
-  const lastRun = run && savedRun ? (run.id >= savedRun.id ? run : savedRun) : (run ?? savedRun);
-  const canResume = !running && !!lastRun && (lastRun.status === "error" || lastRun.status === "cancelled") && job.nodes.some((n) => n.last_run?.status !== "success");
-  const failedAt = lastRun?.finished_at ?? lastRun?.started_at ?? 0;
-  const usedConns = new Set(job.nodes.flatMap((n) => [n.connection_id, n.target_connection_id]).filter(Boolean));
-  const fixedSince = canResume && (jobSavedAt > failedAt || connections.some((c) => usedConns.has(c.id) && c.updated_at > failedAt));
+  const tab: View = view ?? "steps";
+  // The step whose settings are shown: the one picked, else the first.
+  const shownStep = selected ?? (sel && "edge" in sel ? undefined : steps[0]);
+  /** Resume these runs (the days' failed runs), the oldest day first. */
+  const resumeDays = async (ids: number[]) => {
+    if (!(await persist())) return toast("Fix the job first: " + (save.message ?? "it could not be saved"), "error");
+    if (ids.length === 1) await useJobs.getState().resume(jobId, ids[0]);
+    else await useJobs.getState().resumeAll(jobId, ids);
+  };
+  /** The step's newest run, in Runs. */
+  const showStepRun = (id: string) => {
+    const r = (runs ?? []).find((x) => x.nodes.some((n) => n.node_id === id));
+    if (r) setFocus({ run: r.id, node: id });
+    setView("runs");
+  };
+  const openStep = (id: string) => {
+    setSel({ node: id });
+    setView("steps");
+  };
   const edgePath = (a: JobNode, b: JobNode) => {
     const x1 = a.x + NODE_W / 2;
     const y1 = a.y + NODE_H;
@@ -515,54 +552,151 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
     return `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2 - 6}`;
   };
 
+  const tabButton = (v: View, text: string, badge?: number) => (
+    <button
+      role="tab"
+      aria-selected={tab === v}
+      className={`flex items-center gap-1.5 border-b-2 px-2.5 pb-2 pt-2.5 text-[12.5px] ${tab === v ? "border-accent font-medium text-fg" : "border-transparent text-muted hover:text-fg"}`}
+      onClick={() => setView(v)}
+    >
+      {text}
+      {!!badge && (
+        <span className="rounded-full bg-danger px-1.5 text-[10.5px] font-semibold leading-4 text-white" aria-label={`${badge} days never loaded`}>
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-panel px-3 text-[12.5px]">
         <input
-          className="w-56 min-w-0 rounded border border-transparent bg-transparent px-1.5 py-0.5 font-medium hover:border-line focus:border-accent focus:outline-none"
+          className="w-56 min-w-0 rounded border border-transparent bg-transparent px-1.5 py-0.5 text-[13.5px] font-semibold hover:border-line focus:border-accent focus:outline-none"
           value={job.name}
           aria-label="Job name"
           onChange={(e) => update((j) => ({ ...j, name: e.target.value }))}
         />
-        <span className="flex items-center gap-1 text-[11.5px] text-muted" title={job.schedule.enabled ? "Runs while DataBrain is open" : undefined}>
-          <CalendarClock size={12} /> {scheduleText(job.schedule, (id) => jobNames.find((x) => x.id === id)?.name)}
-        </span>
         <SaveState save={save} />
-        <div className="ml-auto flex items-center gap-1">
-          <button className="btn-ghost py-1" onClick={() => addAt(toCanvas((box.current?.getBoundingClientRect().left ?? 0) + 60, (box.current?.getBoundingClientRect().top ?? 0) + 40))}>
-            <Plus size={13} /> Step
-          </button>
-          <button className="btn-ghost py-1" onClick={fit} title="Fit to window">
-            <Maximize2 size={13} /> Fit
-          </button>
+        <div className="ml-auto flex items-center gap-2">
+          {job.schedule.enabled && nextRunAt && (
+            <span className="flex items-center gap-1 text-[11.5px] text-muted">
+              <CalendarClock size={12} /> Next run {new Date(nextRunAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+            </span>
+          )}
           {running ? (
             <button className="btn-ghost py-1 text-danger" onClick={() => void useJobs.getState().cancel(jobId)}>
               <Square size={12} /> Stop
             </button>
           ) : (
-            <>
-              {canResume && (
-                <button
-                  className={`${fixedSince ? "btn-primary" : "btn-ghost"} py-1`}
-                  onClick={() => void resume()}
-                  title="Run again the steps that failed, were skipped or stopped, and the steps after them. Steps that succeeded keep their outputs."
-                >
-                  <RotateCcw size={13} /> Resume
-                </button>
-              )}
-              <button className={`${fixedSince ? "btn-ghost" : "btn-primary"} py-1`} onClick={() => void start()} disabled={!job.nodes.length}>
-                <Play size={13} /> Run job
-              </button>
-            </>
+            <button className="btn-primary py-1" onClick={() => void start()} disabled={!job.nodes.length}>
+              <Play size={13} /> Run now
+            </button>
           )}
         </div>
       </div>
-      <div ref={area} className="relative flex min-h-0 flex-1">
+      <div className="flex shrink-0 gap-1 border-b border-line bg-panel px-3" role="tablist" aria-label="Job">
+        {tabButton("runs", "Runs", failedDays)}
+        {tabButton("steps", "Steps")}
+        {tabButton("settings", "Schedule & Settings")}
+      </div>
+      {tab === "runs" && (
+        <div className="min-h-0 flex-1 overflow-y-auto" role="tabpanel" aria-label="Runs">
+          <RunsView
+            job={job}
+            steps={steps}
+            runs={runs}
+            days={days}
+            range={range}
+            onRange={(n) => {
+              setRange(n);
+              localStorage.setItem(DAYS_KEY, String(n));
+            }}
+            running={running}
+            runDateUsed={usesRunDate(paramNames)}
+            onResume={(ids) => void resumeDays(ids)}
+            onRunWith={(params) => void start(undefined, params)}
+            onRunNow={() => void start()}
+            onOpenStep={openStep}
+            reload={reload}
+            focus={focus}
+          />
+        </div>
+      )}
+      {tab === "settings" && (
+        <div className="min-h-0 flex-1 overflow-y-auto" role="tabpanel" aria-label="Schedule & Settings">
+          <SettingsView job={job} nextRunAt={nextRunAt} paramNames={paramNames} onChange={(patch) => update((j) => applyPatch(j, patch))} onRunWith={(params) => void start(undefined, params)} />
+        </div>
+      )}
+      {tab === "steps" && (
+        <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-panel px-3 text-[12.5px]">
+          <button
+            className="btn-ghost py-1"
+            onClick={() =>
+              stepsView === "diagram" && box.current
+                ? addAt(toCanvas(box.current.getBoundingClientRect().left + 60, box.current.getBoundingClientRect().top + 40))
+                : addAt({ x: 40, y: Math.max(0, ...job.nodes.map((n) => n.y + NODE_H + 60)) })
+            }
+          >
+            <Plus size={13} /> Add step
+          </button>
+          {stepsView === "diagram" && (
+            <button className="btn-ghost py-1" onClick={fit} title="Fit to window">
+              <Maximize2 size={13} /> Fit
+            </button>
+          )}
+          <div className="ml-auto flex overflow-hidden rounded-md border border-line" role="group" aria-label="Show the steps as">
+            {(
+              [
+                ["diagram", "Diagram", <Workflow key="d" size={12} />],
+                ["list", "List", <List key="l" size={12} />],
+              ] as const
+            ).map(([v, text, icon]) => (
+              <button
+                key={v}
+                aria-pressed={stepsView === v}
+                className={`flex items-center gap-1 px-2.5 py-1 text-[12px] ${stepsView === v ? "bg-hover text-fg" : "bg-panel-2 text-muted hover:text-fg"}`}
+                onClick={() => {
+                  setStepsView(v);
+                  localStorage.setItem(STEPS_VIEW_KEY, v);
+                }}
+              >
+                {icon} {text}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {tab === "steps" && stepsView === "list" && (
+        <div className="min-h-0 flex-1 overflow-y-auto" role="tabpanel" aria-label="Steps">
+          <ol className="mx-auto max-w-3xl space-y-3 p-4" aria-label="Steps in order">
+            {steps.map((n, i) => (
+              <li key={n.id} id={`step-card-${n.id}`} className={`rounded-lg border bg-panel text-[12px] ${nodeStatus(n, run)?.status === "error" ? "border-danger/60" : "border-line"}`} aria-label={`Step ${i + 1}: ${n.name}`}>
+                <NodePanel
+                  job={job}
+                  taken={taken}
+                  node={n}
+                  status={nodeStatus(n, run)}
+                  running={running}
+                  onChange={(patch) => updateNode(n.id, patch)}
+                  onRun={() => void start([n.id])}
+                  onSelect={(id) => document.getElementById(`step-card-${id}`)?.scrollIntoView?.({ block: "start" })}
+                  onDelete={() => deleteNode(n.id)}
+                  onShowRun={() => showStepRun(n.id)}
+                />
+              </li>
+            ))}
+          </ol>
+          {job.nodes.length === 0 && <div className="py-16 text-center text-muted">No steps yet: Add step.</div>}
+        </div>
+      )}
+      {tab === "steps" && stepsView === "diagram" && (
+      <div ref={area} className="relative flex min-h-0 flex-1" role="tabpanel" aria-label="Steps">
         <div
           ref={box}
           tabIndex={0}
           className="relative min-w-0 flex-1 cursor-grab overflow-hidden outline-none active:cursor-grabbing"
-          style={{ backgroundImage: "radial-gradient(var(--border) 1px, transparent 1px)", backgroundSize: `${20 * view.k}px ${20 * view.k}px`, backgroundPosition: `${view.x}px ${view.y}px` }}
+          style={{ backgroundImage: "radial-gradient(var(--border) 1px, transparent 1px)", backgroundSize: `${20 * cam.k}px ${20 * cam.k}px`, backgroundPosition: `${cam.x}px ${cam.y}px` }}
           onPointerDown={onBackgroundDown}
           onContextMenu={(e) => {
             if ((e.target as HTMLElement).closest("[data-node]")) return;
@@ -571,7 +705,7 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
           }}
           aria-label="Job steps"
         >
-          <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+          <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${cam.x}px, ${cam.y}px) scale(${cam.k})` }}>
             <svg className="pointer-events-none absolute left-0 top-0 overflow-visible" width={1} height={1}>
               <defs>
                 <marker id={`arrow-${tabId}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -642,8 +776,8 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
           {job.nodes.length === 0 && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[12.5px] text-muted">Right-click to add a step</div>
           )}
-          <div className="pointer-events-none absolute bottom-2 left-2 rounded-md border border-line bg-panel/90 px-2 py-1 text-[10.5px] text-muted">
-            Drag a step's ● handle onto another step to run it after · right-click a step to add downstream steps · drag steps to move · {kbd("⌘")}+scroll to zoom
+          <div className="absolute bottom-2 left-2 flex items-center gap-1 rounded-md border border-line bg-panel/90 px-2 py-1 text-[10.5px] text-muted" onPointerDown={(e) => e.stopPropagation()}>
+            How to edit <InfoTip text={`Drag a step's ● handle onto another step to run it after. Right-click a step to add steps after it, or the diagram to add one there. Drag steps to move them; ${kbd("⌘")}+scroll zooms.`} />
           </div>
           {warnings.length + capped.length > 0 && (
             <div className="absolute right-2 top-2 max-w-sm space-y-1">
@@ -691,34 +825,26 @@ export function JobTab({ tabId, jobId, visible }: { tabId: string; jobId: string
           label="Resize step panel"
         />
         <aside className="shrink-0 overflow-y-auto border-l border-line bg-panel text-[12px]" style={{ width: panelW }} aria-label="Step details">
-          {selected ? (
+          {shownStep ? (
             <NodePanel
-              key={selected.id}
+              key={shownStep.id}
               job={job}
               taken={taken}
-              node={selected}
-              status={nodeStatus(selected, run)}
-              run={run}
+              node={shownStep}
+              status={nodeStatus(shownStep, run)}
               running={running}
-              onChange={(patch) => updateNode(selected.id, patch)}
-              onRun={() => void start([selected.id])}
+              onChange={(patch) => updateNode(shownStep.id, patch)}
+              onRun={() => void start([shownStep.id])}
               onSelect={(id) => setSel({ node: id })}
-              onDelete={() => deleteNode(selected.id)}
+              onDelete={() => deleteNode(shownStep.id)}
+              onShowRun={() => showStepRun(shownStep.id)}
             />
           ) : (
-            <JobPanel
-              job={job}
-              run={run}
-              canResume={canResume}
-              running={running}
-              onResume={(runId) => void resume(runId)}
-              onRunWith={(params) => void start(undefined, params)}
-              onChange={(patch) => update((j) => applyPatch(j, patch))}
-              onSelect={(id) => setSel({ node: id })}
-            />
+            <div className="p-4 text-muted">{job.nodes.length ? "Click a step to change it." : "No steps yet: Add step, or right-click the diagram."}</div>
           )}
         </aside>
       </div>
+      )}
       {menu && (
         <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-max max-w-[calc(100vw-16px)]">
           {menu.node ? (

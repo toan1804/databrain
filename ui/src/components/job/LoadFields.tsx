@@ -11,7 +11,7 @@ import { formatCount } from "../../lib/util";
 import { traitsOf } from "../../lib/sourceTraits";
 import { useStore } from "../../store";
 import { CellEditor } from "../Notebook";
-import { EDITOR_KEY, field, label } from "./shared";
+import { EDITOR_KEY, InfoTip, field, label } from "./shared";
 
 /** A connection setting a database's bulk load depends on. */
 export interface BulkSetting {
@@ -210,20 +210,11 @@ function BatchFields({ node, kind, onChange }: { node: JobNode; kind?: string; o
           />
         </div>
       </div>
-      <div id={`batch-help-${node.id}`} className="mt-0.5 space-y-0.5 text-[11px] text-muted">
-        <div>A statement ends at whichever comes first: the rows or the size of its SQL text. Lower them when the database rejects large statements.</div>
-        {limits ? (
-          <>
-            <div>
-              At most {formatCount(limits.max_rows)} rows: {limits.rows_note}.
-            </div>
-            <div>
-              At most {formatCount(maxKb)} KB: {limits.bytes_note}.
-            </div>
-          </>
-        ) : (
-          <div>Choose the connection to see its limits.</div>
-        )}
+      <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted">
+        <span id={`batch-help-${node.id}`}>{limits ? `At most ${formatCount(limits.max_rows)} rows and ${formatCount(maxKb)} KB` : "Empty: the connection's default"}</span>
+        <InfoTip
+          text={`A statement ends at whichever comes first: the rows or the size of its SQL text. Lower them when the database rejects large statements.${limits ? ` Rows: ${limits.rows_note}. KB: ${limits.bytes_note}.` : ""}`}
+        />
       </div>
     </div>
   );
@@ -260,15 +251,13 @@ export function emptiesWithoutRows(mode: LoadMode | undefined | null): boolean {
 export function EmptyClearsField({ mode, checked, onChange }: { mode: LoadMode | undefined | null; checked: boolean; onChange: (on: boolean) => void }) {
   if (!emptiesWithoutRows(mode)) return null;
   return (
-    <div>
-      <label className="flex items-center gap-1.5 text-[12px]">
+    <span className="flex items-center gap-1.5 text-[12px]">
+      <label className="flex items-center gap-1.5">
         <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
         No rows empties the table
       </label>
-      <div className="mt-0.5 text-[11px] text-muted">
-        {checked ? "With no rows, the load leaves the table empty." : "Off: with no rows the load is refused and the table kept (no rows is usually an upstream mistake)."}
-      </div>
-    </div>
+      <InfoTip text={checked ? "With no rows, the load leaves the table empty." : "Off: with no rows the load is refused and the table kept (no rows is usually a mistake in an earlier step)."} />
+    </span>
   );
 }
 
@@ -290,7 +279,14 @@ export function loadModesFor(kind: string | undefined, current?: LoadMode): { mo
 }
 
 /** Target, mode, key columns, before/after SQL and dry run of a load step. */
-export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; onChange: (patch: Partial<JobNode>) => void }) {
+/**
+ * A load step's settings. `part`: "main" (where the rows go and how), or
+ * "advanced" (the table's creation, bulk and batch sizes, before/after SQL,
+ * the test load); both when not given.
+ */
+export function LoadFields({ job, node, onChange, part }: { job: Job; node: JobNode; onChange: (patch: Partial<JobNode>) => void; part?: "main" | "advanced" }) {
+  const main = part !== "advanced";
+  const advanced = part !== "main";
   const connections = useStore((s) => s.connections);
   const target = connections.find((c) => c.id === node.target_connection_id);
   const modes = loadModesFor(target?.config.kind, node.load_mode);
@@ -318,7 +314,7 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
   const sqlBox = (which: "before" | "after", value: string | null | undefined) => (
     <div>
       <label className={label}>
-        {which === "before" ? "Before SQL" : "After SQL"} (on {target?.name ?? "the target connection"}, {which === "before" ? "before the rows are written" : "after they are written"})
+        {which === "before" ? "Before SQL" : "After SQL"} on {target?.name ?? "the target connection"}
       </label>
       <CellEditor
         editorKey={`${EDITOR_KEY(job.id, node.id)}:${which}`}
@@ -334,7 +330,9 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
     </div>
   );
   return (
-    <div className="space-y-2 rounded-md border border-line p-2">
+    <div className="space-y-2">
+      {main && (
+        <>
       <div className="grid grid-cols-2 gap-2">
         <div>
           <label className={label} htmlFor={`target-${node.id}`}>
@@ -367,24 +365,19 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
       />
       <div>
         <label className={label} htmlFor={`mode-${node.id}`}>
-          Mode
+          How
         </label>
-        <select id={`mode-${node.id}`} className={field} value={mode.mode} onChange={(e) => onChange({ load_mode: e.target.value as LoadMode })}>
-          {modes.map((m) => (
-            <option key={m.mode} value={m.mode}>
-              {m.text}
-            </option>
-          ))}
-        </select>
-        <div className="mt-0.5 text-[11px] text-muted">{mode.hint}</div>
+        <div className="flex items-center gap-1.5">
+          <select id={`mode-${node.id}`} className={field} value={mode.mode} onChange={(e) => onChange({ load_mode: e.target.value as LoadMode })}>
+            {modes.map((m) => (
+              <option key={m.mode} value={m.mode}>
+                {m.text}
+              </option>
+            ))}
+          </select>
+          <InfoTip text={mode.hint} />
+        </div>
       </div>
-      {(node.load_mode === "append" || node.load_mode === "truncate") && (
-        <label className="flex items-center gap-1.5 text-[12px]">
-          <input type="checkbox" checked={node.create_table ?? true} onChange={(e) => onChange({ create_table: e.target.checked })} />
-          Create the table if it's missing (from the rows' columns; you get a notice)
-        </label>
-      )}
-      <EmptyClearsField mode={node.load_mode} checked={!!node.load_empty_clears} onChange={(on) => onChange({ load_empty_clears: on })} />
       {keyed && (
         <div>
           <label className={label} htmlFor={`keys-${node.id}`}>
@@ -398,17 +391,36 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
             onChange={(e) => setKeys(e.target.value)}
             onBlur={() => onChange({ key_columns: parseKeyColumns(keys) })}
           />
-          <div className="mt-0.5 text-[11px] text-muted">
-            {parseKeyColumns(keys).length ? "Comma-separated columns that identify a row (in the rows and the table)." : "Required: the columns that identify a row, comma-separated."}
-          </div>
+          {!parseKeyColumns(keys).length && <div className="mt-0.5 text-[11px] text-warning">Required: the columns that identify a row, comma-separated.</div>}
         </div>
       )}
+      {target?.env === "prod" && (
+        <div className="flex items-center gap-1 text-[11.5px] text-warning">
+          <AlertTriangle size={12} /> {target.name} is a production connection: runs write to it without asking.
+        </div>
+      )}
+        </>
+      )}
+      {advanced && (
+        <>
+      {(node.load_mode === "append" || node.load_mode === "truncate") && (
+        <span className="flex items-center gap-1.5 text-[12px]">
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={node.create_table ?? true} onChange={(e) => onChange({ create_table: e.target.checked })} />
+            Create the table if it's missing
+          </label>
+          <InfoTip text="From the rows' columns; the run says so in a notice." />
+        </span>
+      )}
+      <EmptyClearsField mode={node.load_mode} checked={!!node.load_empty_clears} onChange={(on) => onChange({ load_empty_clears: on })} />
       <div>
         <label className="flex items-center gap-1.5 text-[12px]">
           <input type="checkbox" checked={!node.load_insert_only} onChange={(e) => onChange({ load_insert_only: !e.target.checked })} />
           Bulk load when the database supports it
         </label>
-        <div className="mt-0.5 text-[11px] text-muted">{bulk.text} Off: always INSERTs.</div>
+        <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted">
+          Off: always INSERTs <InfoTip text={bulk.text} />
+        </div>
         {target && bulk.setting && !node.load_insert_only && <BulkSettingField target={target} setting={bulk.setting} />}
       </div>
       <BatchFields node={node} kind={target?.config.kind} onChange={onChange} />
@@ -426,11 +438,6 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
       </div>
       {showBefore && sqlBox("before", node.load_before_sql)}
       {showAfter && sqlBox("after", node.load_after_sql)}
-      {target?.env === "prod" && (
-        <div className="flex items-center gap-1 text-[11.5px] text-warning">
-          <AlertTriangle size={12} /> {target.name} is a production connection: runs write to it without asking.
-        </div>
-      )}
       <div className="flex items-center gap-2">
         <button
           className="btn-ghost border border-line py-1 text-[12px]"
@@ -440,10 +447,12 @@ export function LoadFields({ job, node, onChange }: { job: Job; node: JobNode; o
         >
           {dry.busy ? <Loader2 size={12} className="animate-spin" /> : <FlaskConical size={12} />} Dry run
         </button>
-        <span className="text-[11px] text-muted">Checks the SQL with up to 1,000 of the rows; nothing is kept.</span>
+        <InfoTip text="Runs every statement of this step (before SQL, the load, after SQL) with up to 1,000 of the rows, then rolls it all back: nothing is kept." />
       </div>
       {dry.error && <div className="text-[11.5px] text-danger">{dry.error}</div>}
       {dry.report && <DryRunReport report={dry.report} />}
+        </>
+      )}
     </div>
   );
 }

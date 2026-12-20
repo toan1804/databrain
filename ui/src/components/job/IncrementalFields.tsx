@@ -6,7 +6,7 @@ import { api, toError } from "../../lib/api";
 import type { JobNode, Watermark } from "../../lib/types";
 import { relativeTime } from "../../lib/util";
 import { useStore } from "../../store";
-import { field, label, useCommitOnUnmount } from "./shared";
+import { InfoTip, field, label, useCommitOnUnmount } from "./shared";
 
 /** How long typing in the column field waits before it is saved (and its mark looked up). */
 export const COLUMN_SAVE_DELAY = 400;
@@ -90,8 +90,9 @@ export function IncrementalFields({ jobId, node, onChange }: { jobId: string; no
   const startId = useId();
   const problem = incrementalProblem(node, mark);
   return (
-    <section aria-label="Incremental" className="space-y-2 rounded-md border border-line p-2">
-      <label className="flex items-center gap-1.5 text-[12px]">
+    <section aria-label="Incremental" className="space-y-2">
+      <span className="flex items-center gap-1.5 text-[12px]">
+      <label className="flex items-center gap-1.5">
         <input
           type="checkbox"
           checked={on}
@@ -105,8 +106,10 @@ export function IncrementalFields({ jobId, node, onChange }: { jobId: string; no
             }
           }}
         />
-        Incremental: read only the rows after the last run's
+        Only new rows
       </label>
+      <InfoTip text={`Reads only the rows after the last successful run's. The SQL gets the largest value of a column as :${WATERMARK} (the start value until then), e.g. where updated_at > :${WATERMARK}. It moves only when this step and every step after it succeed.`} />
+      </span>
       {on && (
         <>
           <div className="grid grid-cols-2 gap-2">
@@ -143,13 +146,6 @@ export function IncrementalFields({ jobId, node, onChange }: { jobId: string; no
               />
             </div>
           </div>
-          <p className="text-[11px] text-muted">
-            The SQL gets the largest {col || "column value"} of the last successful run as <code>:{WATERMARK}</code> (the start value until then), e.g.{" "}
-            <code>
-              where {col || "updated_at"} {">"} :{WATERMARK}
-            </code>
-            . It moves only when this step and every step after it succeed.
-          </p>
           {col && (
             <div className="flex items-center gap-2 text-[11.5px]" aria-label="Incremental mark">
               {markError ? (
