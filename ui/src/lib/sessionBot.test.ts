@@ -75,7 +75,7 @@ describe("botGreeting", () => {
   it("starts with the last failure, before anything else", () => {
     const b = brief({ editor: [table("sales.orders", { written: true }), table("sales.custmers", { known: false, missing: true })], last_failure: failed });
     expect(botGreeting(b, q("insert into sales.orders select * from sales.custmers"), NOW)).toBe(
-      "Your last run on shop failed 2h ago: the error is below, and Ask AI can explain it.",
+      "Your last run on shop failed 2h ago.",
     );
   });
 

@@ -17,11 +17,15 @@ export interface BotNotice {
   /** One notice per thing that ended (`job:<run id>`, `export:<id>`…). */
   key: string;
   tone: "success" | "error";
+  /** A small line above the text ("While you were away"). */
+  kicker?: string;
   text: string;
   /** A second line: how it went, or why it failed. */
   detail?: string;
   /** What the bubble's button does (open the run, show the file). */
   action?: { label: string; run: () => void };
+  /** A second button, after the first. */
+  more?: { label: string; run: () => void };
 }
 
 /** A notice's second line past this is cut (a server's error can be pages long). */

@@ -8,6 +8,8 @@ const { useStore } = await import("../store");
 const { useAi } = await import("../aiStore");
 const { SessionBot, SLEEP_AFTER_MS, NOTICE_ERROR_MS, NOTICE_MS, hookCeiling, toastRight } = await import("./SessionBot");
 const { useJobs } = await import("../jobsStore");
+const { useBotJobs } = await import("../botJobsStore");
+const { today } = await import("./job/runDate");
 const { useExports } = await import("../exportsStore");
 const { Toasts } = await import("./ui");
 const { BOT_KINDS, DEFAULT_BOT_LOOK, HEAVY_ROWS, IDLE_ACTS, WAIT_AFTER_MS } = await import("../lib/botMotion");
@@ -41,6 +43,7 @@ const BRIEF: SessionBrief = {
 const initial = useStore.getState();
 
 beforeEach(() => {
+  localStorage.removeItem("db.bot.more");
   useStore.setState({
     backendAvailable: true,
     sessionBot: true,
@@ -74,6 +77,16 @@ describe("SessionBot", () => {
     const card = await screen.findByRole("dialog", { name: "Session bot" });
     // What's worth knowing (its note), not the tables again: the card lists them under "In this query".
     await waitFor(() => expect(card.textContent).toContain("orders has 1 note in the knowledge index. Worth a read: AI panel → Knowledge."));
+    // The greeting and one action; the rest folded, said in a line.
+    const mainAsk = screen.getByRole("button", { name: /Explain the tables in this query/ });
+    expect(mainAsk.textContent).toContain("orders");
+    expect(card.textContent).not.toContain("In this query");
+    expect(card.textContent).not.toContain("Hide the bot");
+    const fold = screen.getByRole("button", { name: /More/ });
+    expect(fold.textContent).toBe("More· orders, customers · 1 more question");
+    fireEvent.click(fold);
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem("db.bot.more")).toBe("1");
     expect(card.textContent).toContain("In this query");
     expect(card.textContent).not.toContain("This editor reads");
     expect(read).toHaveBeenCalledWith("c1", "select * from orders");
@@ -95,10 +108,11 @@ describe("SessionBot", () => {
     const card = await screen.findByRole("dialog", { name: "Session bot" });
     await waitFor(() => expect(card.textContent).toContain(warning));
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(bot.title).toBe(warning);
+    const drag = "\nDrag me anywhere: I'll find my way back.";
+    expect(bot.title).toBe(warning + drag);
     // Typed on with the card closed (the brief isn't read again): not a warning about text that is gone.
     act(() => useStore.setState({ tabs: [{ id: "t1", title: "Query", sql: "select * from orders where id = 1", connection_id: "c1" }] }));
-    expect(bot.title).toBe("What I know about this session");
+    expect(bot.title).toBe("What I know about this session" + drag);
   });
 
   it("hands a question to the assistant on the tab's connection", async () => {
@@ -115,6 +129,7 @@ describe("SessionBot", () => {
     expect(screen.queryByRole("dialog", { name: "Session bot" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Session bot" }));
+    fireEvent.click(await screen.findByRole("button", { name: /More/ }));
     fireEvent.click(await screen.findByRole("button", { name: /Summarize what I worked on/ }));
     // Not about the editor: its text doesn't go along.
     expect(send.mock.calls[1][0].context).toEqual({ editor_sql: null, selection: null, last_error: null, result_id: null });
@@ -169,6 +184,7 @@ describe("SessionBot", () => {
     const toast = vi.spyOn(useStore.getState(), "toast");
     render(<SessionBot />);
     fireEvent.click(screen.getByRole("button", { name: "Session bot" }));
+    fireEvent.click(await screen.findByRole("button", { name: /More/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Hide the bot" }));
     expect(useStore.getState().sessionBot).toBe(false);
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("Settings → Editor"), "info");
@@ -535,20 +551,117 @@ describe("SessionBot", () => {
     expect(dock().dataset.move).toBe("run");
   });
 
-  it("plays a little act now and then while idle in its corner", () => {
+  it("plays a little act now and then while idle in its corner, a minute after the user's last key", () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);
     vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
     render(<SessionBot />);
-    act(() => vi.advanceTimersByTime(24_000));
+    // Not in the first minute (the app just opened: as if the user just typed).
+    act(() => vi.advanceTimersByTime(59_000));
     expect(figure().dataset.act).toBeUndefined();
     act(() => vi.advanceTimersByTime(1_500));
     expect(figure().dataset.act).toBe(IDLE_ACTS[0]);
     act(() => vi.advanceTimersByTime(3_000));
     expect(figure().dataset.act).toBeUndefined();
     // Never the same one twice in a row (the next 25 s after the first one started).
-    act(() => vi.advanceTimersByTime(22_500));
+    act(() => vi.advanceTimersByTime(22_000));
     expect(figure().dataset.act).toBe(IDLE_ACTS[1]);
+    // A pointer move isn't work (it keeps the bot awake); a key is: the next act waits a minute after it.
+    fireEvent.pointerMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.keyDown(window, { key: "a" });
+    act(() => vi.advanceTimersByTime(59_000));
+    expect(figure().dataset.act).toBeUndefined();
+    act(() => vi.advanceTimersByTime(1_500));
+    expect(figure().dataset.act).toBe(IDLE_ACTS[0]);
+  });
+
+  describe("jobs that need the user", () => {
+    const botJobsAtStart = useBotJobs.getState();
+    const jobsAtStart = useJobs.getState();
+    afterEach(() => {
+      useBotJobs.setState(botJobsAtStart, true);
+      useJobs.setState(jobsAtStart, true);
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      localStorage.removeItem("db.bot.seenAt");
+    });
+    const need = (jobId: string, name: string, days: string[], at = 1_000) => ({ jobId, name, days: days.map((day) => ({ day, at })), error: "ORA-00942" });
+    /** `n` days ago, as a run's day ("2026-12-13"). */
+    const ago = (n: number) => today(new Date(Date.now() - n * 86_400_000));
+
+    it("shows a red dot while one does; the card lists it first, Open opens it, and Dismiss takes the dot away", async () => {
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      const open = vi.spyOn(useJobs.getState(), "open").mockImplementation(() => {});
+      render(<SessionBot />);
+      expect(screen.queryByTestId("bot-need")).toBeNull();
+      act(() => useBotJobs.setState({ attention: [need("j1", "job_a", [ago(2), ago(1)])] }));
+      expect(screen.getByTestId("bot-need")).toBeTruthy();
+      const bot = screen.getByRole("button", { name: "Session bot" });
+      expect(bot.title).toContain("job_a needs you: 2 days not loaded");
+      fireEvent.click(bot);
+      const jobs = await screen.findByRole("region", { name: "Jobs that need you" });
+      expect(jobs.textContent).toContain("job_a: 2 days not loaded");
+      // The jobs are the one action: the questions wait under More.
+      await waitFor(() => expect(screen.getByRole("button", { name: /More/ }).textContent).toContain("2 questions for AI"));
+      expect(screen.queryByRole("button", { name: /Explain the tables/ })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /job_a: 2 days not loaded/ }));
+      expect(open).toHaveBeenCalledWith("j1", "job_a");
+      fireEvent.click(bot);
+      fireEvent.click(await screen.findByRole("button", { name: "Dismiss job_a" }));
+      expect(screen.queryByTestId("bot-need")).toBeNull();
+      expect(screen.queryByRole("region", { name: "Jobs that need you" })).toBeNull();
+      expect(screen.getByRole("button", { name: /Explain the tables in this query/ })).toBeTruthy();
+    });
+
+    it("the \"!\" of a failed run wins over the dot", async () => {
+      vi.spyOn(api, "sessionBrief").mockResolvedValue({ ...BRIEF, last_failure: { sql: "x", error: "boom", at: Date.now() } });
+      render(<SessionBot />);
+      act(() => useBotJobs.setState({ attention: [need("j1", "job_a", [ago(1)])] }));
+      await waitFor(() => expect(figure().className).toContain("is-alert"));
+      // Drawn, and hidden by `.is-alert .bot-need` (index.css).
+      expect(screen.getByTestId("bot-need")).toBeTruthy();
+    });
+
+    it("says on opening which scheduled jobs failed while the user was away: the newest opens directly, Show all opens the card", async () => {
+      vi.spyOn(api, "sessionBrief").mockResolvedValue(BRIEF);
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      const yesterday = new Date(Date.now() - 86_400_000);
+      yesterday.setHours(6, 0, 0, 0);
+      const at = yesterday.getTime();
+      const run = (id: number, job_id: string) => ({
+        id,
+        job_id,
+        trigger: "schedule",
+        started_at: at + id,
+        finished_at: at + id + 1_000,
+        status: "error",
+        error: "ORA-00942",
+        nodes: [{ node_id: "n1", name: "load", status: "error", finished_at: at + id + 1_000, duration_ms: 1 }],
+      });
+      const summary = (id: string, name: string, r: ReturnType<typeof run>) => ({ id, name, node_count: 1, step_names: [], schedule: { enabled: true, mode: "daily", minutes: 0, at: "06:00", weekdays: [] }, last_run: r, updated_at: 1 });
+      const runs = { j1: run(1, "j1"), j2: run(2, "j2") };
+      vi.spyOn(api, "listJobs").mockResolvedValue({ jobs: [summary("j1", "job_a", runs.j1), summary("j2", "daily_sales", runs.j2)], running: [], elsewhere: [] } as never);
+      vi.spyOn(api, "getJob").mockImplementation(async (id) => ({ id, name: id, nodes: [{ id: "n1" }] }) as never);
+      vi.spyOn(api, "jobRuns").mockImplementation(async (id) => [runs[id as "j1" | "j2"]] as never);
+      const open = vi.spyOn(useJobs.getState(), "open").mockImplementation(() => {});
+      localStorage.setItem("db.bot.seenAt", String(at - 60_000));
+      // Another kind of tab in front at first, for longer than a notice waits: told once the bot is back.
+      useStore.setState({ tabs: [{ id: "t1", title: "Query", sql: "", connection_id: null }] });
+      render(<SessionBot />);
+      await waitFor(() => expect(localStorage.getItem("db.bot.seenAt")).not.toBe(String(at - 60_000)));
+      expect(screen.queryByTestId("bot-notice")).toBeNull();
+      const later = Date.now() + 10 * 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(later);
+      act(() => useStore.setState({ tabs: [{ id: "t1", title: "Query", sql: "select * from orders", connection_id: "c1" }] }));
+      const bubble = await screen.findByTestId("bot-notice");
+      expect(bubble.textContent).toContain("While you were away");
+      expect(bubble.textContent).toContain("2 jobs failed");
+      expect(bubble.textContent).toContain("daily_sales, job_a");
+      fireEvent.click(screen.getByRole("button", { name: /Show all/ }));
+      expect(await screen.findByRole("region", { name: "Jobs that need you" })).toBeTruthy();
+      expect(screen.getByTestId("bot-need")).toBeTruthy();
+      expect(open).not.toHaveBeenCalled();
+    });
   });
 
   describe("notices", () => {

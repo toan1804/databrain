@@ -762,6 +762,16 @@ export function nextIdleAct(last: BotAct | null, random: number): IdleAct {
 }
 /** How long it sits still before the next idle act (`random` 0..1): 25 to 55 s. */
 export const idleDelay = (random: number) => Math.round(25_000 + clamp(random, 0, 1) * 30_000);
+/** No idle act until the user hasn't typed, clicked or scrolled for this long (ms). */
+export const QUIET_MS = 60_000;
+/**
+ * How long until the next idle act, at `now`, after the user's last key,
+ * click or scroll at `lastWork` (`random` 0..1): its usual pause, or longer
+ * when the user worked less than {@link QUIET_MS} ago.
+ */
+export const idleWait = (now: number, lastWork: number, random: number) => Math.max(idleDelay(random), lastWork + QUIET_MS - now);
+/** Whether an idle act may play at `now`: the user hasn't worked for {@link QUIET_MS}. */
+export const quietSince = (now: number, lastWork: number) => now - lastWork >= QUIET_MS;
 
 /** Whether the clicks at `times` (ms) are too many too fast. */
 export function clickSpam(times: readonly number[], now: number): boolean {

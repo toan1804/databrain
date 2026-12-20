@@ -78,7 +78,7 @@ export function narrowsRead(sql: string, kind?: string): boolean {
  */
 export function botGreeting(b: SessionBrief, read?: { sql: string; editor: boolean }, now = Date.now()): string | null {
   const on = b.connection_name;
-  if (b.last_failure) return `Your last run on ${on} failed ${relativeTime(b.last_failure.at, now)}: the error is below, and Ask AI can explain it.`;
+  if (b.last_failure) return `Your last run on ${on} failed ${relativeTime(b.last_failure.at, now)}.`;
   const written = b.editor.filter((t) => t.written);
   if (written.length === 1) {
     const rows = written[0].row_estimate;
@@ -119,6 +119,8 @@ export function tableFacts(t: BriefTable): string {
 export interface BotQuestion {
   id: string;
   label: string;
+  /** What it is about, under the label when it is the card's main action (the error, the tables). */
+  about: string;
   message: string;
 }
 
@@ -130,6 +132,7 @@ export function botQuestions(b: SessionBrief, target: BotTarget): BotQuestion[] 
     out.push({
       id: "failure",
       label: "Why did my last run fail?",
+      about: b.last_failure.error.replace(/\s+/g, " ").trim(),
       message: `My last query on this connection failed.\n\nQuery:\n${b.last_failure.sql}\n\nError:\n${b.last_failure.error}\n\nExplain the cause in plain words and how to fix it. Don't run anything.`,
     });
   }
@@ -137,6 +140,7 @@ export function botQuestions(b: SessionBrief, target: BotTarget): BotQuestion[] 
     out.push({
       id: "editor",
       label: target.editor ? "Explain the tables in this query" : "Explain this table",
+      about: b.editor.map(shortName).join(", "),
       message: `Explain these tables using the knowledge you have about this connection: ${names(b.editor)}. For each: what it holds, its key columns, and how it relates to the others. Keep it short.`,
     });
   }
@@ -145,6 +149,7 @@ export function botQuestions(b: SessionBrief, target: BotTarget): BotQuestion[] 
     out.push({
       id: "recent",
       label: "Summarize what I worked on",
+      about: recent.slice(0, 6).map(shortName).join(", "),
       message: `I recently queried these tables on this connection: ${names(recent.slice(0, 6))}. Summarize what they hold and suggest one or two useful next queries. Don't run anything.`,
     });
   }

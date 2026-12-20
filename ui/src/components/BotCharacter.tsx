@@ -671,14 +671,15 @@ function PackArt({ pack }: { pack: BotPack }) {
  * One character with its mood. `mini` draws only the character (no badge,
  * thinking dots or z's), for the card's header and the settings picker.
  * `act` plays a little act (with its props), and `gear` draws what the way
- * home in progress needs.
+ * home in progress needs. `need`: a red dot (a job needs the user), unless
+ * the "!" of a failed run shows.
  * A pack's character (`custom:<id>`) needs its `pack`; without it, Brainy
  * stands in.
  */
 export const BotFigure = forwardRef<
   HTMLDivElement,
-  { kind: BotId; pack?: BotPack; mood: BotMood; size: number; mini?: boolean; className?: string; act?: BotAct | null; label?: string; gear?: readonly BotGear[] }
->(function BotFigure({ kind, pack, mood, size, mini, className, act, label, gear }, ref) {
+  { kind: BotId; pack?: BotPack; mood: BotMood; size: number; mini?: boolean; className?: string; act?: BotAct | null; label?: string; gear?: readonly BotGear[]; need?: boolean }
+>(function BotFigure({ kind, pack, mood, size, mini, className, act, label, gear, need }, ref) {
   // useId gives ":r1:"; ids in url(#…) keep to letters and digits.
   const u = `bot${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const custom = !isKind(kind) && pack ? pack : null;
@@ -708,6 +709,7 @@ export const BotFigure = forwardRef<
           <span className="bot-badge" aria-hidden="true">
             !
           </span>
+          {need && <span className="bot-need" data-testid="bot-need" aria-hidden="true" />}
           <span className="bot-dots" aria-hidden="true">
             <i />
             <i />

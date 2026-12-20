@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { ArrowRight, RefreshCw, Sparkles, X } from "lucide-react";
+import { ArrowRight, ChevronRight, RefreshCw, Sparkles, X } from "lucide-react";
 import { api, toError } from "../lib/api";
 import type { SessionBrief } from "../lib/bindings/SessionBrief";
 import type { BriefTable } from "../lib/bindings/BriefTable";
 import { editorBridge } from "../editorBridge";
 import { useAi } from "../aiStore";
 import { useStore } from "../store";
+import { useJobs } from "../jobsStore";
+import { useBotJobs, watchAway, watchJobAttention } from "../botJobsStore";
+import { attentionLine, attentionTitle, dayList, shownAttention, type JobAttention } from "../lib/botJobs";
+import { InfoTip } from "./job/shared";
 import { botGreeting, botQuestions, botTarget, shortName, tableFacts, type BotQuestion } from "../lib/sessionBot";
 import {
   ACT_MS,
@@ -18,11 +22,12 @@ import {
   clickSpam,
   dragBounds,
   dropPath,
-  idleDelay,
+  idleWait,
   isKind,
   legAt,
   nextIdleAct,
   pickWay,
+  quietSince,
   returnPath,
   type BotAct,
   type BotEffect,
@@ -51,9 +56,18 @@ const TIP_MS = 6000;
 export const NOTICE_MS = 7000;
 export const NOTICE_ERROR_MS = 15_000;
 const NOTICE_LEAVE_MS = 2500;
-/** Notices waiting their turn, at most (the oldest go), and for this long (the bot hidden meanwhile: another kind of tab in front). */
+/**
+ * Notices waiting their turn, at most (the oldest go), and for this long (the bot hidden meanwhile: another kind of tab in front).
+ * "While you were away" waits as long as it takes, and goes last: it is told once.
+ */
 const NOTICE_QUEUE = 3;
 const NOTICE_STALE_MS = 5 * 60_000;
+/** Whether the card's "More" is open (kept between openings). */
+const MORE_KEY = "db.bot.more";
+/** Jobs the card lists at most (the rest are counted). */
+const JOBS_SHOWN = 3;
+const DRAG_HINT = "Drag me anywhere: I'll find my way back.";
+
 /** A bot this close to the window's bottom edge (px) sits where the toasts appear. */
 const TOAST_ZONE = 160;
 /** The gap the toasts keep from the bot (px). */
@@ -97,6 +111,17 @@ const tipped = new Set<number>();
 const toldNotices = new Set<string>();
 
 const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+const isAway = (n: BotNotice) => n.key.startsWith("away:");
+/** At most {@link NOTICE_QUEUE} waiting: the oldest go, a "While you were away" last. */
+function keepQueue<T extends { n: BotNotice }>(q: T[]): T[] {
+  const out = [...q];
+  while (out.length > NOTICE_QUEUE) {
+    const i = out.findIndex((x) => !isAway(x.n));
+    out.splice(i < 0 ? 0 : i, 1);
+  }
+  return out;
+}
 
 /** What a way home draws besides the character (the rope and the slingshot are the dock's). */
 const WAY_GEAR: Record<BotWay, BotGear[]> = {
@@ -195,11 +220,34 @@ function Typed({ text }: { text: string }) {
 
 const heading = "mb-1 text-[10.5px] font-semibold uppercase tracking-wider text-muted";
 
-function TableList({ title, tables, i }: { title: string; tables: BriefTable[]; i: number }) {
+/** A question for the assistant; the card's main one says under its label what it is about. */
+function AskButton({ q, primary, onAsk }: { q: BotQuestion; primary?: boolean; onAsk: (q: BotQuestion) => void }) {
+  return (
+    <button
+      className={`bot-ask flex w-full items-center gap-2 rounded-lg border bg-panel-2 px-2.5 py-1.5 text-left transition hover:border-accent ${primary ? "border-accent/55" : "border-line"}`}
+      style={primary ? ({ "--i": 1 } as CSSProperties) : undefined}
+      onClick={() => onAsk(q)}
+    >
+      <Sparkles size={12} className="bot-ask-star shrink-0 text-accent" />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span>{q.label}</span>
+        {primary && q.about && (
+          <span className={`truncate ${q.id === "failure" ? "font-mono text-[11px] text-danger" : "text-[11.5px] text-muted"}`}>{q.about}</span>
+        )}
+      </span>
+      <ArrowRight size={12} className="bot-ask-arrow ml-auto shrink-0 text-muted" />
+    </button>
+  );
+}
+
+function TableList({ title, tables, i, info }: { title: string; tables: BriefTable[]; i: number; info?: string }) {
   if (!tables.length) return null;
   return (
     <section style={{ "--i": i } as CSSProperties}>
-      <h4 className={heading}>{title}</h4>
+      <h4 className={`${heading} flex items-center gap-1.5`}>
+        {title}
+        {info && <InfoTip text={info} />}
+      </h4>
       <ul className="space-y-1">
         {tables.map((t) => {
           const facts = tableFacts(t);
@@ -260,6 +308,11 @@ export function SessionBot() {
   const noticeTimer = useRef<ReturnType<typeof setTimeout>>();
   /** Whether a notice may show now: the bot is shown and its card closed. */
   const noticesShown = useRef(false);
+  /** Scheduled jobs with days not loaded, less those dismissed: the red dot, and the card's first rows. */
+  const attention = useBotJobs((s) => s.attention);
+  const dismissed = useBotJobs((s) => s.dismissed);
+  const need = useMemo(() => shownAttention(attention, dismissed), [attention, dismissed]);
+  const [more, setMore] = useState(() => localStorage.getItem(MORE_KEY) === "1");
   const button = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const dock = useRef<HTMLDivElement>(null);
@@ -272,6 +325,8 @@ export function SessionBot() {
   const cheerTimer = useRef<ReturnType<typeof setTimeout>>();
   const asleepNow = useRef(false);
   const lastInput = useRef(Date.now());
+  /** The user's last key, click or scroll (idle acts wait a minute after it; a pointer move isn't work). */
+  const lastWork = useRef(Date.now());
   /** The pointer is down on the bot (held, maybe not dragged yet). */
   const held = useRef(false);
   /** The way home in progress, and what it draws. */
@@ -369,7 +424,7 @@ export function SessionBot() {
     clearTimeout(noticeTimer.current);
     noticeTimer.current = undefined;
     const fresh = Date.now() - NOTICE_STALE_MS;
-    noticeQueue.current = noticeQueue.current.filter((q) => q.at >= fresh);
+    noticeQueue.current = noticeQueue.current.filter((q) => q.at >= fresh || isAway(q.n));
     const n = noticesShown.current ? (noticeQueue.current.shift()?.n ?? null) : null;
     noticeNow.current = n;
     setNotice(n);
@@ -392,17 +447,22 @@ export function SessionBot() {
   }, []);
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
   // Work out of sight ended: the bot says so while the user is in the window (else the desktop
-  // notifications do). Heard while the bot is hidden or its card open, it waits its turn.
+  // notifications do). Heard while the bot is hidden or its card open, it waits its turn. Scheduled
+  // jobs that failed while the user was away (the app closed, or the window not in front) are told
+  // when the user is back.
   useEffect(() => {
     if (!enabled || !look.notices) return;
-    const off = watchBotNotices((n) => {
+    const tell = (n: BotNotice) => {
       const known = toldNotices.has(n.key) || noticeNow.current?.key === n.key || noticeQueue.current.some((q) => q.n.key === n.key);
       if (known || !document.hasFocus()) return;
-      noticeQueue.current = [...noticeQueue.current, { n, at: Date.now() }].slice(-NOTICE_QUEUE);
+      noticeQueue.current = keepQueue([...noticeQueue.current, { n, at: Date.now() }]);
       if (!noticeNow.current) nextNotice();
-    });
+    };
+    const off = watchBotNotices(tell);
+    const offAway = watchAway(tell, () => setOpen(true));
     return () => {
       off();
+      offAway();
       noticeQueue.current = [];
       dropNotice();
     };
@@ -414,6 +474,12 @@ export function SessionBot() {
     if (!noticesNow) dropNotice();
     else if (!noticeNow.current && noticeQueue.current.length) nextNotice();
   }, [noticesNow, nextNotice, dropNotice]);
+
+  // The jobs that need the user, read again when the job list changes.
+  useEffect(() => {
+    if (!enabled || !backend) return;
+    return watchJobAttention();
+  }, [enabled, backend]);
 
   // Tricks turned off: the act playing stops too (shy and wait would never end).
   useEffect(() => {
@@ -488,19 +554,19 @@ export function SessionBot() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- from when the run starts until it ends (in the tab in front)
   }, [running, shown, look.tricks, tabId]);
 
-  // Now and then while it sits idle in its corner: a little act.
+  // Now and then while it sits idle in its corner, once the user hasn't worked for a minute: a little act.
   useEffect(() => {
     if (!shown || !look.tricks) return;
     let t: ReturnType<typeof setTimeout>;
     let last: BotAct | null = null;
     const next = () => {
       t = setTimeout(() => {
-        if (idleNow.current && !actNow.current && atHome() && document.visibilityState !== "hidden") {
+        if (quietSince(Date.now(), lastWork.current) && idleNow.current && !actNow.current && atHome() && document.visibilityState !== "hidden") {
           last = nextIdleAct(last, Math.random());
           play(last);
         }
         next();
-      }, idleDelay(Math.random()));
+      }, idleWait(Date.now(), lastWork.current, Math.random()));
     };
     next();
     return () => clearTimeout(t);
@@ -555,6 +621,10 @@ export function SessionBot() {
         cheer(900);
       }
     };
+    const work = () => {
+      lastWork.current = Date.now();
+      input();
+    };
     const move = (e: PointerEvent) => {
       input();
       px = e.clientX;
@@ -570,18 +640,18 @@ export function SessionBot() {
       }
     }, 5000);
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerdown", input);
-    window.addEventListener("keydown", input);
-    window.addEventListener("wheel", input, { passive: true });
+    window.addEventListener("pointerdown", work);
+    window.addEventListener("keydown", work);
+    window.addEventListener("wheel", work, { passive: true });
     document.addEventListener("mouseout", out);
     window.addEventListener("blur", blur);
     return () => {
       cancelAnimationFrame(queued);
       clearInterval(check);
       window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerdown", input);
-      window.removeEventListener("keydown", input);
-      window.removeEventListener("wheel", input);
+      window.removeEventListener("pointerdown", work);
+      window.removeEventListener("keydown", work);
+      window.removeEventListener("wheel", work);
       document.removeEventListener("mouseout", out);
       window.removeEventListener("blur", blur);
     };
@@ -852,6 +922,31 @@ export function SessionBot() {
   const recent = brief ? brief.recent.filter((r) => !brief.editor.some((e) => e.name.toLowerCase() === r.name.toLowerCase())) : [];
   const mostUsed = brief?.most_used ?? [];
   const top = Math.max(1, ...mostUsed.map((u) => u.queries));
+  // The card's one main action: the jobs that need the user, else the first question.
+  const main = need.length ? null : (questions[0] ?? null);
+  const rest = main ? questions.slice(1) : questions;
+  const tableNames = [...new Set([...(brief?.editor ?? []), ...recent].map(shortName))];
+  const moreText = [
+    tableNames.length > 3 ? `${tableNames.slice(0, 3).join(", ")}…` : tableNames.join(", "),
+    rest.length ? `${rest.length} ${main ? "more " : ""}question${rest.length === 1 ? "" : "s"}${main ? "" : " for AI"}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const toggleMore = () => {
+    setMore((m) => {
+      try {
+        localStorage.setItem(MORE_KEY, m ? "0" : "1");
+      } catch {
+        /* storage unavailable */
+      }
+      return !m;
+    });
+  };
+  const openJob = (a: JobAttention) => {
+    setOpen(false);
+    useJobs.getState().open(a.jobId, a.name);
+  };
+  const needTitle = attentionTitle(need);
 
   return (
     <>
@@ -877,7 +972,7 @@ export function SessionBot() {
               <X size={13} />
             </button>
           </div>
-          <div className="bot-card-body flex min-h-0 flex-col gap-3 overflow-y-auto px-3 py-3 text-[12.5px]">
+          <div className="bot-card-body flex min-h-0 flex-col gap-2.5 overflow-y-auto px-3 py-3 text-[12.5px]">
             {error && <p className="text-danger">{error}</p>}
             {!brief && !error && <p className="text-muted">Reading this session…</p>}
             {greeting && (
@@ -885,61 +980,99 @@ export function SessionBot() {
                 <Typed text={greeting} />
               </div>
             )}
-            {brief?.last_failure && (
-              <section style={{ "--i": 1 } as CSSProperties}>
-                <h4 className={heading}>Last error</h4>
-                <p className="line-clamp-3 rounded-md border-l-[3px] border-danger bg-danger/10 px-2 py-1.5 font-mono text-[11.5px] text-danger">
-                  {brief.last_failure.error || "(no message)"}
-                </p>
-              </section>
-            )}
-            {brief && <TableList title={editor ? "In this query" : "This table"} tables={brief.editor} i={2} />}
-            {brief && <TableList title="Recently used" tables={recent} i={3} />}
-            {mostUsed.length > 0 && (
-              <section style={{ "--i": 4 } as CSSProperties}>
-                <h4 className={heading}>Most used</h4>
-                <ul className="space-y-1 text-[11.5px] text-muted">
-                  {mostUsed.map((u) => (
-                    <li key={u.table} className="grid grid-cols-[96px_1fr_auto] items-center gap-2" title={u.table}>
-                      <code className="truncate text-fg">{u.table.split(".").pop()}</code>
-                      <span className="h-1.5 overflow-hidden rounded-full bg-hover">
-                        <span className="bot-bar" style={{ width: `${(u.queries / top) * 100}%` }} />
+            {need.length > 0 && (
+              <section className="space-y-1.5" aria-label="Jobs that need you" style={{ "--i": 1 } as CSSProperties}>
+                {need.slice(0, JOBS_SHOWN).map((a) => (
+                  <div key={a.jobId} className="bot-job flex items-center gap-1 rounded-lg border border-danger/60 bg-danger/[0.07] py-1.5 pl-2.5 pr-1.5">
+                    <button className="flex min-w-0 flex-1 items-center gap-2 text-left" title={a.error ?? undefined} onClick={() => openJob(a)}>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-medium">
+                          {a.name}: {attentionLine(a)}
+                        </span>
+                        <span className="truncate text-[11.5px] text-muted">{dayList(a.days)}</span>
                       </span>
-                      <span>
-                        {u.queries} quer{u.queries === 1 ? "y" : "ies"}
+                      <span className="flex shrink-0 items-center gap-1 text-[11.5px] text-muted">
+                        Open <ArrowRight size={11} />
                       </span>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {brief && !brief.indexed && (
-              <p className="text-[11.5px] text-muted" style={{ "--i": 5 } as CSSProperties}>
-                The assistant knows more once this connection's knowledge index is built (AI panel → Knowledge).
-              </p>
-            )}
-            {questions.length > 0 && (
-              <section className="space-y-1.5 border-t border-line pt-2.5" style={{ "--i": 6 } as CSSProperties}>
-                <h4 className={heading}>Ask AI</h4>
-                {questions.map((q) => (
-                  <button
-                    key={q.id}
-                    className="bot-ask flex w-full items-center gap-2 rounded-lg border border-line bg-panel-2 px-2.5 py-1.5 text-left transition hover:border-accent"
-                    onClick={() => ask(q)}
-                  >
-                    <Sparkles size={12} className="bot-ask-star shrink-0 text-accent" /> {q.label}
-                    <ArrowRight size={12} className="bot-ask-arrow ml-auto shrink-0 text-muted" />
-                  </button>
+                    </button>
+                    <button
+                      className="icon-btn h-6 w-6 shrink-0"
+                      aria-label={`Dismiss ${a.name}`}
+                      title="Dismiss: the red dot comes back if it fails again"
+                      onClick={() => useBotJobs.getState().dismiss(a)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
                 ))}
-                <p className="text-[11px] text-muted">Goes to the assistant, under this connection's AI settings.</p>
+                {need.length > JOBS_SHOWN && <p className="text-[11.5px] text-muted">and {need.length - JOBS_SHOWN} more in Jobs</p>}
               </section>
             )}
-          </div>
-          <div className="flex items-center border-t border-line px-3 py-1.5 text-[11px] text-muted">
-            <span>Drag me anywhere: I'll find my way back.</span>
-            <button className="ml-auto hover:text-fg" onClick={hide}>
-              Hide the bot
-            </button>
+            {main && <AskButton q={main} primary onAsk={ask} />}
+            {brief && (
+              <button
+                className="flex items-center gap-1 border-t border-line pt-2 text-left text-[11.5px] text-muted hover:text-fg"
+                aria-expanded={more}
+                onClick={toggleMore}
+                style={{ "--i": 2 } as CSSProperties}
+              >
+                <ChevronRight size={12} className={`shrink-0 transition-transform ${more ? "rotate-90" : ""}`} />
+                <span className="font-medium text-fg">{more ? "Less" : "More"}</span>
+                {!more && moreText && <span className="truncate">· {moreText}</span>}
+              </button>
+            )}
+            {brief && more && (
+              <>
+                {need.length > 0 && brief.last_failure && (
+                  <section>
+                    <h4 className={heading}>Last error</h4>
+                    <p className="line-clamp-3 rounded-md border-l-[3px] border-danger bg-danger/10 px-2 py-1.5 font-mono text-[11.5px] text-danger">
+                      {brief.last_failure.error || "(no message)"}
+                    </p>
+                  </section>
+                )}
+                <TableList
+                  title={editor ? "In this query" : "This table"}
+                  tables={brief.editor}
+                  i={3}
+                  info={brief.indexed ? undefined : "The assistant knows more once this connection's knowledge index is built (AI panel → Knowledge)."}
+                />
+                <TableList title="Recently used" tables={recent} i={4} />
+                {mostUsed.length > 0 && (
+                  <section style={{ "--i": 5 } as CSSProperties}>
+                    <h4 className={heading}>Most used</h4>
+                    <ul className="space-y-1 text-[11.5px] text-muted">
+                      {mostUsed.map((u) => (
+                        <li key={u.table} className="grid grid-cols-[96px_1fr_auto] items-center gap-2" title={u.table}>
+                          <code className="truncate text-fg">{u.table.split(".").pop()}</code>
+                          <span className="h-1.5 overflow-hidden rounded-full bg-hover">
+                            <span className="bot-bar" style={{ width: `${(u.queries / top) * 100}%` }} />
+                          </span>
+                          <span>
+                            {u.queries} quer{u.queries === 1 ? "y" : "ies"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {rest.length > 0 && (
+                  <section className="space-y-1.5" style={{ "--i": 6 } as CSSProperties}>
+                    <h4 className={`${heading} flex items-center gap-1.5`}>
+                      Ask AI <InfoTip text="Goes to the assistant, under this connection's AI settings." />
+                    </h4>
+                    {rest.map((q) => (
+                      <AskButton key={q.id} q={q} onAsk={ask} />
+                    ))}
+                  </section>
+                )}
+                <div className="flex text-[11px] text-muted">
+                  <button className="ml-auto hover:text-fg" onClick={hide}>
+                    Hide the bot
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -976,7 +1109,7 @@ export function SessionBot() {
         )}
         {/* Read out as it comes (a region mounted with its text in it often isn't). */}
         <div className="sr-only" aria-live="polite">
-          {notice ? `${notice.text}. ${notice.detail ?? ""}` : ""}
+          {notice ? `${notice.kicker ? `${notice.kicker}: ` : ""}${notice.text}. ${notice.detail ?? ""}` : ""}
         </div>
         {notice && (
           <div
@@ -997,6 +1130,7 @@ export function SessionBot() {
               noticeTimer.current = setTimeout(nextNotice, NOTICE_LEAVE_MS);
             }}
           >
+            {notice.kicker && <div className="text-[11px] text-muted">{notice.kicker}</div>}
             <div className="flex items-start gap-2">
               <span className={`font-medium ${notice.tone === "error" ? "text-danger" : ""}`}>{notice.text}</span>
               <button className="-mr-1 ml-auto shrink-0 text-muted hover:text-fg" aria-label="Dismiss" onClick={nextNotice}>
@@ -1004,16 +1138,24 @@ export function SessionBot() {
               </button>
             </div>
             {notice.detail && <div className="mt-0.5 line-clamp-2 text-[11.5px] text-muted">{notice.detail}</div>}
-            {notice.action && (
-              <button
-                className="mt-1 inline-flex items-center gap-1 text-[11.5px] text-accent hover:underline"
-                onClick={() => {
-                  notice.action!.run();
-                  nextNotice();
-                }}
-              >
-                {notice.action.label} <ArrowRight size={11} />
-              </button>
+            {(notice.action || notice.more) && (
+              <div className="mt-1 flex items-center gap-3">
+                {[notice.action, notice.more].map(
+                  (a) =>
+                    a && (
+                      <button
+                        key={a.label}
+                        className="inline-flex items-center gap-1 text-[11.5px] text-accent hover:underline"
+                        onClick={() => {
+                          a.run();
+                          nextNotice();
+                        }}
+                      >
+                        {a.label} <ArrowRight size={11} />
+                      </button>
+                    ),
+                )}
+              </div>
             )}
           </div>
         )}
@@ -1023,12 +1165,12 @@ export function SessionBot() {
           aria-label="Session bot"
           aria-expanded={open}
           // Only while it is about the text there now (the brief isn't read again while the card is closed).
-          title={(briefSql === sql && greeting) || "What I know about this session"}
+          title={[needTitle, (briefSql === sql && greeting) || "What I know about this session", DRAG_HINT].filter(Boolean).join("\n")}
           onPointerDown={pointerDown}
           onClick={click}
           onAnimationEnd={(e) => e.animationName === "bot-hop" && setHopping(false)}
         >
-          <BotFigure ref={figure} kind={kind} pack={pack} mood={mood} size={SIZE} className={hopping ? "is-hop" : ""} act={act?.name} label={act?.label} gear={gear} />
+          <BotFigure ref={figure} kind={kind} pack={pack} mood={mood} size={SIZE} className={hopping ? "is-hop" : ""} act={act?.name} label={act?.label} gear={gear} need={need.length > 0} />
         </button>
       </div>
       {burst && <Burst key={burst.n} from={burst.from} effect={look.effect} onDone={endBurst} />}
