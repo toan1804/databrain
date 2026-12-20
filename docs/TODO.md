@@ -276,7 +276,8 @@ Phases 1 and 2 (docs/design/cross-connection-queries.md), left at the edges: an 
 
 ## Session bot
 
-- The README's screenshot of the bot's card (`docs/screenshots/session-bot.png`, a capture of the real app) still shows the old greeting ("This editor reads orders and customers.") and the heading "In this editor". Take it again with a query that gets a warning.
+- The README's screenshot of the bot's card (`docs/screenshots/session-bot.png`, a capture of the real app) shows the old card: the greeting with every list under it. Take it again with the card's "More" folded and a query that gets a warning.
+- The bot's dismissed job days and the time the window was last in front are kept in this window's storage (`db.bot.dismissedDays`, `db.bot.seenAt`), not in the workspace: another computer on the same workspace shows the dot and the "While you were away" bubble again. The knowledge-index hint (an ⓘ by "In this query") isn't shown when the query names no table.
 - The big-read warning looks for WHERE, LIMIT, TOP, FETCH FIRST/NEXT or (TABLE)SAMPLE anywhere in the editor's text: in a script, one statement with a WHERE keeps it quiet about another that reads a big table whole.
 - The bot's "I can't find" warning covers only `schema.table` names in a schema the explorer listed: an unqualified misspelt name gets nothing (it could be a table function, a system view, or in a schema never listed). With the card open, a qualified name typed halfway (`sales.ord`) gets the warning when the typing pauses.
 - "Careful: this query changes data" doesn't name the tables when the brief marks more than one written: `table_refs` marks the tables an `UPDATE … FROM` or `MERGE … USING` joins as written too (on purpose, for the AI's table rules), so the brief can't tell which one changes.

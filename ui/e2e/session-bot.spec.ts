@@ -38,12 +38,17 @@ test("the session bot shows the tab's brief after a burst, and hands a question 
   await bot.click();
   await expect(page.getByTestId("bot-burst")).toBeAttached();
   const card = page.getByRole("dialog", { name: "Session bot" });
-  await expect(card).toContainText("Your last run on Shop failed 2m ago: the error is below, and Ask AI can explain it.");
-  await expect(card).toContainText("~3,000 rows · 1 note · One row per order");
-  await expect(card).toContainText('column "totl" does not exist');
-  await expect(card).toContainText("12 queries");
+  await expect(card).toContainText("Your last run on Shop failed 2m ago.");
+  // One action, the error under it; the rest folded.
+  await expect(card.getByRole("button", { name: /Why did my last run fail/ })).toContainText('column "totl" does not exist');
+  await expect(card).not.toContainText("12 queries");
   await page.waitForTimeout(250);
   await page.screenshot({ path: "test-results/session-bot.png" });
+  await card.getByRole("button", { name: /More/ }).click();
+  await expect(card).toContainText("~3,000 rows · 1 note · One row per order");
+  await expect(card).toContainText("12 queries");
+  await page.screenshot({ path: "test-results/session-bot-more.png" });
+  await card.getByRole("button", { name: /Less/ }).click();
   await expect(page.getByTestId("bot-burst")).toHaveCount(0);
 
   await answer(page, "ai_send", "run-1");
@@ -53,6 +58,60 @@ test("the session bot shows the tab's brief after a burst, and hands a question 
   const sent = (await calls(page, "ai_send"))[0].args as { message: string; connection_id: string };
   expect(sent.message).toContain('column "totl" does not exist');
   expect(sent.connection_id).toBe("conn-shop");
+});
+
+test("the session bot tells which scheduled jobs failed while the app was closed, and keeps a red dot until dismissed", async ({ page }) => {
+  const at = new Date(Date.now() - 86_400_000);
+  at.setHours(6, 0, 0, 0);
+  const t = at.getTime();
+  const step = { id: "n1", name: "load_orders", kind: "query", connection_id: "conn-shop", sql: "select 1", x: 80, y: 80, load_mode: "insert" };
+  const daily = { enabled: true, mode: "daily", minutes: 60, at: "06:00", weekdays: [] };
+  const jobs = [
+    { id: "job-a", name: "job_a", nodes: [step], edges: [], schedule: daily, created_at: 1, updated_at: 1 },
+    { id: "job-b", name: "daily_sales", nodes: [step], edges: [], schedule: daily, created_at: 1, updated_at: 1 },
+    // Run by hand only: never a dot.
+    { id: "job-c", name: "manual_job", nodes: [step], edges: [], schedule: { ...daily, enabled: false }, created_at: 1, updated_at: 1 },
+  ];
+  const failed = (id: number, job_id: string, start: number) => ({
+    id,
+    job_id,
+    trigger: "schedule",
+    started_at: start,
+    finished_at: start + 5_000,
+    status: "error",
+    error: 'relation "orders" does not exist',
+    nodes: [{ node_id: "n1", name: "load_orders", status: "error", finished_at: start + 5_000, duration_ms: 5_000, error: 'relation "orders" does not exist' }],
+  });
+  await page.addInitScript((seen) => localStorage.setItem("db.bot.seenAt", String(seen)), t - 3_600_000);
+  await openApp(
+    page,
+    backend({
+      load_tabs: [{ id: "tab-1", title: "Query 1", sql: "select * from orders", connection_id: "conn-shop" }],
+      get_settings: { active_tab: "tab-1", update_check: false, session_bot: true },
+      session_brief: { ...BRIEF, last_failure: null },
+      __jobs: jobs,
+      job_runs: [failed(3, "job-a", t), failed(2, "job-a", t - 86_400_000)],
+    }),
+  );
+  const bubble = page.getByTestId("bot-notice");
+  await expect(bubble).toContainText("While you were away");
+  await expect(bubble).toContainText("2 jobs failed");
+  await expect(bubble).not.toContainText("manual_job");
+  await expect(page.getByTestId("bot-need")).toBeVisible();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: "test-results/session-bot-away.png" });
+
+  await bubble.getByRole("button", { name: /Show all/ }).click();
+  const card = page.getByRole("dialog", { name: "Session bot" });
+  const need = card.getByRole("region", { name: "Jobs that need you" });
+  await expect(need).toContainText("job_a: 2 days not loaded");
+  await expect(need).toContainText("daily_sales: 2 days not loaded");
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: "test-results/session-bot-jobs.png" });
+  await need.getByRole("button", { name: "Dismiss job_a" }).click();
+  await need.getByRole("button", { name: "Dismiss daily_sales" }).click();
+  await expect(need).toHaveCount(0);
+  await expect(page.getByTestId("bot-need")).toHaveCount(0);
 });
 
 /** The bot as `character`, coming home the classic way (or `look.way`), without tricks unless asked. */
@@ -287,6 +346,7 @@ test("toasts keep to the left of the session bot, and go back to the corner when
   await bot.click();
   await expect(page.getByRole("dialog", { name: "Session bot" })).toBeVisible();
   await page.screenshot({ path: "test-results/bot-toast.png" });
+  await page.getByRole("dialog", { name: "Session bot" }).getByRole("button", { name: /More/ }).click();
   await page.getByRole("dialog", { name: "Session bot" }).getByRole("button", { name: "Hide the bot" }).click();
   await expect(bot).toHaveCount(0);
   await page.waitForTimeout(300);

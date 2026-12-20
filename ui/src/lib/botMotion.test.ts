@@ -18,6 +18,8 @@ import {
   flyArc,
   hookAnchor,
   idleDelay,
+  idleWait,
+  quietSince,
   legAt,
   nextIdleAct,
   parseBotLook,
@@ -489,6 +491,12 @@ describe("acts", () => {
     expect(new Set([0, 0.13, 0.26, 0.39, 0.52, 0.65, 0.78, 0.99].map((r) => nextIdleAct(null, r)))).toEqual(new Set(IDLE_ACTS));
     expect(idleDelay(0)).toBe(25_000);
     expect(idleDelay(1)).toBe(55_000);
+    // A minute after the user's last key, click or scroll, at least.
+    expect(idleWait(100_000, 0, 0)).toBe(25_000);
+    expect(idleWait(100_000, 90_000, 0)).toBe(50_000);
+    expect(idleWait(100_000, 99_000, 1)).toBe(59_000);
+    expect(quietSince(100_000, 40_000)).toBe(true);
+    expect(quietSince(100_000, 40_001)).toBe(false);
     for (const a of IDLE_ACTS) expect(ACT_MS[a]).toBeGreaterThan(1000);
     expect(ACT_MS.wait).toBe(0);
     expect(ACT_MS.shy).toBe(0);
