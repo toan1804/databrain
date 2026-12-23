@@ -34,7 +34,7 @@ ai_queries: number,
 /**
  * Join kind (`inner`, `left`, …) → distinct queries, user and jobs.
  */
-kinds: { [key in string]?: number }, first_seen: number, 
+kinds: { [key in string]: number }, first_seen: number, 
 /**
  * Last use by the user or a job; `None` when only the assistant used it.
  */

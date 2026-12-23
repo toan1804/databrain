@@ -29,4 +29,4 @@ parent_keys: boolean,
  * Patterns by column (see [`PATTERN_HELP`]); a column not named here
  * takes its default ([`TestDataColumn::pattern`]), and `""` none.
  */
-patterns: { [key in string]?: string }, };
+patterns: { [key in string]: string }, };

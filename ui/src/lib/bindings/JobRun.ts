@@ -15,7 +15,7 @@ status: "running" | "success" | "error" | "cancelled", nodes: Array<NodeRunRecor
 /**
  * `:name` values the steps got (a resume runs with the same).
  */
-params?: { [key in string]?: ParamValue }, 
+params?: { [key in string]: ParamValue }, 
 /**
  * Every step runs under the AI rules (`Origin::Ai`) though the trigger
  * isn't `ai`: a "run after" start from a run the assistant started

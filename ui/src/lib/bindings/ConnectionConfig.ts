@@ -22,4 +22,4 @@ read_only: boolean,
  * BigQuery `project`, `location`, `dataset`; SQL Server `instance`,
  * `trust_cert`, `tenant`; Oracle `service_name`.
  */
-options?: { [key in string]?: string }, ssh?: SshConfig | null, };
+options?: { [key in string]: string }, ssh?: SshConfig | null, };

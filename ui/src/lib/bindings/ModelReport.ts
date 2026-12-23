@@ -27,4 +27,4 @@ cost?: number,
 /**
  * Requests and tokens left in the provider's rate limit window.
  */
-requests_remaining?: bigint, tokens_remaining?: bigint, };
+requests_remaining?: number, tokens_remaining?: number, };
