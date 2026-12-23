@@ -480,9 +480,19 @@ fn download(url: &str, file: &Path, progress: &dyn Fn(InstallProgress), cancel: 
 /// SHA-256 of a file, read in chunks (packages are 100+ MB).
 fn file_sha256(path: &Path) -> Result<String, String> {
     use sha2::Digest;
+    use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut h = sha2::Sha256::new();
-    std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
+    // sha2 0.11's hashers don't implement `io::Write`: fed by hand.
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     Ok(hex::encode(h.finalize()))
 }
 
@@ -593,6 +603,17 @@ pub(crate) mod tests {
 
     pub(crate) fn globals() -> std::sync::MutexGuard<'static, ()> {
         GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn hashes_a_file_longer_than_one_read() {
+        use sha2::Digest;
+        let path = std::env::temp_dir().join(format!("dbtest-ic-sha-{}", std::process::id()));
+        let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let got = file_sha256(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(got.unwrap(), hex::encode(sha2::Sha256::digest(&data)));
     }
 
     /// The download folder: new each time, in the destination (not a shared
