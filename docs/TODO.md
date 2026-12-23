@@ -251,6 +251,7 @@ Phases 1 and 2 (docs/design/cross-connection-queries.md), left at the edges: an 
 
 ## UI layout and flows (review of 2026-12-02)
 
+- **Split editor:** left and right only (no top and bottom, no more than two panes). A tab can't be shown in both panes at once (one editor view per tab: `editorBridge`, drafts and the run's selection assume it). ⌘1–9 count tabs in the order of both panes together. The results' height and hidden state are shared by both panes. The pane widths are kept per computer (`localStorage` `db.panes`), and which tabs are in which pane is kept in the workspace (`editor_split`).
 - **Query editor and notebook toolbars with the AI panel open in a window under about 1,250 px:** with their widest content (a production connection, Manual commit and an open transaction in the editor; a notebook's name, connection and badge) even the icons need about 530 px (editor, with the rest in More) and 580 px (notebook), more than the 400–500 px the tab gets. The row scrolls sideways (no scroll bar) so every button stays reachable, but some start off-screen. Fitting them needs a further step (Commit/Rollback and Manual commit as icons, or Limit in More).
 ## Connector values and secrets (2026-12-02)
 

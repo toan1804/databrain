@@ -3,6 +3,7 @@ import { api, isTauri } from "../lib/api";
 import type { AuthEvent, OutputInfo, ParamValue, SchemaInfo } from "../lib/types";
 import type { QuickFilterEntry } from "../lib/gridViews";
 import type { AddedResult, SignInState, StatementRun, Tab, TabRun, Theme } from "./types";
+import type { SplitState } from "./split";
 
 /**
  * Next sign-in dialog state for an auth event. A dialog opened by an explicit
@@ -123,6 +124,12 @@ export function persistTabs(tabs: Tab[]) {
         })),
     ),
   );
+}
+
+/** The editor's split (`editor_split` setting), after a pause. */
+export function persistSplit(split: SplitState | null) {
+  if (!isTauri()) return;
+  saveLater("split", () => api.setSetting("editor_split", split));
 }
 
 /** File name of a path (either slash). */

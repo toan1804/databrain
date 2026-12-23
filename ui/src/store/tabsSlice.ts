@@ -9,6 +9,7 @@ import { baseName, persistParams, persistTabs } from "./helpers";
 import { tabClosing, tabUses } from "../tabUsers";
 import { gridChanges } from "./runsSlice";
 import { isQueryTab, type State, type Tab } from "./types";
+import { nearTab, paneOf, type SplitState } from "./split";
 
 const RECENT_FILES = 12;
 
@@ -70,7 +71,21 @@ export interface TabsSlice {
   reopenClosedTab: () => boolean;
   setActiveTab: (id: string) => void;
   updateTab: (id: string, patch: Partial<Tab>) => void;
-  moveTab: (from: number, to: number) => void;
+  /** The editor split in two panes side by side; null: one pane (`split.ts`, which keeps it fitted to the tabs). */
+  split: SplitState | null;
+  /**
+   * Move a tab into `pane` (0 left, 1 right), before the tab `before` (at
+   * the end of the pane without it), and focus it. Without a split, pane 1
+   * starts one (as `splitTab`).
+   */
+  placeTab: (id: string, pane: 0 | 1, before?: string) => void;
+  /** Start a split with the tab alone on `side` (the other tabs on the other side); with one, move it there. Needs another tab. */
+  splitTab: (id: string, side: "left" | "right") => void;
+  /**
+   * ⌘\: split, the tab in front moving to the right (a lone tab gets a new
+   * query tab beside it); with a split, back to one tab bar, the focused tab in front.
+   */
+  toggleSplit: () => void;
 }
 
 export const createTabsSlice: StateCreator<State, [], [], TabsSlice> = (set, get, store) => ({
@@ -376,11 +391,46 @@ export const createTabsSlice: StateCreator<State, [], [], TabsSlice> = (set, get
     set({ tabs });
     persistTabs(tabs);
   },
-  moveTab: (from, to) => {
-    const tabs = get().tabs.slice();
-    const [t] = tabs.splice(from, 1);
-    tabs.splice(to, 0, t);
-    set({ tabs });
+  split: null,
+  placeTab: (id, pane, before) => {
+    const s = get();
+    const tab = s.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    if (!s.split && pane === 1) return s.splitTab(id, "right");
+    const tabs = s.tabs.filter((t) => t.id !== id);
+    const at = before ? tabs.findIndex((t) => t.id === before) : -1;
+    // Without a place: after the last tab of the pane.
+    const end = at >= 0 ? at : tabs.reduce((n, t, i) => (paneOf(s.split, t.id) === pane ? i + 1 : n), pane ? tabs.length : 0);
+    tabs.splice(end, 0, tab);
+    let split = s.split;
+    if (split) {
+      const was = split;
+      const right = tabs.filter((t) => (t.id === id ? pane : paneOf(was, t.id))).map((t) => t.id);
+      // In front of the other pane: what was in front there, else the moved tab's neighbour it left.
+      const there = (x: string | null) => !!x && x !== id && right.includes(x) !== !!pane;
+      const other = [s.activeTabId, split.other].find(there) ?? nearTab(s.tabs, id, there) ?? split.other;
+      split = { right, other };
+    }
+    set({ tabs, split, activeTabId: id });
     persistTabs(tabs);
+    if (isTauri()) api.setSetting("active_tab", id).catch(() => {});
+  },
+  splitTab: (id, side) => {
+    const s = get();
+    if (s.split) return s.placeTab(id, side === "right" ? 1 : 0);
+    const other = s.activeTabId && s.activeTabId !== id ? s.activeTabId : nearTab(s.tabs, id, (x) => x !== id);
+    if (!other) return;
+    const right = side === "right" ? [id] : s.tabs.filter((t) => t.id !== id).map((t) => t.id);
+    set({ split: { right, other }, activeTabId: id });
+    if (isTauri()) api.setSetting("active_tab", id).catch(() => {});
+  },
+  toggleSplit: () => {
+    const s = get();
+    if (s.split) return set({ split: null });
+    const front = s.activeTabId;
+    if (!front) return;
+    if (s.tabs.length > 1) return s.splitTab(front, "right");
+    const id = s.newTab();
+    set({ split: { right: [id], other: front } });
   },
 });

@@ -11,7 +11,7 @@ import { useJobs } from "../jobsStore";
 import { phaseLabel, useExports, type BackgroundExport } from "../exportsStore";
 import { useLoads, type BackgroundLoad } from "../loadsStore";
 import { useActivity } from "../activityStore";
-import { useStore } from "../store";
+import { shownTabs, useStore } from "../store";
 import type { JobRun, StepProgress } from "../lib/types";
 import { formatBytes, formatCount, formatDuration } from "../lib/util";
 import { ProgressBar, runLine } from "./job/shared";
@@ -105,7 +105,8 @@ export function ActivityBar() {
   const loadInDialog = useLoads((s) => s.inDialog);
   const hidden = useActivity((s) => s.hidden);
   const [open, setOpen] = useState(false);
-  const shownJob = useStore((s) => s.tabs.find((t) => t.id === s.activeTabId)?.job_id ?? null);
+  // The jobs whose tabs are on screen (either pane of a split), joined: a string keeps the selection stable.
+  const shownJobs = useStore((s) => shownTabs(s).map((id) => s.tabs.find((t) => t.id === id)?.job_id ?? "").join("\n"));
   const [now, setNow] = useState(Date.now());
   const name = (id: string) => jobs.find((j) => j.id === id)?.name ?? "Job";
   const list = Object.values(runs);
@@ -199,7 +200,8 @@ export function ActivityBar() {
   }, [running.length]);
   // A run that ended is seen once its job's tab is shown, however it was
   // opened (the bar, the sidebar, the tab bar): its outcome leaves the bar.
-  const endedInView = shownJob ? list.find((r) => r.job_id === shownJob && r.status !== "running" && seen[r.id] && !dismissed[r.id])?.id : undefined;
+  const inView = shownJobs.split("\n");
+  const endedInView = list.find((r) => inView.includes(r.job_id) && r.status !== "running" && seen[r.id] && !dismissed[r.id])?.id;
   useEffect(() => {
     if (endedInView != null) useJobs.getState().dismissRun(endedInView);
   }, [endedInView]);

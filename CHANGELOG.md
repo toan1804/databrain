@@ -4,6 +4,10 @@ Notable changes to DataBrain, newest first. The format follows [Keep a Changelog
 
 ## Unreleased
 
+### Added
+
+- **Split editor:** show two tabs side by side. Drag a tab to the left or right half of the editor, press ⌘\ (Ctrl+\\), use the split button at the end of the tab bar, or right-click a tab → Split right/left. Each pane has its own tab bar, toolbar and results. Drag the line between the panes to resize them. ⌘↵, ⌘W and the assistant act on the pane you last clicked in. Drag tabs between the panes' tab bars to move them. ⌘\ again goes back to one tab bar. The split is kept after a restart.
+
 ## 0.5.12 - 2026-12-21
 
 ### Changed

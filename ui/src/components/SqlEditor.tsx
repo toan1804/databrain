@@ -171,11 +171,11 @@ export const SqlEditor = memo(function SqlEditor({ tabId, visible }: { tabId: st
   }, [errorRange]);
 
   useEffect(() => {
-    if (visible) {
-      viewRef.current?.requestMeasure();
-      viewRef.current?.focus();
-    }
-  }, [visible]);
+    if (!visible) return;
+    viewRef.current?.requestMeasure();
+    // Shown in the pane without focus (a split), it doesn't take the focus.
+    if (useStore.getState().activeTabId === tabId) viewRef.current?.focus();
+  }, [visible, tabId]);
 
   return (
     <>

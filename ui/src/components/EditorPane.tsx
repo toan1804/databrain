@@ -1,7 +1,7 @@
 import { looksCombined } from "../lib/cost";
-import { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
-import { ChevronsDownUp, FileCode2, FileText, Gauge, GitCompare, GitFork, LayoutDashboard, Network, Share2, Table2, Lightbulb, Loader2, MoreHorizontal, Play, PlayCircle, Plus, Save, Sparkles, Square, X, Workflow } from "lucide-react";
-import { isQueryTab, useActiveTab, useStore, type Tab } from "../store";
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChevronsDownUp, Columns2, FileCode2, FileText, Gauge, GitCompare, GitFork, LayoutDashboard, Network, Share2, Table2, Lightbulb, Loader2, MoreHorizontal, Play, PlayCircle, Plus, Save, Sparkles, Square, X, Workflow } from "lucide-react";
+import { isQueryTab, paneOf, useStore, type Tab } from "../store";
 import { editorBridge } from "../editorBridge";
 import { SqlEditor } from "./SqlEditor";
 import { ResultsPanel } from "./ResultsPanel";
@@ -20,6 +20,10 @@ import { traitsOf } from "../lib/sourceTraits";
 import type { ConnectionView } from "../lib/types";
 import { kbd } from "../lib/platform";
 import { useLabelsFit } from "../lib/hooks";
+import { SplitHandle } from "./SplitHandle";
+
+/** The least width of each pane of a split editor (its toolbar scrolls below that). */
+const PANE_MIN = 280;
 
 const ROW_LIMITS = [100, 500, 1000, 5000, 10000, 50000, 100000, 0];
 
@@ -81,30 +85,171 @@ function TxControls({ tab, conn, running, txOpen }: { tab: Tab; conn?: Connectio
   );
 }
 
+/** Where a dragged tab would go: beside the editor (no split yet) or into a pane. */
+type DropZone = { split: "left" | "right" } | { pane: 0 | 1 };
+
+/**
+ * The tabs, in one pane or two side by side (`split` in the store). Every
+ * tab's view stays mounted under this one grid whatever pane it is in (a
+ * remount would lose an editor's undo history and close a notebook's
+ * sessions); the pane only sets its column. Drag a tab to the side of the
+ * editor, or into the other pane, to split; ⌘\ and a tab's context menu too.
+ */
 export function EditorPane() {
   const tabs = useStore((s) => s.tabs);
   const activeId = useStore((s) => s.activeTabId);
-  const connections = useStore((s) => s.connections);
-  const [split, setSplit] = useState(() => Number(localStorage.getItem("db.split")) || 0.45);
+  const split = useStore((s) => s.split);
+  const [rows, setRows] = useState(() => Number(localStorage.getItem("db.split")) || 0.45);
   const [collapsed, setCollapsed] = useState(false);
-  const container = useRef<HTMLDivElement>(null);
-  const active = tabs.find((t) => t.id === activeId);
+  // The left pane's share of the width.
+  const [left, setLeft] = useState(() => Number(localStorage.getItem("db.panes")) || 0.5);
+  const [dragTab, setDragTab] = useState<string | null>(null);
+  const [zone, setZone] = useState<DropZone | null>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = grid.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const room = Math.max(0, width - 1);
+
+  const front = (pane: 0 | 1) => (!split || paneOf(split, activeId) === pane ? activeId : split.other);
+  const shown = new Set([front(0), front(1)]);
+  const dragPane = paneOf(split, dragTab);
+  const drop = (z: DropZone) => {
+    const id = dragTab;
+    setDragTab(null);
+    setZone(null);
+    if (!id) return;
+    const st = useStore.getState();
+    if ("split" in z) st.splitTab(id, z.split);
+    else st.placeTab(id, z.pane);
+  };
+  const dropZone = (z: DropZone, cls: string, label: string) => {
+    const on = !!zone && JSON.stringify(zone) === JSON.stringify(z);
+    return (
+      <div
+        key={label}
+        className={`relative z-[1000] flex items-center justify-center border-2 border-dashed text-[12.5px] ${on ? "border-accent bg-accent/15 text-fg" : "border-transparent bg-transparent text-transparent"} ${cls}`}
+        style={"pane" in z ? { gridColumn: z.pane ? 3 : 1, gridRow: 2 } : undefined}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!on) setZone(z);
+        }}
+        onDragLeave={() => setZone(null)}
+        onDrop={(e) => {
+          e.preventDefault();
+          drop(z);
+        }}
+      >
+        {label}
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={grid}
+      className="grid h-full min-w-0 bg-panel"
+      style={{
+        gridTemplateColumns: split ? `minmax(0, ${left * 100}fr) 1px minmax(0, ${(1 - left) * 100}fr)` : "minmax(0, 1fr)",
+        gridTemplateRows: "auto minmax(0, 1fr)",
+      }}
+    >
+      <TabBar pane={0} front={front(0)} dragTab={dragTab} setDragTab={setDragTab} />
+      {split && (
+        <>
+          <div className="flex bg-line" style={{ gridColumn: 2, gridRow: "1 / 3" }}>
+            <SplitHandle
+              side="left"
+              label="Resize editor panes"
+              width={Math.round(left * room)}
+              min={PANE_MIN}
+              max={() => room - PANE_MIN}
+              onChange={(w) => room && setLeft(w / room)}
+              onCommit={(w) => room && localStorage.setItem("db.panes", String(w / room))}
+              onReset={() => (setLeft(0.5), localStorage.setItem("db.panes", "0.5"))}
+            />
+          </div>
+          <TabBar pane={1} front={front(1)} dragTab={dragTab} setDragTab={setDragTab} />
+        </>
+      )}
+      {tabs.map((t) => {
+        const pane = paneOf(split, t.id);
+        const on = shown.has(t.id);
+        const place = { gridColumn: pane ? 3 : 1, gridRow: 2 };
+        const query: boolean = isQueryTab(t);
+        return query ? (
+          <QuerySlot key={t.id} tab={t} shown={on} place={place} rows={rows} setRows={setRows} collapsed={collapsed} setCollapsed={setCollapsed} />
+        ) : (
+          <div key={t.id} className={on ? "flex min-h-0 min-w-0 flex-col" : "hidden"} style={place} {...focusOnUse(t.id)}>
+            <TabSlot tab={t} active={on} />
+          </div>
+        );
+      })}
+      {dragTab &&
+        (split ? (
+          dropZone({ pane: dragPane ? 0 : 1 }, "m-2 rounded-lg", dragPane ? "Move to the left pane" : "Move to the right pane")
+        ) : tabs.length > 1 ? (
+          <div className="pointer-events-none relative z-[1000] grid grid-cols-2" style={{ gridColumn: 1, gridRow: 2 }}>
+            {dropZone({ split: "left" }, "pointer-events-auto m-2 rounded-lg", "Split left")}
+            {dropZone({ split: "right" }, "pointer-events-auto m-2 rounded-lg", "Split right")}
+          </div>
+        ) : null)}
+    </div>
+  );
+}
+
+/** A click in a pane gives it the focus: its tab becomes the active one (⌘↵, ⌘W, the assistant act on it). */
+function focusOnUse(id: string) {
+  return {
+    onPointerDownCapture: () => {
+      const st = useStore.getState();
+      if (st.split && st.activeTabId !== id) st.setActiveTab(id);
+    },
+  };
+}
+
+/**
+ * A query tab: its toolbar, parameters, editor and results. The editor stays
+ * mounted while the tab is hidden; the rest is drawn only while it is shown.
+ */
+function QuerySlot({
+  tab,
+  shown,
+  place,
+  rows,
+  setRows,
+  collapsed,
+  setCollapsed,
+}: {
+  tab: Tab;
+  shown: boolean;
+  place: React.CSSProperties;
+  rows: number;
+  setRows: (r: number) => void;
+  collapsed: boolean;
+  setCollapsed: (c: boolean) => void;
+}) {
+  const kind = useStore((s) => s.connections.find((c) => c.id === tab.connection_id)?.config.kind);
+  const box = useRef<HTMLDivElement>(null);
 
   const startDrag = (e: React.MouseEvent) => {
     e.preventDefault();
-    const rect = container.current!.getBoundingClientRect();
+    const rect = box.current!.getBoundingClientRect();
+    let last = rows;
     const move = (ev: MouseEvent) => {
-      const r = Math.min(0.85, Math.max(0.12, (ev.clientY - rect.top) / rect.height));
-      setSplit(r);
+      last = Math.min(0.85, Math.max(0.12, (ev.clientY - rect.top) / rect.height));
+      setRows(last);
     };
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
       document.body.style.cursor = "";
-      setSplit((r) => {
-        localStorage.setItem("db.split", String(r));
-        return r;
-      });
+      localStorage.setItem("db.split", String(last));
     };
     document.body.style.cursor = "row-resize";
     window.addEventListener("mousemove", move);
@@ -112,43 +257,37 @@ export function EditorPane() {
   };
 
   return (
-    <div className="flex h-full min-w-0 flex-col bg-panel">
-      <TabBar />
-      {tabs
-        .filter((t): boolean => !isQueryTab(t))
-        .map((t) => (
-          <TabSlot key={t.id} tab={t} active={t.id === activeId} />
-        ))}
-      <div className={active && !isQueryTab(active) ? "hidden" : "contents"}>
-      <Toolbar />
-      {isQueryTab(active) && <ParamBar tabId={active.id} kind={connections.find((c) => c.id === active.connection_id)?.config.kind} />}
-      <div ref={container} className="flex min-h-0 flex-1 flex-col">
-        <div className="min-h-0" style={{ flex: collapsed ? "1 1 auto" : `0 0 ${split * 100}%` }}>
-          {tabs
-            .filter(isQueryTab)
-            .map((t) => (
-              <SqlEditor key={t.id} tabId={t.id} visible={t.id === activeId} />
-            ))}
+    <div className={shown ? "flex min-h-0 min-w-0 flex-col" : "hidden"} style={place} {...focusOnUse(tab.id)}>
+      {shown && <Toolbar tabId={tab.id} />}
+      {shown && <ParamBar tabId={tab.id} kind={kind} />}
+      <div ref={box} className="flex min-h-0 flex-1 flex-col">
+        <div className="min-h-0" style={{ flex: collapsed ? "1 1 auto" : `0 0 ${rows * 100}%` }}>
+          <SqlEditor tabId={tab.id} visible={shown} />
         </div>
-        <div
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="Resize results"
-          onMouseDown={startDrag}
-          onDoubleClick={() => setCollapsed(!collapsed)}
-          className="group relative h-[5px] shrink-0 cursor-row-resize border-t border-line bg-panel-2 hover:bg-accent/30"
-        >
-          <button
-            className="absolute right-2 top-1/2 hidden -translate-y-1/2 rounded bg-panel px-1 text-muted group-hover:block"
-            aria-label={collapsed ? "Show results" : "Hide results"}
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={() => setCollapsed(!collapsed)}
+        {shown && (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize results"
+            onMouseDown={startDrag}
+            onDoubleClick={() => setCollapsed(!collapsed)}
+            className="group relative h-[5px] shrink-0 cursor-row-resize border-t border-line bg-panel-2 hover:bg-accent/30"
           >
-            <ChevronsDownUp size={11} />
-          </button>
-        </div>
-        {!collapsed && <div className="min-h-0 flex-1 bg-panel">{activeId && isQueryTab(active) && <ResultsPanel tabId={activeId} />}</div>}
-      </div>
+            <button
+              className="absolute right-2 top-1/2 hidden -translate-y-1/2 rounded bg-panel px-1 text-muted group-hover:block"
+              aria-label={collapsed ? "Show results" : "Hide results"}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => setCollapsed(!collapsed)}
+            >
+              <ChevronsDownUp size={11} />
+            </button>
+          </div>
+        )}
+        {shown && !collapsed && (
+          <div className="min-h-0 flex-1 bg-panel">
+            <ResultsPanel tabId={tab.id} />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -197,7 +336,7 @@ const TabSlot = memo(function TabSlot({ tab: t, active }: { tab: Tab; active: bo
                   : [null, null];
   if (!body) return null;
   return (
-    <div className={active ? "min-h-0 flex-1" : "hidden"}>
+    <div className={active ? "min-h-0 min-w-0 flex-1" : "hidden"}>
       <TabErrorBoundary label={label!}>
         <Suspense fallback={<div className="flex h-full items-center justify-center text-muted"><Loader2 size={16} className="animate-spin" /></div>}>{body}</Suspense>
       </TabErrorBoundary>
@@ -205,19 +344,37 @@ const TabSlot = memo(function TabSlot({ tab: t, active }: { tab: Tab; active: bo
   );
 });
 
-function TabBar() {
-  const tabs = useStore((s) => s.tabs);
+/**
+ * The tab bar of one pane (`pane` 0 is the only one without a split).
+ * `front`: the tab shown in the pane. Drag a tab to reorder it, onto the
+ * other pane's bar to move it there.
+ */
+function TabBar({ pane, front, dragTab, setDragTab }: { pane: 0 | 1; front: string | null; dragTab: string | null; setDragTab: (id: string | null) => void }) {
+  const split = useStore((s) => s.split);
+  const allTabs = useStore((s) => s.tabs);
   const activeId = useStore((s) => s.activeTabId);
+  const tabs = split ? allTabs.filter((t) => paneOf(split, t.id) === pane) : allTabs;
   const runs = useStore((s) => s.runs);
   const connections = useStore((s) => s.connections);
   const setActive = useStore((s) => s.setActiveTab);
   const requestCloseTab = useStore((s) => s.requestCloseTab);
   const newTab = useStore((s) => s.newTab);
-  const moveTab = useStore((s) => s.moveTab);
+  const placeTab = useStore((s) => s.placeTab);
   const updateTab = useStore((s) => s.updateTab);
   const [editing, setEditing] = useState<string | null>(null);
-  const drag = useRef<number | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; tab: Tab } | null>(null);
   const bar = useRef<HTMLDivElement>(null);
+  const focusedPane = !!split && front === activeId;
+
+  // Dropped on `target` (a tab of this bar; none: the bar's end). Moved rightwards it goes after the tab, as it was dragged past it.
+  const dropOn = (target: string | null) => {
+    const id = dragTab;
+    setDragTab(null);
+    if (!id || id === target) return;
+    const from = tabs.findIndex((t) => t.id === id);
+    const to = target ? tabs.findIndex((t) => t.id === target) : -1;
+    placeTab(id, pane, to < 0 ? undefined : from >= 0 && from < to ? tabs[to + 1]?.id : target!);
+  };
 
   // Keep the active tab visible: when it changes, and when the bar gets
   // narrower (AI panel opened or resized, sidebar resized, window resized).
@@ -236,7 +393,7 @@ function TabBar() {
     const ro = new ResizeObserver(reveal);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [activeId, tabs.length]);
+  }, [front, tabs.length]);
 
   // A mouse wheel scrolls the tabs sideways (trackpads already do).
   useEffect(() => {
@@ -256,14 +413,16 @@ function TabBar() {
   return (
     <div
       ref={bar}
-      className="flex h-10 shrink-0 items-end gap-0.5 overflow-x-auto border-b border-line bg-bg px-1.5"
+      className="flex h-10 min-w-0 shrink-0 items-end gap-0.5 overflow-x-auto border-b border-line bg-bg px-1.5"
+      style={{ gridColumn: pane ? 3 : 1, gridRow: 1 }}
       role="tablist"
+      aria-label={split ? (pane ? "Right pane tabs" : "Left pane tabs") : "Tabs"}
       data-tauri-drag-region
     >
-      {tabs.map((t, i) => {
+      {tabs.map((t) => {
         const conn = connections.find((c) => c.id === t.connection_id);
         const running = runs[t.id]?.running;
-        const active = t.id === activeId;
+        const active = t.id === front;
         return (
           <div
             key={t.id}
@@ -271,19 +430,29 @@ function TabBar() {
             aria-selected={active}
             tabIndex={0}
             draggable={editing !== t.id}
-            onDragStart={() => (drag.current = i)}
+            onDragStart={(e) => {
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", t.title);
+              // After the drag started: Chrome ends a drag whose page changes in dragstart.
+              setTimeout(() => setDragTab(t.id), 0);
+            }}
+            onDragEnd={() => setDragTab(null)}
             onDragOver={(e) => e.preventDefault()}
-            onDrop={() => {
-              if (drag.current !== null && drag.current !== i) moveTab(drag.current, i);
-              drag.current = null;
+            onDrop={(e) => {
+              e.preventDefault();
+              dropOn(t.id);
             }}
             onClick={() => setActive(t.id)}
             onDoubleClick={() => setEditing(t.id)}
             onAuxClick={(e) => e.button === 1 && close(t)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setMenu({ x: e.clientX, y: e.clientY, tab: t });
+            }}
             onKeyDown={(e) => e.key === "Enter" && setActive(t.id)}
             className={`group flex h-8 min-w-[84px] max-w-[220px] shrink cursor-pointer items-center gap-1.5 rounded-t-lg border border-b-0 px-2.5 text-[12.5px] ${
               active ? "border-line bg-panel text-fg" : "border-transparent text-muted hover:bg-panel/60 hover:text-fg"
-            }`}
+            } ${active && focusedPane ? "shadow-[inset_0_2px_0_var(--color-accent)]" : ""}`}
           >
             {running ? (
               <Loader2 size={11} className="shrink-0 animate-spin text-accent" />
@@ -344,16 +513,61 @@ function TabBar() {
           </div>
         );
       })}
-      <button className="icon-btn mb-0.5 ml-0.5" title={kbd("New tab (⌘T)")} aria-label="New tab" onClick={() => newTab()}>
+      <button
+        className="icon-btn mb-0.5 ml-0.5"
+        title={kbd("New tab (⌘T)")}
+        aria-label="New tab"
+        onClick={() => {
+          const id = newTab();
+          if (split) placeTab(id, pane);
+        }}
+      >
         <Plus size={15} />
       </button>
-      <div className="flex-1 self-stretch" data-tauri-drag-region />
+      <div
+        className="min-w-4 flex-1 self-stretch"
+        data-tauri-drag-region
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          dropOn(null);
+        }}
+      />
+      {(!split || pane === 1) && (
+        <button
+          className="icon-btn mb-0.5 shrink-0"
+          title={kbd(split ? "Close split: one tab bar again (⌘\\)" : "Split the editor: this tab on the right (⌘\\)")}
+          aria-label={split ? "Close split" : "Split editor"}
+          aria-pressed={!!split}
+          onClick={() => useStore.getState().toggleSplit()}
+        >
+          <Columns2 size={14} />
+        </button>
+      )}
+      {menu && (
+        <Popover x={menu.x} y={menu.y} onClose={() => setMenu(null)} className="w-[200px]">
+          {split ? (
+            <>
+              <MenuItem label={pane ? "Move to the left pane" : "Move to the right pane"} onClick={() => (setMenu(null), placeTab(menu.tab.id, pane ? 0 : 1))} />
+              <MenuItem label="Close split" hint={kbd("⌘\\")} onClick={() => (setMenu(null), useStore.getState().toggleSplit())} />
+            </>
+          ) : allTabs.length > 1 ? (
+            <>
+              <MenuItem label="Split right" onClick={() => (setMenu(null), useStore.getState().splitTab(menu.tab.id, "right"))} />
+              <MenuItem label="Split left" onClick={() => (setMenu(null), useStore.getState().splitTab(menu.tab.id, "left"))} />
+            </>
+          ) : (
+            <MenuItem label="Split right" hint={kbd("⌘\\")} onClick={() => (setMenu(null), useStore.getState().toggleSplit())} />
+          )}
+          <MenuItem label="Close tab" hint={kbd("⌘W")} onClick={() => (setMenu(null), close(menu.tab))} />
+        </Popover>
+      )}
     </div>
   );
 }
 
-function Toolbar() {
-  const tab = useActiveTab();
+function Toolbar({ tabId }: { tabId: string }) {
+  const tab = useStore((s) => s.tabs.find((t) => t.id === tabId));
   const connections = useStore((s) => s.connections);
   const run = useStore((s) => (tab ? s.runs[tab.id] : undefined));
   // Read here, not only in TxControls: the toolbar measures its fit after
@@ -386,7 +600,6 @@ function Toolbar() {
   const autoCost = !!conn && AUTO_COST_KINDS.has(conn.config.kind) && !run?.running;
   // Asked again when the tab moves to another connection: an estimate is of
   // one connection (costPreview drops the old one as soon as the tab moves).
-  const tabId = tab?.id;
   const tabSql = tab?.sql;
   const connId = conn?.id;
   useEffect(() => {

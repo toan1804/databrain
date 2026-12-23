@@ -12,9 +12,9 @@ export {
   parseSchemaFilter,
   restoredRun,
   shownStatement,
-  useActiveTab,
   useStore,
 } from "./store/index";
+export { paneOf, shownTabs } from "./store/split";
 export type {
   CompareRef,
   DiffRef,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bookmark, Database, FileCode2, FileSearch, FolderOpen, GitCompare, History, LayoutDashboard, Moon, NotebookPen, Play, Plus, Save, Search, Settings2, Sparkles, Square, Sun, Workflow, X } from "lucide-react";
+import { Bookmark, Columns2, Database, FileCode2, FileSearch, FolderOpen, GitCompare, History, LayoutDashboard, Moon, NotebookPen, Play, Plus, Save, Search, Settings2, Sparkles, Square, Sun, Workflow, X } from "lucide-react";
 import { useAi } from "../aiStore";
 import { useJobs } from "../jobsStore";
 import { useActivity } from "../activityStore";
@@ -47,6 +47,9 @@ function Palette() {
     const active = st.tabs.find((t) => t.id === st.activeTabId);
     const cmds: Command[] = [
       { id: "new-tab", group: "Actions", label: "New query tab", icon: <Plus size={14} />, hint: kbd("⌘T"), run: () => st.newTab() },
+      st.split
+        ? { id: "split", group: "Actions", label: "Close split editor (one tab bar)", icon: <Columns2 size={14} />, hint: kbd("⌘\\"), run: () => st.toggleSplit() }
+        : { id: "split", group: "Actions", label: "Split editor: this tab on the right", icon: <Columns2 size={14} />, hint: kbd("⌘\\"), run: () => st.toggleSplit() },
       ...(st.closedTabs.length
         ? [{ id: "reopen-tab", group: "Actions", label: `Reopen closed tab “${st.closedTabs[st.closedTabs.length - 1].tab.title}”`, icon: <History size={14} />, hint: kbd("⇧⌘T"), run: () => void st.reopenClosedTab() }]
         : []),

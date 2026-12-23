@@ -4,7 +4,7 @@
 // those places don't know about it. Work the user hid from the activity bar
 // that ends well is told by its store's toast, not here; work the user
 // stopped isn't told.
-import { useStore } from "../store";
+import { shownTabs, useStore } from "../store";
 import { useJobs } from "../jobsStore";
 import { useExports, type BackgroundExport } from "../exportsStore";
 import { useLoads, type BackgroundLoad } from "../loadsStore";
@@ -110,16 +110,16 @@ export function loadNotices(prev: BackgroundLoad[], next: BackgroundLoad[], inDi
 }
 
 /**
- * Query runs of tabs not in front that ended between `prev` and `next`.
+ * Query runs of tabs not on screen (`shown`: in front of a pane) that ended between `prev` and `next`.
  * Query and table tabs only: the run's key is its tab's id. A run the user
  * stopped, and a refresh of one result (it keeps the run's own numbers),
  * aren't told.
  */
-export function queryNotices(prev: Record<string, TabRun>, next: Record<string, TabRun>, tabs: Tab[], activeTabId: string | null): BotNotice[] {
+export function queryNotices(prev: Record<string, TabRun>, next: Record<string, TabRun>, tabs: Tab[], shown: string[]): BotNotice[] {
   const out: BotNotice[] = [];
   for (const [key, run] of Object.entries(next)) {
     const was = prev[key];
-    if (run.running || !was?.running || was.refreshOf !== undefined || key === activeTabId || run.finishedStatus === "cancelled") continue;
+    if (run.running || !was?.running || was.refreshOf !== undefined || shown.includes(key) || run.finishedStatus === "cancelled") continue;
     const tab = tabs.find((t) => t.id === key);
     if (!tab || tab.notebook_id || tab.job_id) continue;
     const open = { label: "Open tab", run: () => useStore.getState().setActiveTab(tab.id) };
@@ -146,7 +146,7 @@ export function watchBotNotices(tell: (n: BotNotice) => void): () => void {
     }),
     useExports.subscribe((s, p) => s.items !== p.items && each(exportNotices(p.items, s.items, s.inDialog))),
     useLoads.subscribe((s, p) => s.items !== p.items && each(loadNotices(p.items, s.items, s.inDialog))),
-    useStore.subscribe((s, p) => s.runs !== p.runs && each(queryNotices(p.runs, s.runs, s.tabs, s.activeTabId))),
+    useStore.subscribe((s, p) => s.runs !== p.runs && each(queryNotices(p.runs, s.runs, s.tabs, shownTabs(s)))),
   ];
   return () => offs.forEach((off) => off());
 }

@@ -37,6 +37,9 @@ export function onGlobalKey(e: KeyboardEvent) {
   } else if (key === "t") {
     e.preventDefault();
     st.newTab();
+  } else if (key === "\\" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    st.toggleSplit();
   } else if (key === "w") {
     e.preventDefault();
     // Asks first when the tab has unsaved edits, as its close button does.

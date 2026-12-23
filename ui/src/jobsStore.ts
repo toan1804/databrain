@@ -2,7 +2,7 @@
 import { create } from "zustand";
 import { api, isTauri, onJobRun, onJobRunLog, onJobRunOpen, toError } from "./lib/api";
 import type { RunParams, Job, JobRun, JobSummary, RunLogEntry } from "./lib/types";
-import { useStore } from "./store";
+import { shownTabs, useStore } from "./store";
 import { uid } from "./lib/util";
 import { cellStepBase, stepsFromCells, uniqueName, type CellSource } from "./lib/jobGraph";
 import { runLine } from "./components/job/shared";
@@ -392,9 +392,9 @@ export function runEvent({ job_id, run }: { job_id: string; run: JobRun }) {
   const isNew = run.status === "running" && !before.seen[run.id];
   // Ended: its key leaves the hidden ones (the outcome is kept or dismissed below).
   const wasHidden = run.status !== "running" ? useActivity.getState().ended(key) : !!useActivity.getState().hidden[key];
-  // Its job's tab is shown: the tab tells how it ended, the bar needn't.
+  // Its job's tab is shown (in either pane): the tab tells how it ended, the bar needn't.
   const st = useStore.getState();
-  const inView = st.tabs.find((t) => t.id === st.activeTabId)?.job_id === job_id;
+  const inView = shownTabs(st).some((id) => st.tabs.find((t) => t.id === id)?.job_id === job_id);
   useJobs.setState((s) => ({
     runs: { ...s.runs, [job_id]: run },
     running: { ...s.running, [job_id]: run.status === "running" },

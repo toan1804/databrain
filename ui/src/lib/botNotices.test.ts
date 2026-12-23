@@ -131,7 +131,7 @@ describe("queryNotices", () => {
       { t2: tabRun() },
       { t2: tabRun({ running: false, finishedStatus: "success", durationMs: 83_000, statements: [{ status: "success", result } as never] }) },
       TABS as never,
-      "t1",
+      ["t1"],
     );
     expect(n).toMatchObject({ key: "query:t2:5", tone: "success", text: 'The query in "Big report" finished', detail: "1,234 rows · 1m 23s", action: { label: "Open tab" } });
     useStore.setState({ tabs: TABS as never, activeTabId: "t1" });
@@ -141,23 +141,25 @@ describe("queryNotices", () => {
       { t2: tabRun() },
       { t2: tabRun({ running: false, finishedStatus: "error", statements: [{ status: "error", error: { message: "syntax error at or near \"selec\"" } } as never] }) },
       TABS as never,
-      "t1",
+      ["t1"],
     );
     expect(f).toMatchObject({ tone: "error", text: 'The query in "Big report" failed', detail: 'syntax error at or near "selec"' });
   });
 
-  it("tells nothing for the tab in front, a stopped run, a notebook cell or a closed tab", () => {
+  it("tells nothing for a tab on screen, a stopped run, a notebook cell or a closed tab", () => {
     const end = tabRun({ running: false, finishedStatus: "success" });
-    expect(queryNotices({ t1: tabRun() }, { t1: end }, TABS as never, "t1")).toEqual([]);
-    expect(queryNotices({ t2: tabRun() }, { t2: { ...end, finishedStatus: "cancelled" } }, TABS as never, "t1")).toEqual([]);
-    expect(queryNotices({ nb: tabRun() }, { nb: end }, TABS as never, "t1")).toEqual([]);
-    expect(queryNotices({ "nb:cell": tabRun() }, { "nb:cell": end }, TABS as never, "t1")).toEqual([]);
-    expect(queryNotices({ t2: end }, { t2: end }, TABS as never, "t1")).toEqual([]);
+    expect(queryNotices({ t1: tabRun() }, { t1: end }, TABS as never, ["t1"])).toEqual([]);
+    // In front of the other pane of a split.
+    expect(queryNotices({ t2: tabRun() }, { t2: end }, TABS as never, ["t1", "t2"])).toEqual([]);
+    expect(queryNotices({ t2: tabRun() }, { t2: { ...end, finishedStatus: "cancelled" } }, TABS as never, ["t1"])).toEqual([]);
+    expect(queryNotices({ nb: tabRun() }, { nb: end }, TABS as never, ["t1"])).toEqual([]);
+    expect(queryNotices({ "nb:cell": tabRun() }, { "nb:cell": end }, TABS as never, ["t1"])).toEqual([]);
+    expect(queryNotices({ t2: end }, { t2: end }, TABS as never, ["t1"])).toEqual([]);
     // A refresh of one result keeps the run's own numbers.
-    expect(queryNotices({ t2: tabRun({ refreshOf: 0 }) }, { t2: end }, TABS as never, "t1")).toEqual([]);
+    expect(queryNotices({ t2: tabRun({ refreshOf: 0 }) }, { t2: end }, TABS as never, ["t1"])).toEqual([]);
     // Ended without a result to count: its time only, or nothing.
-    expect(queryNotices({ t2: tabRun() }, { t2: { ...end, durationMs: 4_000 } }, TABS as never, "t1")[0].detail).toBe("4.00 s");
-    expect(queryNotices({ t2: tabRun() }, { t2: end }, TABS as never, "t1")[0].detail).toBeUndefined();
+    expect(queryNotices({ t2: tabRun() }, { t2: { ...end, durationMs: 4_000 } }, TABS as never, ["t1"])[0].detail).toBe("4.00 s");
+    expect(queryNotices({ t2: tabRun() }, { t2: end }, TABS as never, ["t1"])[0].detail).toBeUndefined();
   });
 });
 

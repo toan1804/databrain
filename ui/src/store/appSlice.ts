@@ -13,6 +13,7 @@ import { parseTestDataAi } from "../lib/testDataAi";
 import { parseStoredPatterns } from "../lib/testDataPatterns";
 import { parseQuickFilters, parseViews } from "../lib/gridViews";
 import { applyTheme, nextSignIn, parseAdded, parseParams, parseSchemaFilter } from "./helpers";
+import { parseSplit } from "./split";
 import type { State, Tab } from "./types";
 
 let storeInitStarted = false;
@@ -82,6 +83,7 @@ export const createAppSlice: StateCreator<State, [], [], AppSlice> = (set, get) 
         connections,
         tabs: restored,
         activeTabId: active,
+        split: parseSplit(settings.editor_split),
         theme,
         appearance,
         rowLimit,
