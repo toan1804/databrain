@@ -15,7 +15,7 @@ all = { level = "warn", priority = -1 }
 # Pinned (the one exact version in the workspace with crates/connectors/duckdb):
 # must be the version the `duckdb` crate uses, api.rs is generated from it.
 libduckdb-sys = { version = "=1.10506.0", default-features = false }
-libloading = "0.7.4"
+libloading = "0.9.1"
 
 [features]
 # Define DuckDB's C API here and load the library at runtime. Only for
