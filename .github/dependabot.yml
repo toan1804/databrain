@@ -26,6 +26,11 @@ updates:
     groups:
       ui-minor:
         update-types: [minor, patch]
+    # typescript-eslint (lint) accepts typescript below 6.1 only: a new major
+    # can't install (npm ERESOLVE) until it supports it. Drop this then.
+    ignore:
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
