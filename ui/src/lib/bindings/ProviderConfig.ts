@@ -12,11 +12,11 @@ fast_model?: string | null,
 /**
  * Azure deployment API version.
  */
-api_version?: string | null, extra_headers: { [key in string]?: string }, max_output_tokens?: number | null, 
+api_version?: string | null, extra_headers: { [key in string]: string }, max_output_tokens?: number | null, 
 /**
  * CLI providers (Kiro): extra environment for the child process.
  */
-cli_env?: { [key in string]?: string }, 
+cli_env?: { [key in string]: string }, 
 /**
  * Kiro: directory for the managed agent config (default ~/.kiro/agents).
  */

@@ -78,7 +78,7 @@ uuid = { version = "1.26.1", features = ["v4"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 tracing = "0.1"
-ts-rs = { version = "11.1", features = ["serde-json-impl", "no-serde-warnings"] }
+ts-rs = { version = "12.0", features = ["serde-json-impl", "no-serde-warnings"] }
 # Screen width of table cells in `dbr` (CJK takes two columns); already in Cargo.lock.
 unicode-width = "0.2.2"
 

@@ -5,4 +5,4 @@ import type { ParamValue } from "./ParamValue";
  * `:name` values for one run instead of the job's own: a saved set (id
  * or name) and values over it (command line, "Run with…", a resume).
  */
-export type RunParams = { set?: string, values?: { [key in string]?: ParamValue }, };
+export type RunParams = { set?: string, values?: { [key in string]: ParamValue }, };

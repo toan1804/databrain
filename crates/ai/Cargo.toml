@@ -33,7 +33,7 @@ tracing = "0.1"
 # NFC and combining marks for text the model writes into DataBrain's
 # questions; already in the app through stringprep (postgres, mongodb).
 unicode-normalization = "0.1.25"
-ts-rs = { version = "11.1", features = ["serde-json-impl", "no-serde-warnings"] }
+ts-rs = { version = "12.0", features = ["serde-json-impl", "no-serde-warnings"] }
 
 [dev-dependencies]
 async-trait = "0.1.92"

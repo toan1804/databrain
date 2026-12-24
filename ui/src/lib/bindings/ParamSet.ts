@@ -5,4 +5,4 @@ export type ParamSet = { id: string, name: string,
 /**
  * `:name` → value.
  */
-values: { [key in string]?: ParamValue }, updated_at: number, };
+values: { [key in string]: ParamValue }, updated_at: number, };

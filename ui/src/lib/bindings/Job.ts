@@ -13,7 +13,7 @@ last_scheduled_at?: number | null,
 /**
  * Values of the steps' `:name` parameters (over those of `param_set`).
  */
-params?: { [key in string]?: ParamValue }, 
+params?: { [key in string]: ParamValue }, 
 /**
  * Saved parameter set (id) whose values the steps get.
  */
