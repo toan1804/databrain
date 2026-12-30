@@ -454,9 +454,11 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
   }, [selection, rows]);
 
   const reportRange = useEvent((r: ReturnType<typeof selectedRange>) => onSelectionRange?.(r));
+  // Rows apart (⌘-click on row numbers) or several blocks aren't one range:
+  // none is reported, so the footer doesn't sum the rows between.
   useEffect(() => {
-    reportRange(selectedRange());
-  }, [selectedRange, reportRange]);
+    reportRange(rowsApart() ? null : selectedRange());
+  }, [selectedRange, rowsApart, reportRange]);
 
   const copy = useCallback(
     async (format: ExportFormat, header: boolean, range = selectedRange()) => {
@@ -596,7 +598,8 @@ export const ResultGrid = forwardRef<GridHandle, Props>(function ResultGrid(
         trailingRowOptions={edit ? { hint: "Add row", sticky: true, tint: true } : undefined}
         onRowAppended={edit ? () => void edit.onEdits(addRow(edit.edits)) : undefined}
         onVisibleRegionChanged={onVisibleRegionChanged}
-        rowMarkers="number"
+        // A click on a row number selects (highlights) the whole row, ⇧ a range, ⌘ adds rows.
+        rowMarkers="clickable-number"
         rowMarkerWidth={Math.max(44, String(rows).length * 8 + 20)}
         smoothScrollX
         smoothScrollY
